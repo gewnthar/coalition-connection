@@ -98,15 +98,20 @@ pub const TableCall = enum(u8) {
     // so a trip above is the move check's, not the setup's.
     set_state_head_to_body,
     set_state_closing_to_closing,
-    // Controls on the idle entry: release, get, and a move to writing.
+    // release on an entry in use that isn't closing: the state machine frees an entry only
+    // from closing, so a release from idle or writing skipped it. The state check alone must
+    // stop these.
     release_idle,
+    release_writing,
+    // Controls on the idle entry: get, and a move to writing.
     get_idle,
     set_state_to_writing,
-    // Controls on the writing entry, whose socket is 0, the lowest valid descriptor:
-    // release, get, and a move back to idle, as after a response on a connection kept open.
-    release_writing,
+    // Controls on the writing entry, whose socket is 0, the lowest valid descriptor: get, a
+    // move back to idle, as after a response on a connection kept open, and release once it
+    // is moved to closing first, as the machine frees an entry.
     get_writing,
     set_state_to_idle,
+    release_closing,
 };
 
 /// A call on the real I/O type (`cc.io.real.Real`), set up on a table of
@@ -579,13 +584,16 @@ pub const cases = cases: {
         // Controls with the same setups: moves the machine makes.
         onTable("table_set_state_head_to_body", .set_state_head_to_body, .finishes),
         onTable("table_set_state_closing_to_closing", .set_state_closing_to_closing, .finishes),
-        // Controls: the same calls on entries in use, idle and writing.
-        onTable("table_release_idle", .release_idle, .finishes),
+        // A release from a state other than closing: only release's state check stops these.
+        onTable("table_release_idle", .release_idle, .trips),
+        onTable("table_release_writing", .release_writing, .trips),
+        // Controls: the same calls on entries in use, idle and writing, and a release from
+        // closing.
         onTable("table_get_idle", .get_idle, .finishes),
         onTable("table_set_state_to_writing", .set_state_to_writing, .finishes),
-        onTable("table_release_writing", .release_writing, .finishes),
         onTable("table_get_writing", .get_writing, .finishes),
         onTable("table_set_state_to_idle", .set_state_to_idle, .finishes),
+        onTable("table_release_closing", .release_closing, .finishes),
         // The real I/O type: its clock never steps back, it refuses an execute, a send must
         // name an entry in use (checked before the queue), an id in flight is refused before
         // the sends' share and the queue, it is set up during startup only, and a second

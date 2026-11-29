@@ -235,7 +235,9 @@ fn depart(w: *Workload) Error!void {
         index = (index + 1) % capacity;
     }
     const peer = w.peers[index];
-    // The workload never sends, so the table must not refuse the release.
+    // Closing first, as the state machine frees an entry. The workload never sends, so the
+    // table must not refuse the release.
+    w.table.setState(peer, .closing);
     const socket = w.table.release(peer) catch |err| switch (err) {
         error.OperationsInFlight => return error.InvariantBroken,
     };

@@ -1,0 +1,345 @@
+//! Build helper: starts the built server program on the example config, asks it for the
+//! page over its local socket, stops it with SIGTERM, and checks how it went.
+//!
+//! `zig build test` runs this after the server's own tests. The example config's socket
+//! path, /run/coalition-connection/app.sock, needs a directory set up for the service, so
+//! the check rewrites that one path to `app.sock` in a fresh directory of its own (mode
+//! 0700 under /tmp), writes the result there as a 0600 file, and starts the server on it.
+//! Everything else in the example reaches the server unchanged.
+//!
+//! The server must print its version line once it is ready, answer a kept-alive GET of /
+//! with 200 OK, then on SIGTERM close that connection (the client reads to end of stream)
+//! and exit 0, having written nothing else to stdout and nothing at all to stderr.
+//!
+//! Usage: serve_check <server program> <example config> <version>. Exits 0 when every
+//! check holds, 1 otherwise, with the reason and the server's stderr on stderr. Linux
+//! only, like the server.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const linux = std.os.linux;
+
+/// The example's socket path, which the check replaces. It must appear exactly once.
+const example_socket_path = "\"/run/coalition-connection/app.sock\"";
+
+/// The largest config handled. Reason: the config file's own limit (4 KiB), with room.
+const config_size_max: u32 = 16 * 1024;
+/// Longest argument. Reason: a path in the build's cache, well inside PATH_MAX.
+const argument_max: u32 = 4096;
+/// Read or write calls for one file or one answer. Reason: each fits a few calls; the bound
+/// leaves room for interrupted ones.
+const calls_max: u32 = 64;
+/// How long one wait for the server may take. Reason: a start or an answer takes well
+/// under a second; ten leave room for a loaded build machine.
+const wait_ms: i32 = 10_000;
+/// waitpid polls before the server is killed. Reason: 2,000 polls of 5 ms, ten seconds.
+const exit_polls_max: u32 = 2_000;
+const exit_poll_ns: u32 = 5 * std.time.ns_per_ms;
+
+const request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+const status_line = "HTTP/1.1 200 OK\r\n";
+
+const CheckError = error{ SetupFailed, ConfigUnusable, ServerFailed };
+
+/// Paths of the check's own files: the directory, the config in it, and the socket the
+/// server opens there (and the lock file beside it).
+const Paths = struct {
+    dir: [64:0]u8 = @splat(0),
+    config: [80:0]u8 = @splat(0),
+    socket: [80:0]u8 = @splat(0),
+    lock: [96:0]u8 = @splat(0),
+};
+
+/// The server child: its pid and the read ends of its stdout and stderr.
+const Child = struct {
+    pid: linux.pid_t,
+    stdout: linux.fd_t,
+    stderr: linux.fd_t,
+};
+
+pub fn main(init: std.process.Init.Minimal) u8 {
+    const vector = init.args.vector;
+    if (vector.len != 4) {
+        std.debug.print("usage: serve_check <server program> <example config> <version>\n", .{});
+        return 1;
+    }
+    const server = argument(vector[1]) orelse return usage("server path");
+    const example = argument(vector[2]) orelse return usage("config path");
+    const version = argument(vector[3]) orelse return usage("version");
+    assert(server.len <= argument_max and example.len <= argument_max);
+    var paths: Paths = .{};
+    makePaths(&paths) catch |err| {
+        std.debug.print("serve_check: directory: {t}\n", .{err});
+        return 1;
+    };
+    // Every path lies inside the check's own directory, so removing them touches nothing else.
+    assert(std.mem.startsWith(u8, std.mem.sliceTo(&paths.socket, 0), std.mem.sliceTo(&paths.dir, 0)));
+    const checked = check(server, example, version, &paths);
+    removePaths(&paths);
+    checked catch |err| {
+        std.debug.print("serve_check: {t}\n", .{err});
+        return 1;
+    };
+    return 0;
+}
+
+fn usage(what: []const u8) u8 {
+    assert(what.len > 0);
+    assert(std.mem.findScalar(u8, what, '\n') == null); // One line.
+    std.debug.print("serve_check: {s} empty or too long\n", .{what});
+    return 1;
+}
+
+/// The argument as a NUL-terminated slice, scanning at most `argument_max + 1` bytes, or
+/// null when it is empty or longer than that.
+fn argument(pointer: [*:0]const u8) ?[:0]const u8 {
+    var len: u32 = 0;
+    while (len <= argument_max and pointer[len] != 0) : (len += 1) {}
+    assert(len <= argument_max + 1);
+    if (len == 0 or len > argument_max) return null;
+    assert(pointer[len] == 0 and pointer[len - 1] != 0);
+    return pointer[0..len :0];
+}
+
+/// Makes a fresh 0700 directory under /tmp and fills in the paths inside it.
+fn makePaths(paths: *Paths) CheckError!void {
+    var random: [8]u8 = undefined;
+    if (linux.getrandom(&random, random.len, 0) != random.len) return error.SetupFailed;
+    const tag = std.mem.readInt(u64, &random, .little);
+    const dir = std.fmt.bufPrintSentinel(&paths.dir, "/tmp/cc-serve-check-{x}", .{tag}, 0) catch return error.SetupFailed;
+    _ = std.fmt.bufPrintSentinel(&paths.config, "{s}/config.zon", .{dir}, 0) catch return error.SetupFailed;
+    const socket = std.fmt.bufPrintSentinel(&paths.socket, "{s}/app.sock", .{dir}, 0) catch return error.SetupFailed;
+    _ = std.fmt.bufPrintSentinel(&paths.lock, "{s}.lock", .{socket}, 0) catch return error.SetupFailed;
+    if (linux.errno(linux.mkdir(dir, 0o700)) != .SUCCESS) return error.SetupFailed;
+    assert(paths.dir[0] == '/' and paths.socket[0] == '/');
+    // The server takes a socket path of at most 107 bytes (sun_path less its NUL).
+    assert(std.mem.sliceTo(&paths.socket, 0).len <= 107);
+}
+
+/// Removes the check's files and directory; what is missing already is skipped.
+fn removePaths(paths: *const Paths) void {
+    assert(paths.dir[0] == '/');
+    assert(std.mem.startsWith(u8, std.mem.sliceTo(&paths.config, 0), std.mem.sliceTo(&paths.dir, 0)));
+    _ = linux.unlink(&paths.config);
+    _ = linux.unlink(&paths.socket);
+    _ = linux.unlink(&paths.lock);
+    if (linux.errno(linux.rmdir(&paths.dir)) != .SUCCESS) {
+        std.debug.print("serve_check: {s}: rmdir failed\n", .{std.mem.sliceTo(&paths.dir, 0)});
+    }
+}
+
+/// Writes the config, starts the server, talks to it, stops it and checks its exit.
+fn check(server: [:0]const u8, example: [:0]const u8, version: []const u8, paths: *const Paths) CheckError!void {
+    assert(server.len > 0 and example.len > 0);
+    assert(version.len > 0);
+    try writeConfig(example, paths);
+    const child = try spawn(server, &paths.config);
+    defer _ = linux.close(child.stdout);
+    defer _ = linux.close(child.stderr);
+    const talked = talk(child, version, &paths.socket);
+    if (talked) |_| {} else |_| _ = linux.kill(child.pid, .KILL);
+    const status = waitExit(child.pid);
+    var stderr: [4096]u8 = undefined;
+    const stderr_len = readAll(child.stderr, &stderr) catch 0;
+    if (stderr_len > 0) std.debug.print("serve_check: the server's stderr:\n{s}\n", .{stderr[0..stderr_len]});
+    try talked;
+    const exit = status orelse return error.ServerFailed;
+    if (exit != 0) {
+        std.debug.print("serve_check: the server exited {d} after SIGTERM\n", .{exit});
+        return error.ServerFailed;
+    }
+    if (stderr_len > 0) return error.ServerFailed; // A clean start and stop log nothing.
+    var rest: [64]u8 = undefined;
+    const extra = readAll(child.stdout, &rest) catch return error.ServerFailed;
+    if (extra > 0) {
+        std.debug.print("serve_check: stdout after the version line: {s}\n", .{rest[0..extra]});
+        return error.ServerFailed;
+    }
+}
+
+/// Reads the example config, replaces its socket path with the check's own, and writes it
+/// as a 0600 file in the check's directory.
+fn writeConfig(example: [:0]const u8, paths: *const Paths) CheckError!void {
+    assert(example.len > 0);
+    var source: [config_size_max]u8 = undefined;
+    const fd = try openFile(example, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    const len = len: {
+        defer _ = linux.close(fd);
+        break :len readAll(fd, &source) catch return error.ConfigUnusable;
+    };
+    const text = source[0..len];
+    if (std.mem.count(u8, text, example_socket_path) != 1) return error.ConfigUnusable;
+    const at = std.mem.find(u8, text, example_socket_path).?;
+    var config: [config_size_max + 128]u8 = undefined;
+    const rewritten = std.fmt.bufPrint(&config, "{s}\"{s}\"{s}", .{
+        text[0..at], std.mem.sliceTo(&paths.socket, 0), text[at + example_socket_path.len ..],
+    }) catch return error.ConfigUnusable;
+    assert(rewritten.len > len - example_socket_path.len);
+    const flags: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true };
+    const out = try openFile(&paths.config, flags, 0o600);
+    defer _ = linux.close(out);
+    // The mode bits the umask removes are all outside 0600, but the server refuses any
+    // other mode, so it is set explicitly.
+    if (linux.errno(linux.fchmod(out, 0o600)) != .SUCCESS) return error.SetupFailed;
+    try writeAll(out, rewritten);
+}
+
+fn openFile(path: [*:0]const u8, flags: linux.O, mode: linux.mode_t) CheckError!linux.fd_t {
+    assert(path[0] != 0);
+    const opened = linux.open(path, flags, mode);
+    if (linux.errno(opened) != .SUCCESS) return error.SetupFailed;
+    const fd: linux.fd_t = @intCast(opened);
+    assert(fd >= 0);
+    return fd;
+}
+
+/// Starts `server` with the config as its one argument and an empty environment, its
+/// stdout and stderr on pipes.
+fn spawn(server: [:0]const u8, config: [*:0]const u8) CheckError!Child {
+    assert(server.len > 0);
+    var out: [2]linux.fd_t = undefined;
+    var err: [2]linux.fd_t = undefined;
+    if (linux.errno(linux.pipe2(&out, .{ .CLOEXEC = true })) != .SUCCESS) return error.SetupFailed;
+    if (linux.errno(linux.pipe2(&err, .{ .CLOEXEC = true })) != .SUCCESS) return error.SetupFailed;
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) return error.SetupFailed;
+    if (pid_rc == 0) {
+        if (linux.errno(linux.dup2(out[1], linux.STDOUT_FILENO)) != .SUCCESS) linux.exit_group(126);
+        if (linux.errno(linux.dup2(err[1], linux.STDERR_FILENO)) != .SUCCESS) linux.exit_group(126);
+        const argv = [_:null]?[*:0]const u8{ server, config };
+        const envp = [_:null]?[*:0]const u8{};
+        _ = linux.execve(server, &argv, &envp);
+        linux.exit_group(127); // execve returns only when it failed.
+    }
+    _ = linux.close(out[1]);
+    _ = linux.close(err[1]);
+    const child: Child = .{ .pid = @intCast(pid_rc), .stdout = out[0], .stderr = err[0] };
+    assert(child.pid > 0);
+    return child;
+}
+
+/// Waits for the version line, asks for the page on a kept-alive connection, checks the
+/// status line, sends SIGTERM and reads the connection to its end.
+fn talk(child: Child, version: []const u8, socket: [*:0]const u8) CheckError!void {
+    assert(child.pid > 0);
+    assert(version.len > 0);
+    var line: [128]u8 = undefined;
+    const want = "coalition-connection ".len + version.len + 1;
+    if (want > line.len) return error.ServerFailed;
+    const got = try readSome(child.stdout, line[0..want], want);
+    const expected = std.fmt.bufPrint(line[want..], "coalition-connection {s}\n", .{version}) catch return error.SetupFailed;
+    if (!std.mem.eql(u8, line[0..got], expected)) {
+        std.debug.print("serve_check: version line {s}, expected {s}", .{ line[0..got], expected });
+        return error.ServerFailed;
+    }
+    const client = try connect(socket);
+    defer _ = linux.close(client);
+    try writeAll(client, request);
+    var answer: [4096]u8 = undefined;
+    const head = try readSome(client, &answer, status_line.len);
+    if (head < status_line.len or !std.mem.eql(u8, answer[0..status_line.len], status_line)) {
+        std.debug.print("serve_check: the answer began {s}\n", .{answer[0..head]});
+        return error.ServerFailed;
+    }
+    if (linux.errno(linux.kill(child.pid, .TERM)) != .SUCCESS) return error.SetupFailed;
+    // The stop closes the kept-alive connection once its answer is out: end of stream.
+    _ = try readSome(client, answer[head..], answer.len - head);
+}
+
+fn connect(socket: [*:0]const u8) CheckError!linux.fd_t {
+    assert(socket[0] == '/');
+    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SetupFailed;
+    const fd: linux.fd_t = @intCast(rc);
+    var address: linux.sockaddr.un = .{ .path = @splat(0) };
+    const path = std.mem.sliceTo(socket, 0);
+    if (path.len >= address.path.len) return error.SetupFailed;
+    @memcpy(address.path[0..path.len], path);
+    if (linux.errno(linux.connect(fd, @ptrCast(&address), @sizeOf(linux.sockaddr.un))) != .SUCCESS) {
+        _ = linux.close(fd);
+        std.debug.print("serve_check: connect to {s} failed\n", .{path});
+        return error.ServerFailed;
+    }
+    assert(fd > linux.STDERR_FILENO);
+    return fd;
+}
+
+/// Reads into `buffer` until it holds `want` bytes or the stream ends, waiting at most
+/// `wait_ms` for each read. Returns the bytes read.
+fn readSome(fd: linux.fd_t, buffer: []u8, want: usize) CheckError!u32 {
+    assert(fd >= 0);
+    assert(want <= buffer.len);
+    var len: u32 = 0;
+    var calls: u32 = 0;
+    while (len < want and calls < calls_max) : (calls += 1) {
+        var poll_fds = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN }};
+        const polled = linux.poll(&poll_fds, poll_fds.len, wait_ms);
+        if (linux.errno(polled) == .INTR) continue;
+        if (linux.errno(polled) != .SUCCESS) return error.SetupFailed;
+        if (polled == 0) {
+            std.debug.print("serve_check: nothing from the server in {d} ms\n", .{wait_ms});
+            return error.ServerFailed;
+        }
+        const rc = linux.read(fd, buffer[len..].ptr, buffer.len - len);
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) != .SUCCESS) return error.ServerFailed;
+        if (rc == 0) break;
+        len += @intCast(rc);
+    }
+    assert(len <= buffer.len);
+    return len;
+}
+
+/// Reads until end of stream or a full buffer, for a file or a pipe whose writer is gone.
+fn readAll(fd: linux.fd_t, buffer: []u8) CheckError!u32 {
+    assert(fd >= 0);
+    assert(buffer.len > 0);
+    return readSome(fd, buffer, buffer.len);
+}
+
+fn writeAll(fd: linux.fd_t, bytes: []const u8) CheckError!void {
+    assert(fd >= 0);
+    assert(bytes.len > 0);
+    var written: u32 = 0;
+    var calls: u32 = 0;
+    while (written < bytes.len) : (calls += 1) {
+        if (calls == calls_max) return error.SetupFailed;
+        const rc = linux.write(fd, bytes[written..].ptr, bytes.len - written);
+        switch (linux.errno(rc)) {
+            .SUCCESS => written += @intCast(rc),
+            .INTR => {},
+            else => return error.SetupFailed,
+        }
+    }
+    assert(written == bytes.len);
+}
+
+/// Waits for the server to exit and returns its exit status, or null when it ended on a
+/// signal or had to be killed.
+fn waitExit(pid: linux.pid_t) ?u8 {
+    assert(pid > 0);
+    var polls: u32 = 0;
+    while (polls < exit_polls_max) : (polls += 1) {
+        var raw: i32 = 0;
+        const rc = linux.waitpid(pid, &raw, linux.W.NOHANG);
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) != .SUCCESS) return null;
+        if (rc == 0) {
+            const pause: linux.timespec = .{ .sec = 0, .nsec = exit_poll_ns };
+            _ = linux.nanosleep(&pause, null);
+            continue;
+        }
+        const status: u32 = @bitCast(raw);
+        if (!linux.W.IFEXITED(status)) {
+            std.debug.print("serve_check: the server ended on signal {d}\n", .{@backingInt(linux.W.TERMSIG(status))});
+            return null;
+        }
+        return linux.W.EXITSTATUS(status);
+    }
+    assert(polls == exit_polls_max);
+    _ = linux.kill(pid, .KILL);
+    var raw: i32 = 0;
+    _ = linux.waitpid(pid, &raw, 0);
+    std.debug.print("serve_check: the server was still running after SIGTERM; killed\n", .{});
+    return null;
+}

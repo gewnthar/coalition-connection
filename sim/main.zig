@@ -110,6 +110,9 @@ fn sendCounted(run: *Run, peer: io.PeerId) SimError!void {
     run.sends[index] += 1;
     // A peer never holds more sends than the simulator has slots.
     assert(run.sends[index] <= constants.io_operations_in_flight_max);
+    // Closing first, as the state machine is before a release, so only the send can hold
+    // the release back.
+    if (run.table.get(peer).state != .closing) run.table.setState(peer, .closing);
     const before = run.table.get(peer).*;
     if (before.sends_in_flight == 0) return error.InvariantBroken;
     if (run.table.release(peer)) |_| {
@@ -219,6 +222,7 @@ fn checkEnd(run: *const Run) SimError!void {
     try checkSendsCounted(run);
     var index: u32 = 0;
     while (index < peers) : (index += 1) {
+        if (run.table.get(@intCast(index)).state != .closing) run.table.setState(@intCast(index), .closing);
         _ = run.table.release(@intCast(index)) catch |err| switch (err) {
             error.OperationsInFlight => return error.InvariantBroken,
         };

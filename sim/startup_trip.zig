@@ -501,18 +501,19 @@ const Entry = connections.Entry;
 /// agree.
 fn tableCallAllowed(call: trip.TableCall) bool {
     const allowed = switch (call) {
-        .release_idle,
         .get_idle,
         .set_state_to_writing,
-        .release_writing,
         .get_writing,
         .set_state_to_idle,
+        .release_closing,
         .set_state_head_to_body,
         .set_state_closing_to_closing,
         => true,
         .set_state_writing_to_head,
         .set_state_head_to_idle,
         .set_state_closing_to_writing,
+        .release_idle,
+        .release_writing,
         .release_free,
         .get_free,
         .set_state_free,
@@ -544,8 +545,30 @@ fn tableCallAllowed(call: trip.TableCall) bool {
         cc.live.connection_state.moves(tableStateAtCall(call), to)
     else
         true;
-    assert(allowed == (live and call != .send_completed_uncounted and move_ok));
+    // Release frees an entry only from closing, where the state machine frees one.
+    const release_ok = if (!live or !tableCallReleases(call)) true else tableStateAtCall(call) == .closing;
+    assert(allowed == (live and call != .send_completed_uncounted and move_ok and release_ok));
     return allowed;
+}
+
+/// Whether the case's call is a release.
+fn tableCallReleases(call: trip.TableCall) bool {
+    const releases = switch (call) {
+        .release_free,
+        .release_free_stale_socket,
+        .release_out_of_range,
+        .release_stale,
+        .release_idle,
+        .release_writing,
+        .release_closing,
+        => true,
+        else => false,
+    };
+    // A release is never a setState, and the harness moves first only before a release
+    // from closing among them.
+    assert(!releases or tableMoveTo(call) == null);
+    assert(!releases or tableMoveFirst(call) == null or call == .release_closing);
+    return releases;
 }
 
 /// The state the entry a live call names is in when the call is made: its setup state, or
@@ -555,8 +578,9 @@ fn tableStateAtCall(call: trip.TableCall) connections.State {
     assert(index < trip.table_size and index != trip.free_id);
     const setup: connections.State = if (index == trip.writing_id) .writing else .idle;
     const state = tableMoveFirst(call) orelse setup;
-    // The harness moves only the idle entry first, so the writing entry is always writing.
-    assert(index != trip.writing_id or state == .writing);
+    // The harness moves only the idle entry first, and the writing entry only to closing
+    // before its release, so otherwise the writing entry is always writing.
+    assert(index != trip.writing_id or state == .writing or call == .release_closing);
     return state;
 }
 
@@ -566,10 +590,12 @@ fn tableMoveFirst(call: trip.TableCall) ?connections.State {
     const first: ?connections.State = switch (call) {
         .set_state_head_to_idle, .set_state_head_to_body => .reading_head,
         .set_state_closing_to_writing, .set_state_closing_to_closing => .closing,
+        .release_closing => .closing,
         else => null,
     };
-    // Only the idle entry is moved first, and never to free or back to idle.
-    assert(first == null or tableCallIndex(call) == trip.idle_id);
+    // Only the idle entry is moved first, or the writing one to closing before its release,
+    // and never to free or back to idle.
+    assert(first == null or tableCallIndex(call) == trip.idle_id or call == .release_closing);
     assert(first == null or (first.? != .free and first.? != .idle));
     return first;
 }
@@ -586,9 +612,9 @@ fn tableMoveTo(call: trip.TableCall) ?connections.State {
         .set_state_closing_to_closing => .closing,
         else => null,
     };
-    // Every call moved first is a setState, and only one call asks for free, the move
-    // only release may make.
-    assert(to != null or tableMoveFirst(call) == null);
+    // Every call moved first is a setState but the release from closing, and only one call
+    // asks for free, the move only release may make.
+    assert(to != null or tableMoveFirst(call) == null or call == .release_closing);
     assert((to == .free) == (call == .set_state_to_free));
     return to;
 }
@@ -608,6 +634,7 @@ fn tableCallIndex(call: trip.TableCall) u32 {
         .release_idle, .get_idle, .set_state_to_writing, .set_state_to_free => trip.idle_id,
         .release_stale, .get_stale, .set_state_stale, .get_stale_top_bit => trip.idle_id,
         .release_writing, .get_writing, .set_state_to_idle => trip.writing_id,
+        .release_closing => trip.writing_id,
         .set_state_writing_to_head => trip.writing_id,
         .set_state_head_to_idle, .set_state_head_to_body => trip.idle_id,
         .set_state_closing_to_writing, .set_state_closing_to_closing => trip.idle_id,
@@ -678,7 +705,9 @@ fn runTableCase(startup: *cc.StartupAllocator, call: trip.TableCall, case: trip.
     }
     assert(id == trip.table_size);
     table.setState(trip.writing_id, .writing);
-    // The harness never counts a send, so nothing holds a release back.
+    // Closing first, as the state machine frees an entry. The harness never counts a send,
+    // so nothing holds a release back.
+    table.setState(trip.free_id, .closing);
     const freed = table.release(trip.free_id) catch |err| switch (err) {
         error.OperationsInFlight => setupFailed(case, "found a send counted on the entry to free"),
     };
@@ -732,6 +761,7 @@ fn callTable(table: *connections.Table, call: trip.TableCall) connections.Socket
         .release_out_of_range,
         .release_idle,
         .release_writing,
+        .release_closing,
         .release_stale,
         // The harness never counts a send, so a refusal can only mean the table is wrong:
         // -2 matches no socket, and the control fails.
@@ -794,7 +824,7 @@ fn tableControlHeld(
     const entry = table.entries[index];
     const expected: Entry = switch (call) {
         // A release advances the entry's generation, so the id it was called with is stale.
-        .release_idle, .release_writing => .{
+        .release_closing => .{
             .socket = -1,
             .state = .free,
             .generation = before[index].generation +% 1,
@@ -812,7 +842,7 @@ fn tableControlHeld(
         else => unreachable, // tableCallAllowed: the comptime block admits only these.
     };
     if (!std.meta.eql(entry, expected)) return false;
-    const released = call == .release_idle or call == .release_writing;
+    const released = call == .release_closing;
     const socket_expected: connections.Socket = if (call == .get_idle or call == .get_writing or released)
         socketOf(index)
     else
@@ -1171,7 +1201,9 @@ fn realTable(startup: *cc.StartupAllocator, case: trip.Case, local: linux.fd_t) 
         assert(acquired == id);
     }
     assert(id == trip.real_table_size);
-    // Nothing has been sent yet, so nothing holds the release back.
+    // Closing first, as the state machine frees an entry. Nothing has been sent yet, so
+    // nothing holds the release back.
+    table.setState(trip.real_free_id, .closing);
     const freed = table.release(trip.real_free_id) catch |err| switch (err) {
         error.OperationsInFlight => setupFailed(case, "found a send counted on the entry to free"),
     };
@@ -2134,7 +2166,9 @@ fn simTable(startup: *cc.StartupAllocator, case: trip.Case) connections.Table {
         assert(id == index);
     }
     assert(index == trip.sim_table_size);
-    // Nothing has been sent yet, so nothing holds either release back.
+    // Closing first, as the state machine frees an entry. Nothing has been sent yet, so
+    // nothing holds either release back.
+    table.setState(trip.sim_reused_index, .closing);
     _ = table.release(trip.sim_reused_index) catch |err| switch (err) {
         error.OperationsInFlight => setupFailed(case, "found a send counted on the entry to reuse"),
     };
@@ -2143,6 +2177,7 @@ fn simTable(startup: *cc.StartupAllocator, case: trip.Case) connections.Table {
     };
     const parts: connections.IdParts = @bitCast(again);
     assert(parts.index == trip.sim_reused_index and parts.generation == 1);
+    table.setState(trip.sim_free_index, .closing);
     _ = table.release(trip.sim_free_index) catch |err| switch (err) {
         error.OperationsInFlight => setupFailed(case, "found a send counted on the entry to free"),
     };
@@ -2208,6 +2243,7 @@ fn releaseUnderSend(sim: *Sim, table: *connections.Table, case: trip.Case) void 
         error.AcceptTooSoon => setupFailed(case, "a send was refused as an early accept"),
     };
     table.entries[trip.sim_peer_index].sends_in_flight = 0;
+    table.setState(trip.sim_peer_index, .closing);
     _ = table.release(trip.sim_peer_index) catch |err| switch (err) {
         error.OperationsInFlight => setupFailed(case, "the cleared entry still refused to release"),
     };
@@ -2279,6 +2315,8 @@ fn simControlHeld(
         .send_peer => {
             if (refusal != .none) return false;
             if (sim.submitted != before.submitted + 1 or sim.in_flight != 1) return false;
+            // Closing first, so only the send in flight can hold the release back.
+            table.setState(peer, .closing);
             const held = table.get(peer).*;
             if (table.release(peer)) |_| return false else |err| switch (err) {
                 error.OperationsInFlight => {},

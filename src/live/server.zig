@@ -48,9 +48,16 @@
 //! connection's buffer, which holds it untouched until the response has gone, so nothing
 //! of a request outlives the transition that saw it whole.
 //!
-//! Not yet: `main` doesn't run this loop, a 413 is sent and closed at once rather than
-//! after a moment's drain, and nothing checks the listener's peer (roadmap core 51); those
-//! land with the server program.
+//! Stopping: `stop` stops accepting (`stopAccepting`, which keeps no accept in flight from
+//! then on), and hands every idle connection (one waiting for a request, kept alive or new)
+//! a deadline that has already passed, so the next pass closes it through the machine as
+//! an idle timeout would. A connection part way through a request is answered, and its
+//! response closes it. Every connection therefore ends within `Settings.stopNs`, and
+//! `finished` says when none is left. The accept already in flight can't be cancelled (the
+//! contract cancels only a connection's operations), so the caller ends it by connecting to
+//! the listener once itself; the server program does (src/main.zig).
+//!
+//! Not yet: a 413 is sent and closed at once rather than after a moment's drain.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -96,6 +103,18 @@ pub const Settings = struct {
     read_ns: u64 = constants.http_read_timeout_ns,
     write_ns: u64 = constants.http_write_timeout_ns,
     requests_max: u32 = constants.http_requests_per_connection_max,
+
+    /// How long a stop may take once `stopAccepting` ran: a connection part way through a
+    /// request reads within the read deadline, writes within the write deadline, and once
+    /// closing is dropped again on each write deadline until the drops run out and a cancel
+    /// goes; one more write deadline covers the cancel and the drain. Idle connections are
+    /// closed at once.
+    pub fn stopNs(settings: Settings) u64 {
+        assert(settings.read_ns > 0 and settings.write_ns > 0);
+        const result = settings.read_ns + settings.write_ns * (constants.io_drop_attempts_max + 2);
+        assert(result > settings.read_ns + settings.write_ns);
+        return result;
+    }
 
     /// The longest of the three deadlines, for the bound on a clock reading.
     fn longest(settings: Settings) u64 {
@@ -218,6 +237,8 @@ pub fn Server(comptime IO: type) type {
         /// may go again after one came back with Backpressure.
         accept: ?io.OperationId,
         accepting: bool,
+        /// `stop` ran: idle connections close, and every response closes.
+        stopping: bool,
         accept_resume_at: ?io.Instant,
         /// An accept came back with Backpressure during this tick's polls.
         accept_backpressure: bool,
@@ -271,6 +292,7 @@ pub fn Server(comptime IO: type) type {
                 .serial = 0,
                 .accept = null,
                 .accepting = true,
+                .stopping = false,
                 .accept_resume_at = null,
                 .accept_backpressure = false,
                 .counts = .{},
@@ -301,6 +323,23 @@ pub fn Server(comptime IO: type) type {
             // The accept in flight, if any, is still the loop's to take back.
             assert(self.accept == null or (self.accept.? & index_mask) == accept_index);
             self.accepting = false;
+        }
+
+        /// Stops the server in order: stops accepting, gives every idle connection a
+        /// deadline that has passed, so the next pass closes it, and from now on closes
+        /// each connection once its response has gone, so every connection ends within
+        /// `Settings.stopNs`.
+        pub fn stop(self: *Self) void {
+            assert(!self.stopping);
+            self.stopAccepting();
+            self.stopping = true;
+            var index: u32 = 0;
+            while (index < self.conns.len) : (index += 1) {
+                const conn = if (self.conns[index]) |*conn| conn else continue;
+                // Idle: no byte of a request yet, so nothing is cut short.
+                if (self.table.get(conn.peer).state == .idle) conn.deadline = self.now;
+            }
+            assert(index == self.conns.len);
         }
 
         /// Whether nothing is left: no connection, no accept in flight.
@@ -444,6 +483,9 @@ pub fn Server(comptime IO: type) type {
             const transition = machine.transition(.free, .accepted);
             assert(transition.to == .idle);
             self.setDeadline(&self.conns[index].?, transition.deadline);
+            // Accepted after the stop (the accept already in flight): idle, so closed as
+            // every idle connection was, unless its request arrives first.
+            if (self.stopping) self.conns[index].?.deadline = self.now;
             self.act(index, transition.action);
         }
 
@@ -728,11 +770,12 @@ pub fn Server(comptime IO: type) type {
                 error.PeerDown, error.Canceled => return self.apply(index, .receive_ended),
             };
             if (count == 0) return self.apply(index, .receive_ended);
+            assert(count <= request_size - conn.filled);
+            // Counted as received either way, so the count matches the I/O type's.
+            self.counts.bytes_received += count;
             // A closing connection's bytes are ignored.
             if (state == .closing) return self.apply(index, .{ .received = .head_short });
-            assert(count <= request_size - conn.filled);
             conn.filled += count;
-            self.counts.bytes_received += count;
             self.apply(index, .{ .received = self.classify(index) });
         }
 
@@ -760,7 +803,8 @@ pub fn Server(comptime IO: type) type {
             // Bytes past the request's end are another request: no pipelining, so close.
             const pipelined = conn.filled > conn.request_len;
             const last = conn.requests == self.settings.requests_max;
-            return .{ .complete = if (last or pipelined) .close else conn.after };
+            // A stopping server answers, then closes: nothing waits for another request.
+            return .{ .complete = if (last or pipelined or self.stopping) .close else conn.after };
         }
 
         fn onSent(self: *Self, index: u32, result: io.SendError!u32) void {
@@ -781,7 +825,9 @@ pub fn Server(comptime IO: type) type {
             self.counts.bytes_sent += sent;
             if (conn.sent < conn.response_len) return self.apply(index, .sent_part);
             self.counts.responses += 1;
-            self.apply(index, .{ .sent_all = conn.after });
+            // A response begun before the stop may have kept its connection open; stopping,
+            // the connection closes after it all the same, rather than wait idle.
+            self.apply(index, .{ .sent_all = if (self.stopping) .close else conn.after });
         }
 
         /// Drops the connection when something is in flight; otherwise drained follows on
@@ -989,14 +1035,20 @@ const SimRun = struct {
     }
 
     fn setUp(run: *SimRun, seed: u64, faults: Faults, capacity: u32, buffers: u32, settings: Settings) !void {
+        return run.setUpStream(seed, faults, capacity, buffers, settings, client_stream);
+    }
+
+    /// `setUp`, with every client sending `stream` instead of `client_stream`.
+    fn setUpStream(run: *SimRun, seed: u64, faults: Faults, capacity: u32, buffers: u32, settings: Settings, stream: []const u8) !void {
         assert(capacity > 0 and buffers > 0);
+        assert(stream.len > 0);
         assert(faults.percent <= constants.sim_fault_percent_max);
         run.startup = .init(testing.allocator, budget(capacity, buffers));
         run.gpa = run.startup.allocator();
         run.table = try Table.init(run.gpa, capacity);
         run.sim = .init(seed, faults.percent);
         run.sim.setDropFaults(faults.stick_percent, faults.drop_fail_percent);
-        run.sim.setClientStream(client_stream, 1);
+        run.sim.setClientStream(stream, 1);
         run.sim.attachTable(&run.table);
         run.server = try .init(&run.startup, &run.sim, &run.table, listener, buffers, settings);
         // Exactly the bytes counted: nothing hidden.
@@ -1012,6 +1064,14 @@ const SimRun = struct {
         var tick: u32 = 0;
         while (tick < accepting) : (tick += 1) run.step();
         run.server.stopAccepting();
+        try run.finish(tick);
+    }
+
+    /// Ticks until nothing is left, from tick `first`, then checks every entry was released
+    /// and both sides counted the same bytes.
+    fn finish(run: *SimRun, first: u32) !void {
+        assert(!run.server.accepting);
+        var tick = first;
         while (!run.server.finished() or run.sim.in_flight > 0) : (tick += 1) {
             if (tick == constants.sim_ticks_max - 1) return error.TestUnexpectedResult;
             run.step();
@@ -1024,6 +1084,28 @@ const SimRun = struct {
         // The loop waits out every Backpressure itself, so no accept was early.
         try testing.expectEqual(@as(u64, 0), run.sim.accept_wait.refused);
         try testing.expectEqual(@as(u64, 0), run.server.counts.accept_too_soon);
+    }
+
+    /// What `driveStop` saw at the stop: the connections open, and the responses sent so far.
+    const AtStop = struct {
+        open: u32,
+        responses: u64,
+    };
+
+    /// `accepting` ticks, then `Server.stop`, then ticks until nothing is left, which must
+    /// take no longer than `Settings.stopNs` of the I/O type's clock.
+    fn driveStop(run: *SimRun, accepting: u32) !AtStop {
+        assert(accepting < constants.sim_ticks_max);
+        assert(run.sim.ticks == 0 and run.server.accepting);
+        var tick: u32 = 0;
+        while (tick < accepting) : (tick += 1) run.step();
+        const at_stop: AtStop = .{ .open = run.table.count(), .responses = run.server.counts.responses };
+        const stopped_at = run.server.now;
+        run.server.stop();
+        try testing.expect(!run.server.accepting and run.server.stopping);
+        try run.finish(tick);
+        try testing.expect(run.server.now - stopped_at <= run.server.settings.stopNs());
+        return at_stop;
     }
 
     fn step(run: *SimRun) void {
@@ -1087,6 +1169,44 @@ test "server: byte-at-a-time clients get every answer and the refusal, then ever
     // Nothing was late, dropped or refused for room.
     const late = counts.deadlines_reading + counts.deadlines_writing + counts.deadlines_closing;
     try testing.expectEqual(@as(u64, 0), late + counts.drops + counts.retries + counts.cancels);
+}
+
+test "server: a stop closes idle connections at once, well before their idle deadline" {
+    const run = &sim_runs[0];
+    // Receives stick, as on clients gone silent, so at the stop some connections wait idle
+    // on a receive that never comes back, and with this seed so does the one the accept in
+    // flight at the stop brings. Their idle deadline is far past the stop's bound, so only
+    // the stop closing them lets the run end within it (driveStop checks).
+    var settings = simSettings(400);
+    settings.idle_ns = 50_000 * constants.tick_ns;
+    try run.setUp(14, .{ .stick_percent = 30 }, 16, 4, settings);
+    const at_stop = try run.driveStop(300);
+    const counts = run.server.counts;
+    run.tearDown();
+    try testing.expect(settings.stopNs() < settings.idle_ns);
+    try testing.expect(at_stop.open > 0); // The stop met open connections.
+    // Each connection open at the stop, and the one the accept in flight may still bring,
+    // gets at most one more answer, and that answer closes it.
+    try testing.expect(counts.responses - at_stop.responses <= at_stop.open + 1);
+    try testing.expect(counts.drops > 0); // Stuck receives were dropped to close them.
+}
+
+test "server: after a stop, a client part way through its stream gets one answer that closes" {
+    const run = &sim_runs[0];
+    // The idle deadline is far past the stop's bound, so a connection that went back to
+    // idle after an answer, rather than closing, would hold the run past it.
+    var settings = simSettings(400);
+    settings.idle_ns = 50_000 * constants.tick_ns;
+    try run.setUp(6, .{}, 16, 4, settings);
+    // Clients send their whole four-request stream, so at the stop every connection has
+    // more to send: each may be answered once more, and that answer must close it.
+    const at_stop = try run.driveStop(150);
+    const counts = run.server.counts;
+    run.tearDown();
+    try testing.expect(at_stop.open > 0);
+    try testing.expect(counts.responses - at_stop.responses <= at_stop.open + 1);
+    // Fewer answers than whole streams would get: the stop cut them short.
+    try testing.expect(counts.responses < counts.accepts * (client_answered + 1));
 }
 
 test "server: the request limit closes a connection after its last allowed answer" {
@@ -1403,5 +1523,104 @@ test "server: over a real Unix socket, pipelined bytes and HTTP/1.0 each close a
     }
     try testing.expectEqual(@as(u64, texts.len), run.server.counts.responses);
     try run.finish();
+    run.tearDown();
+}
+
+/// Reads whatever has arrived on `client` without waiting; true at end of stream.
+fn clientEnded(client: linux.fd_t) bool {
+    assert(client > linux.STDERR_FILENO);
+    var bytes: [64]u8 = undefined;
+    const rc = linux.recvfrom(client, &bytes, bytes.len, linux.MSG.DONTWAIT, null, null);
+    const ended = linux.errno(rc) == .SUCCESS and rc == 0;
+    assert(!ended or rc == 0);
+    return ended;
+}
+
+/// The clients the table-fill test connects: one more than the table holds.
+const fill_clients: u32 = RealRun.capacity + 1;
+
+fn tableFilled(run: *RealRun, client: linux.fd_t) bool {
+    assert(client == -1);
+    assert(run.table.count() <= RealRun.capacity);
+    return run.server.counts.accepts == RealRun.capacity and real_io.refused == 1;
+}
+
+test "server: over a real Unix socket, a full table holds exactly its connections and closes the next" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var run: RealRun = undefined;
+    try run.setUp();
+    var clients: [fill_clients]linux.fd_t = @splat(-1);
+    defer for (clients) |client| if (client >= 0) {
+        _ = linux.close(client);
+    };
+    for (&clients) |*client| client.* = try run.connect();
+    try run.tickUntil(tableFilled, -1);
+    // The table counts exactly the connections it holds, and the one past it was closed.
+    try testing.expectEqual(RealRun.capacity, run.table.count());
+    try testing.expectEqual(@as(u64, 1), run.server.counts.accept_failures);
+    var ended: u32 = 0;
+    for (clients) |client| {
+        if (clientEnded(client)) ended += 1;
+    }
+    try testing.expectEqual(@as(u32, 1), ended);
+    // Every held connection's socket is its own, and the table names each once.
+    var held: u32 = 0;
+    for (run.server.conns) |maybe| {
+        const conn = maybe orelse continue;
+        try testing.expect(run.table.lookup(conn.peer) != null);
+        held += 1;
+    }
+    try testing.expectEqual(run.table.count(), held);
+    // The clients leave; each connection ends and its entry is released.
+    for (&clients) |*client| {
+        _ = linux.close(client.*);
+        client.* = -1;
+    }
+    try run.finish();
+    // finish checked every accepted connection was released; the four held ones among them.
+    try testing.expect(run.server.counts.releases >= RealRun.capacity);
+    run.tearDown();
+}
+
+fn sendInFlight(run: *RealRun, client: linux.fd_t) bool {
+    assert(client >= 0);
+    assert(run.server.accepting);
+    for (run.server.conns) |maybe| {
+        const conn = maybe orelse continue;
+        if (run.table.get(conn.peer).state == .writing) return true;
+    }
+    return false;
+}
+
+fn stopFinished(run: *RealRun, client: linux.fd_t) bool {
+    assert(client >= 0);
+    assert(run.server.stopping);
+    _ = readDone(run, client);
+    return run.server.finished() and run.reading.ended;
+}
+
+test "server: over a real Unix socket, a stop while a kept-alive answer is going out closes after it" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var run: RealRun = undefined;
+    try run.setUp();
+    const client = try run.connect();
+    defer _ = linux.close(client);
+    // A GET kept alive: its answer says nothing of closing.
+    try clientWrite(client, request_get);
+    expectRead(&run, 0);
+    try run.tickUntil(sendInFlight, client);
+    run.server.stop();
+    // The accept in flight completes with a connection that closes at once, as the server
+    // program makes one.
+    const last = try run.connect();
+    _ = linux.close(last);
+    // The answer goes out whole, then the connection closes: well within the ticks a test
+    // waits, where waiting idle would take the 75-second idle deadline.
+    try run.tickUntil(stopFinished, client);
+    var expected_bytes: [2048]u8 = undefined;
+    const page = try expectedResponse(request_get, false, &expected_bytes);
+    try testing.expectEqualStrings(page, run.reading.bytes[0..run.reading.len]);
+    try testing.expectEqual(@as(u64, 1), run.server.counts.responses);
+    try testing.expectEqual(run.server.counts.accepts, real_io.released);
     run.tearDown();
 }

@@ -441,6 +441,8 @@ fn checkAccept(w: *Workload, completion: io.Completion) Error!void {
         return;
     };
     if (w.peers[indexOf(arrival)] != null) return error.InvariantBroken;
+    // Closing first, as the state machine frees an entry.
+    w.table.setState(arrival, .closing);
     _ = w.table.release(arrival) catch return error.InvariantBroken;
     w.counts.accepts += 1;
     trace(w, 5 | (completion.id << 8) | (arrival << 32));
@@ -513,6 +515,7 @@ fn checkTable(w: *const Workload) Error!void {
 fn reconnect(w: *Workload, index: u32) Error!void {
     const peer = w.peers[index].?;
     assert(peer.state == .closing and peer.sends == 0);
+    if (w.table.get(peer.id).state != .closing) w.table.setState(peer.id, .closing);
     const socket = w.table.release(peer.id) catch |err| switch (err) {
         error.OperationsInFlight => return error.InvariantBroken,
     };
@@ -629,6 +632,7 @@ fn checkEnd(w: *Workload) Error!void {
             // Whatever is left on it stuck, and only a drop that worked could end it.
             if (peer.stuck != peer.sends) return error.InvariantBroken;
         }
+        if (w.table.get(peer.id).state != .closing) w.table.setState(peer.id, .closing);
         const entry_before = w.table.get(peer.id).*;
         if (w.table.release(peer.id)) |socket| {
             if (peer.sends != 0 or socket != peer.socket) return error.InvariantBroken;

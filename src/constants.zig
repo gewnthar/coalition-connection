@@ -378,6 +378,9 @@ pub const io_shared_in_flight_max: u32 = io_operations_in_flight_max - accepts_i
 ///   1  the io_uring ring;
 ///   1  the local listener's socket;
 ///   1  the listener's lock file, held until the listener closes;
+///   1  the signalfd the stop signals are read from (src/main.zig);
+///   1  the connection a stop makes to its own listener to end the accept in flight, open
+///      only for that one connect;
 ///   `accepts_in_flight_max`  the new socket each accept in flight completes with, which a
 ///      full connection table closes at once.
 /// A released connection's socket is closed before the next accept is submitted, so it
@@ -385,7 +388,7 @@ pub const io_shared_in_flight_max: u32 = io_operations_in_flight_max - accepts_i
 /// limit covers every connection the config allows plus these, so an accept never fails
 /// for want of a descriptor while the table has room. A component that holds descriptors
 /// of its own (Postgres, Valkey, ESI) adds its line here in the change that opens them.
-pub const descriptors_besides_connections: u32 = 3 + 1 + 1 + 1 + 1 + accepts_in_flight_max;
+pub const descriptors_besides_connections: u32 = 3 + 1 + 1 + 1 + 1 + 1 + 1 + accepts_in_flight_max;
 
 /// The open-file limit the largest config needs: one descriptor for each of
 /// `http_connections_max` connections, plus `descriptors_besides_connections`. Startup
