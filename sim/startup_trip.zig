@@ -514,6 +514,7 @@ fn tableCallAllowed(call: trip.TableCall) bool {
         .set_state_closing_to_writing,
         .release_idle,
         .release_writing,
+        .release_idle_busy,
         .release_free,
         .get_free,
         .set_state_free,
@@ -560,6 +561,7 @@ fn tableCallReleases(call: trip.TableCall) bool {
         .release_stale,
         .release_idle,
         .release_writing,
+        .release_idle_busy,
         .release_closing,
         => true,
         else => false,
@@ -632,6 +634,7 @@ fn tableCallIndex(call: trip.TableCall) u32 {
         .lookup_out_of_range => trip.table_size,
         .lookup_index_max => std.math.maxInt(connections.Index),
         .release_idle, .get_idle, .set_state_to_writing, .set_state_to_free => trip.idle_id,
+        .release_idle_busy => trip.idle_id,
         .release_stale, .get_stale, .set_state_stale, .get_stale_top_bit => trip.idle_id,
         .release_writing, .get_writing, .set_state_to_idle => trip.writing_id,
         .release_closing => trip.writing_id,
@@ -723,6 +726,10 @@ fn runTableCase(startup: *cc.StartupAllocator, call: trip.TableCall, case: trip.
         // A valid-looking socket in a free entry, as a stale field would leave.
         table.entries[trip.free_id].socket = socketOf(trip.free_id);
     }
+    if (call == .release_idle_busy) {
+        // A send counted on the idle entry, so release has both of its reasons to stop it.
+        table.entries[trip.idle_id].sends_in_flight = 1;
+    }
     if (call == .send_completed_stale or call == .send_completed_free) {
         // A send counted on the entry the id names, so the count check passes and only the
         // id checks can stop the call.
@@ -761,6 +768,7 @@ fn callTable(table: *connections.Table, call: trip.TableCall) connections.Socket
         .release_out_of_range,
         .release_idle,
         .release_writing,
+        .release_idle_busy,
         .release_closing,
         .release_stale,
         // The harness never counts a send, so a refusal can only mean the table is wrong:

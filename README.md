@@ -42,7 +42,9 @@ The path must be absolute and at most 107 bytes, so check out the repository som
 a short path. The server prints its version once it is ready, then answers on the socket:
 `curl --unix-socket zig-out/run/app.sock http://localhost/` gets the page. Ctrl-C or SIGTERM
 stops it: it closes idle connections, answers requests already arriving, and exits 0 once
-every connection is closed. A second Ctrl-C stops it at once.
+every connection is closed. A stop waits at most about three minutes for a slow client
+(the read and write timeouts and the retries after them), so a supervisor's stop timeout
+should allow that long. A second Ctrl-C stops it at once.
 
 The config file must be owned by the user the server runs as or by root, and the server
 refuses one that its group or others can write. A checkout made under a umask such as 002

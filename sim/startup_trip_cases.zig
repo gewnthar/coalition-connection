@@ -103,6 +103,10 @@ pub const TableCall = enum(u8) {
     // stop these.
     release_idle,
     release_writing,
+    // The same on the idle entry with a send counted by hand, so release would refuse it as
+    // busy: the state check must come first, since a release from idle is a bug whatever
+    // is in flight, not a refusal to try again.
+    release_idle_busy,
     // Controls on the idle entry: get, and a move to writing.
     get_idle,
     set_state_to_writing,
@@ -587,6 +591,7 @@ pub const cases = cases: {
         // A release from a state other than closing: only release's state check stops these.
         onTable("table_release_idle", .release_idle, .trips),
         onTable("table_release_writing", .release_writing, .trips),
+        onTable("table_release_idle_busy", .release_idle_busy, .trips),
         // Controls: the same calls on entries in use, idle and writing, and a release from
         // closing.
         onTable("table_get_idle", .get_idle, .finishes),

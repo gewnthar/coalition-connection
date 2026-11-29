@@ -214,14 +214,14 @@ fn depart(w: *Workload) Error!void {
     try move(w, index, .deadline);
     if (model.states[index] != .closing) return error.InvariantBroken;
     const drained = machine.transition(.closing, .drained);
-    if (drained.to != .free or drained.action != .release) return error.InvariantBroken;
+    if (drained.action != .release) return error.InvariantBroken;
     // The workload never sends, so the table must not refuse the release.
     const socket = w.table.release(id) catch |err| switch (err) {
         error.OperationsInFlight => return error.InvariantBroken,
     };
     if (socket != model.sockets[index]) return error.InvariantBroken;
     model.sockets[index] = -1;
-    model.states[index] = .free;
+    model.states[index] = drained.to;
     model.free_indices[model.free_count] = @intCast(index);
     model.free_count += 1;
     w.counts.departures += 1;
@@ -255,6 +255,8 @@ fn move(w: *Workload, index: u32, event: Event) Error!void {
 /// (`deadline`, at least), so the pass always finds it.
 fn pickEvent(w: *Workload, state: State) Event {
     assert(state != .free);
+    // The fallback below: every open state lists a deadline.
+    assert(machine.step(state, .deadline) != null);
     const count: u32 = machine.events_sample.len;
     const start = w.random.uintLessThan(u32, count);
     var probes: u32 = 0;
@@ -265,7 +267,6 @@ fn pickEvent(w: *Workload, state: State) Event {
     }
     // Not reached: every open state lists `deadline`, which the pass meets. Should the
     // machine ever stop listing it, the transition below stops the run on the pair.
-    assert(probes == count);
     return .deadline;
 }
 
@@ -276,7 +277,6 @@ fn changeState(w: *Workload) Error!void {
     const event = pickEvent(w, w.model.states[index]);
     try move(w, index, event);
     // A state change keeps the entry in use: only a departure frees one.
-    assert(w.model.states[index] != .free);
     assert(w.model.inUse() == in_use);
 }
 

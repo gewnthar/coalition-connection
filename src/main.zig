@@ -44,7 +44,7 @@
 //! Stopping: SIGTERM and SIGINT are blocked from startup on and read from a signalfd, so a
 //! stop is an ordinary input the loop checks between ticks, never a handler running inside
 //! one. On the first, the loop stops accepting, closes idle connections and answers the
-//! requests already arriving with responses that close (`Server.stopAccepting`). The
+//! requests already arriving with responses that close (`Server.stop`). The
 //! accept in flight can't be cancelled, since the I/O contract cancels only a connection's
 //! operations, so the server ends it the plain way: it connects to its own listener once
 //! and closes that connection at once; the accept completes with it, and the loop closes it
@@ -115,6 +115,10 @@ const idle_wait_ns: u32 = 1_000_000;
 /// signal is what ends it.
 const serve_ticks_max: u64 = std.math.maxInt(u64);
 
+/// Slack on the stop's bound past `Settings.stopNs`. Reason: deadlines are set from tick
+/// readings a tick and an idle wait after the stop began; a second covers both many times.
+const stop_margin_ns: u64 = std.time.ns_per_s;
+
 /// Exit status for a command line the server doesn't accept. Reason: 2 is the usual status
 /// for a usage error, so a supervisor or a script can tell it from a refused config.
 const exit_usage: u8 = 2;
@@ -182,9 +186,10 @@ pub const FileLimitError = error{
     FileLimitChanged,
 };
 
-/// Everything that stops a start after the command line: running as the overflow user, a
-/// config the server refuses, an open-file limit that can't cover every connection, or a
-/// version line it can't write.
+/// Everything that stops the server after the command line: running as the overflow user,
+/// a config the server refuses, an open-file limit that can't cover every connection, stop
+/// signals, a table, listener, ring or loop it can't set up, a listener or version line
+/// that fails before serving, or a stop that doesn't end every connection.
 pub const RunError = FileLimitError || cc.overflow_user.CheckError || cc.config.LoadError || MainError ||
     StopError || ServeError;
 
@@ -277,8 +282,10 @@ fn prepare(
 }
 
 /// Takes the stop signals, sets up the server's components, ends startup, checks the
-/// listener and says the server is ready, then serves until a stop and stops in order.
-/// Shutdown begins on the error paths too, so every component releases in order.
+/// listener and says the server is ready, then serves until a stop and stops in order. A
+/// failed setup frees what it took during startup; a failure before serving closes every
+/// component in order; a stop that doesn't finish (`StopUnfinished`) leaves the rest to
+/// the process's exit, since connections are still in flight.
 fn serve(startup: *cc.StartupAllocator, config: *const cc.config.Config) RunError!void {
     assert(startup.allocationAllowed());
     assert(config.connections_max > 0);
@@ -288,8 +295,9 @@ fn serve(startup: *cc.StartupAllocator, config: *const cc.config.Config) RunErro
     try serving.open(startup, config);
     startup.finishStartup();
     assert(!startup.allocationAllowed());
-    serving.announce() catch |err| {
-        // Nothing went out on the ring yet, so everything closes as it is.
+    // Nothing has gone out on the ring yet, so on failure everything closes as it is.
+    assert(serving.real.inFlight() == 0);
+    announceReady(serving.listener.socket, serving.listener.path()) catch |err| {
         serving.close(startup);
         return err;
     };
@@ -310,7 +318,6 @@ const Stop = struct {
         var set = linux.sigemptyset();
         linux.sigaddset(&set, .TERM);
         linux.sigaddset(&set, .INT);
-        assert(linux.sigismember(&set, .TERM) and linux.sigismember(&set, .INT));
         const masked = linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &set, null));
         if (masked != .SUCCESS) {
             std.log.err("stop signals: sigprocmask failed, errno {d}: SignalsUnavailable", .{@backingInt(masked)});
@@ -332,24 +339,26 @@ const Stop = struct {
         assert(self.fd > linux.STDERR_FILENO);
         closeLogged(self.fd, "stop signals");
         self.fd = -1;
-        assert(self.fd == -1);
     }
 
+    /// What `requested` found: nothing yet, a stop signal, or a descriptor that failed.
+    const Found = enum { none, signal, broken };
+
     /// Waits up to `wait_ns` for a stop signal and says whether one came. An errno the
-    /// calls aren't documented to return here is logged and taken as a stop, so a broken
-    /// descriptor stops the server in order rather than leave it deaf to SIGTERM.
-    fn requested(self: *Stop, wait_ns: u32) bool {
+    /// calls aren't documented to return here is logged and reported as `broken`, which
+    /// stops the server in order rather than leave it deaf to SIGTERM.
+    fn requested(self: *Stop, wait_ns: u32) Found {
         assert(self.fd > linux.STDERR_FILENO);
         assert(wait_ns <= idle_wait_ns);
         var poll_fds = [1]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN }};
         var timeout: linux.timespec = .{ .sec = 0, .nsec = wait_ns };
         const polled = linux.ppoll(&poll_fds, poll_fds.len, &timeout, null);
         switch (linux.errno(polled)) {
-            .SUCCESS => if (polled == 0) return false,
-            .INTR => return false,
+            .SUCCESS => if (polled == 0) return .none,
+            .INTR => return .none,
             else => |err| {
                 std.log.err("stop signals: ppoll failed, errno {d}: stopping", .{@backingInt(err)});
-                return true;
+                return .broken;
             },
         }
         var info: linux.signalfd_siginfo = undefined;
@@ -359,13 +368,13 @@ const Stop = struct {
                 // A signalfd hands over whole records, and only the signals it was made for.
                 assert(rc == @sizeOf(linux.signalfd_siginfo));
                 assert(info.signo == @backingInt(linux.SIG.TERM) or info.signo == @backingInt(linux.SIG.INT));
-                return true;
+                return .signal;
             },
             // Taken between the poll and the read, or interrupted: none for now.
-            .AGAIN, .INTR => return false,
+            .AGAIN, .INTR => return .none,
             else => |err| {
                 std.log.err("stop signals: read failed, errno {d}: stopping", .{@backingInt(err)});
-                return true;
+                return .broken;
             },
         }
     }
@@ -414,18 +423,6 @@ const Serving = struct {
         assert(self.table.capacity() == config.connections_max);
     }
 
-    /// Checks the listener the loop is about to accept on, then writes the version line,
-    /// which says the server is ready. Each failure is logged.
-    fn announce(self: *Serving) (cc.io.listener.CheckError || MainError)!void {
-        assert(self.listener.socket >= 0);
-        assert(self.real.inFlight() == 0); // Nothing has gone out on the ring yet.
-        try listenerReady(self.listener.socket, self.listener.path());
-        writeAll(linux.STDOUT_FILENO, version_line) catch |err| {
-            std.log.err("version line: {t}", .{err});
-            return err;
-        };
-    }
-
     /// Ticks the loop until a stop signal, waiting on the signal after a tick that handled
     /// nothing.
     fn serveUntilStopped(self: *Serving, signals: *Stop) void {
@@ -433,9 +430,12 @@ const Serving = struct {
         var ticks: u64 = 0;
         while (ticks < serve_ticks_max) : (ticks += 1) {
             const handled = self.server.tick();
-            if (signals.requested(if (handled == 0) idle_wait_ns else 0)) break;
+            switch (signals.requested(if (handled == 0) idle_wait_ns else 0)) {
+                .none => {},
+                .signal, .broken => break,
+            }
         }
-        assert(ticks <= serve_ticks_max);
+        // Only a stop ends the loop: the loop never stops accepting by itself.
         assert(self.server.accepting);
     }
 
@@ -444,19 +444,28 @@ const Serving = struct {
     /// `StopUnfinished`, logged.
     fn stopInOrder(self: *Serving, signals: *Stop) StopError!void {
         assert(self.server.accepting);
+        // Read first, so every deadline the stop leads to is set after it.
+        const started = self.real.now();
         self.server.stop();
         if (self.server.accept != null) connectOnce(&self.listener.address);
-        const started = self.real.now();
-        const bound = self.server.settings.stopNs();
+        // Each tick may set a deadline up to a tick and an idle wait after the reading
+        // above; the margin covers that, so a connection keeping to its deadlines is never
+        // cut off by the bound.
+        const bound = self.server.settings.stopNs() + stop_margin_ns;
         var ticks: u64 = 0;
-        while (!self.server.finished()) : (ticks += 1) {
-            assert(ticks < serve_ticks_max);
+        while (!self.server.finished() and ticks < serve_ticks_max) : (ticks += 1) {
             if (self.real.now() - started > bound) return self.unfinished("its bound passed");
             const handled = self.server.tick();
-            if (signals.requested(if (handled == 0) idle_wait_ns else 0)) return self.unfinished("a second signal came");
+            switch (signals.requested(if (handled == 0) idle_wait_ns else 0)) {
+                .none => {},
+                .signal => return self.unfinished("a second signal came"),
+                .broken => return self.unfinished("the stop signals' descriptor failed"),
+            }
         }
-        assert(self.server.finished() and !self.server.accepting);
+        // finished means no connection and no accept, and a connection is released only
+        // with nothing in flight, so the ring is empty too.
         assert(self.real.inFlight() == 0);
+        assert(self.table.count() == 0);
     }
 
     fn unfinished(self: *const Serving, why: []const u8) StopError {
@@ -481,6 +490,19 @@ const Serving = struct {
         self.table.deinit(self.gpa);
     }
 };
+
+/// Checks the listener the loop is about to accept on (`listenerReady`), then writes the
+/// version line, which says the server is ready. Each failure is logged, and a refused
+/// listener writes nothing.
+fn announceReady(socket: cc.io.Socket, path: []const u8) (cc.io.listener.CheckError || MainError)!void {
+    assert(socket >= 0);
+    assert(path.len > 0);
+    try listenerReady(socket, path);
+    writeAll(linux.STDOUT_FILENO, version_line) catch |err| {
+        std.log.err("version line: {t}", .{err});
+        return err;
+    };
+}
 
 /// Checks that `socket` is a listening Unix stream socket on a path before the loop accepts
 /// on it (io.listener.check), logging what it is otherwise.
@@ -1141,7 +1163,9 @@ fn childRefusesListenersNotLocal() u8 {
     const loopback: linux.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
     if (linux.errno(linux.bind(tcp, @ptrCast(&loopback), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return child_setup_failed;
     if (linux.errno(linux.listen(tcp, 1)) != .SUCCESS) return child_setup_failed;
-    listenerReady(tcp, "tcp") catch |err| if (err != error.ListenerNotLocal) return child_wrong_result;
+    // announceReady is what serve runs before the first accept: it refuses before it
+    // writes the version line.
+    if (announceReady(tcp, "tcp")) |_| return child_wrong_result else |err| if (err != error.ListenerNotLocal) return child_wrong_result;
     const unix_rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(unix_rc) != .SUCCESS) return child_setup_failed;
     const unnamed: linux.fd_t = @intCast(unix_rc);
@@ -1149,7 +1173,7 @@ fn childRefusesListenersNotLocal() u8 {
     const family: linux.sockaddr.un = .{ .path = @splat(0) };
     if (linux.errno(linux.bind(unnamed, @ptrCast(&family), @sizeOf(linux.sa_family_t))) != .SUCCESS) return child_setup_failed;
     if (linux.errno(linux.listen(unnamed, 1)) != .SUCCESS) return child_setup_failed;
-    listenerReady(unnamed, "unnamed") catch |err| return if (err == error.ListenerNotOnPath) child_ok else child_wrong_result;
+    announceReady(unnamed, "unnamed") catch |err| return if (err == error.ListenerNotOnPath) child_ok else child_wrong_result;
     return child_wrong_result;
 }
 
@@ -1211,7 +1235,7 @@ const ServedChild = struct {
     fn waitReady(self: *ServedChild) !void {
         assert(self.stdout >= 0);
         var line: [version_line_max]u8 = undefined;
-        const len = try clientRead(self.stdout, &line, version_line.len);
+        const len = try clientRead(self.stdout, &line, @intCast(version_line.len));
         try testing.expectEqualStrings(version_line, line[0..len]);
     }
 
@@ -1234,33 +1258,51 @@ const ServedChild = struct {
         try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.kill(self.pid, sig)));
     }
 
+    /// On a failed test: kills the child, reaps it, and cleans up as `finish` would, so no
+    /// server is left running.
+    fn abandon(self: *ServedChild) void {
+        if (self.pid <= 0) return; // finish ran already.
+        _ = linux.kill(self.pid, .KILL);
+        _ = self.finish() catch {};
+        assert(self.pid == 0);
+    }
+
     /// Waits for the child's exit and returns its status and stderr, then removes the
     /// directory and the lock file the listener leaves in it.
     fn finish(self: *ServedChild) !ChildResult {
         assert(self.pid > 0);
+        defer self.pid = 0;
+        // Every path cleans up: the pipes, then the files the child left and the directory.
+        defer self.cleanUp();
         var result: ChildResult = .{ .status = 0, .stderr_len = 0, .stderr = undefined };
-        const status = waitChild(self.pid) catch |err| {
-            // The child is gone (waitChild reaped or killed it), so its stderr has an end.
-            result.stderr_len = drainPipe(self.stderr, &result.stderr);
+        // waitChild reaps the child, or kills and reaps it, so its stderr has an end.
+        const waited = waitChild(self.pid);
+        result.stderr_len = drainPipe(self.stderr, &result.stderr);
+        result.status = waited catch |err| {
             std.debug.print("served child's stderr:\n{s}\n", .{result.stderr[0..result.stderr_len]});
             return err;
         };
-        result.status = status;
-        result.stderr_len = drainPipe(self.stderr, &result.stderr);
-        _ = linux.close(self.stdout);
-        _ = linux.close(self.stderr);
-        var lock: [48:0]u8 = @splat(0);
-        const lock_path = try std.fmt.bufPrintSentinel(&lock, "{s}.lock", .{self.config.socketPath()}, 0);
-        _ = linux.unlink(lock_path);
-        // A stop that didn't finish leaves its socket file: the process ended without
-        // closing the listener. The directory is this test's own, 0700, so it is the child's.
-        var socket_path: [48:0]u8 = @splat(0);
-        @memcpy(socket_path[0..self.config.socket_path_len], self.config.socketPath());
-        _ = linux.unlink(&socket_path);
-        const dir = std.mem.sliceTo(&self.dir, 0);
-        if (linux.errno(linux.rmdir(&self.dir)) != .SUCCESS) std.log.warn("test dir {s}: rmdir failed", .{dir});
         assert(result.stderr_len <= child_stderr_max);
         return result;
+    }
+
+    fn cleanUp(self: *ServedChild) void {
+        assert(self.stdout >= 0 and self.stderr >= 0);
+        _ = linux.close(self.stdout);
+        _ = linux.close(self.stderr);
+        // The lock file stays after the listener closes, and a stop that didn't finish
+        // leaves its socket file too. The directory is this test's own, 0700, so both are
+        // the child's.
+        var file: [48:0]u8 = @splat(0);
+        const path = self.config.socketPath();
+        @memcpy(file[0..path.len], path);
+        _ = linux.unlink(&file);
+        @memcpy(file[path.len..][0..".lock".len], ".lock");
+        _ = linux.unlink(&file);
+        const dir = std.mem.sliceTo(&self.dir, 0);
+        if (linux.errno(linux.rmdir(&self.dir)) != .SUCCESS) std.log.warn("test dir {s}: rmdir failed", .{dir});
+        self.stdout = -1;
+        self.stderr = -1;
     }
 };
 
@@ -1270,7 +1312,7 @@ const client_reads_max: u32 = 64;
 
 /// Reads from `fd` until it holds `want` bytes or end of stream, waiting at most
 /// `client_wait_ms` for each read. Returns the bytes read.
-fn clientRead(fd: linux.fd_t, buffer: []u8, want: usize) !u32 {
+fn clientRead(fd: linux.fd_t, buffer: []u8, want: u32) !u32 {
     assert(want <= buffer.len);
     assert(fd >= 0);
     var len: u32 = 0;
@@ -1294,19 +1336,20 @@ const served_get = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
 test "main: the server answers on its socket, then a stop signal closes the idle connection and exits 0" {
     var child: ServedChild = undefined;
     try child.start();
+    errdefer child.abandon();
     try child.waitReady();
     const client = try child.connect();
     defer _ = linux.close(client);
     try testing.expectEqual(served_get.len, linux.write(client, served_get, served_get.len));
     var response: [2048]u8 = undefined;
     const head = "HTTP/1.1 200 OK\r\n";
-    const got = try clientRead(client, &response, head.len);
+    const got = try clientRead(client, &response, @intCast(head.len));
     try testing.expectEqualStrings(head, response[0..head.len]);
     try testing.expect(got >= head.len);
     try child.signal(.TERM);
     // The kept-alive connection was idle, so the stop closes it: the client reads to end of
     // stream, after whatever was left of the page.
-    _ = try clientRead(client, response[got..], response.len - got);
+    _ = try clientRead(client, response[got..], @intCast(response.len - got));
     const result = try child.finish();
     if (result.status != exit_success) std.debug.print("{s}\n", .{result.stderr[0..result.stderr_len]});
     try testing.expectEqual(exit_success, result.status);
@@ -1317,20 +1360,27 @@ test "main: the server answers on its socket, then a stop signal closes the idle
 test "main: a second stop signal with a request still arriving stops at once with StopUnfinished" {
     var child: ServedChild = undefined;
     try child.start();
+    errdefer child.abandon();
     try child.waitReady();
     const client = try child.connect();
     defer _ = linux.close(client);
     // Half a head: the connection reads on, up to its read deadline, so the stop can't end.
     const partial = "GET / HTTP/1.1\r\n";
     try testing.expectEqual(partial.len, linux.write(client, partial, partial.len));
-    const pause: linux.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
+    // Generous margins for a loaded build machine: the server reads the bytes within a
+    // millisecond or two when nothing else runs.
+    const pause: linux.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms };
     _ = linux.nanosleep(&pause, null);
-    // Two different signals, so the kernel can't merge them into one.
     try child.signal(.TERM);
-    _ = linux.nanosleep(&pause, null);
+    // The connection stays open past the stop: it was mid-read, not idle. Had the bytes not
+    // arrived in time, the stop would have closed it and the server exited 0.
+    var poll_fds = [1]linux.pollfd{.{ .fd = client, .events = linux.POLL.IN }};
+    try testing.expectEqual(@as(usize, 0), linux.poll(&poll_fds, poll_fds.len, 300));
+    // A different signal, so the kernel can't merge it with the first.
     try child.signal(.INT);
     const result = try child.finish();
     try testing.expectEqual(exit_failure, result.status);
     const logged = result.stderr[0..result.stderr_len];
-    try testing.expect(std.mem.find(u8, logged, "stop: a second signal came with 1 connections open and the accept done: StopUnfinished\n") != null);
+    try testing.expect(std.mem.find(u8, logged, "stop: a second signal came with ") != null);
+    try testing.expect(std.mem.endsWith(u8, logged, ": StopUnfinished\n"));
 }

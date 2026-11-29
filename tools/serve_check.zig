@@ -85,7 +85,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
 fn usage(what: []const u8) u8 {
     assert(what.len > 0);
-    assert(std.mem.findScalar(u8, what, '\n') == null); // One line.
     std.debug.print("serve_check: {s} empty or too long\n", .{what});
     return 1;
 }
@@ -174,7 +173,6 @@ fn writeConfig(example: [:0]const u8, paths: *const Paths) CheckError!void {
     const rewritten = std.fmt.bufPrint(&config, "{s}\"{s}\"{s}", .{
         text[0..at], std.mem.sliceTo(&paths.socket, 0), text[at + example_socket_path.len ..],
     }) catch return error.ConfigUnusable;
-    assert(rewritten.len > len - example_socket_path.len);
     const flags: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true };
     const out = try openFile(&paths.config, flags, 0o600);
     defer _ = linux.close(out);
@@ -188,9 +186,7 @@ fn openFile(path: [*:0]const u8, flags: linux.O, mode: linux.mode_t) CheckError!
     assert(path[0] != 0);
     const opened = linux.open(path, flags, mode);
     if (linux.errno(opened) != .SUCCESS) return error.SetupFailed;
-    const fd: linux.fd_t = @intCast(opened);
-    assert(fd >= 0);
-    return fd;
+    return @intCast(opened);
 }
 
 /// Starts `server` with the config as its one argument and an empty environment, its
@@ -226,7 +222,7 @@ fn talk(child: Child, version: []const u8, socket: [*:0]const u8) CheckError!voi
     var line: [128]u8 = undefined;
     const want = "coalition-connection ".len + version.len + 1;
     if (want > line.len) return error.ServerFailed;
-    const got = try readSome(child.stdout, line[0..want], want);
+    const got = try readSome(child.stdout, line[0..want], @intCast(want));
     const expected = std.fmt.bufPrint(line[want..], "coalition-connection {s}\n", .{version}) catch return error.SetupFailed;
     if (!std.mem.eql(u8, line[0..got], expected)) {
         std.debug.print("serve_check: version line {s}, expected {s}", .{ line[0..got], expected });
@@ -243,7 +239,7 @@ fn talk(child: Child, version: []const u8, socket: [*:0]const u8) CheckError!voi
     }
     if (linux.errno(linux.kill(child.pid, .TERM)) != .SUCCESS) return error.SetupFailed;
     // The stop closes the kept-alive connection once its answer is out: end of stream.
-    _ = try readSome(client, answer[head..], answer.len - head);
+    _ = try readSome(client, answer[head..], @intCast(answer.len - head));
 }
 
 fn connect(socket: [*:0]const u8) CheckError!linux.fd_t {
@@ -266,7 +262,7 @@ fn connect(socket: [*:0]const u8) CheckError!linux.fd_t {
 
 /// Reads into `buffer` until it holds `want` bytes or the stream ends, waiting at most
 /// `wait_ms` for each read. Returns the bytes read.
-fn readSome(fd: linux.fd_t, buffer: []u8, want: usize) CheckError!u32 {
+fn readSome(fd: linux.fd_t, buffer: []u8, want: u32) CheckError!u32 {
     assert(fd >= 0);
     assert(want <= buffer.len);
     var len: u32 = 0;
@@ -294,7 +290,7 @@ fn readSome(fd: linux.fd_t, buffer: []u8, want: usize) CheckError!u32 {
 fn readAll(fd: linux.fd_t, buffer: []u8) CheckError!u32 {
     assert(fd >= 0);
     assert(buffer.len > 0);
-    return readSome(fd, buffer, buffer.len);
+    return readSome(fd, buffer, @intCast(buffer.len));
 }
 
 fn writeAll(fd: linux.fd_t, bytes: []const u8) CheckError!void {

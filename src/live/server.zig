@@ -48,8 +48,8 @@
 //! connection's buffer, which holds it untouched until the response has gone, so nothing
 //! of a request outlives the transition that saw it whole.
 //!
-//! Stopping: `stop` stops accepting (`stopAccepting`, which keeps no accept in flight from
-//! then on), and hands every idle connection (one waiting for a request, kept alive or new)
+//! Stopping: `stop` stops accepting (`stopAccepting`: no new accept is submitted, and the
+//! one in flight still completes), and hands every idle connection (one waiting for a request, kept alive or new)
 //! a deadline that has already passed, so the next pass closes it through the machine as
 //! an idle timeout would. A connection part way through a request is answered, and its
 //! response closes it. Every connection therefore ends within `Settings.stopNs`, and
@@ -111,9 +111,9 @@ pub const Settings = struct {
     /// closed at once.
     pub fn stopNs(settings: Settings) u64 {
         assert(settings.read_ns > 0 and settings.write_ns > 0);
-        const result = settings.read_ns + settings.write_ns * (constants.io_drop_attempts_max + 2);
-        assert(result > settings.read_ns + settings.write_ns);
-        return result;
+        // Far below the top of a u64, so the sum can't wrap.
+        assert(settings.longest() < std.math.maxInt(u64) / @as(u64, constants.io_drop_attempts_max + 3));
+        return settings.read_ns + settings.write_ns * (constants.io_drop_attempts_max + 2);
     }
 
     /// The longest of the three deadlines, for the bound on a clock reading.
@@ -339,7 +339,9 @@ pub fn Server(comptime IO: type) type {
                 // Idle: no byte of a request yet, so nothing is cut short.
                 if (self.table.get(conn.peer).state == .idle) conn.deadline = self.now;
             }
-            assert(index == self.conns.len);
+            // The accept in flight, if any, is the only operation the stop leaves to finish
+            // on its own; the caller ends it.
+            assert(self.accept == null or (self.accept.? & index_mask) == accept_index);
         }
 
         /// Whether nothing is left: no connection, no accept in flight.
@@ -483,9 +485,10 @@ pub fn Server(comptime IO: type) type {
             const transition = machine.transition(.free, .accepted);
             assert(transition.to == .idle);
             self.setDeadline(&self.conns[index].?, transition.deadline);
-            // Accepted after the stop (the accept already in flight): idle, so closed as
-            // every idle connection was, unless its request arrives first.
-            if (self.stopping) self.conns[index].?.deadline = self.now;
+            // Accepted after the stop (the accept already in flight, or the caller's own
+            // connection that ends it): its request may be on the way, so it gets the read
+            // deadline rather than the idle one, which keeps it inside `stopNs`.
+            if (self.stopping) self.conns[index].?.deadline = self.now + self.settings.read_ns;
             self.act(index, transition.action);
         }
 
@@ -1035,20 +1038,14 @@ const SimRun = struct {
     }
 
     fn setUp(run: *SimRun, seed: u64, faults: Faults, capacity: u32, buffers: u32, settings: Settings) !void {
-        return run.setUpStream(seed, faults, capacity, buffers, settings, client_stream);
-    }
-
-    /// `setUp`, with every client sending `stream` instead of `client_stream`.
-    fn setUpStream(run: *SimRun, seed: u64, faults: Faults, capacity: u32, buffers: u32, settings: Settings, stream: []const u8) !void {
         assert(capacity > 0 and buffers > 0);
-        assert(stream.len > 0);
         assert(faults.percent <= constants.sim_fault_percent_max);
         run.startup = .init(testing.allocator, budget(capacity, buffers));
         run.gpa = run.startup.allocator();
         run.table = try Table.init(run.gpa, capacity);
         run.sim = .init(seed, faults.percent);
         run.sim.setDropFaults(faults.stick_percent, faults.drop_fail_percent);
-        run.sim.setClientStream(stream, 1);
+        run.sim.setClientStream(client_stream, 1);
         run.sim.attachTable(&run.table);
         run.server = try .init(&run.startup, &run.sim, &run.table, listener, buffers, settings);
         // Exactly the bytes counted: nothing hidden.
@@ -1531,9 +1528,7 @@ fn clientEnded(client: linux.fd_t) bool {
     assert(client > linux.STDERR_FILENO);
     var bytes: [64]u8 = undefined;
     const rc = linux.recvfrom(client, &bytes, bytes.len, linux.MSG.DONTWAIT, null, null);
-    const ended = linux.errno(rc) == .SUCCESS and rc == 0;
-    assert(!ended or rc == 0);
-    return ended;
+    return linux.errno(rc) == .SUCCESS and rc == 0;
 }
 
 /// The clients the table-fill test connects: one more than the table holds.
@@ -1558,16 +1553,19 @@ test "server: over a real Unix socket, a full table holds exactly its connection
     // The table counts exactly the connections it holds, and the one past it was closed.
     try testing.expectEqual(RealRun.capacity, run.table.count());
     try testing.expectEqual(@as(u64, 1), run.server.counts.accept_failures);
-    var ended: u32 = 0;
-    for (clients) |client| {
-        if (clientEnded(client)) ended += 1;
+    // The backlog hands connections over in the order they came, so the one closed is the
+    // last client's, and every earlier one is still open.
+    for (clients, 0..) |client, index| {
+        try testing.expectEqual(index == fill_clients - 1, clientEnded(client));
     }
-    try testing.expectEqual(@as(u32, 1), ended);
-    // Every held connection's socket is its own, and the table names each once.
+    // Every held connection's socket is its own: the table names each once, no two alike.
     var held: u32 = 0;
+    var sockets: [RealRun.capacity]io.Socket = @splat(-1);
     for (run.server.conns) |maybe| {
         const conn = maybe orelse continue;
-        try testing.expect(run.table.lookup(conn.peer) != null);
+        const socket = run.table.lookup(conn.peer).?.socket;
+        try testing.expect(std.mem.findScalar(io.Socket, sockets[0..held], socket) == null);
+        sockets[held] = socket;
         held += 1;
     }
     try testing.expectEqual(run.table.count(), held);
@@ -1622,5 +1620,39 @@ test "server: over a real Unix socket, a stop while a kept-alive answer is going
     try testing.expectEqualStrings(page, run.reading.bytes[0..run.reading.len]);
     try testing.expectEqual(@as(u64, 1), run.server.counts.responses);
     try testing.expectEqual(run.server.counts.accepts, real_io.released);
+    run.tearDown();
+}
+
+fn readingHead(run: *RealRun, client: linux.fd_t) bool {
+    assert(client >= 0);
+    assert(run.server.accepting);
+    for (run.server.conns) |maybe| {
+        const conn = maybe orelse continue;
+        if (run.table.get(conn.peer).state == .reading_head) return true;
+    }
+    return false;
+}
+
+test "server: over a real Unix socket, a request finished after a stop gets an answer that says it closes" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var run: RealRun = undefined;
+    try run.setUp();
+    const client = try run.connect();
+    defer _ = linux.close(client);
+    // Half the head before the stop, the rest after it.
+    const cut = 10;
+    try clientWrite(client, request_get[0..cut]);
+    expectRead(&run, 0);
+    try run.tickUntil(readingHead, client);
+    run.server.stop();
+    const last = try run.connect();
+    _ = linux.close(last);
+    try clientWrite(client, request_get[cut..]);
+    try run.tickUntil(stopFinished, client);
+    // A kept-alive GET, answered with Connection: close, then end of stream.
+    var expected_bytes: [2048]u8 = undefined;
+    const page = try expectedResponse(request_get, true, &expected_bytes);
+    try testing.expectEqualStrings(page, run.reading.bytes[0..run.reading.len]);
+    try testing.expectEqual(@as(u64, 1), run.server.counts.responses);
     run.tearDown();
 }

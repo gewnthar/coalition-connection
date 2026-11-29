@@ -150,7 +150,6 @@ fn serveCheck(b: *std.Build, exe: *std.Build.Step.Compile) *std.Build.Step.Run {
     run.expectExitCode(0);
     // Checking stderr also captures it: a passing check prints nothing.
     run.expectStdErrEqual("");
-    assert(run.argv.items.len == 4);
     return run;
 }
 
