@@ -234,6 +234,16 @@ pub fn main() SimError!void {
     const seed: u64 = build_options.seed;
     comptime assert(fault_percent <= constants.sim_fault_percent_max);
     comptime assert(2 * drain_ticks < outstanding_window);
+    // Each workload runs and prints in turn; the first to fail stops the run.
+    try runSends(seed);
+    try runConnections(seed);
+    try runAccepts(seed);
+    try runDrops(seed);
+    try runReceives(seed);
+}
+
+/// Runs the placeholder send workload above on its own table and prints what it did.
+fn runSends(seed: u64) SimError!void {
     // The peers' table, allocated at startup within exactly its own bytes. A fresh table
     // hands out entry 0 first, under generation 0, so peer n is entry n.
     const budget: u64 = @as(u64, peers) * connections.entry_bytes;
@@ -278,7 +288,10 @@ pub fn main() SimError!void {
     std.debug.print("sim: short_sends={d} queue_full={d}\n", .{ sim.short_sends, run.queue_full });
     std.debug.print("sim: peer_down={d} backpressure={d}\n", .{ faults.peer_down, faults.backpressure });
     std.debug.print("sim: unavailable={d} timeout={d} ok\n", .{ faults.unavailable, faults.timeout });
+}
 
+/// Runs the connection-table workload (sim/connections.zig) and prints what it did.
+fn runConnections(seed: u64) SimError!void {
     const table = connection_workload.run(seed) catch |err| {
         std.debug.print("sim: seed={d} failed in the connection-table workload\n", .{seed});
         return err;
@@ -286,7 +299,10 @@ pub fn main() SimError!void {
     std.debug.print("sim: connections arrivals={d} accepted={d} refused={d}\n", .{ table.arrivals, table.accepted, table.refused });
     std.debug.print("sim: connections departures={d} reused={d} peak={d}\n", .{ table.departures, table.reused, table.peak });
     std.debug.print("sim: connections trace={x:0>16} ok\n", .{table.trace});
+}
 
+/// Runs the accept workload (sim/accepts.zig) and prints what it did.
+fn runAccepts(seed: u64) SimError!void {
     const accepts = accept_workload.run(seed) catch |err| {
         std.debug.print("sim: seed={d} failed in the accept workload\n", .{seed});
         return err;
@@ -297,18 +313,26 @@ pub fn main() SimError!void {
     });
     std.debug.print("sim: accepts departures={d}\n", .{accepts.departures});
     std.debug.print("sim: accepts trace={x:0>16} ok\n", .{accepts.trace});
+}
 
+/// Runs the drop workload (sim/drops.zig) and prints what it did.
+fn runDrops(seed: u64) SimError!void {
     const drops = drop_workload.run(seed) catch |err| {
         std.debug.print("sim: seed={d} failed in the drop workload\n", .{seed});
         return err;
     };
+    // Only a drop that worked leaves a connection closing, the run settles only once no
+    // connection is closing, and a closing connection's one way out is a reconnect: so
+    // every drop that worked ends in exactly one reconnect.
+    if (drops.reconnects != drops.drops_worked) {
+        std.debug.print("sim: seed={d} drops worked={d} but reconnects={d}\n", .{ seed, drops.drops_worked, drops.reconnects });
+        return error.InvariantBroken;
+    }
     std.debug.print("sim: drops sends={d} stuck_first={d} stuck_behind={d} after_drop={d} refused_share={d}\n", .{ drops.sends, drops.stuck_first, drops.stuck_behind, drops.after_drop, drops.refused_share });
     std.debug.print("sim: drops pending_ended={d} pending_kept={d} redrops={d}\n", .{ drops.pending_ended, drops.pending_kept, drops.redrops });
     std.debug.print("sim: drops deadline={d} closes={d} worked={d} failed={d} exhausted={d}\n", .{ drops.deadline_drops, drops.closes, drops.drops_worked, drops.drops_failed, drops.exhausted });
     std.debug.print("sim: drops reconnects={d} accepts={d} peer_down={d}\n", .{ drops.reconnects, drops.accepts, drops.peer_down });
     std.debug.print("sim: drops trace={x:0>16} ok\n", .{drops.trace});
-
-    try runReceives(seed);
 }
 
 /// Runs the receive workload (sim/receives.zig) and prints what it did.
