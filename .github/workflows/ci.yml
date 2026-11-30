@@ -206,3 +206,120 @@ jobs:
           test "$seen" -eq "$count"
           echo "checked $count files on Zig $(zig version); $failed failed"
           test "$failed" -eq 0
+
+  # The nginx unit and its config (deploy/). nginx -t runs in the very image the unit pins,
+  # with the unit's user, groups, capabilities, read-only root, tmpfs and file modes.
+  # Quadlet's dry run reads the units with Podman 5 (the runner's own Podman is older and
+  # knows no pods).
+  deploy-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: The pinned nginx image is a stable release at or past the floor
+        run: |
+          set -euo pipefail
+          # For bumping the pin by hand: what the stable tag names today, printed first so a
+          # failed check below shows it. Informational: a registry hiccup here fails nothing.
+          docker buildx imagetools inspect docker.io/library/nginx:stable | sed -n '1,3p' || true
+          image=$(sed -n 's/^Image=//p' deploy/nginx.container)
+          case "$image" in
+            docker.io/library/nginx@sha256:????????????????????????????????????????????????????????????????) ;;
+            *) echo "nginx.container must pin the official image by digest, found: $image" >&2; exit 1 ;;
+          esac
+          docker pull -q "$image"
+          # nginx prints its version on standard error.
+          docker run --rm --entrypoint /usr/sbin/nginx "$image" -v 2> "$RUNNER_TEMP/version"
+          cat "$RUNNER_TEMP/version"
+          version=$(sed -n 's|^nginx version: nginx/||p' "$RUNNER_TEMP/version")
+          echo "pinned: $image, nginx $version"
+          # A stable branch (an even minor version), at 1.30.8 or later.
+          if ! [[ $version =~ ^1\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "can't read nginx's version: $version" >&2
+            exit 1
+          fi
+          minor=${BASH_REMATCH[1]}
+          patch=${BASH_REMATCH[2]}
+          if [ $((minor % 2)) -ne 0 ]; then
+            echo "nginx $version is a mainline release, not a stable one" >&2
+            exit 1
+          fi
+          if [ "$minor" -lt 30 ] || { [ "$minor" -eq 30 ] && [ "$patch" -lt 8 ]; }; then
+            echo "nginx $version is older than 1.30.8" >&2
+            exit 1
+          fi
+
+      - name: nginx -t and the config's rules
+        run: |
+          set -euo pipefail
+          image=$(sed -n 's/^Image=//p' deploy/nginx.container)
+          conf="$RUNNER_TEMP/nginx"
+          secrets="$RUNNER_TEMP/secrets"
+          mkdir -p "$conf/cloudflare" "$secrets"
+          cp deploy/nginx/nginx.conf deploy/ci/site-hosts.map "$conf/"
+          # Documentation ranges and names stand in for the site's, and throwaway
+          # certificates for the origin certificate and the origin-pull CA.
+          cp deploy/ci/real-ip.conf deploy/ci/ranges.geo "$conf/cloudflare/"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=origin-pull-ca \
+            -keyout "$RUNNER_TEMP/ca.key" -out "$conf/cloudflare/origin-pull-ca.pem" 2>/dev/null
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=auth.example.org \
+            -keyout "$secrets/origin.key" -out "$secrets/origin.crt" 2>/dev/null
+          # The config readable by others, as the service user's files are seen from the
+          # container; the secrets nginx's alone, as the unit mounts them.
+          chmod -R u=rwX,go=rX "$conf"
+          sudo chown 101:101 "$secrets/origin.key" "$secrets/origin.crt"
+          sudo chmod 0400 "$secrets/origin.key" "$secrets/origin.crt"
+          run_nginx() {
+            docker run --rm --user 101:101 --group-add 10001 --cap-drop all \
+              --security-opt no-new-privileges --read-only \
+              --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m \
+              -v "$conf:/etc/coalition-connection/nginx:ro" -v "$secrets:/run/secrets:ro" \
+              --entrypoint /usr/sbin/nginx "$image" -c /etc/coalition-connection/nginx/nginx.conf "$@"
+          }
+          run_nginx -t
+          run_nginx -T 2>/dev/null | sh deploy/ci/check-nginx.sh
+
+      - name: Quadlet dry run of the nginx unit and the socket volume
+        run: |
+          set -euo pipefail
+          units="$RUNNER_TEMP/units"
+          mkdir -p "$units"
+          cp deploy/nginx.container deploy/coalition-connection-run.volume deploy/ci/coalition-connection.pod "$units/"
+          # Podman's own image, pinned by digest like the actions: what its v5 tag named on
+          # 2026-11-30. The unit says which Podman it needs (5.1 or later).
+          docker run --rm -v "$units:/units:ro" -e QUADLET_UNIT_DIRS=/units \
+            quay.io/podman/stable@sha256:f7a17ef911a2b9b866ada8a9426a07e29a6e4f8109ef8c0e0b7010c2541b4e49 \
+            /usr/libexec/podman/quadlet -dryrun -user > "$RUNNER_TEMP/quadlet.out"
+          cat "$RUNNER_TEMP/quadlet.out"
+          # nginx's generated service alone, from its header to the next one.
+          awk '/^---nginx\.service---$/ { on = 1; next } /^---.*---$/ { on = 0 } on' \
+            "$RUNNER_TEMP/quadlet.out" > "$RUNNER_TEMP/nginx.service"
+          test -s "$RUNNER_TEMP/nginx.service"
+          has() {
+            if ! grep -Eq -- "$1" "$RUNNER_TEMP/nginx.service"; then
+              echo "nginx.service is missing: $2" >&2
+              exit 1
+            fi
+          }
+          # Podman reads `--flag value` and `--flag=value` alike, and Quadlet writes some
+          # flags each way (it writes --entrypoint=), so each check takes either.
+          has '(^| )--read-only(=true)?( |$)' "a read-only root"
+          has '(^| )--user[= ]101:101( |$)' "nginx's user and group"
+          has '(^| )--group-add[= ]10001( |$)' "the app's group"
+          has '(^| )--cap-drop[= ]all( |$)' "no capabilities"
+          has 'no-new-privileges' "no new privileges"
+          has '(^| )--tmpfs[= ]/tmp:' "the tmpfs"
+          has '(^| )--pod[= ]coalition-connection( |$)' "the pod"
+          has '(^| )--entrypoint[= ]/usr/sbin/nginx( |$)' "nginx as the entrypoint"
+          has ':/etc/coalition-connection/nginx:ro,Z( |$)' "the config, read-only and labeled"
+          has ':/run/coalition-connection:ro,Z( |$)' "the socket directory, read-only and labeled"
+          has 'coalition-connection-origin-key,type=mount,target=/run/secrets/origin.key,uid=101,gid=101,mode=0400' "the origin key as nginx's secret"
+          has '^LimitCORE=0$' "no core dumps"
+          # Never privileged, never unlabeled, never a published port of its own.
+          if grep -Eq -- '--privileged|label=disable|--publish|--read-only=false' "$RUNNER_TEMP/nginx.service"; then
+            echo "nginx.service runs privileged, unlabeled, publishes a port or has a writable root" >&2
+            exit 1
+          fi

@@ -6,12 +6,13 @@
 //! contract names, and short sends, are drawn from a seeded PRNG and counted. A failing seed
 //! replays exactly.
 //!
-//! Five seeded streams keep each kind of draw independent of the others:
+//! Six seeded streams keep each kind of draw independent of the others:
 //!   outcomes   each operation's delay and result, drawn when it is submitted
 //!   schedule   which free slot an operation takes and where each poll starts its scan
 //!   random     the bytes `randomBytes` hands out
 //!   stick      whether a send or a receive sticks, drawn for each while sticking is on
 //!   drops      which drops fail, and how a drop or a cancel ends each pending operation
+//!   peers      which arrivals come from a stranger, drawn for each while strangers are on
 //! So how often a workload polls, how many nonces it draws, or when it drops or cancels a
 //! connection never changes any operation's own drawn result, or which operations stick
 //! by draw.
@@ -21,7 +22,13 @@
 //! socket number never handed out before; a full table refuses it with `error.TableFull`,
 //! as the real type does, and counts the refusal. Whether the connection fails before it
 //! arrives is drawn at submit, like every other outcome, so the same seed refuses the same
-//! arrivals in the same order. An accept that completes with `error.Backpressure` starts
+//! arrivals in the same order. Before it takes an entry, an arrival's user goes through
+//! `peer_check` (`io.PeerCheck`, the type the real type keeps), as the real type checks
+//! SO_PEERCRED: every arrival comes from `proxy_user` unless `setStrangers` is on, when
+//! each one that didn't fail is drawn as a stranger (root, a common user, the overflow
+//! user, an unreadable user, or a neighbour of the proxy's) with the chance it was given,
+//! and refused with `error.PeerRefused`, taking no entry, even when the table is full.
+//! An accept that completes with `error.Backpressure` starts
 //! the wait the real type keeps: until `constants.io_accept_backpressure_wait_ns` of
 //! simulated time has passed, `submit` refuses every accept with `error.AcceptTooSoon`,
 //! draws nothing and changes nothing but the wait's refusal count (`io.AcceptWait`, the
@@ -105,6 +112,20 @@ const schedule_salt: u64 = 0x9e37_79b9_7f4a_7c15;
 const random_salt: u64 = 0xc2b2_ae3d_27d4_eb4f;
 const drop_salt: u64 = 0x1656_67b1_9e37_79f9;
 const stick_salt: u64 = 0x27d4_eb2f_1656_67c5;
+const peer_salt: u64 = 0x85eb_ca77_c2b2_ae63;
+
+/// The user every arrival comes from while strangers are off: the proxy's, as nginx is
+/// in production. The same as the example config's, though nothing depends on that.
+pub const proxy_user: u32 = 101;
+
+/// The users a stranger is drawn from: root, a common first user, the overflow user, one
+/// whose credentials couldn't be read, and the proxy's neighbours on either side.
+const stranger_users = [_]u32{ 0, 1000, 65534, io.user_unknown, proxy_user - 1, proxy_user + 1 };
+
+comptime {
+    // None of them is the proxy's, so every stranger is refused.
+    for (stranger_users) |user| assert(user != proxy_user);
+}
 
 /// An entry's slot in `Sim.dropped_ids` when no drop of it has worked, and in
 /// `Sim.stream_ids` before any receive: index 0xffff, past any table, so it never equals a
@@ -194,7 +215,13 @@ pub const Sim = struct {
     random_source: std.Random.DefaultPrng,
     stick_source: std.Random.DefaultPrng,
     drop_source: std.Random.DefaultPrng,
+    peer_source: std.Random.DefaultPrng,
     fault_percent: u8,
+    /// Chance, in percent, that an arrival which didn't fail comes from a stranger. Set
+    /// through `setStrangers`; tests in this file also change it between arrivals.
+    stranger_percent: u8,
+    /// Who may connect, and the arrivals refused because a stranger did, as on the real type.
+    peer_check: io.PeerCheck,
     /// Chance, in percent, that a send sticks until its connection is dropped.
     stick_percent: u8,
     /// Chance, in percent, that a drop fails and leaves its connection's sends stuck.
@@ -263,7 +290,10 @@ pub const Sim = struct {
             .random_source = .init(seed ^ random_salt),
             .stick_source = .init(seed ^ stick_salt),
             .drop_source = .init(seed ^ drop_salt),
+            .peer_source = .init(seed ^ peer_salt),
             .fault_percent = fault_percent,
+            .stranger_percent = 0,
+            .peer_check = .{ .proxy_user = proxy_user },
             .stick_percent = 0,
             .drop_fail_percent = 0,
             .dropped_ids = @splat(no_drop),
@@ -313,6 +343,27 @@ pub const Sim = struct {
         assert(self.accepted + self.refused == 0);
         assert(table.capacity() > 0);
         self.table = table;
+    }
+
+    /// Makes each arrival that didn't fail come from a stranger with a chance of `percent`
+    /// in 100, drawn from the peers stream, so `peer_check` refuses it. Call it once, before
+    /// the first submission, so a seed replays the same run.
+    pub fn setStrangers(self: *Sim, percent: u8) void {
+        assert(self.submitted == 0);
+        assert(self.stranger_percent == 0);
+        assert(percent > 0 and percent <= 100);
+        self.stranger_percent = percent;
+    }
+
+    /// The user an arrival comes from: the proxy's, or while strangers are on, a stranger
+    /// drawn with their chance. Draws nothing while strangers are off.
+    fn arrivalUser(self: *Sim) u32 {
+        assert(self.stranger_percent <= 100);
+        assert(self.peer_check.proxy_user == proxy_user);
+        if (self.stranger_percent == 0) return proxy_user;
+        const random = self.peer_source.random();
+        if (random.uintLessThan(u8, 100) >= self.stranger_percent) return proxy_user;
+        return stranger_users[random.uintLessThan(u32, stranger_users.len)];
     }
 
     /// Gives every connection's client `stream` to send, at most `chunk_max` bytes a
@@ -967,8 +1018,10 @@ pub const Sim = struct {
         return count;
     }
 
-    /// An arrival takes a table entry under a fresh fake socket; a full table refuses it and
-    /// counts the refusal, and a drawn fault is counted and handed back.
+    /// An arrival that didn't fail goes through the peer check first: a stranger is refused
+    /// with PeerRefused, taking no entry and no fake socket number. Otherwise it takes a
+    /// table entry under a fresh fake socket; a full table refuses it and counts the
+    /// refusal, and a drawn fault is counted and handed back.
     fn arrive(self: *Sim, arrival: ArrivalError!void) io.AcceptError!io.PeerId {
         assert(self.table != null); // `submit` checked it for every accept.
         const table = self.table.?;
@@ -988,6 +1041,9 @@ pub const Sim = struct {
             assert(self.faults.total() == faults_before + 1);
             return err;
         };
+        // Before the table, as on the real type: a stranger takes no entry, and is refused
+        // as one when the table is full too. Its fake socket was never handed out.
+        try self.peer_check.admit(self.arrivalUser());
         const arrivals = self.accepted + self.refused;
         assert(arrivals < arrivals_max);
         const socket: io.Socket = socket_first + @as(io.Socket, @intCast(arrivals));
@@ -1699,6 +1755,7 @@ fn acceptRun(seed: u64, size: u32, ids: []io.OperationId, results: []u64) !Sim {
             error.TableFull => 1 << 32,
             error.PeerDown => 2 << 32,
             error.Backpressure => 3 << 32,
+            error.PeerRefused => 4 << 32,
         };
     }
     try testing.expectEqual(fixture.table.count(), @as(u32, @intCast(sim.accepted)));
@@ -1708,6 +1765,86 @@ fn acceptRun(seed: u64, size: u32, ids: []io.OperationId, results: []u64) !Sim {
     }
     sim.table = null;
     return sim;
+}
+
+test "sim: a stranger is refused before the table, takes no entry, and is refused as one when the table is full" {
+    var fixture: TableFixture = undefined;
+    try fixture.setUp(1);
+    defer fixture.tearDown();
+    var sim = Sim.init(23, 0);
+    sim.attachTable(&fixture.table);
+    sim.setStrangers(100);
+    // Every arrival that didn't fail is a stranger now: refused, the table untouched.
+    try testing.expectError(error.PeerRefused, sim.arrive({}));
+    try testing.expectEqual(@as(u32, 0), fixture.table.count());
+    try testing.expectEqual(@as(u64, 1), sim.peer_check.refused);
+    try testing.expect(sim.peer_check.refused_last != proxy_user);
+    try testing.expectEqual(@as(u64, 0), sim.accepted + sim.refused);
+    // A drawn fault comes first and draws no user, as the real type reads none for a
+    // connection that failed.
+    try testing.expectError(error.PeerDown, sim.arrive(error.PeerDown));
+    try testing.expectEqual(@as(u64, 1), sim.peer_check.refused);
+    // With strangers off, the proxy's arrival fills the table, and its socket is the
+    // first fake one: the stranger took no number.
+    sim.stranger_percent = 0;
+    const peer = try sim.arrive({});
+    try testing.expectEqual(socket_first, fixture.table.get(peer).socket);
+    // The table is full now; a stranger is still refused as a stranger, never TableFull.
+    sim.stranger_percent = 100;
+    try testing.expectError(error.PeerRefused, sim.arrive({}));
+    try testing.expectEqual(@as(u64, 0), sim.refused);
+    try testing.expectEqual(@as(u64, 2), sim.peer_check.refused);
+    sim.stranger_percent = 0;
+    try testing.expectError(error.TableFull, sim.arrive({}));
+    _ = try closeThenRelease(&fixture.table, peer);
+}
+
+test "sim: strangers are drawn from their own stream, so turning them on changes no other draw" {
+    var fixture_plain: TableFixture = undefined;
+    try fixture_plain.setUp(64);
+    defer fixture_plain.tearDown();
+    var fixture_strangers: TableFixture = undefined;
+    try fixture_strangers.setUp(64);
+    defer fixture_strangers.tearDown();
+    var plain = Sim.init(29, constants.sim_fault_percent_max);
+    plain.attachTable(&fixture_plain.table);
+    var strangers = Sim.init(29, constants.sim_fault_percent_max);
+    strangers.attachTable(&fixture_strangers.table);
+    strangers.setStrangers(50);
+    var completions_plain: [1]io.Completion = undefined;
+    var completions_strangers: [1]io.Completion = undefined;
+    var id: io.OperationId = 0;
+    var refused: u32 = 0;
+    while (id < 40) : (id += 1) {
+        // Faults are the same on both, so a Backpressure starts the same wait on both.
+        var ticks: u32 = 0;
+        while (plain.accept_wait.resume_at) |resume_at| : (ticks += 1) {
+            if (plain.now() >= resume_at) break;
+            assert(ticks < wait_ticks);
+            plain.tick();
+            strangers.tick();
+        }
+        try plain.submit(acceptSubmission(id));
+        try strangers.submit(acceptSubmission(id));
+        try testing.expectEqual(@as(u32, 1), drainAll(&plain, &completions_plain));
+        try testing.expectEqual(@as(u32, 1), drainAll(&strangers, &completions_strangers));
+        // Each accept's fault is the same with strangers on; only a success may turn into
+        // a refusal.
+        const one = completions_plain[0].result.accept;
+        const other = completions_strangers[0].result.accept;
+        if (one) |peer| {
+            _ = try closeThenRelease(&fixture_plain.table, peer);
+            if (other) |peer_other| {
+                _ = try closeThenRelease(&fixture_strangers.table, peer_other);
+            } else |err| {
+                try testing.expectEqual(error.PeerRefused, err);
+                refused += 1;
+            }
+        } else |err| try testing.expectError(err, other);
+    }
+    try testing.expect(refused > 0);
+    try testing.expectEqual(@as(u64, refused), strangers.peer_check.refused);
+    try testing.expectEqual(@as(u64, 0), plain.peer_check.refused);
 }
 
 test "sim: same seed, same accepts, refusals and faults, in the same order" {
@@ -2373,8 +2510,9 @@ const DropSoak = struct {
                     soak.accept_in_flight = false;
                     const peer = accepted catch |err| switch (err) {
                         error.PeerDown, error.Backpressure => continue,
-                        // Accepted connections are released at once, so the table has room.
-                        error.TableFull => return error.TestUnexpectedResult,
+                        // Accepted connections are released at once, so the table has room,
+                        // and strangers are off, so every arrival is the proxy's.
+                        error.TableFull, error.PeerRefused => return error.TestUnexpectedResult,
                     };
                     _ = try closeThenRelease(soak.table, peer);
                     soak.counts.accepts += 1;

@@ -1,0 +1,8 @@
+# The directory the app makes its local socket in, shared by the pod's app and nginx
+# containers, as a rootless Podman Quadlet volume. It belongs to the app's user and group,
+# 10001, whichever container starts first: only the app writes in it, and nginx, in the
+# app's group and mounting it read-only, may only connect to the socket.
+[Volume]
+VolumeName=coalition-connection-run
+User=10001
+Group=10001

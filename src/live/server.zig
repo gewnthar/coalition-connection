@@ -135,6 +135,9 @@ pub const Counts = struct {
     /// system was short; the last of these counted apart too, since the loop then waits.
     accept_failures: u64 = 0,
     accept_backpressure: u64 = 0,
+    /// Accepts the I/O type refused because someone other than the proxy connected; each is
+    /// counted in `accept_failures` too.
+    accept_refused_peers: u64 = 0,
     /// Accepts the I/O type refused with AcceptTooSoon: never, while the loop waits out
     /// every Backpressure itself.
     accept_too_soon: u64 = 0,
@@ -477,6 +480,8 @@ pub fn Server(comptime IO: type) type {
                     },
                     // Closed already by the I/O type, or gone: accept the next one.
                     error.TableFull, error.PeerDown => {},
+                    // Not nginx: closed by the I/O type, logged there, and never served.
+                    error.PeerRefused => self.counts.accept_refused_peers += 1,
                 }
                 return;
             };
@@ -1083,6 +1088,7 @@ const SimRun = struct {
         run.sim = .init(seed, faults.percent);
         run.sim.setDropFaults(faults.stick_percent, faults.drop_fail_percent);
         run.sim.setClientStream(stream, 1);
+        if (faults.stranger_percent > 0) run.sim.setStrangers(faults.stranger_percent);
         run.sim.attachTable(&run.table);
         run.server = try .init(&run.startup, &run.sim, &run.table, listener, buffers, settings);
         // Exactly the bytes counted: nothing hidden.
@@ -1164,6 +1170,7 @@ const Faults = struct {
     percent: u8 = 0,
     stick_percent: u8 = 0,
     drop_fail_percent: u8 = 0,
+    stranger_percent: u8 = 0,
 };
 
 /// Deadlines in ticks of simulated time, so a run sees each many times: a byte takes at
@@ -1203,6 +1210,25 @@ test "server: byte-at-a-time clients get every answer and the refusal, then ever
     // Nothing was late, dropped or refused for room.
     const late = counts.deadlines_reading + counts.deadlines_writing + counts.deadlines_closing;
     try testing.expectEqual(@as(u64, 0), late + counts.drops + counts.retries + counts.cancels);
+}
+
+test "server: strangers are refused at the accept and never served, while the proxy's clients get every answer" {
+    const run = &sim_runs[0];
+    try run.setUp(5, .{ .stranger_percent = 30 }, 16, 4, simSettings(400));
+    try run.drive(3_000);
+    const counts = run.server.counts;
+    const refused = run.sim.peer_check.refused;
+    run.tearDown();
+    // Every refusal the simulator made reached the loop, which counted it as a failed
+    // accept and kept accepting.
+    try testing.expect(refused > 0);
+    try testing.expectEqual(refused, counts.accept_refused_peers);
+    try testing.expect(counts.accept_failures >= counts.accept_refused_peers);
+    // A stranger takes no entry, so only the proxy's clients were served, each in full.
+    try testing.expect(counts.accepts > 16);
+    try testing.expectEqual(counts.accepts * client_answered, counts.requests);
+    try testing.expectEqual(counts.accepts * (client_answered + 1), counts.responses);
+    try testing.expectEqual(counts.accepts * client_stream.len, counts.bytes_received);
 }
 
 test "server: a stop closes idle connections at once, well before their idle deadline" {
@@ -1716,6 +1742,12 @@ const RealRun = struct {
     const capacity: u32 = 4;
 
     fn setUp(run: *RealRun) !void {
+        return run.setUpFor(linux.geteuid());
+    }
+
+    /// `setUp` with `proxy_user` as the only user whose connections are accepted; the
+    /// test's own clients are refused unless it is the test's user.
+    fn setUpFor(run: *RealRun, proxy_user: u32) !void {
         comptime assert("/tmp/cc-server-ffffffffffffffff/s".len < @typeInfo(@TypeOf(run.path)).array.len);
         var random: [8]u8 = undefined;
         try testing.expectEqual(random.len, linux.getrandom(&random, random.len, 0));
@@ -1732,7 +1764,7 @@ const RealRun = struct {
         errdefer run.table.deinit(run.gpa);
         run.listener = try io.listener.open(std.mem.sliceTo(&run.path, 0));
         errdefer run.listener.close();
-        real_io = try io.real.Real.init(&run.startup, &run.table);
+        real_io = try io.real.Real.init(&run.startup, &run.table, proxy_user);
         errdefer real_io.deinit();
         run.server = try .init(&run.startup, &real_io, &run.table, run.listener.socket, 1, .{});
         // Exactly the bytes counted, the ring's own memory being the kernel's: nothing hidden.
@@ -1896,6 +1928,36 @@ test "server: over a real Unix socket, a client gets the page, then a HEAD that 
     try testing.expectEqual(@as(u64, 2), run.server.counts.responses);
     try run.finish();
     try testing.expectEqual(@as(u64, 2), run.server.counts.accepts);
+    run.tearDown();
+}
+
+test "server: over a real Unix socket, a client that isn't the proxy is closed unanswered and the loop keeps accepting" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var run: RealRun = undefined;
+    // The test's own user is the stranger: the proxy's is set to someone else.
+    const user = linux.geteuid();
+    try run.setUpFor(if (user == 0) 1 else user - 1);
+    const client = try run.connect();
+    defer _ = linux.close(client);
+    // The connection closes with no byte back. (Nothing is sent first: a Unix socket
+    // closed with unread bytes resets its peer, which would hide the end of stream.)
+    expectRead(&run, 0);
+    try run.tickUntil(readDone, client);
+    try testing.expectEqual(@as(u32, 0), run.reading.len);
+    try testing.expect(run.reading.ended);
+    try testing.expectEqual(@as(u64, 1), run.server.counts.accept_refused_peers);
+    try testing.expectEqual(@as(u64, 0), run.server.counts.accepts + run.server.counts.requests);
+    try testing.expectEqual(user, real_io.peer_check.refused_last);
+    // The loop accepts again at once: a second stranger is refused the same way.
+    const second = try run.connect();
+    defer _ = linux.close(second);
+    expectRead(&run, 0);
+    try run.tickUntil(readDone, second);
+    try testing.expectEqual(@as(u64, 2), run.server.counts.accept_refused_peers);
+    // `finish` connects once more to end the accept in flight; that one is refused too.
+    try run.finish();
+    try testing.expectEqual(@as(u64, 3), run.server.counts.accept_refused_peers);
+    try testing.expectEqual(@as(u32, 0), run.table.count());
     run.tearDown();
 }
 

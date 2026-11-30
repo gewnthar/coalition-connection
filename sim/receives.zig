@@ -373,6 +373,8 @@ fn onAccepted(w: *Workload, result: io.AcceptError!io.PeerId) Error!void {
     w.accept_in_flight = false;
     const peer = result catch |err| switch (err) {
         error.PeerDown, error.Backpressure, error.TableFull => return,
+        // Strangers are off, so every arrival is the proxy's.
+        error.PeerRefused => return error.InvariantBroken,
     };
     const index = indexOf(peer);
     if (w.conns[index] != null) return error.InvariantBroken; // Handed out twice.

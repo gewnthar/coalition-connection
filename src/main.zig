@@ -190,8 +190,8 @@ pub const FileLimitError = error{
 /// a config the server refuses, an open-file limit that can't cover every connection, stop
 /// signals, a table, listener, ring or loop it can't set up, a listener or version line
 /// that fails before serving, or a stop that doesn't end every connection.
-pub const RunError = FileLimitError || cc.overflow_user.CheckError || cc.config.LoadError || MainError ||
-    StopError || ServeError;
+pub const RunError = FileLimitError || cc.overflow_user.CheckError || cc.overflow_user.ProxyCheckError ||
+    cc.config.LoadError || MainError || StopError || ServeError;
 
 /// What startup does about the open-file limit, decided by `fileLimitAction`.
 pub const FileLimitAction = union(enum) {
@@ -250,7 +250,8 @@ fn run(config_path: [:0]const u8, overflow_uid_path: [:0]const u8) RunError!void
 
 /// The start up to the point where components size their memory: closes inherited
 /// descriptors, refuses the overflow user, reads and checks the config at `config_path`,
-/// and makes sure the open-file limit covers it. Each step logs its own errors.
+/// refuses a config whose proxy user is the overflow user, and makes sure the open-file
+/// limit covers it. Each step logs its own errors.
 fn prepare(
     startup: *cc.StartupAllocator,
     config_path: [:0]const u8,
@@ -263,7 +264,7 @@ fn prepare(
     try closeInheritedFiles();
     // Before the config, whose owner check trusts the server's own user ID. It logs its
     // own errors.
-    try refuseOverflowUser(overflow_uid_path, linux.geteuid());
+    const overflow_uid = try refuseOverflowUser(overflow_uid_path, linux.geteuid());
     // load frees its file buffer and parse scratch before it returns, so startup keeps only
     // the config value itself.
     const config = cc.config.load(startup.allocator(), config_path) catch |err| {
@@ -275,6 +276,9 @@ fn prepare(
     assert(startup.bytes_live == 0);
     assert(config.connections_max > 0);
     assert(config.connections_max <= cc.constants.http_connections_max);
+    // Like the server's own user, the proxy's must not be the overflow user: the same
+    // value, read once. It logs its own errors.
+    try refuseOverflowProxy(overflow_uid, config.proxy_user);
     // After the config, so a bad config is reported as one, and before any component
     // opens a descriptor or startup ends. Raising the limit allocates nothing.
     try ensureFileLimit(descriptorsNeeded(config.connections_max));
@@ -409,7 +413,7 @@ const Serving = struct {
             return err;
         };
         errdefer self.listener.close();
-        self.real = IO.init(startup, &self.table) catch |err| {
+        self.real = IO.init(startup, &self.table, config.proxy_user) catch |err| {
             std.log.err("io_uring ring: {t}", .{err});
             return err;
         };
@@ -519,7 +523,12 @@ fn listenerReady(socket: cc.io.Socket, path: []const u8) cc.io.listener.CheckErr
 /// accept in flight completes and the loop can stop: it closes the connection as one whose
 /// client sent nothing. Without blocking: a full backlog (EAGAIN) means a connection is
 /// already waiting, which completes the accept as well. Any other failure is logged, and
-/// the stop then waits for a client, a second signal, or its bound.
+/// the stop then waits for a client, a second signal, or its bound. The connection comes
+/// from the server's own user. When that isn't the proxy's (in production, where nginx has
+/// a user of its own), the accept refuses it with PeerRefused, counts it and logs it as a
+/// refused connection, which is expected at every stop; when it is (a development setup
+/// that names its own user as the proxy's), it is accepted and closed as a client that
+/// sent nothing. Either way the accept completes, which is all the stop needs.
 fn connectOnce(address: *const linux.sockaddr.un) void {
     assert(address.family == linux.AF.UNIX);
     assert(address.path[0] == '/');
@@ -562,17 +571,31 @@ fn closeInheritedFiles() FileLimitError!void {
 }
 
 /// Refuses to start when `server_uid` is the overflow user named by the file at `path`, or
-/// when that file can't be read or parsed, logging which. `path` is the kernel's file in the
-/// server; tests pass their own.
-fn refuseOverflowUser(path: [:0]const u8, server_uid: linux.uid_t) cc.overflow_user.CheckError!void {
+/// when that file can't be read or parsed, logging which; otherwise returns that overflow
+/// user. `path` is the kernel's file in the server; tests pass their own.
+fn refuseOverflowUser(path: [:0]const u8, server_uid: linux.uid_t) cc.overflow_user.CheckError!linux.uid_t {
     assert(path.len > 0);
     assert(server_uid != std.math.maxInt(linux.uid_t));
-    cc.overflow_user.check(path, server_uid) catch |err| {
+    return cc.overflow_user.check(path, server_uid) catch |err| {
         switch (err) {
             error.OverflowUser => std.log.err("server user {d} is the overflow user ({s}): {t}: " ++
                 "run the server as its own user", .{ server_uid, path, err }),
             error.OverflowUidUnavailable, error.OverflowUidMalformed => std.log.err("overflow user: {s}: {t}: " ++
                 "the server can't tell whether it runs as that user", .{ path, err }),
+        }
+        return err;
+    };
+}
+
+/// Refuses a config whose proxy user is `overflow_uid`, the overflow user startup read,
+/// logging why.
+fn refuseOverflowProxy(overflow_uid: linux.uid_t, proxy_uid: linux.uid_t) cc.overflow_user.ProxyCheckError!void {
+    assert(overflow_uid != std.math.maxInt(linux.uid_t));
+    assert(proxy_uid != std.math.maxInt(linux.uid_t));
+    cc.overflow_user.checkProxy(overflow_uid, proxy_uid) catch |err| {
+        switch (err) {
+            error.ProxyIsOverflowUser => std.log.err("config: proxy user {d} is the overflow user: {t}: " ++
+                "set nginx's own user ID", .{ proxy_uid, err }),
         }
         return err;
     };
@@ -971,8 +994,8 @@ fn childRaisesShortSoftLimit() u8 {
     return child_ok;
 }
 
-/// The config the start test hands prepare: the example config's two fields.
-const child_config = ".{ .socket_path = \"/run/coalition-connection/app.sock\", .connections_max = 1024 }\n";
+/// The config the start test hands prepare: the example config's three fields.
+const child_config = ".{ .socket_path = \"/run/coalition-connection/app.sock\", .connections_max = 1024, .proxy_user = 101 }\n";
 
 /// Child: a start through prepare, up to where components size their memory, with a short
 /// soft limit and an extra descriptor inherited. The config comes from a memory file on
@@ -1001,7 +1024,7 @@ fn childStartRaisesLimitAndClosesInherited() u8 {
         return child_wrong_result;
     }
     const config = prepare(&startup, "/proc/self/fd/0", cc.overflow_user.overflow_uid_path) catch return child_wrong_result;
-    if (config.connections_max != 1024) return child_wrong_result;
+    if (config.connections_max != 1024 or config.proxy_user != 101) return child_wrong_result;
     const after = childFileLimit();
     if (after.cur != need or after.max != hard) return child_limit_wrong;
     const flags = linux.fcntl(inherited, linux.F.GETFD, 0);
@@ -1044,7 +1067,7 @@ fn childOverflowFile(bytes: []const u8, expected: cc.overflow_user.CheckError) u
     assert(bytes.len > 0);
     var path_bytes: [overflow_path_size]u8 = @splat(0);
     const path = childMemoryFile(bytes, &path_bytes) orelse return child_setup_failed;
-    refuseOverflowUser(path, linux.geteuid()) catch |err| return if (err == expected) child_ok else child_wrong_result;
+    _ = refuseOverflowUser(path, linux.geteuid()) catch |err| return if (err == expected) child_ok else child_wrong_result;
     return child_wrong_result;
 }
 
@@ -1084,6 +1107,48 @@ fn childStartRefusesOverflowUserBeforeConfig() u8 {
 
 const config_missing_path = "/nonexistent/coalition-connection.zon";
 
+/// Child: a start through prepare whose config names a proxy user, with an overflow user
+/// file naming that same user, which is not the child's own (so the server's own check
+/// passes). The config is read, then refused for its proxy user, before the open-file
+/// limit, lowered first so a later check would have to raise it, is touched. Both files are
+/// memory files reopened on standard input and standard output, which startup keeps.
+fn childStartRefusesOverflowProxy() u8 {
+    const own = linux.geteuid();
+    const proxy: linux.uid_t = if (own == 0) 1 else own - 1;
+    var config_text: [160]u8 = undefined;
+    const config_bytes = std.fmt.bufPrint(&config_text, ".{{ .socket_path = \"/run/coalition-connection/app.sock\", " ++
+        ".connections_max = 1024, .proxy_user = {d} }}\n", .{proxy}) catch return child_setup_failed;
+    var overflow_text: [cc.constants.overflow_uid_file_size_max]u8 = undefined;
+    const overflow_bytes = std.fmt.bufPrint(&overflow_text, "{d}\n", .{proxy}) catch return child_setup_failed;
+    var config_path: [overflow_path_size]u8 = @splat(0);
+    const config_file = childMemoryFile(config_bytes, &config_path) orelse return child_setup_failed;
+    var overflow_path: [overflow_path_size]u8 = @splat(0);
+    const overflow_file = childMemoryFile(overflow_bytes, &overflow_path) orelse return child_setup_failed;
+    if (!childFileOn(config_file, linux.STDIN_FILENO)) return child_setup_failed;
+    if (!childFileOn(overflow_file, linux.STDOUT_FILENO)) return child_setup_failed;
+    const hard = childFileLimit().max;
+    if (hard < descriptorsNeeded(1024)) return child_hard_too_low;
+    childSetFileLimit(child_soft_limit, hard);
+    var startup: cc.StartupAllocator = .init(std.heap.page_allocator, cc.constants.memory_budget_bytes);
+    _ = prepare(&startup, "/proc/self/fd/0", "/proc/self/fd/1") catch |err| {
+        const after = childFileLimit();
+        if (after.cur != child_soft_limit or after.max != hard) return child_limit_wrong;
+        return if (err == error.ProxyIsOverflowUser) child_ok else child_wrong_result;
+    };
+    return child_wrong_result;
+}
+
+/// Opens the memory file at `path` again on descriptor `low`, and says whether it could.
+fn childFileOn(path: [:0]const u8, low: linux.fd_t) bool {
+    assert(path.len > 0);
+    assert(low == linux.STDIN_FILENO or low == linux.STDOUT_FILENO);
+    const opened = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return false;
+    // A memfd starts 0777, and the config refuses a file others may write.
+    if (linux.errno(linux.fchmod(@intCast(opened), 0o600)) != .SUCCESS) return false;
+    return linux.errno(linux.dup2(@intCast(opened), low)) == .SUCCESS;
+}
+
 /// Child: the overflow user named in the file is the child's own user.
 fn childRefusesOverflowUser() u8 {
     var line: [cc.constants.overflow_uid_file_size_max]u8 = undefined;
@@ -1099,7 +1164,7 @@ fn childRefusesMalformedOverflowFile() u8 {
 /// Child: the overflow user file doesn't exist.
 fn childRefusesMissingOverflowFile() u8 {
     const path = "/nonexistent/overflowuid";
-    refuseOverflowUser(path, linux.geteuid()) catch |err| {
+    _ = refuseOverflowUser(path, linux.geteuid()) catch |err| {
         return if (err == error.OverflowUidUnavailable) child_ok else child_wrong_result;
     };
     return child_wrong_result;
@@ -1142,6 +1207,15 @@ test "main: a start as the overflow user stops before it reads the config" {
     // One line: the config was never read, so nothing names it.
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, logged, "\n"));
     try testing.expect(std.mem.find(u8, logged, "config") == null);
+}
+
+test "main: a config whose proxy user is the overflow user is refused, and it is logged" {
+    const result = try runInChild(childStartRefusesOverflowProxy);
+    try testing.expectEqual(child_ok, result.status);
+    const logged = result.stderr[0..result.stderr_len];
+    try testing.expect(std.mem.endsWith(u8, logged, " is the overflow user: ProxyIsOverflowUser: set nginx's own user ID\n"));
+    try testing.expect(std.mem.find(u8, logged, "config: proxy user ") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, logged, "\n"));
 }
 
 test "main: a start whose overflow user file can't be read stops before the config" {
@@ -1206,7 +1280,13 @@ const ServedChild = struct {
         self.dir = @splat(0);
         const dir = try std.fmt.bufPrintSentinel(&self.dir, "/tmp/cc-main-{x}", .{tag}, 0);
         try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdir(dir, 0o700)));
-        self.config = .{ .socket_path_bytes = @splat(0), .socket_path_len = 0, .connections_max = served_connections };
+        // The test's own connections stand in for nginx's, so its user is the proxy's.
+        self.config = .{
+            .socket_path_bytes = @splat(0),
+            .socket_path_len = 0,
+            .connections_max = served_connections,
+            .proxy_user = linux.geteuid(),
+        };
         const path = try std.fmt.bufPrint(&self.config.socket_path_bytes, "{s}/s", .{dir});
         self.config.socket_path_len = @intCast(path.len);
         var out: [2]linux.fd_t = undefined;

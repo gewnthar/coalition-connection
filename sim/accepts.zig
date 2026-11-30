@@ -10,6 +10,9 @@
 //! accept completes with Backpressure, the model expects every accept submitted within
 //! `constants.io_accept_backpressure_wait_ns` to be refused with AcceptTooSoon, and the
 //! first one after it to be taken; the workload waits by ticking, as the server loop will.
+//! A few arrivals come from strangers, users other than the proxy's (`Sim.setStrangers`):
+//! the model expects each to be refused with PeerRefused and to leave the table as it was,
+//! full or not.
 //!
 //! Each completion folds its id and result into a trace hash, and the workload runs twice
 //! per seed: both runs must match, count for count and completion for completion.
@@ -34,6 +37,9 @@ const capacity: u32 = 512;
 const fault_percent: u8 = 10;
 const rounds: u32 = 2;
 const refusals_per_fill: u32 = 8;
+/// Arrivals from strangers, in percent of those that didn't fail. Reason: enough for
+/// dozens a round, few enough that the fill estimate below still holds.
+const stranger_percent: u8 = 5;
 
 /// Accepts kept waiting while filling: as many as the server keeps.
 const accepts_in_flight: u32 = constants.accepts_in_flight_max;
@@ -50,7 +56,7 @@ const wait_ticks: u32 = @intCast(constants.io_accept_backpressure_wait_ns / cons
 /// submitted on, so a fill of `capacity` entries, with a tenth of accepts failing, takes
 /// about 10 ticks an entry: 5,120 ticks. Top-ups also pause for about 30 waits per fill
 /// (a Backpressure per 20 accepts or so). Measured: 4,658 to 5,217 ticks a fill on seeds 1
-/// to 8 with 10-tick waits. Three times the estimate is a margin no valid seed comes near,
+/// to 8 with 10-tick waits, before strangers, which add about one arrival in twenty. Three times the estimate is a margin no valid seed comes near,
 /// and it grows with the wait, so a longer wait can't make a valid seed run out of ticks.
 /// A phase that runs out of ticks is a failure, not a hang.
 const phase_ticks_max: u32 = 3 * (10 * capacity + 30 * wait_ticks);
@@ -80,6 +86,8 @@ pub const Counts = struct {
     refused: u32 = 0,
     peer_down: u32 = 0,
     backpressure: u32 = 0,
+    /// Arrivals from strangers, refused with PeerRefused.
+    strangers: u32 = 0,
     /// Accepts refused with AcceptTooSoon while the wait after a Backpressure ran.
     too_soon: u32 = 0,
     departures: u32 = 0,
@@ -188,6 +196,12 @@ fn check(w: *Workload, completion: io.Completion) Error!void {
                 w.resume_tick = w.sim.ticks + wait_ticks;
                 break :backpressure 3;
             },
+            // A stranger takes no entry, so the table must be as the model left it.
+            error.PeerRefused => stranger: {
+                if (w.table.count() != w.in_use) return error.InvariantBroken;
+                w.counts.strangers += 1;
+                break :stranger 5;
+            },
         };
         trace(&w.counts, 1 | (outcome << 8) | (completion.id << 16));
         return;
@@ -289,10 +303,12 @@ fn checkEnd(w: *const Workload) Error!void {
     if (counts.peak != capacity) return error.InvariantBroken;
     if (counts.refused < rounds * refusals_per_fill) return error.InvariantBroken;
     if (counts.accepted != counts.departures) return error.InvariantBroken;
-    const completed = counts.accepted + counts.refused + counts.peer_down + counts.backpressure;
+    const completed = counts.accepted + counts.refused + counts.peer_down + counts.backpressure + counts.strangers;
     if (completed != counts.submitted or w.sim.completed != counts.submitted) return error.InvariantBroken;
     if (w.sim.accepted != counts.accepted or w.sim.refused != counts.refused) return error.InvariantBroken;
     if (counts.peer_down == 0 or counts.backpressure == 0) return error.InvariantBroken;
+    // Every stranger was refused through the simulator's peer check, and some came.
+    if (counts.strangers == 0 or w.sim.peer_check.refused != counts.strangers) return error.InvariantBroken;
     // A Backpressure while filling is followed by a top-up within the wait, so some accepts
     // were refused, and the simulator counted exactly those.
     if (counts.too_soon == 0 or w.sim.accept_wait.refused != counts.too_soon) return error.InvariantBroken;
@@ -325,6 +341,7 @@ fn runOnce(seed: u64, w: *Workload) Error!Counts {
         .resume_tick = null,
     };
     w.sim.attachTable(&table);
+    w.sim.setStrangers(stranger_percent);
     var round: u32 = 0;
     errdefer std.debug.print("sim: accepts failed in round {d} at tick {d}\n", .{ round, w.sim.ticks });
     while (round < rounds) : (round += 1) {

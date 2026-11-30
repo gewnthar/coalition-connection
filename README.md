@@ -29,11 +29,14 @@ argument, the path of its config file, and [docs/config.example.zon](docs/config
 is a working example. It serves on a local socket at the config's `socket_path`, whose
 directory must be owned by you (or root), writable by nobody else, and carry no ACL. The
 example's `/run/coalition-connection` is the service's, so once the first line has made
-`zig-out/`, which git ignores, run the server on a private copy whose socket lives there:
+`zig-out/`, which git ignores, run the server on a private copy whose socket lives there.
+The server accepts connections only from the config's `proxy_user`, nginx's user in
+production, so the copy names you instead, letting your own requests through:
 
 ```sh
 mkdir -m 700 zig-out/run
-sed "s|/run/coalition-connection/app.sock|$PWD/zig-out/run/app.sock|" docs/config.example.zon > zig-out/config.zon
+sed -e "s|/run/coalition-connection/app.sock|$PWD/zig-out/run/app.sock|" \
+    -e "s|\.proxy_user = 101,|.proxy_user = $(id -u),|" docs/config.example.zon > zig-out/config.zon
 chmod 600 zig-out/config.zon
 zig-out/bin/coalition-connection zig-out/config.zon
 ```

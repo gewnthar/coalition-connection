@@ -1117,7 +1117,7 @@ fn runRealCase(startup: *cc.StartupAllocator, call: trip.RealCall, case: trip.Ca
 
     var real: Real = undefined;
     if (call != .init_running) {
-        real = Real.init(startup, &table) catch |err| {
+        real = Real.init(startup, &table, linux.geteuid()) catch |err| {
             std.debug.print("startup_trip: {s} setup failed: no io_uring ring ({t})\n", .{ case.name, err });
             std.process.exit(exit_setup_failed);
         };
@@ -1369,7 +1369,7 @@ fn callReal(
             // Whatever init returns, returning at all means the startup check is missing,
             // and the caller exits with that. A ring set up here is leaked; the process
             // ends straight after.
-            var late = Real.init(startup, table) catch |err| switch (err) {
+            var late = Real.init(startup, table, linux.geteuid()) catch |err| switch (err) {
                 error.RingUnavailable, error.RingResources, error.RingTooLarge => return .{},
             };
             late.deinit();

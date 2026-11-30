@@ -385,9 +385,14 @@ Cloudflare proxies every web request. Three rules follow from that:
 2. **Real client IPs only from Cloudflare.** nginx takes the client's address from the
    `CF-Connecting-IP` header only when the TCP peer is inside Cloudflare's published
    ranges (`set_real_ip_from` for each range, `real_ip_header CF-Connecting-IP`), and
-   passes it to the app in `X-Real-IP`. The app uses `X-Real-IP` only on requests from
-   nginx on its local socket; otherwise it ignores the header, uses the peer address, and
-   logs the event. Without this, anyone could fake their address by sending the header.
+   passes it to the app in `X-Real-IP`. The app takes requests only from nginx, which it
+   knows by its user: on every accepted connection it reads the peer's user ID from the
+   socket (`SO_PEERCRED`) and closes any connection whose user isn't the config's
+   `proxy_user` before it takes a table entry, logging the refusals (paced, so a flood of
+   them can't flood the log). So no process running as another user can hand the app an
+   address. Of nginx's requests, the app uses `X-Real-IP` only when it holds exactly one
+   IP address; otherwise it uses the peer address and logs the event. Without this,
+   anyone could fake their address by sending the header.
    nginx replaces any `X-Real-IP` the client sent, so a request that reaches the app
    with two copies didn't come through nginx as expected and gets 400 Bad Request.
 3. **Web traffic only from Cloudflare.** firewalld opens the web port only to Cloudflare's

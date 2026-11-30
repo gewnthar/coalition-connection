@@ -10,6 +10,12 @@
 //!   user ID equals it. It fails closed: when the file can't be opened, read or parsed,
 //!   startup refuses too, rather than guessing the default.
 //!
+//! The same holds for the proxy's user (the config's `proxy_user`), the only user whose
+//! connections the server accepts: were it the overflow user, every unmapped user outside
+//! the namespace would show as nginx and be let in. So once the config is read, startup
+//! refuses it when the proxy's user equals the overflow user ID `check` read (`checkProxy`),
+//! the one value both checks compare against.
+//!
 //! Inputs:
 //!   The path of the overflow user ID file (`overflow_uid_path` in the server; tests pass
 //!   others) and the server's effective user ID.
@@ -65,6 +71,11 @@ pub const CheckError = error{
     /// The server's effective user is the overflow user.
     OverflowUser,
 } || ReadError;
+
+pub const ProxyCheckError = error{
+    /// The config's proxy user is the overflow user, which every unmapped user shows as.
+    ProxyIsOverflowUser,
+};
 
 /// What the server's user and the overflow user allow. Pure, so every case is tested
 /// without changing who the test runs as.
@@ -179,14 +190,28 @@ fn readAll(fd: linux.fd_t, room: *[file_size_max + 1]u8) error{OverflowUidUnavai
 }
 
 /// Refuses with `OverflowUser` when `server_uid` is the overflow user read from `path`, and
-/// with the read's own error when the file can't be read or parsed.
-pub fn check(path: [:0]const u8, server_uid: linux.uid_t) CheckError!void {
+/// with the read's own error when the file can't be read or parsed. Returns the overflow
+/// user it read, so later checks compare against the same value without reading again.
+pub fn check(path: [:0]const u8, server_uid: linux.uid_t) CheckError!linux.uid_t {
     assert(path.len > 0);
     assert(server_uid != uid_none);
     const overflow_uid = try read(path);
     switch (verdict(server_uid, overflow_uid)) {
         .run => {},
         .refuse => return error.OverflowUser,
+    }
+    return overflow_uid;
+}
+
+/// Refuses with `ProxyIsOverflowUser` when `proxy_uid`, the config's proxy user, is
+/// `overflow_uid`, the overflow user `check` read at startup.
+pub fn checkProxy(overflow_uid: linux.uid_t, proxy_uid: linux.uid_t) ProxyCheckError!void {
+    // The config refuses the "no user" value, and a parsed overflow ID is never it.
+    assert(proxy_uid != uid_none);
+    assert(overflow_uid != uid_none);
+    switch (verdict(proxy_uid, overflow_uid)) {
+        .run => {},
+        .refuse => return error.ProxyIsOverflowUser,
     }
 }
 
@@ -337,11 +362,26 @@ test "overflow_user: check refuses the overflow user and lets any other run" {
     var file = try TestFile.init("65534\n");
     defer file.deinit();
     try testing.expectError(error.OverflowUser, check(file.path(), 65534));
-    try check(file.path(), 1000);
-    try check(file.path(), 0);
+    _ = try check(file.path(), 1000);
+    _ = try check(file.path(), 0);
     // An unreadable file refuses every user, the overflow user's default included.
     try testing.expectError(error.OverflowUidUnavailable, check("/nonexistent/overflowuid", 1000));
     try testing.expectError(error.OverflowUidUnavailable, check("/nonexistent/overflowuid", 65534));
+}
+
+test "overflow_user: checkProxy refuses exactly the overflow user as the proxy's" {
+    try testing.expectError(error.ProxyIsOverflowUser, checkProxy(65534, 65534));
+    try testing.expectError(error.ProxyIsOverflowUser, checkProxy(101, 101));
+    try checkProxy(65534, 101);
+    try checkProxy(65534, 65533);
+    try checkProxy(65534, 65535);
+    try checkProxy(65534, 0);
+}
+
+test "overflow_user: check hands back the overflow user it read" {
+    var file = try TestFile.init("65534\n");
+    defer file.deinit();
+    try testing.expectEqual(@as(linux.uid_t, 65534), try check(file.path(), 1000));
 }
 
 test "overflow_user: the kernel's own file parses" {
