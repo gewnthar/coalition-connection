@@ -43,7 +43,9 @@ zig-out/bin/coalition-connection zig-out/config.zon
 
 The path must be absolute and at most 107 bytes, so check out the repository somewhere with
 a short path. The server prints its version once it is ready, then answers on the socket:
-`curl --unix-socket zig-out/run/app.sock http://localhost/` gets the page. Ctrl-C or SIGTERM
+`curl --unix-socket zig-out/run/app.sock -H 'X-Real-IP: 127.0.0.1' http://localhost/`
+gets the page. The header stands in for the client address nginx adds; without it the
+server still answers, and logs that the request named no client address. Ctrl-C or SIGTERM
 stops it: it closes idle connections, answers requests already arriving, and exits 0 once
 every connection is closed. A stop waits at most about three minutes for a slow client
 (the read and write timeouts and the retries after them), so a supervisor's stop timeout

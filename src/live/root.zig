@@ -29,14 +29,16 @@
 //! Status: the connection table (roadmap core 4) is in `connections.zig`, each
 //! connection's state machine in `connection_state.zig`, the HTTP/1.1
 //! request parser (roadmap core 5) in `http_request.zig`, and the response writer and the
-//! router (roadmap core 6) in `http_response.zig` and `router.zig`, and the server loop
-//! that joins them (roadmap core 3 and core 6) in `server.zig`; the rest is a stub.
+//! router (roadmap core 6) in `http_response.zig` and `router.zig`, the client address
+//! from X-Real-IP (roadmap core 50) in `client_ip.zig`, and the server loop that joins
+//! them (roadmap core 3 and core 6) in `server.zig`; the rest is a stub.
 //! See docs/roadmap.md (core milestone, live-update slices).
 
 const std = @import("std");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 
+pub const client_ip = @import("client_ip.zig");
 pub const connection_state = @import("connection_state.zig");
 pub const connections = @import("connections.zig");
 pub const http_request = @import("http_request.zig");
@@ -62,6 +64,7 @@ test "live: stub compiles and its limits are set" {
 }
 
 test {
+    _ = client_ip;
     _ = connection_state;
     _ = connections;
     _ = http_request;
