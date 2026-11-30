@@ -1,0 +1,56 @@
+# nginx for Coalition Connection, as a rootless Podman Quadlet unit in the app's pod. It
+# goes in the service user's ~/.config/containers/systemd/ beside the pod's other units,
+# and systemd makes it nginx.service. Needs Podman 5.1 or later (GroupAdd=).
+#
+# It ends TLS from Cloudflare with the origin certificate, checks that each connection
+# comes from Cloudflare (Authenticated Origin Pulls and the published ranges), and proxies
+# to the app's local socket, passing the client's address in X-Real-IP. deploy/nginx/
+# holds its config and deploy/README.md says what goes where.
+
+[Unit]
+Description=Coalition Connection nginx: TLS from Cloudflare, proxied to the app
+
+[Container]
+ContainerName=coalition-connection-nginx
+# The official nginx image's stable release, pinned by digest so it can't change under
+# the unit, and bumped by hand. deploy/README.md says how.
+Image=docker.io/library/nginx@sha256:0e4173a3e9684312470d2b05f2838048cd4230056697676eda15e21bcf8b3103
+Pod=coalition-connection.pod
+
+# The image's unprivileged nginx user and group, which the app's config names as its
+# proxy_user. The app's group, 10001, is added so nginx may connect to its socket, whose
+# directory and file only the app's user and group reach. Both IDs mean the same in every
+# container of the pod only because they share one user namespace: no unit of the pod
+# may set UserNS= on its own.
+User=101
+Group=101
+GroupAdd=10001
+
+# nginx itself, not the image's entrypoint script, which would try to rewrite files on a
+# read-only root.
+Entrypoint=/usr/sbin/nginx
+Exec=-c /etc/coalition-connection/nginx/nginx.conf -g "daemon off;"
+
+# Nothing but its tmpfs is writable, and it keeps no capability: its port is above 1024.
+ReadOnly=true
+Tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m
+DropCapability=all
+NoNewPrivileges=true
+# It holds the origin key in memory, so it never dumps core.
+Ulimit=core=0
+
+# Its config and the Cloudflare files, read-only. :Z labels them for the pod alone.
+Volume=%h/.config/coalition-connection/nginx:/etc/coalition-connection/nginx:ro,Z
+# The directory the app makes its socket in, read-only here: connecting to a socket needs
+# no write access to its directory, so nginx can never replace the socket.
+Volume=coalition-connection-run.volume:/run/coalition-connection:ro,Z
+# The origin certificate and its key, readable by nginx's user alone.
+Secret=coalition-connection-origin-cert,type=mount,target=/run/secrets/origin.crt,uid=101,gid=101,mode=0400
+Secret=coalition-connection-origin-key,type=mount,target=/run/secrets/origin.key,uid=101,gid=101,mode=0400
+
+[Service]
+Restart=always
+LimitCORE=0
+
+[Install]
+WantedBy=default.target
