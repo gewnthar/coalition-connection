@@ -6,12 +6,20 @@
 //! entry released last) and under which generation (one more than the entry's releases so
 //! far), when an arrival is refused, which socket a departure hands back, and each entry's
 //! state. A refused arrival must leave the whole table as it was, and when an entry is
-//! handed out again, the id it was released under must find nothing. From the second round on, the table can only hand out entries it took
-//! back earlier.
+//! handed out again, the id it was released under must find nothing. From the second round
+//! on, the table can only hand out entries it took back earlier.
 //!
-//! Each step folds what it did (the entry, socket and state) into a trace hash, and the
-//! workload runs twice per seed: both runs must produce the same trace. Before the runs, a
-//! startup with one byte too few must fail with OutOfMemory and leave nothing allocated.
+//! Every state an entry takes comes from the connection state machine, as in the server
+//! loop: an arrival is `accepted`, a state change is a random event the machine lists for
+//! the entry's state (`connection_state.transition`), and a departure is a `deadline`, which
+//! moves any open state to closing, then `drained`, the one event that frees an entry. The
+//! table changes state only through `setState` and frees only through `release`, so a
+//! move the machine doesn't make, or a release outside closing, stops the run.
+//!
+//! Each step folds what it did (the entry, socket, event and state) into a trace hash, and
+//! the workload runs twice per seed: both runs must produce the same trace. Before the
+//! runs, a startup with one byte too few must fail with OutOfMemory and leave nothing
+//! allocated.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -25,6 +33,8 @@ const Index = connections.Index;
 const IdParts = connections.IdParts;
 const Socket = connections.Socket;
 const State = connections.State;
+const machine = cc.live.connection_state;
+const Event = machine.Event;
 
 pub const Error = error{InvariantBroken};
 
@@ -39,7 +49,7 @@ const refusals_per_fill: u32 = 8;
 const fill_arrival_eighths: u8 = 6;
 const empty_arrival_eighths: u8 = 2;
 
-/// Out of 8: how often a step also moves a random connection between idle and writing.
+/// Out of 8: how often a step also moves a random connection by one of the machine's events.
 const state_change_eighths: u8 = 4;
 
 /// A phase drifts toward its goal by half a connection per step on average, so it needs
@@ -161,7 +171,8 @@ fn arrive(w: *Workload) Error!void {
     const generation: connections.Generation = model.acquired[index];
     if (parts.generation != generation) return error.InvariantBroken;
     model.sockets[index] = socket;
-    model.states[index] = .idle;
+    // acquire sets idle itself: the state the machine gives an accepted connection.
+    model.states[index] = machine.transition(.free, .accepted).to;
     // A reused entry: the id it was released under last names the old connection, so a
     // completion still carrying it must not find the new one.
     if (model.acquired[index] > 0) {
@@ -192,19 +203,25 @@ fn pickInUse(w: *Workload) ?u32 {
     return index;
 }
 
-/// One departure: the table must hand back the socket the model gave that entry.
+/// One departure: a deadline moves the entry to closing (it is there already when it was
+/// closing), then `drained` frees it, and the table must hand back the socket the model gave
+/// that entry.
 fn depart(w: *Workload) Error!void {
     const model = w.model;
     const index = pickInUse(w) orelse return;
     assert(model.free_count < capacity);
     const id = model.ids[index];
+    try move(w, index, .deadline);
+    if (model.states[index] != .closing) return error.InvariantBroken;
+    const drained = machine.transition(.closing, .drained);
+    if (drained.action != .release) return error.InvariantBroken;
     // The workload never sends, so the table must not refuse the release.
     const socket = w.table.release(id) catch |err| switch (err) {
         error.OperationsInFlight => return error.InvariantBroken,
     };
     if (socket != model.sockets[index]) return error.InvariantBroken;
     model.sockets[index] = -1;
-    model.states[index] = .free;
+    model.states[index] = drained.to;
     model.free_indices[model.free_count] = @intCast(index);
     model.free_count += 1;
     w.counts.departures += 1;
@@ -212,20 +229,55 @@ fn depart(w: *Workload) Error!void {
     assert(model.free_count <= capacity);
 }
 
-/// Moves a random connection to the state it isn't in.
-fn changeState(w: *Workload) Error!void {
+/// Moves entry `index` by `event` through the state machine, then the table through
+/// `setState` when the state changes, and checks the table against the model.
+fn move(w: *Workload, index: u32, event: Event) Error!void {
     const model = w.model;
-    const index = pickInUse(w) orelse return;
-    assert(model.sockets[index] >= socket_first);
-    assert(model.states[index] != .free);
+    const from = model.states[index];
+    assert(from != .free and model.sockets[index] >= socket_first);
     const id = model.ids[index];
-    const state: State = if (model.states[index] == .idle) .writing else .idle;
-    w.table.setState(id, state);
-    model.states[index] = state;
-    w.counts.state_changes += 1;
-    trace(&w.counts, 4 | (@as(u64, index) << 8) | (@as(u64, @backingInt(state)) << 32));
+    const next = machine.transition(from, event);
+    // Only `drained` frees an entry, and only `depart` sends it.
+    assert(next.to != .free);
+    if (next.to != from) {
+        w.table.setState(id, next.to);
+        w.counts.state_changes += 1;
+    }
+    model.states[index] = next.to;
+    const tag: u64 = @backingInt(std.meta.activeTag(event));
+    trace(&w.counts, 4 | (@as(u64, index) << 8) | (tag << 32) | (@as(u64, @backingInt(next.to)) << 40));
     const entry = w.table.get(id);
-    if (entry.state != state or entry.socket != model.sockets[index]) return error.InvariantBroken;
+    if (entry.state != next.to or entry.socket != model.sockets[index]) return error.InvariantBroken;
+}
+
+/// An event the machine lists for `state` that keeps the entry in use: the first such one
+/// in `events_sample` from a random start, at most one pass. Every open state lists one
+/// (`deadline`, at least), so the pass always finds it.
+fn pickEvent(w: *Workload, state: State) Event {
+    assert(state != .free);
+    // The fallback below: every open state lists a deadline.
+    assert(machine.step(state, .deadline) != null);
+    const count: u32 = machine.events_sample.len;
+    const start = w.random.uintLessThan(u32, count);
+    var probes: u32 = 0;
+    while (probes < count) : (probes += 1) {
+        const event = machine.events_sample[(start + probes) % count];
+        const listed = machine.step(state, event) orelse continue;
+        if (listed.to != .free) return event;
+    }
+    // Not reached: every open state lists `deadline`, which the pass meets. Should the
+    // machine ever stop listing it, the transition below stops the run on the pair.
+    return .deadline;
+}
+
+/// Moves a random connection by an event the machine lists for its state.
+fn changeState(w: *Workload) Error!void {
+    const index = pickInUse(w) orelse return;
+    const in_use = w.model.inUse();
+    const event = pickEvent(w, w.model.states[index]);
+    try move(w, index, event);
+    // A state change keeps the entry in use: only a departure frees one.
+    assert(w.model.inUse() == in_use);
 }
 
 fn step(w: *Workload, arrival_eighths: u8) Error!void {

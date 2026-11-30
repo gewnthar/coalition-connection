@@ -280,7 +280,9 @@ pub const Table = struct {
     /// generation, so `id` is stale from now on. Hands back the socket, which the caller
     /// must close. While the connection has sends, a receive or a cancel in flight, returns
     /// `error.OperationsInFlight` and changes nothing. Releasing an entry not in use, or through
-    /// a stale id, is a bug.
+    /// a stale id, is a bug, and so is releasing one that isn't `closing`: the state machine
+    /// frees an entry only from there (`drained`), so a release from any other state skipped
+    /// the machine.
     pub fn release(self: *Table, id: PeerId) ReleaseError!Socket {
         const count_before = self.count();
         assert(count_before > 0);
@@ -288,6 +290,7 @@ pub const Table = struct {
         const entry = &self.entries[index];
         const socket = entry.socket;
         assert(socket >= 0);
+        assert(entry.state == .closing);
         if (entry.busy()) return error.OperationsInFlight;
         const generation_next = entry.generation +% 1;
         entry.* = .{ .socket = -1, .state = .free, .generation = generation_next };
@@ -567,6 +570,21 @@ fn memoryRow() constants.MemoryRow {
     return row;
 }
 
+/// Moves `peer`'s connection to `closing` unless it is there already, as the server loop
+/// does before it releases. For tests that release outside a server loop.
+fn closeFirst(table: *Table, peer: PeerId) void {
+    assert(table.lookup(peer) != null);
+    if (table.get(peer).state != .closing) table.setState(peer, .closing);
+    assert(table.get(peer).state == .closing);
+}
+
+/// Moves the connection to `closing` (`closeFirst`), then releases it from the table.
+fn closeThenRelease(table: *Table, id: PeerId) ReleaseError!Socket {
+    assert(table.lookup(id) != null);
+    closeFirst(table, id);
+    return table.release(id);
+}
+
 test "connections: fill to the limit, then the next acquire fails and changes nothing" {
     // The budget is exactly the table's memory-table row, so a full table fits its row.
     const row = memoryRow();
@@ -636,7 +654,7 @@ test "connections: release hands back the socket, then acquire reuses the entry 
     table.setState(first, .writing);
     try testing.expectEqual(State.writing, table.get(first).state);
 
-    try testing.expectEqual(@as(Socket, 10), try table.release(first));
+    try testing.expectEqual(@as(Socket, 10), try closeThenRelease(&table, first));
     try testing.expectEqual(@as(u32, 1), table.count());
     table.assertInvariants();
 
@@ -655,8 +673,8 @@ test "connections: release hands back the socket, then acquire reuses the entry 
     try testing.expectEqual(@as(u32, 2), table.count());
     table.assertInvariants();
 
-    try testing.expectEqual(@as(Socket, 11), try table.release(second));
-    try testing.expectEqual(@as(Socket, 12), try table.release(reused));
+    try testing.expectEqual(@as(Socket, 11), try closeThenRelease(&table, second));
+    try testing.expectEqual(@as(Socket, 12), try closeThenRelease(&table, reused));
     try testing.expectEqual(@as(u32, 0), table.count());
     table.assertInvariants();
 
@@ -678,6 +696,7 @@ test "connections: a connection with sends in flight is refused release, changin
     try testing.expectEqual(@as(SendCount, 2), table.get(busy).sends_in_flight);
     var entries_before: [4]Entry = undefined;
     var free_indices_before: [4]Index = undefined;
+    closeFirst(&table, busy);
     @memcpy(&entries_before, table.entries);
     @memcpy(&free_indices_before, table.free_indices);
 
@@ -691,18 +710,18 @@ test "connections: a connection with sends in flight is refused release, changin
     try testing.expectError(error.OperationsInFlight, table.release(busy));
     try testing.expectEqual(@as(u32, 2), table.count());
     // The other connection's count is its own: it releases at once.
-    try testing.expectEqual(@as(Socket, 11), try table.release(idle));
+    try testing.expectEqual(@as(Socket, 11), try closeThenRelease(&table, idle));
     table.assertInvariants();
 
     // After the last completion the release goes through, and the entry comes back empty.
     table.sendCompleted(busy);
-    try testing.expectEqual(@as(Socket, 10), try table.release(busy));
+    try testing.expectEqual(@as(Socket, 10), try closeThenRelease(&table, busy));
     try testing.expectEqual(@as(?*const Entry, null), table.lookup(busy));
     const reused = try table.acquire(12);
     try testing.expectEqual(@as(SendCount, 0), table.get(reused).sends_in_flight);
     table.assertInvariants();
 
-    _ = try table.release(reused);
+    _ = try closeThenRelease(&table, reused);
     startup.beginShutdown();
     table.deinit(gpa);
     try testing.expectEqual(@as(u64, 0), startup.bytes_live);
@@ -719,10 +738,11 @@ test "connections: one connection can count a send in every I/O slot" {
     var sends: u32 = 0;
     while (sends < sends_max) : (sends += 1) table.sendSubmitted(id);
     try testing.expectEqual(@as(SendCount, @intCast(sends_max)), table.get(id).sends_in_flight);
+    closeFirst(&table, id);
     try testing.expectError(error.OperationsInFlight, table.release(id));
     while (sends > 0) : (sends -= 1) table.sendCompleted(id);
     try testing.expectEqual(@as(SendCount, 0), table.get(id).sends_in_flight);
-    try testing.expectEqual(@as(Socket, 10), try table.release(id));
+    try testing.expectEqual(@as(Socket, 10), try closeThenRelease(&table, id));
 
     startup.beginShutdown();
     table.deinit(gpa);
@@ -740,7 +760,7 @@ test "connections: a fresh entry starts with an empty head scan" {
     try testing.expectEqual(@as(u32, 0), table.get(id).scan.resume_at);
     try testing.expectEqual(@as(u32, 0), table.headScan(id).resume_at);
 
-    _ = try table.release(id);
+    _ = try closeThenRelease(&table, id);
     startup.beginShutdown();
     table.deinit(gpa);
     try testing.expectEqual(@as(u64, 0), startup.bytes_live);
@@ -769,7 +789,7 @@ test "connections: an entry released mid-scan is acquired again with an empty sc
     try testing.expectEqual(@as(u32, 0), table.get(other).scan.resume_at);
     table.setState(other, .writing);
 
-    _ = try table.release(first);
+    _ = try closeThenRelease(&table, first);
     const first_index = @as(IdParts, @bitCast(first)).index;
     try testing.expectEqual(@as(u32, 0), table.entries[first_index].scan.resume_at);
     table.assertInvariants();
@@ -783,8 +803,8 @@ test "connections: an entry released mid-scan is acquired again with an empty sc
     try testing.expectEqual(@as(u32, whole.len), request.head_len);
     try testing.expectEqual(@as(u32, 0), table.get(reused).scan.resume_at);
 
-    _ = try table.release(other);
-    _ = try table.release(reused);
+    _ = try closeThenRelease(&table, other);
+    _ = try closeThenRelease(&table, reused);
     startup.beginShutdown();
     table.deinit(gpa);
     try testing.expectEqual(@as(u64, 0), startup.bytes_live);
@@ -913,6 +933,8 @@ const SeededModel = struct {
     fn close(model: *SeededModel, table: *Table, random: std.Random) !bool {
         const index = model.pick(random);
         const id = model.ids[index];
+        // Closing first, as the server loop is before it releases.
+        closeFirst(table, id);
         if (model.sends[index] > 0) {
             const entry_before = table.entries[index];
             try testing.expectError(error.OperationsInFlight, table.release(id));
@@ -989,7 +1011,7 @@ test "connections: lookup finds a live id and refuses a free entry's id" {
     try testing.expectEqual(table.get(id), table.lookup(id).?);
     const never_handed_out: PeerId = @bitCast(IdParts{ .index = 1, .generation = 0 });
     try testing.expectEqual(@as(?*const Entry, null), table.lookup(never_handed_out));
-    _ = try table.release(id);
+    _ = try closeThenRelease(&table, id);
     try testing.expectEqual(@as(?*const Entry, null), table.lookup(id));
     const advanced: PeerId = @bitCast(IdParts{ .index = 0, .generation = 1 });
     try testing.expectEqual(@as(?*const Entry, null), table.lookup(advanced));
@@ -997,7 +1019,7 @@ test "connections: lookup finds a live id and refuses a free entry's id" {
     try testing.expectEqual(advanced, try table.acquire(11));
     try testing.expectEqual(@as(Socket, 11), table.lookup(advanced).?.socket);
 
-    _ = try table.release(advanced);
+    _ = try closeThenRelease(&table, advanced);
     startup.beginShutdown();
     table.deinit(gpa);
     try testing.expectEqual(@as(u64, 0), startup.bytes_live);
@@ -1018,7 +1040,7 @@ test "connections: an entry's first id stays stale across 65,536 reuses" {
     var cycle: u32 = 0;
     while (cycle < cycles) : (cycle += 1) {
         const socket: Socket = @intCast(11 + cycle % 1000);
-        try testing.expectEqual(table.get(id).socket, try table.release(id));
+        try testing.expectEqual(table.get(id).socket, try closeThenRelease(&table, id));
         const next = try table.acquire(socket);
         try testing.expect(next != first);
         try testing.expectEqual(@as(?*const Entry, null), table.lookup(first));
@@ -1039,7 +1061,7 @@ test "connections: an entry's first id stays stale across 65,536 reuses" {
     try testing.expect(id != first);
     try testing.expectEqual(@as(?*const Entry, null), table.lookup(first));
 
-    _ = try table.release(id);
+    _ = try closeThenRelease(&table, id);
     startup.beginShutdown();
     table.deinit(gpa);
     try testing.expectEqual(@as(u64, 0), startup.bytes_live);
@@ -1067,8 +1089,8 @@ test "connections: an id differing from the live one in any single generation bi
     try testing.expectEqual(bits, bit);
     try testing.expectEqual(@as(Socket, 11), table.lookup(live).?.socket);
 
-    _ = try table.release(live);
-    _ = try table.release(@bitCast(IdParts{ .index = 0, .generation = 0 }));
+    _ = try closeThenRelease(&table, live);
+    _ = try closeThenRelease(&table, @bitCast(IdParts{ .index = 0, .generation = 0 }));
     startup.beginShutdown();
     table.deinit(gpa);
     try testing.expectEqual(@as(u64, 0), startup.bytes_live);
@@ -1091,7 +1113,7 @@ test "connections: a generation wraps to zero, and only the newest id is live" {
     var step: u32 = 0;
     while (step < steps) : (step += 1) {
         const socket: Socket = @intCast(11 + step);
-        try testing.expectEqual(table.get(id).socket, try table.release(id));
+        try testing.expectEqual(table.get(id).socket, try closeThenRelease(&table, id));
         const next = try table.acquire(socket);
         try testing.expectEqual(@as(?*const Entry, null), table.lookup(id));
         try testing.expectEqual(socket, table.lookup(next).?.socket);
@@ -1110,7 +1132,7 @@ test "connections: a generation wraps to zero, and only the newest id is live" {
     try testing.expectEqual(@as(?*const Entry, null), table.lookup(last_stale));
     try testing.expectEqual(@as(?*const Entry, null), table.lookup(before_wrap));
 
-    _ = try table.release(id);
+    _ = try closeThenRelease(&table, id);
     startup.beginShutdown();
     table.deinit(gpa);
     try testing.expectEqual(@as(u64, 0), startup.bytes_live);
@@ -1143,14 +1165,14 @@ test "connections: failed drops are counted to the bound, per connection, and re
     try testing.expectEqual(@as(DropCount, 0), table.get(other).drops_failed);
 
     // A reused entry starts with no failed drops.
-    try testing.expectEqual(@as(Socket, 10), try table.release(failing));
+    try testing.expectEqual(@as(Socket, 10), try closeThenRelease(&table, failing));
     const reused = try table.acquire(12);
     try testing.expectEqual(@as(DropCount, 0), table.get(reused).drops_failed);
     try table.dropAdmit(reused);
     table.assertInvariants();
 
-    _ = try table.release(reused);
-    _ = try table.release(other);
+    _ = try closeThenRelease(&table, reused);
+    _ = try closeThenRelease(&table, other);
     startup.beginShutdown();
     table.deinit(gpa);
     try testing.expectEqual(@as(u64, 0), startup.bytes_live);
@@ -1179,6 +1201,8 @@ test "connections: a receive or a cancel in flight refuses release, changing not
     try testing.expectEqual(@as(SendCount, 0), table.get(reading).sends_in_flight);
     try testing.expect(!table.get(closing).receiving);
 
+    closeFirst(&table, closing);
+    closeFirst(&table, reading);
     var entries_before: [4]Entry = undefined;
     @memcpy(&entries_before, table.entries);
     try testing.expectError(error.OperationsInFlight, table.release(reading));
@@ -1198,8 +1222,8 @@ test "connections: a receive or a cancel in flight refuses release, changing not
     table.assertRoomFor(reading, .receive);
     table.assertRoomFor(reading, .send);
 
-    try testing.expectEqual(@as(Socket, 10), try table.release(reading));
-    try testing.expectEqual(@as(Socket, 11), try table.release(closing));
+    try testing.expectEqual(@as(Socket, 10), try closeThenRelease(&table, reading));
+    try testing.expectEqual(@as(Socket, 11), try closeThenRelease(&table, closing));
     // A reused entry starts with nothing in flight and no cancel.
     const reused = try table.acquire(12);
     try testing.expect(!table.get(reused).receiving);
@@ -1207,7 +1231,7 @@ test "connections: a receive or a cancel in flight refuses release, changing not
     table.assertRoomFor(reused, .send);
     table.assertInvariants();
 
-    _ = try table.release(reused);
+    _ = try closeThenRelease(&table, reused);
     startup.beginShutdown();
     table.deinit(gpa);
     try testing.expectEqual(@as(u64, 0), startup.bytes_live);

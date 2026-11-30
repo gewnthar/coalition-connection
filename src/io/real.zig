@@ -1251,6 +1251,21 @@ fn assertLinux() void {
 
 const testing = std.testing;
 
+/// Moves `peer`'s connection to `closing` unless it is there already, as the server loop
+/// does before it releases. For tests that release outside a server loop.
+fn closeFirst(table: *connections.Table, peer: io.PeerId) void {
+    assert(table.lookup(peer) != null);
+    if (table.get(peer).state != .closing) table.setState(peer, .closing);
+    assert(table.get(peer).state == .closing);
+}
+
+/// Moves the connection to `closing` (`closeFirst`), then releases it from the table.
+fn closeThenRelease(table: *connections.Table, peer: io.PeerId) io.ReleaseError!connections.Socket {
+    assert(table.lookup(peer) != null);
+    closeFirst(table, peer);
+    return table.release(peer);
+}
+
 /// A connection table holding one end of a socketpair, and a ring that sends on it. Set up
 /// in place, because `Real` keeps a pointer to the table.
 const Fixture = struct {
@@ -1290,7 +1305,7 @@ const Fixture = struct {
         self.real.deinit();
         // deinit asserted nothing is in flight, so no send is counted on the peer.
         assert(!self.table.get(self.peer).busy());
-        const released = self.table.release(self.peer) catch |err| switch (err) {
+        const released = closeThenRelease(&self.table, self.peer) catch |err| switch (err) {
             error.OperationsInFlight => unreachable,
         };
         assert(released == self.local);
@@ -1331,7 +1346,7 @@ const Fixture = struct {
             try testing.expect(completion.id >= first and completion.id < first + cancel_entries);
             try testing.expectEqual(@as(u32, 0), completion.result.cancel);
         }
-        for (peers) |peer| try testing.expectEqual(self.remote, try self.table.release(peer));
+        for (peers) |peer| try testing.expectEqual(self.remote, try closeThenRelease(&self.table, peer));
         try testing.expectEqual(@as(u32, 0), self.real.share.cancels_in_flight);
         try testing.expectEqual(@as(u32, 1), self.table.count());
     }
@@ -1466,6 +1481,7 @@ test "real: a peer with a send in flight is refused release until its completion
     // Counted at submit: whether or not the kernel has taken the send yet, the entry can't be
     // released, so its socket can't be closed and its number reused under the send.
     try testing.expectEqual(@as(connections.SendCount, 1), fixture.table.get(fixture.peer).sends_in_flight);
+    closeFirst(&fixture.table, fixture.peer);
     const entry_before = fixture.table.get(fixture.peer).*;
     try testing.expectError(error.OperationsInFlight, fixture.table.release(fixture.peer));
     try testing.expectEqual(entry_before, fixture.table.get(fixture.peer).*);
@@ -1487,6 +1503,7 @@ test "real: a send left on the ring before enter holds its peer until its comple
     const send: io.Send = .{ .peer = fixture.peer, .bytes = "late" };
     try fixture.real.queue(.{ .id = 6, .operation = .{ .send = send } });
     try testing.expectEqual(@as(u32, 1), fixture.real.ring.sq_ready());
+    closeFirst(&fixture.table, fixture.peer);
     const entry_before = fixture.table.get(fixture.peer).*;
     try testing.expectEqual(@as(connections.SendCount, 1), entry_before.sends_in_flight);
     try testing.expectError(error.OperationsInFlight, fixture.table.release(fixture.peer));
@@ -1534,7 +1551,7 @@ test "real: an accept counts no send on any peer" {
     try pollUntil(&fixture.real, &completions, 1, -1);
     const peer = try completions[0].result.accept;
     try testing.expectEqual(@as(connections.SendCount, 0), fixture.table.get(peer).sends_in_flight);
-    _ = linux.close(try fixture.table.release(peer));
+    _ = linux.close(try closeThenRelease(&fixture.table, peer));
     try testing.expectEqual(@as(connections.SendCount, 0), fixture.table.get(fixture.peer).sends_in_flight);
 }
 
@@ -1669,6 +1686,7 @@ test "real: drop fails a send stuck on a client that stopped reading, and the en
     try fixture.send(21, &stuck);
     try expectStuck(&fixture.real);
     // The stuck send holds the entry, and nothing would ever release it.
+    closeFirst(&fixture.table, fixture.peer);
     try testing.expectError(error.OperationsInFlight, fixture.table.release(fixture.peer));
 
     try fixture.real.drop(fixture.peer);
@@ -1692,7 +1710,7 @@ test "real: drop fails a send stuck on a client that stopped reading, and the en
     // Nothing is counted on the entry any more, so it is released; the fixture takes the
     // socket again for its own tearDown.
     try testing.expectEqual(@as(connections.SendCount, 0), fixture.table.get(fixture.peer).sends_in_flight);
-    try testing.expectEqual(fixture.local, try fixture.table.release(fixture.peer));
+    try testing.expectEqual(fixture.local, try closeThenRelease(&fixture.table, fixture.peer));
     fixture.peer = try fixture.table.acquire(fixture.local);
     // The client reads what fitted before the drop, none of the stuck send, then the end.
     try testing.expectEqual(filled, try readToEnd(fixture.remote));
@@ -1723,6 +1741,7 @@ test "real: dropping one connection leaves another connection's stuck send pendi
     // The other connection's send still waits, still counted on its entry.
     try expectStuck(&fixture.real);
     try testing.expectEqual(@as(connections.SendCount, 1), fixture.table.get(other).sends_in_flight);
+    closeFirst(&fixture.table, other);
     try testing.expectError(error.OperationsInFlight, fixture.table.release(other));
 
     // Reading its far end lets it finish with its byte; then it is released.
@@ -1731,7 +1750,7 @@ test "real: dropping one connection leaves another connection's stuck send pendi
     try pollUntil(&fixture.real, completions[0..1], 1, fds[1]);
     try testing.expectEqual(@as(io.OperationId, 32), completions[0].id);
     try testing.expectEqual(@as(u32, 1), try completions[0].result.send);
-    try testing.expectEqual(fds[0], try fixture.table.release(other));
+    try testing.expectEqual(fds[0], try closeThenRelease(&fixture.table, other));
 }
 
 /// Reads what `remote` holds without waiting, at most `fill_writes_max` reads, and returns
@@ -1819,8 +1838,8 @@ test "real: with every send slot held by a stuck send, an accept still goes in a
     }
     try testing.expectEqual(@as(u32, 0), fixture.real.inFlight());
     try testing.expectEqual(@as(u32, 0), fixture.real.sends_in_flight);
-    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(try fixture.table.release(accepted))));
-    try testing.expectEqual(fixture.local, try fixture.table.release(fixture.peer));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(try closeThenRelease(&fixture.table, accepted))));
+    try testing.expectEqual(fixture.local, try closeThenRelease(&fixture.table, fixture.peer));
     fixture.peer = try fixture.table.acquire(fixture.local);
 }
 
@@ -1880,9 +1899,9 @@ test "real: an accept counts against no share, so a send takes the share's last 
     try pollUntil(&fixture.real, completions[0..1], 1, -1);
     try testing.expectEqual(ids_past_share + 1, completions[0].id);
     const second = try completions[0].result.accept;
-    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(try fixture.table.release(second))));
-    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(try fixture.table.release(accepted))));
-    try testing.expectEqual(fixture.local, try fixture.table.release(fixture.peer));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(try closeThenRelease(&fixture.table, second))));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(try closeThenRelease(&fixture.table, accepted))));
+    try testing.expectEqual(fixture.local, try closeThenRelease(&fixture.table, fixture.peer));
     fixture.peer = try fixture.table.acquire(fixture.local);
 }
 
@@ -1959,6 +1978,7 @@ test "real: an undocumented shutdown errno counts against the bound, and past it
 
     // The cancel frees it: the stuck send completes with Canceled, the cancel says it
     // reached one, and the entry, its counts back to zero, is released.
+    closeFirst(&fixture.table, fixture.peer);
     try testing.expectError(error.OperationsInFlight, fixture.table.release(fixture.peer));
     try fixture.real.submit(.{ .id = 42, .operation = .{ .cancel = .{ .peer = fixture.peer } } });
     var completions: [2]io.Completion = undefined;
@@ -1974,7 +1994,7 @@ test "real: an undocumented shutdown errno counts against the bound, and past it
     try testing.expectEqual(@as(?u32, 1), reached);
     try testing.expectEqual(@as(u32, 0), fixture.real.inFlight());
     try testing.expect(!fixture.table.get(fixture.peer).busy());
-    try testing.expectEqual(fixture.local, try fixture.table.release(fixture.peer));
+    try testing.expectEqual(fixture.local, try closeThenRelease(&fixture.table, fixture.peer));
     fixture.peer = try fixture.table.acquire(fixture.local);
     try testing.expectEqual(@as(connections.DropCount, 0), fixture.table.get(fixture.peer).drops_failed);
 }
@@ -2057,6 +2077,7 @@ test "real: release refuses while a send is in flight, then frees the entry and 
     const other = try fixture.table.acquire(fds[0]);
     try fixture.real.submit(.{ .id = 1, .operation = .{ .send = .{ .peer = other, .bytes = "x" } } });
     // In flight: refused, and nothing changed, the socket still open.
+    closeFirst(&fixture.table, other);
     try testing.expectError(error.OperationsInFlight, fixture.real.release(other));
     try testing.expect(fixture.table.lookup(other) != null);
     try testing.expectEqual(@as(u64, 0), fixture.real.released);
@@ -2238,6 +2259,7 @@ test "real: a receive reads what the far end wrote, short of its buffer, then en
     try fixture.real.submit(.{ .id = 51, .operation = receive });
     try testing.expect(fixture.table.get(fixture.peer).receiving);
     // The receive holds the entry until it completes.
+    closeFirst(&fixture.table, fixture.peer);
     try testing.expectError(error.OperationsInFlight, fixture.table.release(fixture.peer));
     var completions: [1]io.Completion = undefined;
     try pollUntil(&fixture.real, &completions, 1, -1);
@@ -2276,7 +2298,7 @@ test "real: a drop ends a pending receive as end of stream, and its entry can be
         error.Backpressure, error.Canceled => return error.TestUnexpectedResult,
     };
     try testing.expectEqual(@as(u32, 0), ended);
-    try testing.expectEqual(fixture.local, try fixture.table.release(fixture.peer));
+    try testing.expectEqual(fixture.local, try closeThenRelease(&fixture.table, fixture.peer));
     fixture.peer = try fixture.table.acquire(fixture.local);
 }
 
@@ -2306,7 +2328,7 @@ test "real: a cancel ends a pending receive with Canceled, reaching one, and a s
     try fixture.real.submit(.{ .id = 73, .operation = .{ .cancel = .{ .peer = fixture.peer } } });
     try pollUntil(&fixture.real, completions[0..1], 1, -1);
     try testing.expectEqual(@as(u32, 0), completions[0].result.cancel);
-    try testing.expectEqual(fixture.local, try fixture.table.release(fixture.peer));
+    try testing.expectEqual(fixture.local, try closeThenRelease(&fixture.table, fixture.peer));
     fixture.peer = try fixture.table.acquire(fixture.local);
     try testing.expect(!fixture.table.get(fixture.peer).canceled);
 }
@@ -2440,7 +2462,7 @@ test "real: an accept over a loopback listener takes a table entry for the conne
     const socket = fixture.table.get(peer).socket;
     // No send is submitted on the new connection, so nothing holds its release back.
     assert(!fixture.table.get(peer).busy());
-    defer _ = linux.close(fixture.table.release(peer) catch |err| switch (err) {
+    defer _ = linux.close(closeThenRelease(&fixture.table, peer) catch |err| switch (err) {
         error.OperationsInFlight => unreachable,
     });
     try testing.expectEqual(@as(u32, 2), fixture.table.count());
@@ -2491,7 +2513,7 @@ test "real: an accept on the local listener takes the client connecting through 
     const peer = try completions[0].result.accept;
     const socket = fixture.table.get(peer).socket;
     assert(!fixture.table.get(peer).busy());
-    defer _ = linux.close(fixture.table.release(peer) catch |err| switch (err) {
+    defer _ = linux.close(closeThenRelease(&fixture.table, peer) catch |err| switch (err) {
         error.OperationsInFlight => unreachable,
     });
     try testing.expectEqual(@as(u32, 2), fixture.table.count());
@@ -2518,7 +2540,7 @@ test "real: an accept into a full table closes the connection and completes with
     defer for (fillers) |filler| {
         // The fillers never send, so nothing holds their release back.
         assert(!fixture.table.get(filler).busy());
-        _ = fixture.table.release(filler) catch |err| switch (err) {
+        _ = closeThenRelease(&fixture.table, filler) catch |err| switch (err) {
             error.OperationsInFlight => unreachable,
         };
     };
@@ -2680,7 +2702,7 @@ test "real: after Backpressure an accept is refused until the wait is over, send
     try testing.expectEqual(@as(io.OperationId, 21), completions[0].id);
     const peer = try completions[0].result.accept;
     assert(!fixture.table.get(peer).busy());
-    _ = linux.close(fixture.table.release(peer) catch |err| switch (err) {
+    _ = linux.close(closeThenRelease(&fixture.table, peer) catch |err| switch (err) {
         error.OperationsInFlight => unreachable,
     });
 }
@@ -2745,7 +2767,7 @@ test "real: with the share full, the slot kept for accepts still waits out a Bac
     const peer = try completions[0].result.accept;
     // No send is submitted on the new connection, so nothing holds its release back.
     assert(!fixture.table.get(peer).busy());
-    _ = linux.close(fixture.table.release(peer) catch |err| switch (err) {
+    _ = linux.close(closeThenRelease(&fixture.table, peer) catch |err| switch (err) {
         error.OperationsInFlight => unreachable,
     });
 }
@@ -2992,7 +3014,7 @@ const Soak = struct {
         self.real.deinit();
         for (self.peers, self.locals) |peer, local| {
             assert(!self.table.get(peer).busy());
-            const released = self.table.release(peer) catch |err| switch (err) {
+            const released = closeThenRelease(&self.table, peer) catch |err| switch (err) {
                 error.OperationsInFlight => unreachable, // Nothing is in flight.
             };
             assert(released == local);
@@ -3160,6 +3182,7 @@ const Soak = struct {
         assert(self.table.count() == soak_peers_count);
         var in_flight_total: u32 = 0;
         for (&self.peers, self.peer_in_flight, self.locals) |*peer, in_flight, local| {
+            closeFirst(&self.table, peer.*);
             const entry_before = self.table.get(peer.*).*;
             try testing.expectEqual(in_flight, entry_before.sends_in_flight);
             in_flight_total += in_flight;
@@ -3169,7 +3192,7 @@ const Soak = struct {
                 self.busy_refusals += 1;
                 continue;
             }
-            try testing.expectEqual(local, try self.table.release(peer.*));
+            try testing.expectEqual(local, try closeThenRelease(&self.table, peer.*));
             const again = try self.table.acquire(local);
             try testing.expect(again != peer.*);
             peer.* = again;
@@ -3570,7 +3593,7 @@ const AcceptSoak = struct {
                 .index = @intCast(index),
                 .generation = entry.generation,
             });
-            const socket = self.table.release(peer) catch |err| switch (err) {
+            const socket = closeThenRelease(&self.table, peer) catch |err| switch (err) {
                 error.OperationsInFlight => {
                     // Only the filler sends; accepted connections never do.
                     assert(index == accept_soak_filler_index);
@@ -3901,7 +3924,7 @@ const AcceptSoak = struct {
         assert(self.held_count == self.acceptedCount());
         const connection = self.held[position];
         const count_before = self.table.count();
-        const socket = try self.table.release(connection.peer);
+        const socket = try closeThenRelease(&self.table, connection.peer);
         const closed = linux.errno(linux.close(socket));
         // Removed from `held` before any check can fail, so teardown never closes it twice.
         self.held[position] = self.held[self.held_count - 1];

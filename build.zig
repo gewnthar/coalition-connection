@@ -76,8 +76,10 @@ const server_refusals = [_]ServerRefusal{
 };
 
 /// The server program, installed by the default step. `zig build test` runs its tests, then
-/// starts it with a 0600 copy of docs/config.example.zon (tools/private_copy.zig), where it must print its version line and
-/// nothing else, and with each command line in `server_refusals`.
+/// starts it through tools/serve_check.zig on docs/config.example.zon, with the example's
+/// socket path moved into a directory of the check's own: it must say it is ready, answer a
+/// GET of / with the page over its local socket, and on SIGTERM close the connection and
+/// exit 0, logging nothing. Then it starts it with each command line in `server_refusals`.
 fn addServer(
     b: *std.Build,
     root: *std.Build.Module,
@@ -108,12 +110,7 @@ fn addServer(
 
     const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = module }));
     test_step.dependOn(&run_tests.step);
-    const run = b.addRunArtifact(exe);
-    run.addFileArg(privateCopy(b, "docs/config.example.zon"));
-    run.expectExitCode(0);
-    run.expectStdOutEqual("coalition-connection " ++ package.version ++ "\n");
-    // Checking stderr also captures it: a clean start logs nothing.
-    run.expectStdErrEqual("");
+    const run = serveCheck(b, exe);
     // The start runs after the tests, so a failing write shows up as a test first.
     run.step.dependOn(&run_tests.step);
     test_step.dependOn(&run.step);
@@ -133,25 +130,27 @@ fn addServer(
     assert(test_step.dependencies.items.len == dependencies_before + 2 + server_refusals.len);
 }
 
-/// A copy of the file at `path`, mode 0600, made by tools/private_copy.zig when the build
-/// runs. The server refuses a config its group or others may write, and a checkout under
-/// umask 002 leaves a file 0664, so a start test reads a private copy instead.
-fn privateCopy(b: *std.Build, path: []const u8) std.Build.LazyPath {
-    assert(path.len > 0);
-    assert(std.mem.endsWith(u8, path, ".zon"));
+/// The run of tools/serve_check.zig that starts the built server on the example config,
+/// asks it for the page and stops it. The check prints why on failure and exits 1.
+fn serveCheck(b: *std.Build, exe: *std.Build.Step.Compile) *std.Build.Step.Run {
+    assert(std.mem.eql(u8, exe.name, "coalition-connection"));
     const tool = b.addExecutable(.{
-        .name = "private_copy",
+        .name = "serve_check",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/private_copy.zig"),
+            .root_source_file = b.path("tools/serve_check.zig"),
             .target = b.graph.host,
             .optimize = .safe,
         }),
     });
-    const copy = b.addRunArtifact(tool);
-    copy.addFileArg(b.path(path));
-    const copied = copy.addOutputFileArg(std.fs.path.basename(path));
-    copy.expectExitCode(0);
-    return copied;
+    const run = b.addRunArtifact(tool);
+    run.setName("coalition-connection serves the page and stops on SIGTERM");
+    run.addArtifactArg(exe);
+    run.addFileArg(b.path("docs/config.example.zon"));
+    run.addArg(package.version);
+    run.expectExitCode(0);
+    // Checking stderr also captures it: a passing check prints nothing.
+    run.expectStdErrEqual("");
+    return run;
 }
 
 const Runner = struct {

@@ -1,19 +1,24 @@
 //! The server program, installed by `zig build` as `zig-out/bin/coalition-connection`.
 //!
 //! Job: start the process in the order every later component follows: close inherited
-//! descriptors, refuse to run as the kernel's overflow user, read the config, make sure the open-file limit covers every connection it
-//! allows, size memory through the startup allocator, end startup, then run. For now there
-//! is nothing to run yet, so once the config checks out it prints its name and version and
-//! exits 0; components join here as they land.
+//! descriptors, refuse to run as the kernel's overflow user, read the config, make sure the
+//! open-file limit covers every connection it allows, take the stop signals, size memory
+//! through the startup allocator (the connection table, the local listener, the io_uring
+//! ring and the server loop's buffers), end startup, check the listener, say it is ready,
+//! then serve until a stop signal, and stop in order.
 //!
 //! Inputs: one command-line argument, the path of the config file, which src/config.zig
 //! reads and checks: `coalition-connection <config file>`. The server takes no options yet,
-//! so an argument starting with `-` is refused rather than read as a path.
+//! so an argument starting with `-` is refused rather than read as a path. SIGTERM (what a
+//! supervisor such as systemd or Podman sends) or SIGINT (Ctrl-C) stops it.
 //!
-//! Outputs: one line on stdout, `coalition-connection <version>`, and exit status 0. A bad
-//! command line logs the usage on stderr and exits 2. Running as the overflow user, a
-//! config the server refuses, an open-file limit that can't cover every connection, or a
-//! version line it can't write, logs why on stderr and exits 1, with nothing on stdout.
+//! Outputs: one line on stdout, `coalition-connection <version>`, once the listener is open
+//! and checked, so a supervisor or a test can wait for it before connecting; then the
+//! server loop's answers on the local socket. A stop that ends every connection exits 0. A
+//! bad command line logs the usage on stderr and exits 2. Running as the overflow user, a
+//! config the server refuses, an open-file limit that can't cover every connection, a
+//! listener, ring or signal it can't set up, a version line it can't write, or a stop that
+//! doesn't end every connection in time, logs why on stderr and exits 1.
 //!
 //! Overflow user: in a user namespace, a file whose owner isn't mapped shows as owned by
 //! the overflow user (/proc/sys/kernel/overflowuid, 65534 by default), so a server running
@@ -31,13 +36,31 @@
 //! and the hard limit allows it, startup raises the soft limit to exactly the need,
 //! silently; otherwise it refuses to start, logging the limits it read and the need.
 //!
+//! Serving: one thread runs the server loop (src/live/server.zig) on the real I/O type. A
+//! tick that handled nothing waits up to `idle_wait_ns` on the stop signals' descriptor, so
+//! an idle server sleeps rather than spins, and a stop is seen within a tick. The loop keeps
+//! no allocation: everything was sized during startup.
+//!
+//! Stopping: SIGTERM and SIGINT are blocked from startup on and read from a signalfd, so a
+//! stop is an ordinary input the loop checks between ticks, never a handler running inside
+//! one. On the first, the loop stops accepting, closes idle connections and answers the
+//! requests already arriving with responses that close (`Server.stop`). The
+//! accept in flight can't be cancelled, since the I/O contract cancels only a connection's
+//! operations, so the server ends it the plain way: it connects to its own listener once
+//! and closes that connection at once; the accept completes with it, and the loop closes it
+//! like any client that sent nothing. Then it ticks until no connection is left, at most
+//! `Settings.stopNs` (every connection ends within its read and write deadlines and the
+//! drops after them), and closes the ring, the listener and the table in order. A second
+//! signal, or that bound passing, stops at once instead: it logs how many connections were
+//! left and exits 1 without closing them one by one, leaving the kernel to end them with
+//! the process.
+//!
 //! Limits: no allocation after startup (the startup allocator enforces it); a config path
 //! of at most `config_file_path_max` bytes; at most `write_attempts_max` write calls for the
-//! version line.
+//! version line; `serve_ticks_max` ticks of serving and `stopNs` of stopping.
 //!
 //! The server's I/O type is `io.real.Real`, the io_uring ring, checked against the I/O
-//! contract at compile time. It isn't started yet: the listener and the event loop arrive
-//! with roadmap core 3.
+//! contract at compile time.
 //!
 //! This root file must never declare `io_simulation`: the simulator (src/io/sim.zig)
 //! compiles into any program whose root declares it, and its seeded random bytes would make
@@ -55,9 +78,13 @@ const build_options = @import("build_options");
 const version_line = "coalition-connection " ++ build_options.version ++ "\n";
 
 /// The I/O type every component in the server is built with: the real one. The comptime
-/// block below checks it meets the I/O contract. Once components take `IO` (roadmap core
-/// 3), this is the one place that picks it.
+/// block below checks it meets the I/O contract; this is the one place that picks it.
 pub const IO = cc.io.real.Real;
+
+/// The server loop on the real I/O type.
+const Server = cc.live.server.Server(IO);
+const Table = cc.live.connections.Table;
+const Listener = cc.io.listener.Listener;
 
 /// Longest version line. Reason: a semantic version with a short pre-release tag fits in
 /// well under 64 bytes, and one bounded line keeps the write to a single call in practice.
@@ -68,13 +95,29 @@ const version_line_max: u32 = 64;
 /// non-blocking stdout from spinning (there is no waiting here, only retries).
 const write_attempts_max: u32 = 8;
 
-/// Exit status of a start that got through startup and printed the version line.
+/// Exit status of a server that started, served, and stopped with every connection ended.
 const exit_success: u8 = 0;
 
-/// Exit status when the config or the open-file limit is refused, or the version line can't
-/// be written. Reason:
-/// one status for "the server would not start", apart from a bad command line.
+/// Exit status when startup is refused (the config, the open-file limit, the listener, the
+/// ring, the stop signals), the version line can't be written, or a stop leaves connections
+/// open. Reason: one status for "the server didn't start or stop cleanly", apart from a bad
+/// command line.
 const exit_failure: u8 = 1;
+
+/// How long a tick that handled nothing waits on the stop signals before the next tick.
+/// Reason: a millisecond keeps the answer to a request that arrives while idle within about
+/// a millisecond of its bytes, at the cost of a thousand wake-ups a second while idle; the
+/// I/O contract has no call that waits for a completion yet.
+const idle_wait_ns: u32 = 1_000_000;
+
+/// Ticks the server serves before it stops on its own. Reason: a bound on the serving loop
+/// that no server reaches (at least a microsecond a tick, about 584,000 years); a stop
+/// signal is what ends it.
+const serve_ticks_max: u64 = std.math.maxInt(u64);
+
+/// Slack on the stop's bound past `Settings.stopNs`. Reason: deadlines are set from tick
+/// readings a tick and an idle wait after the stop began; a second covers both many times.
+const stop_margin_ns: u64 = std.time.ns_per_s;
 
 /// Exit status for a command line the server doesn't accept. Reason: 2 is the usual status
 /// for a usage error, so a supervisor or a script can tell it from a refused config.
@@ -99,6 +142,7 @@ comptime {
     assert(version_line.len <= version_line_max);
     assert(config_path_max > 0);
     assert(exit_success != exit_failure and exit_failure != exit_usage);
+    assert(idle_wait_ns > 0 and idle_wait_ns < std.time.ns_per_s);
 }
 
 pub const UsageError = error{
@@ -113,6 +157,19 @@ pub const UsageError = error{
 };
 
 pub const MainError = error{StdoutUnavailable};
+
+pub const StopError = error{
+    /// sigprocmask or signalfd failed, so the server couldn't take SIGTERM and SIGINT as
+    /// inputs; it refuses to serve rather than run with a stop that kills it mid-response.
+    SignalsUnavailable,
+    /// A second stop signal arrived, or the stop's bound passed, with connections still
+    /// open; the process ends them by exiting.
+    StopUnfinished,
+};
+
+/// Everything setting up the connection table, the listener, the ring and the server loop
+/// can fail with.
+pub const ServeError = cc.io.listener.OpenError || cc.io.real.InitError || cc.live.server.InitError;
 
 pub const FileLimitError = error{
     /// close_range failed, so descriptors the process inherited may still take numbers
@@ -129,10 +186,12 @@ pub const FileLimitError = error{
     FileLimitChanged,
 };
 
-/// Everything that stops a start after the command line: running as the overflow user, a
-/// config the server refuses, an open-file limit that can't cover every connection, or a
-/// version line it can't write.
-pub const RunError = FileLimitError || cc.overflow_user.CheckError || cc.config.LoadError || MainError;
+/// Everything that stops the server after the command line: running as the overflow user,
+/// a config the server refuses, an open-file limit that can't cover every connection, stop
+/// signals, a table, listener, ring or loop it can't set up, a listener or version line
+/// that fails before serving, or a stop that doesn't end every connection.
+pub const RunError = FileLimitError || cc.overflow_user.CheckError || cc.config.LoadError || MainError ||
+    StopError || ServeError;
 
 /// What startup does about the open-file limit, decided by `fileLimitAction`.
 pub const FileLimitAction = union(enum) {
@@ -176,20 +235,35 @@ fn configPath(arguments: std.process.Args) UsageError![:0]const u8 {
     return path;
 }
 
-/// Reads and checks the config at `config_path`, then runs startup in order. For now that
-/// ends with the version line. `overflow_uid_path` names the overflow user's file: the
-/// kernel's in the server, a test's own in tests.
+/// Runs startup in order (`prepare`), then serves until a stop signal (`serve`).
+/// `overflow_uid_path` names the overflow user's file: the kernel's in the server, a test's
+/// own in tests.
 fn run(config_path: [:0]const u8, overflow_uid_path: [:0]const u8) RunError!void {
     assert(config_path.len > 0);
     assert(overflow_uid_path.len > 0);
+    var startup: cc.StartupAllocator = .init(std.heap.page_allocator, cc.constants.memory_budget_bytes);
+    assert(startup.allocationAllowed());
+    const config = try prepare(&startup, config_path, overflow_uid_path);
+    try serve(&startup, &config);
+    assert(startup.bytes_live == 0);
+}
+
+/// The start up to the point where components size their memory: closes inherited
+/// descriptors, refuses the overflow user, reads and checks the config at `config_path`,
+/// and makes sure the open-file limit covers it. Each step logs its own errors.
+fn prepare(
+    startup: *cc.StartupAllocator,
+    config_path: [:0]const u8,
+    overflow_uid_path: [:0]const u8,
+) RunError!cc.config.Config {
+    assert(startup.allocationAllowed());
+    assert(startup.bytes_live == 0);
     // First, so nothing the server opens lands among the inherited descriptors. It and
     // ensureFileLimit log their own errors.
     try closeInheritedFiles();
     // Before the config, whose owner check trusts the server's own user ID. It logs its
     // own errors.
     try refuseOverflowUser(overflow_uid_path, linux.geteuid());
-    var startup: cc.StartupAllocator = .init(std.heap.page_allocator, cc.constants.memory_budget_bytes);
-    assert(startup.allocationAllowed());
     // load frees its file buffer and parse scratch before it returns, so startup keeps only
     // the config value itself.
     const config = cc.config.load(startup.allocator(), config_path) catch |err| {
@@ -204,18 +278,271 @@ fn run(config_path: [:0]const u8, overflow_uid_path: [:0]const u8) RunError!void
     // After the config, so a bad config is reported as one, and before any component
     // opens a descriptor or startup ends. Raising the limit allocates nothing.
     try ensureFileLimit(descriptorsNeeded(config.connections_max));
-    // Components size their buffers here, from constants.zig and the config, before
-    // startup ends.
+    return config;
+}
+
+/// Takes the stop signals, sets up the server's components, ends startup, checks the
+/// listener and says the server is ready, then serves until a stop and stops in order. A
+/// failed setup frees what it took during startup; a failure before serving closes every
+/// component in order; a stop that doesn't finish (`StopUnfinished`) leaves the rest to
+/// the process's exit, since connections are still in flight.
+fn serve(startup: *cc.StartupAllocator, config: *const cc.config.Config) RunError!void {
+    assert(startup.allocationAllowed());
+    assert(config.connections_max > 0);
+    var stop: Stop = try .init();
+    defer stop.deinit();
+    var serving: Serving = undefined;
+    try serving.open(startup, config);
     startup.finishStartup();
     assert(!startup.allocationAllowed());
-
-    const written = writeAll(linux.STDOUT_FILENO, version_line);
-    written catch |err| std.log.err("version line: {t}", .{err});
-
-    // Shutdown runs on the error path too, so every later component releases in order.
-    startup.beginShutdown();
+    // Nothing has gone out on the ring yet, so on failure everything closes as it is.
+    assert(serving.real.inFlight() == 0);
+    announceReady(serving.listener.socket, serving.listener.path()) catch |err| {
+        serving.close(startup);
+        return err;
+    };
+    serving.serveUntilStopped(&stop);
+    try serving.stopInOrder(&stop);
+    serving.close(startup);
     assert(startup.bytes_live == 0);
-    return written;
+}
+
+/// The stop signals, SIGTERM and SIGINT, blocked for the whole process and read from a
+/// non-blocking signalfd between ticks, so a stop never interrupts the loop part way.
+const Stop = struct {
+    fd: linux.fd_t,
+
+    /// Blocks both signals and opens the descriptor that reads them, or logs and returns
+    /// `SignalsUnavailable`. A signal that arrives from here on waits for `requested`.
+    fn init() StopError!Stop {
+        var set = linux.sigemptyset();
+        linux.sigaddset(&set, .TERM);
+        linux.sigaddset(&set, .INT);
+        const masked = linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &set, null));
+        if (masked != .SUCCESS) {
+            std.log.err("stop signals: sigprocmask failed, errno {d}: SignalsUnavailable", .{@backingInt(masked)});
+            return error.SignalsUnavailable;
+        }
+        const rc = linux.signalfd(-1, &set, linux.SFD.NONBLOCK | linux.SFD.CLOEXEC);
+        if (linux.errno(rc) != .SUCCESS) {
+            std.log.err("stop signals: signalfd failed, errno {d}: SignalsUnavailable", .{@backingInt(linux.errno(rc))});
+            return error.SignalsUnavailable;
+        }
+        const fd: linux.fd_t = @intCast(rc);
+        // Startup closed every inherited descriptor above standard error.
+        assert(fd > linux.STDERR_FILENO);
+        return .{ .fd = fd };
+    }
+
+    /// Closes the descriptor. The signals stay blocked: the process is ending.
+    fn deinit(self: *Stop) void {
+        assert(self.fd > linux.STDERR_FILENO);
+        closeLogged(self.fd, "stop signals");
+        self.fd = -1;
+    }
+
+    /// What `requested` found: nothing yet, a stop signal, or a descriptor that failed.
+    const Found = enum { none, signal, broken };
+
+    /// Waits up to `wait_ns` for a stop signal and says whether one came. An errno the
+    /// calls aren't documented to return here is logged and reported as `broken`, which
+    /// stops the server in order rather than leave it deaf to SIGTERM.
+    fn requested(self: *Stop, wait_ns: u32) Found {
+        assert(self.fd > linux.STDERR_FILENO);
+        assert(wait_ns <= idle_wait_ns);
+        var poll_fds = [1]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN }};
+        var timeout: linux.timespec = .{ .sec = 0, .nsec = wait_ns };
+        const polled = linux.ppoll(&poll_fds, poll_fds.len, &timeout, null);
+        switch (linux.errno(polled)) {
+            .SUCCESS => if (polled == 0) return .none,
+            .INTR => return .none,
+            else => |err| {
+                std.log.err("stop signals: ppoll failed, errno {d}: stopping", .{@backingInt(err)});
+                return .broken;
+            },
+        }
+        var info: linux.signalfd_siginfo = undefined;
+        const rc = linux.read(self.fd, @ptrCast(&info), @sizeOf(linux.signalfd_siginfo));
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                // A signalfd hands over whole records, and only the signals it was made for.
+                assert(rc == @sizeOf(linux.signalfd_siginfo));
+                assert(info.signo == @backingInt(linux.SIG.TERM) or info.signo == @backingInt(linux.SIG.INT));
+                return .signal;
+            },
+            // Taken between the poll and the read, or interrupted: none for now.
+            .AGAIN, .INTR => return .none,
+            else => |err| {
+                std.log.err("stop signals: read failed, errno {d}: stopping", .{@backingInt(err)});
+                return .broken;
+            },
+        }
+    }
+};
+
+/// The server's components, at the fixed address the caller gives `open`: the loop holds
+/// pointers to the ring and the table, and the ring to the table.
+const Serving = struct {
+    /// The startup allocator's interface, taken during startup, which frees everything at
+    /// shutdown.
+    gpa: std.mem.Allocator,
+    table: Table,
+    listener: Listener,
+    real: IO,
+    server: Server,
+
+    /// Sets up the table sized from the config's `connections_max` (the limit the open-file
+    /// check counted), the listener at the config's socket path, the ring and the loop,
+    /// during startup. Logs and returns the first failure, with everything before it closed.
+    fn open(self: *Serving, startup: *cc.StartupAllocator, config: *const cc.config.Config) ServeError!void {
+        assert(startup.allocationAllowed());
+        assert(config.connections_max > 0 and config.connections_max <= cc.constants.http_connections_max);
+        const gpa = startup.allocator();
+        self.gpa = gpa;
+        self.table = Table.init(gpa, config.connections_max) catch |err| {
+            std.log.err("connection table of {d}: {t}", .{ config.connections_max, err });
+            return err;
+        };
+        errdefer self.table.deinit(gpa);
+        self.listener = cc.io.listener.open(config.socketPath()) catch |err| {
+            std.log.err("listener {s}: {t}", .{ config.socketPath(), err });
+            return err;
+        };
+        errdefer self.listener.close();
+        self.real = IO.init(startup, &self.table) catch |err| {
+            std.log.err("io_uring ring: {t}", .{err});
+            return err;
+        };
+        errdefer self.real.deinit();
+        const buffers = cc.constants.http_response_buffers_max;
+        self.server = Server.init(startup, &self.real, &self.table, self.listener.socket, buffers, .{}) catch |err| {
+            std.log.err("server loop: {t}", .{err});
+            return err;
+        };
+        assert(self.server.accepting and self.server.finished());
+        assert(self.table.capacity() == config.connections_max);
+    }
+
+    /// Ticks the loop until a stop signal, waiting on the signal after a tick that handled
+    /// nothing.
+    fn serveUntilStopped(self: *Serving, signals: *Stop) void {
+        assert(self.server.accepting);
+        var ticks: u64 = 0;
+        while (ticks < serve_ticks_max) : (ticks += 1) {
+            const handled = self.server.tick();
+            switch (signals.requested(if (handled == 0) idle_wait_ns else 0)) {
+                .none => {},
+                .signal, .broken => break,
+            }
+        }
+        // Only a stop ends the loop: the loop never stops accepting by itself.
+        assert(self.server.accepting);
+    }
+
+    /// Stops the loop (`Server.stop`), ends the accept in flight by connecting once, and
+    /// ticks until no connection is left. A second stop signal, or `stopNs` passing, ends it early with
+    /// `StopUnfinished`, logged.
+    fn stopInOrder(self: *Serving, signals: *Stop) StopError!void {
+        assert(self.server.accepting);
+        // Read first, so every deadline the stop leads to is set after it.
+        const started = self.real.now();
+        self.server.stop();
+        if (self.server.accept != null) connectOnce(&self.listener.address);
+        // Each tick may set a deadline up to a tick and an idle wait after the reading
+        // above; the margin covers that, so a connection keeping to its deadlines is never
+        // cut off by the bound.
+        const bound = self.server.settings.stopNs() + stop_margin_ns;
+        var ticks: u64 = 0;
+        while (!self.server.finished() and ticks < serve_ticks_max) : (ticks += 1) {
+            if (self.real.now() - started > bound) return self.unfinished("its bound passed");
+            const handled = self.server.tick();
+            switch (signals.requested(if (handled == 0) idle_wait_ns else 0)) {
+                .none => {},
+                .signal => return self.unfinished("a second signal came"),
+                .broken => return self.unfinished("the stop signals' descriptor failed"),
+            }
+        }
+        // finished means no connection and no accept, and a connection is released only
+        // with nothing in flight, so the ring is empty too.
+        assert(self.real.inFlight() == 0);
+        assert(self.table.count() == 0);
+    }
+
+    fn unfinished(self: *const Serving, why: []const u8) StopError {
+        assert(why.len > 0);
+        assert(!self.server.finished());
+        const err = error.StopUnfinished;
+        std.log.err("stop: {s} with {d} connections open and the accept {s}: {t}", .{
+            why, self.table.count(), if (self.server.accept == null) "done" else "in flight", err,
+        });
+        return err;
+    }
+
+    /// Closes the ring, then the listener, then frees the loop's and the table's memory,
+    /// once nothing is left in flight.
+    fn close(self: *Serving, startup: *cc.StartupAllocator) void {
+        assert(self.server.finished());
+        assert(self.real.inFlight() == 0);
+        self.real.deinit();
+        self.listener.close();
+        startup.beginShutdown();
+        self.server.deinit(self.gpa);
+        self.table.deinit(self.gpa);
+    }
+};
+
+/// Checks the listener the loop is about to accept on (`listenerReady`), then writes the
+/// version line, which says the server is ready. Each failure is logged, and a refused
+/// listener writes nothing.
+fn announceReady(socket: cc.io.Socket, path: []const u8) (cc.io.listener.CheckError || MainError)!void {
+    assert(socket >= 0);
+    assert(path.len > 0);
+    try listenerReady(socket, path);
+    writeAll(linux.STDOUT_FILENO, version_line) catch |err| {
+        std.log.err("version line: {t}", .{err});
+        return err;
+    };
+}
+
+/// Checks that `socket` is a listening Unix stream socket on a path before the loop accepts
+/// on it (io.listener.check), logging what it is otherwise.
+fn listenerReady(socket: cc.io.Socket, path: []const u8) cc.io.listener.CheckError!void {
+    assert(socket >= 0);
+    assert(path.len > 0);
+    cc.io.listener.check(socket) catch |err| {
+        std.log.err("listener {s}: {t}", .{ path, err });
+        return err;
+    };
+}
+
+/// Connects to the listener at `address` once and closes the connection at once, so the
+/// accept in flight completes and the loop can stop: it closes the connection as one whose
+/// client sent nothing. Without blocking: a full backlog (EAGAIN) means a connection is
+/// already waiting, which completes the accept as well. Any other failure is logged, and
+/// the stop then waits for a client, a second signal, or its bound.
+fn connectOnce(address: *const linux.sockaddr.un) void {
+    assert(address.family == linux.AF.UNIX);
+    assert(address.path[0] == '/');
+    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) {
+        std.log.err("stop: socket for the last accept failed, errno {d}", .{@backingInt(linux.errno(rc))});
+        return;
+    }
+    const fd: linux.fd_t = @intCast(rc);
+    defer closeLogged(fd, "stop's connection");
+    const connected = linux.errno(linux.connect(fd, @ptrCast(address), @sizeOf(linux.sockaddr.un)));
+    switch (connected) {
+        .SUCCESS, .AGAIN => {},
+        else => std.log.err("stop: connect to end the last accept failed, errno {d}", .{@backingInt(connected)}),
+    }
+}
+
+/// Closes `fd`, logging a failure: nothing else can be done about one.
+fn closeLogged(fd: linux.fd_t, what: []const u8) void {
+    assert(fd >= 0);
+    assert(what.len > 0);
+    const closed = linux.errno(linux.close(fd));
+    if (closed != .SUCCESS) std.log.err("{s}: close failed, errno {d}", .{ what, @backingInt(closed) });
 }
 
 /// Closes every descriptor above standard error, all of them inherited, since the server
@@ -644,13 +971,13 @@ fn childRaisesShortSoftLimit() u8 {
     return child_ok;
 }
 
-/// The config the start test hands run: the example config's two fields.
+/// The config the start test hands prepare: the example config's two fields.
 const child_config = ".{ .socket_path = \"/run/coalition-connection/app.sock\", .connections_max = 1024 }\n";
 
-/// Child: a whole start, through run, with a short soft limit and an extra descriptor
-/// inherited. The config comes from a memory file on standard input, the one descriptor
-/// above which startup closes everything. After run, the soft limit is the config's need
-/// and the extra descriptor is closed.
+/// Child: a start through prepare, up to where components size their memory, with a short
+/// soft limit and an extra descriptor inherited. The config comes from a memory file on
+/// standard input, the one descriptor above which startup closes everything. After
+/// prepare, the soft limit is the config's need and the extra descriptor is closed.
 fn childStartRaisesLimitAndClosesInherited() u8 {
     const hard = childFileLimit().max;
     const need = descriptorsNeeded(1024);
@@ -667,12 +994,14 @@ fn childStartRaisesLimitAndClosesInherited() u8 {
     assert(inherited > linux.STDERR_FILENO);
     childSetFileLimit(child_soft_limit, hard);
     const overflow_uid = cc.overflow_user.read(cc.overflow_user.overflow_uid_path) catch return child_setup_failed;
+    var startup: cc.StartupAllocator = .init(std.heap.page_allocator, cc.constants.memory_budget_bytes);
     if (linux.geteuid() == overflow_uid) {
         // Run as the overflow user, the start must stop before it reads the config.
-        run("/proc/self/fd/0", cc.overflow_user.overflow_uid_path) catch |err| return if (err == error.OverflowUser) child_ok else child_wrong_result;
+        _ = prepare(&startup, "/proc/self/fd/0", cc.overflow_user.overflow_uid_path) catch |err| return if (err == error.OverflowUser) child_ok else child_wrong_result;
         return child_wrong_result;
     }
-    run("/proc/self/fd/0", cc.overflow_user.overflow_uid_path) catch return child_wrong_result;
+    const config = prepare(&startup, "/proc/self/fd/0", cc.overflow_user.overflow_uid_path) catch return child_wrong_result;
+    if (config.connections_max != 1024) return child_wrong_result;
     const after = childFileLimit();
     if (after.cur != need or after.max != hard) return child_limit_wrong;
     const flags = linux.fcntl(inherited, linux.F.GETFD, 0);
@@ -705,7 +1034,7 @@ test "main: a start raises the soft limit to the config's need and closes inheri
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, logged, "\n"));
         return;
     }
-    // A clean start logs nothing; the version line went to /dev/null.
+    // A clean start logs nothing.
     try testing.expectEqual(@as(u32, 0), result.stderr_len);
 }
 
@@ -822,4 +1151,236 @@ test "main: a start whose overflow user file can't be read stops before the conf
     try testing.expect(std.mem.endsWith(u8, logged, "/nonexistent/overflowuid: OverflowUidUnavailable: " ++
         "the server can't tell whether it runs as that user\n"));
     try testing.expect(std.mem.find(u8, logged, "coalition-connection.zon") == null);
+}
+
+/// Child: a TCP socket listening on the loopback and a Unix stream socket bound to no path
+/// are each refused before the loop would accept on them, with the check's error logged.
+fn childRefusesListenersNotLocal() u8 {
+    const tcp_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(tcp_rc) != .SUCCESS) return child_setup_failed;
+    const tcp: linux.fd_t = @intCast(tcp_rc);
+    // Port 0: the kernel picks a free one, so the test never collides with a service.
+    const loopback: linux.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    if (linux.errno(linux.bind(tcp, @ptrCast(&loopback), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return child_setup_failed;
+    if (linux.errno(linux.listen(tcp, 1)) != .SUCCESS) return child_setup_failed;
+    // announceReady is what serve runs before the first accept: it refuses before it
+    // writes the version line.
+    if (announceReady(tcp, "tcp")) |_| return child_wrong_result else |err| if (err != error.ListenerNotLocal) return child_wrong_result;
+    const unix_rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(unix_rc) != .SUCCESS) return child_setup_failed;
+    const unnamed: linux.fd_t = @intCast(unix_rc);
+    // A bind with the family alone gives it an abstract address the kernel picks: no path.
+    const family: linux.sockaddr.un = .{ .path = @splat(0) };
+    if (linux.errno(linux.bind(unnamed, @ptrCast(&family), @sizeOf(linux.sa_family_t))) != .SUCCESS) return child_setup_failed;
+    if (linux.errno(linux.listen(unnamed, 1)) != .SUCCESS) return child_setup_failed;
+    announceReady(unnamed, "unnamed") catch |err| return if (err == error.ListenerNotOnPath) child_ok else child_wrong_result;
+    return child_wrong_result;
+}
+
+test "main: a TCP listener, or a Unix one on no path, is refused before the loop accepts on it" {
+    const result = try runInChild(childRefusesListenersNotLocal);
+    try testing.expectEqual(child_ok, result.status);
+    const logged = result.stderr[0..result.stderr_len];
+    try testing.expect(std.mem.find(u8, logged, "listener tcp: ListenerNotLocal\n") != null);
+    try testing.expect(std.mem.find(u8, logged, "listener unnamed: ListenerNotOnPath\n") != null);
+}
+
+/// Connections the served child's table holds.
+const served_connections: u32 = 4;
+
+/// A server run through `serve` in a forked child, on a socket in a directory of the
+/// test's own, as the parent sees it: the child's pid and the read ends of its stdout and
+/// stderr.
+const ServedChild = struct {
+    pid: linux.pid_t,
+    stdout: linux.fd_t,
+    stderr: linux.fd_t,
+    dir: [32:0]u8,
+    config: cc.config.Config,
+
+    /// Makes the directory, then forks a child that serves on `<dir>/s` until stopped.
+    fn start(self: *ServedChild) !void {
+        var random: [8]u8 = undefined;
+        try testing.expectEqual(random.len, linux.getrandom(&random, random.len, 0));
+        const tag = std.mem.readInt(u64, &random, .little);
+        self.dir = @splat(0);
+        const dir = try std.fmt.bufPrintSentinel(&self.dir, "/tmp/cc-main-{x}", .{tag}, 0);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdir(dir, 0o700)));
+        self.config = .{ .socket_path_bytes = @splat(0), .socket_path_len = 0, .connections_max = served_connections };
+        const path = try std.fmt.bufPrint(&self.config.socket_path_bytes, "{s}/s", .{dir});
+        self.config.socket_path_len = @intCast(path.len);
+        var out: [2]linux.fd_t = undefined;
+        var err: [2]linux.fd_t = undefined;
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&out, .{ .CLOEXEC = true })));
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&err, .{ .CLOEXEC = true })));
+        const pid_rc = linux.fork();
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(pid_rc));
+        if (pid_rc == 0) {
+            if (linux.errno(linux.dup2(out[1], linux.STDOUT_FILENO)) != .SUCCESS) linux.exit_group(child_setup_failed);
+            if (linux.errno(linux.dup2(err[1], linux.STDERR_FILENO)) != .SUCCESS) linux.exit_group(child_setup_failed);
+            var startup: cc.StartupAllocator = .init(std.heap.page_allocator, cc.constants.memory_budget_bytes);
+            serve(&startup, &self.config) catch linux.exit_group(exit_failure);
+            linux.exit_group(if (startup.bytes_live == 0) exit_success else child_wrong_result);
+        }
+        _ = linux.close(out[1]);
+        _ = linux.close(err[1]);
+        self.pid = @intCast(pid_rc);
+        self.stdout = out[0];
+        self.stderr = err[0];
+        assert(self.pid > 0);
+    }
+
+    /// Reads the version line the child writes once it is ready; end of stream first
+    /// means it stopped before that.
+    fn waitReady(self: *ServedChild) !void {
+        assert(self.stdout >= 0);
+        var line: [version_line_max]u8 = undefined;
+        const len = try clientRead(self.stdout, &line, @intCast(version_line.len));
+        try testing.expectEqualStrings(version_line, line[0..len]);
+    }
+
+    fn connect(self: *const ServedChild) !linux.fd_t {
+        assert(self.config.socket_path_len > 0);
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        const client: linux.fd_t = @intCast(rc);
+        errdefer _ = linux.close(client);
+        var address: linux.sockaddr.un = .{ .path = @splat(0) };
+        @memcpy(address.path[0..self.config.socket_path_len], self.config.socketPath());
+        const connected = linux.connect(client, @ptrCast(&address), @sizeOf(linux.sockaddr.un));
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(connected));
+        return client;
+    }
+
+    fn signal(self: *const ServedChild, sig: linux.SIG) !void {
+        assert(self.pid > 0);
+        assert(sig == .TERM or sig == .INT);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.kill(self.pid, sig)));
+    }
+
+    /// On a failed test: kills the child, reaps it, and cleans up as `finish` would, so no
+    /// server is left running.
+    fn abandon(self: *ServedChild) void {
+        if (self.pid <= 0) return; // finish ran already.
+        _ = linux.kill(self.pid, .KILL);
+        _ = self.finish() catch {};
+        assert(self.pid == 0);
+    }
+
+    /// Waits for the child's exit and returns its status and stderr, then removes the
+    /// directory and the lock file the listener leaves in it.
+    fn finish(self: *ServedChild) !ChildResult {
+        assert(self.pid > 0);
+        defer self.pid = 0;
+        // Every path cleans up: the pipes, then the files the child left and the directory.
+        defer self.cleanUp();
+        var result: ChildResult = .{ .status = 0, .stderr_len = 0, .stderr = undefined };
+        // waitChild reaps the child, or kills and reaps it, so its stderr has an end.
+        const waited = waitChild(self.pid);
+        result.stderr_len = drainPipe(self.stderr, &result.stderr);
+        result.status = waited catch |err| {
+            std.debug.print("served child's stderr:\n{s}\n", .{result.stderr[0..result.stderr_len]});
+            return err;
+        };
+        assert(result.stderr_len <= child_stderr_max);
+        return result;
+    }
+
+    fn cleanUp(self: *ServedChild) void {
+        assert(self.stdout >= 0 and self.stderr >= 0);
+        _ = linux.close(self.stdout);
+        _ = linux.close(self.stderr);
+        // The lock file stays after the listener closes, and a stop that didn't finish
+        // leaves its socket file too. The directory is this test's own, 0700, so both are
+        // the child's.
+        var file: [48:0]u8 = @splat(0);
+        const path = self.config.socketPath();
+        @memcpy(file[0..path.len], path);
+        _ = linux.unlink(&file);
+        @memcpy(file[path.len..][0..".lock".len], ".lock");
+        _ = linux.unlink(&file);
+        const dir = std.mem.sliceTo(&self.dir, 0);
+        if (linux.errno(linux.rmdir(&self.dir)) != .SUCCESS) std.log.warn("test dir {s}: rmdir failed", .{dir});
+        self.stdout = -1;
+        self.stderr = -1;
+    }
+};
+
+/// Waits for a client socket or pipe to have bytes, at most `client_wait_ms`.
+const client_wait_ms: i32 = 5_000;
+const client_reads_max: u32 = 64;
+
+/// Reads from `fd` until it holds `want` bytes or end of stream, waiting at most
+/// `client_wait_ms` for each read. Returns the bytes read.
+fn clientRead(fd: linux.fd_t, buffer: []u8, want: u32) !u32 {
+    assert(want <= buffer.len);
+    assert(fd >= 0);
+    var len: u32 = 0;
+    var reads: u32 = 0;
+    while (len < want and reads < client_reads_max) : (reads += 1) {
+        var poll_fds = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN }};
+        const polled = linux.poll(&poll_fds, poll_fds.len, client_wait_ms);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(polled));
+        if (polled == 0) return error.TestUnexpectedResult; // Nothing came in time.
+        const rc = linux.read(fd, buffer[len..].ptr, buffer.len - len);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        if (rc == 0) break;
+        len += @intCast(rc);
+    }
+    assert(len <= buffer.len);
+    return len;
+}
+
+const served_get = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+
+test "main: the server answers on its socket, then a stop signal closes the idle connection and exits 0" {
+    var child: ServedChild = undefined;
+    try child.start();
+    errdefer child.abandon();
+    try child.waitReady();
+    const client = try child.connect();
+    defer _ = linux.close(client);
+    try testing.expectEqual(served_get.len, linux.write(client, served_get, served_get.len));
+    var response: [2048]u8 = undefined;
+    const head = "HTTP/1.1 200 OK\r\n";
+    const got = try clientRead(client, &response, @intCast(head.len));
+    try testing.expectEqualStrings(head, response[0..head.len]);
+    try testing.expect(got >= head.len);
+    try child.signal(.TERM);
+    // The kept-alive connection was idle, so the stop closes it: the client reads to end of
+    // stream, after whatever was left of the page.
+    _ = try clientRead(client, response[got..], @intCast(response.len - got));
+    const result = try child.finish();
+    if (result.status != exit_success) std.debug.print("{s}\n", .{result.stderr[0..result.stderr_len]});
+    try testing.expectEqual(exit_success, result.status);
+    // A clean start and stop log nothing.
+    try testing.expectEqual(@as(u32, 0), result.stderr_len);
+}
+
+test "main: a second stop signal with a request still arriving stops at once with StopUnfinished" {
+    var child: ServedChild = undefined;
+    try child.start();
+    errdefer child.abandon();
+    try child.waitReady();
+    const client = try child.connect();
+    defer _ = linux.close(client);
+    // Half a head: the connection reads on, up to its read deadline, so the stop can't end.
+    const partial = "GET / HTTP/1.1\r\n";
+    try testing.expectEqual(partial.len, linux.write(client, partial, partial.len));
+    // Generous margins for a loaded build machine: the server reads the bytes within a
+    // millisecond or two when nothing else runs.
+    const pause: linux.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms };
+    _ = linux.nanosleep(&pause, null);
+    try child.signal(.TERM);
+    // The connection stays open past the stop: it was mid-read, not idle. Had the bytes not
+    // arrived in time, the stop would have closed it and the server exited 0.
+    var poll_fds = [1]linux.pollfd{.{ .fd = client, .events = linux.POLL.IN }};
+    try testing.expectEqual(@as(usize, 0), linux.poll(&poll_fds, poll_fds.len, 300));
+    // A different signal, so the kernel can't merge it with the first.
+    try child.signal(.INT);
+    const result = try child.finish();
+    try testing.expectEqual(exit_failure, result.status);
+    const logged = result.stderr[0..result.stderr_len];
+    try testing.expect(std.mem.find(u8, logged, "stop: a second signal came with ") != null);
+    try testing.expect(std.mem.endsWith(u8, logged, ": StopUnfinished\n"));
 }

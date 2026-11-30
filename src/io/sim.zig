@@ -1097,6 +1097,21 @@ fn assertSimulationAllowed() void {
 
 const testing = std.testing;
 
+/// Moves `peer`'s connection to `closing` unless it is there already, as the server loop
+/// does before it releases. For tests that release outside a server loop.
+fn closeFirst(table: *connections.Table, peer: io.PeerId) void {
+    assert(table.lookup(peer) != null);
+    if (table.get(peer).state != .closing) table.setState(peer, .closing);
+    assert(table.get(peer).state == .closing);
+}
+
+/// Moves the connection to `closing` (`closeFirst`), then releases it from the table.
+fn closeThenRelease(table: *connections.Table, peer: io.PeerId) io.ReleaseError!connections.Socket {
+    assert(table.lookup(peer) != null);
+    closeFirst(table, peer);
+    return table.release(peer);
+}
+
 const recorded_max: u32 = 512;
 const record_ticks_max: u32 = recorded_max + constants.sim_completion_delay_ticks_max + 1;
 
@@ -1647,7 +1662,7 @@ test "sim: accepts take table entries under fresh sockets until the table is ful
     try testing.expectEqual(@as(u32, 4), fixture.table.count());
     try testing.expectEqual(@as(u64, 0), sim.faults.total());
     for (completions) |completion| {
-        if (completion.result.accept) |peer| _ = try fixture.table.release(peer) else |_| {}
+        if (completion.result.accept) |peer| _ = try closeThenRelease(&fixture.table, peer) else |_| {}
     }
 }
 
@@ -1689,7 +1704,7 @@ fn acceptRun(seed: u64, size: u32, ids: []io.OperationId, results: []u64) !Sim {
     try testing.expectEqual(fixture.table.count(), @as(u32, @intCast(sim.accepted)));
     // Release every entry, so the fixture's shutdown sees a table it can free.
     for (completions[0..count]) |completion| {
-        if (completion.result.accept) |peer| _ = try fixture.table.release(peer) else |_| {}
+        if (completion.result.accept) |peer| _ = try closeThenRelease(&fixture.table, peer) else |_| {}
     }
     sim.table = null;
     return sim;
@@ -1782,7 +1797,7 @@ test "sim: a second Backpressure starts the wait again" {
     try testing.expectEqual(@as(u64, 1), sim.accept_wait.refused);
     var completions: [1]io.Completion = undefined;
     try testing.expectEqual(@as(u32, 1), drainAll(&sim, &completions));
-    _ = try fixture.table.release(try completions[0].result.accept);
+    _ = try closeThenRelease(&fixture.table, try completions[0].result.accept);
 }
 
 test "sim: with the share full, the slot kept for accepts still waits out a Backpressure" {
@@ -1834,6 +1849,7 @@ test "sim: a release with a send in flight is refused until the send completes" 
     try sim.submit(.{ .id = 1, .operation = .{ .send = send } });
     try sim.submit(.{ .id = 2, .operation = .{ .send = send } });
     try testing.expectEqual(@as(connections.SendCount, 2), fixture.table.get(peer).sends_in_flight);
+    closeFirst(&fixture.table, peer);
     const entry_before = fixture.table.get(peer).*;
     try testing.expectError(error.OperationsInFlight, fixture.table.release(peer));
     try testing.expectEqual(entry_before, fixture.table.get(peer).*);
@@ -1856,7 +1872,7 @@ test "sim: a release with a send in flight is refused until the send completes" 
         }
     }
     try testing.expectEqual(@as(u32, 2), done);
-    try testing.expectEqual(peerSocket(3), try fixture.table.release(peer));
+    try testing.expectEqual(peerSocket(3), try closeThenRelease(&fixture.table, peer));
     try testing.expect(fixture.table.lookup(peer) == null);
     try testing.expectEqual(test_peers - 1, fixture.table.count());
 }
@@ -1907,6 +1923,7 @@ const Soak = struct {
     fn release(soak: *Soak, entry: u32) !void {
         assert(entry < test_peers);
         const table = soak.table;
+        closeFirst(table, soak.ids[entry]);
         const before = table.get(soak.ids[entry]).*;
         const socket = table.release(soak.ids[entry]) catch |err| {
             try testing.expectEqual(error.OperationsInFlight, err);
@@ -2051,6 +2068,7 @@ test "sim: a stuck send completes only once its connection is dropped, then with
     for (completions[0..done]) |completion| try testing.expect(completion.id != stuck_id);
     try testing.expectEqual(sim.stuckSends(), sim.in_flight);
     try testing.expect(sim.in_flight >= 1);
+    closeFirst(&fixture.table, peer);
     try testing.expectError(error.OperationsInFlight, fixture.table.release(peer));
 
     try sim.drop(peer);
@@ -2064,7 +2082,7 @@ test "sim: a stuck send completes only once its connection is dropped, then with
     // Ended by the drop, not injected: no fault is counted.
     try testing.expectEqual(@as(u64, 0), sim.faults.total());
     try testing.expectEqual(@as(u64, 1), sim.dropped);
-    try testing.expectEqual(peerSocket(2), try fixture.table.release(peer));
+    try testing.expectEqual(peerSocket(2), try closeThenRelease(&fixture.table, peer));
     _ = try fixture.table.acquire(peerSocket(2));
 }
 
@@ -2084,7 +2102,7 @@ test "sim: a drop reaches only its connection, and a reused entry starts undropp
     try testing.expectEqual(@as(u32, 5), try completions[0].result.send);
 
     // The entry, released and taken again, carries its next generation: not dropped.
-    try testing.expectEqual(peerSocket(5), try fixture.table.release(5));
+    try testing.expectEqual(peerSocket(5), try closeThenRelease(&fixture.table, 5));
     const reused = try fixture.table.acquire(peerSocket(5));
     const parts: connections.IdParts = @bitCast(reused);
     try testing.expectEqual(@as(connections.Index, 5), parts.index);
@@ -2093,7 +2111,7 @@ test "sim: a drop reaches only its connection, and a reused entry starts undropp
     try testing.expectEqual(@as(u32, 1), drainAll(&sim, completions[0..1]));
     try testing.expectEqual(@as(u32, 3), try completions[0].result.send);
     try testing.expectEqual(@as(u32, 0), sim.sends_dropped);
-    try testing.expectEqual(peerSocket(5), try fixture.table.release(reused));
+    try testing.expectEqual(peerSocket(5), try closeThenRelease(&fixture.table, reused));
     _ = try fixture.table.acquire(peerSocket(5));
 }
 
@@ -2104,6 +2122,8 @@ test "sim: release refuses while a send is in flight, then frees the entry, draw
     var sim = Sim.init(33, 0);
     sim.attachTable(&fixture.table);
     try sim.submit(.{ .id = 1, .operation = .{ .send = .{ .peer = 2, .bytes = "in flight" } } });
+    closeFirst(&fixture.table, 2);
+    closeFirst(&fixture.table, 3);
     const outcomes_before = sim.outcomes;
     try testing.expectError(error.OperationsInFlight, sim.release(2));
     try testing.expect(fixture.table.lookup(2) != null);
@@ -2356,7 +2376,7 @@ const DropSoak = struct {
                         // Accepted connections are released at once, so the table has room.
                         error.TableFull => return error.TestUnexpectedResult,
                     };
-                    _ = try soak.table.release(peer);
+                    _ = try closeThenRelease(soak.table, peer);
                     soak.counts.accepts += 1;
                     if (share_full) soak.counts.accepts_while_share_full += 1;
                 },
@@ -2411,7 +2431,7 @@ fn dropSoak(seed: u64) !DropSoakCounts {
     try testing.expectEqual(@as(u32, 0), soak.sim.in_flight);
     try testing.expectEqual(@as(u32, 0), soak.sim.sends_in_flight);
     peer = 0;
-    while (peer < test_peers) : (peer += 1) try testing.expectEqual(peerSocket(peer), try fixture.table.release(peer));
+    while (peer < test_peers) : (peer += 1) try testing.expectEqual(peerSocket(peer), try closeThenRelease(&fixture.table, peer));
     try testing.expectEqual(@as(u32, 0), fixture.table.count());
     fixture.table.assertInvariants();
     return soak.counts;
@@ -2497,7 +2517,7 @@ test "sim: unbounded receives read the stream in drawn chunks; a reused entry's 
     const filled = try receiveAll(&sim, 4, &buffer, 0, &ended);
     try testing.expectEqualStrings(client_request, buffer[0..filled]);
     // Released and taken again under a new id, the entry's client sends from the start.
-    try testing.expectEqual(peerSocket(4), try fixture.table.release(4));
+    try testing.expectEqual(peerSocket(4), try closeThenRelease(&fixture.table, 4));
     const reused = try fixture.table.acquire(peerSocket(4));
     try testing.expect(reused != 4);
     const again = try receiveAll(&sim, reused, &buffer, 100, &ended);
@@ -2524,7 +2544,7 @@ test "sim: a seeded run draws every receive fault and short reads" {
         // Whatever landed is the stream's start, however the receives ended.
         try testing.expectEqualStrings(client_request[0..filled], buffer[0..filled]);
         // The connection ends, and its entry comes back under a new id.
-        try testing.expectEqual(peerSocket(slot), try fixture.table.release(peers[slot]));
+        try testing.expectEqual(peerSocket(slot), try closeThenRelease(&fixture.table, peers[slot]));
         peers[slot] = try fixture.table.acquire(peerSocket(slot));
     }
     try testing.expect(sim.faults.receive_peer_down > 0);
@@ -2582,7 +2602,7 @@ test "sim: a cancel ends a stuck receive and stuck sends with Canceled, and coun
     try testing.expectEqual(@as(u32, 1), sim.cancels);
     try testing.expectEqual(@as(u64, 0), sim.faults.total());
     try testing.expect(!fixture.table.get(peer).busy());
-    _ = try fixture.table.release(peer);
+    _ = try closeThenRelease(&fixture.table, peer);
     _ = try fixture.table.acquire(peerSocket(peer));
 }
 
