@@ -132,6 +132,11 @@
 //! without the panic they return (exit 2). Two controls ask for listed pairs, one of them
 //! the only pair that ends on free, and must get their exact transition back.
 //!
+//! Receives and cancels have cases of their own on both I/O types, in
+//! sim/startup_trip_stops.zig, which says what each proves: a second receive or cancel in
+//! flight, a send or a receive after a cancel, each before the queue is checked, a Canceled
+//! nobody asked for, and on the simulator a receive buffer written while it is in flight.
+//!
 //! The table's `setState` asserts that the state machine makes the move it is asked for.
 //! Three trip cases ask for moves it doesn't make on an entry in use with its head scan
 //! empty, so no other check in `setState` applies: writing to reading_head, reading_head to
@@ -145,17 +150,18 @@ const assert = std.debug.assert;
 const linux = std.os.linux;
 const cc = @import("coalition_connection");
 const trip = @import("startup_trip_cases.zig");
+const stops = @import("startup_trip_stops.zig");
 
 /// Lets the simulator cases use `io.sim.Sim`; see src/io/sim.zig. This harness is a test
 /// program, built only by `zig build test`, never installed.
 pub const io_simulation = true;
 
 const exit_early_panic: u8 = 1;
-const exit_not_tripped: u8 = 2;
+pub const exit_not_tripped: u8 = 2;
 const exit_other_panic: u8 = 3;
-const exit_setup_failed: u8 = 4;
+pub const exit_setup_failed: u8 = 4;
 const exit_child_reached: u8 = 5;
-const exit_control_failed: u8 = 6;
+pub const exit_control_failed: u8 = 6;
 
 comptime {
     const codes = [_]u8{
@@ -186,6 +192,8 @@ comptime {
         .connection_table => |call| assert(c.trips != tableCallAllowed(call)),
         .real_io => |call| assert(c.trips != realCallAllowed(call)),
         .sim_io => |call| assert(c.trips != simCallAllowed(call)),
+        .stop => |on| assert(c.trips != stops.callAllowed(on.call)),
+        .table_count => |call| assert(c.trips != stops.countAllowed(call)),
         .http_response => |call| assert(c.trips != responseCallAllowed(call)),
         .http_response_in_place => |call| assert(c.trips != inPlaceCallAllowed(call)),
         .connection_state => |call| assert(c.trips != stateCallAllowed(call)),
@@ -199,7 +207,7 @@ var case_name: []const u8 = "(no case chosen yet)";
 var panic_expected: trip.Panic = .assertion;
 /// Set just before the one call and cleared just after, so the panic handler can tell a
 /// trip in that call from a panic anywhere else.
-var armed: bool = false;
+pub var armed: bool = false;
 /// For a state-machine trip, how its panic message must begin: the machine's prefix, then
 /// the pair's state and event, so a panic over some other pair doesn't pass. Set before the
 /// call is armed; empty for every other case.
@@ -207,8 +215,8 @@ var unlisted_expected: [unlisted_expected_max]u8 = undefined;
 var unlisted_expected_len: u32 = 0;
 const unlisted_expected_max: u32 = 96;
 /// Calls that reached the child allocator, counted by `Tripwire`.
-var child_calls: u32 = 0;
-var child_calls_armed: u32 = 0;
+pub var child_calls: u32 = 0;
+pub var child_calls_armed: u32 = 0;
 
 pub const panic = std.debug.FullPanic(onPanic);
 
@@ -334,6 +342,11 @@ pub fn main(init: std.process.Init.Minimal) void {
         .connection_table => |call| runTableCase(&startup, call, case),
         .real_io => |call| runRealCase(&startup, call, case),
         .sim_io => |call| runSimCase(&startup, call, case),
+        .stop => |on| switch (on.on) {
+            .real => stops.runReal(&startup, on.call, case),
+            .sim => stops.runSim(&startup, on.call, case),
+        },
+        .table_count => |call| stops.runCount(&startup, call, case),
         .http_response => |call| runResponseCase(&startup, call, case),
         .http_response_in_place => |call| runInPlaceCase(&startup, call, case),
         .connection_state => |call| runStateCase(&startup, call, case),
@@ -493,8 +506,8 @@ fn controlHeld(
     return true;
 }
 
-const connections = cc.live.connections;
-const Entry = connections.Entry;
+pub const connections = cc.live.connections;
+pub const Entry = connections.Entry;
 
 /// Whether the table allows `call`: the controls, on an entry in use. The cases file says
 /// the same through each case's outcome, and the comptime block at the top checks the two
@@ -885,29 +898,29 @@ fn tableAgrees(table: *const connections.Table) bool {
     return true;
 }
 
-const Real = cc.io.real.Real;
+pub const Real = cc.io.real.Real;
 /// The real type's ring depth: operations it holds in flight before QueueFull.
-const slots_max: u32 = cc.constants.io_operations_in_flight_max;
+pub const slots_max: u32 = cc.constants.io_operations_in_flight_max;
 /// Sends the real type holds in flight before it refuses the next with SlotsKeptForAccepts; the
 /// rest of the ring is kept for accepts.
-const send_slots_max: u32 = cc.constants.io_shared_in_flight_max;
+pub const send_slots_max: u32 = cc.constants.io_shared_in_flight_max;
 /// Empty polls `drain` and `drainReading` allow, 1 ms apart, over the whole drain. Reason:
 /// a socketpair send completes during the submitting system call, or, when the far end's
 /// buffer is full, as soon as `drainReading` reads it; a second is ample even on a loaded
 /// CI machine.
-const poll_attempts_max: u32 = 1_000;
+pub const poll_attempts_max: u32 = 1_000;
 /// The id of the first fill send, on the real type and the simulator alike; the fills
 /// number their operations up from it. The duplicate-id cases resubmit it while that send
 /// is still in flight.
-const first_fill_id: cc.io.OperationId = 1;
+pub const first_fill_id: cc.io.OperationId = 1;
 /// The operation id the send control uses: one past the last id any fill hands out, so no
 /// fill operation shares it.
-const send_peer_id: cc.io.OperationId = first_fill_id + slots_max;
+pub const send_peer_id: cc.io.OperationId = first_fill_id + slots_max;
 /// The byte each fill send carries.
-const fill_byte: u8 = 'x';
+pub const fill_byte: u8 = 'x';
 /// The listening socket the simulator's fill accepts on in each slot kept for accepts: below
 /// the fake sockets the simulator gives arrivals, as a real listener's number would be.
-const fill_listener: cc.io.Socket = 3;
+pub const fill_listener: cc.io.Socket = 3;
 
 /// Whether the real type allows `call`: the controls. The cases file says the same through
 /// each case's outcome, and the comptime block at the top checks the two agree.
@@ -1084,7 +1097,7 @@ const RealBefore = struct {
     free_count: u32,
 };
 
-fn setupFailed(case: trip.Case, comptime what: []const u8) noreturn {
+pub fn setupFailed(case: trip.Case, comptime what: []const u8) noreturn {
     assert(!armed); // A failure inside the call is the case's result, not a setup failure.
     assert(what.len > 0);
     std.debug.print("startup_trip: {s} setup failed: " ++ what ++ "\n", .{case.name});
@@ -1180,7 +1193,7 @@ fn fillRealCase(real: *Real, call: trip.RealCall, case: trip.Case) linux.fd_t {
 
 /// Both ends of a fresh stream socketpair: the first goes in the table, the second is the
 /// far end the send control reads.
-fn socketPair(case: trip.Case) [2]linux.fd_t {
+pub fn socketPair(case: trip.Case) [2]linux.fd_t {
     assert(!armed);
     var fds: [2]linux.fd_t = .{ -1, -1 };
     const flags = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
@@ -1194,7 +1207,11 @@ fn socketPair(case: trip.Case) [2]linux.fd_t {
 
 /// A `real_table_size`-entry table, built during startup, with `real_peer_id` holding
 /// `local` and `real_free_id` released again.
-fn realTable(startup: *cc.StartupAllocator, case: trip.Case, local: linux.fd_t) connections.Table {
+pub fn realTable(
+    startup: *cc.StartupAllocator,
+    case: trip.Case,
+    local: linux.fd_t,
+) connections.Table {
     assert(startup.phase == .startup);
     assert(local >= 0);
     var table = connections.Table.init(startup.allocator(), trip.real_table_size) catch |err| switch (err) {
@@ -1263,7 +1280,7 @@ fn fillCancels(real: *Real, case: trip.Case) void {
 /// empty ring.
 /// Returns the listener, which is never closed: the case trips while the accept still
 /// waits on it, and the process ends.
-fn fillAccept(real: *Real, case: trip.Case) linux.fd_t {
+pub fn fillAccept(real: *Real, case: trip.Case) linux.fd_t {
     assert(!armed);
     const in_flight_before = real.inFlight();
     assert(in_flight_before == send_slots_max + trip.cancels_fill or in_flight_before == 0);
@@ -1575,7 +1592,7 @@ fn kernelClock() cc.io.Instant {
 
 /// Polls until `completions` is full or `poll_attempts_max` polls come back empty, and
 /// returns how many arrived.
-fn drain(real: *Real, completions: []cc.io.Completion) u32 {
+pub fn drain(real: *Real, completions: []cc.io.Completion) u32 {
     assert(!armed);
     assert(completions.len > 0 and completions.len <= slots_max);
     var count: u32 = 0;
@@ -2016,12 +2033,12 @@ fn inPlaceControlHeld(
     return std.mem.eql(u8, storage[0..response_margin], before[0..response_margin]);
 }
 
-const Sim = cc.io.sim.Sim;
+pub const Sim = cc.io.sim.Sim;
 /// Any seed works: the simulator cases run at a zero fault rate, so every send completes
 /// in full whatever the seed draws.
 const sim_seed: u64 = 0x5eed;
 /// The bytes the simulator's send control sends.
-const sim_send_bytes = "startup_trip sim";
+pub const sim_send_bytes = "startup_trip sim";
 
 /// Whether the simulator allows `call`: the controls, the two sends to the entry in use.
 /// The cases file says the same through each case's outcome, and the comptime block at the
@@ -2161,7 +2178,7 @@ fn runSimCase(startup: *cc.StartupAllocator, call: trip.SimCall, case: trip.Case
 /// The simulator cases' table: every entry handed out under generation 0, then the reused
 /// entry released and taken straight back (the free stack hands back the entry released
 /// last) under generation 1, then the free entry released.
-fn simTable(startup: *cc.StartupAllocator, case: trip.Case) connections.Table {
+pub fn simTable(startup: *cc.StartupAllocator, case: trip.Case) connections.Table {
     assert(startup.phase == .startup);
     var table = connections.Table.init(startup.allocator(), trip.sim_table_size) catch |err| switch (err) {
         error.OutOfMemory => setupFailed(case, "could not allocate the table"),
@@ -2401,7 +2418,7 @@ fn simQueueFullHeld(sim: *Sim, table: *const connections.Table, before: *const S
 
 /// Ticks past the longest delay, taking each tick's completions, so everything in flight
 /// arrives. Returns how many came back.
-fn drainSim(sim: *Sim, completions: []cc.io.Completion) u32 {
+pub fn drainSim(sim: *Sim, completions: []cc.io.Completion) u32 {
     assert(!armed);
     assert(sim.in_flight <= completions.len);
     var count: u32 = 0;
