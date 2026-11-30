@@ -222,13 +222,19 @@ jobs:
       - name: The pinned nginx image is a stable release at or past the floor
         run: |
           set -euo pipefail
+          # For bumping the pin by hand: what the stable tag names today, printed first so a
+          # failed check below shows it. Informational: a registry hiccup here fails nothing.
+          docker buildx imagetools inspect docker.io/library/nginx:stable | sed -n '1,3p' || true
           image=$(sed -n 's/^Image=//p' deploy/nginx.container)
           case "$image" in
             docker.io/library/nginx@sha256:????????????????????????????????????????????????????????????????) ;;
             *) echo "nginx.container must pin the official image by digest, found: $image" >&2; exit 1 ;;
           esac
           docker pull -q "$image"
-          version=$(docker run --rm --entrypoint /usr/sbin/nginx "$image" -v 2>&1 | sed -n 's|^nginx version: nginx/||p')
+          # nginx prints its version on standard error.
+          docker run --rm --entrypoint /usr/sbin/nginx "$image" -v 2> "$RUNNER_TEMP/version"
+          cat "$RUNNER_TEMP/version"
+          version=$(sed -n 's|^nginx version: nginx/||p' "$RUNNER_TEMP/version")
           echo "pinned: $image, nginx $version"
           # A stable branch (an even minor version), at 1.30.8 or later.
           if ! [[ $version =~ ^1\.([0-9]+)\.([0-9]+)$ ]]; then
@@ -245,9 +251,6 @@ jobs:
             echo "nginx $version is older than 1.30.8" >&2
             exit 1
           fi
-          # For bumping the pin by hand: what the stable tag names today. Informational,
-          # so a registry hiccup here fails nothing.
-          docker buildx imagetools inspect docker.io/library/nginx:stable | sed -n '1,3p' || true
 
       - name: nginx -t and the config's rules
         run: |
