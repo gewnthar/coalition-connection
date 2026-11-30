@@ -32,15 +32,16 @@
 //! abandoned when its connection is dropped into closing, and a buffer held for a refused
 //! send is returned then; a refusal's response always closes; a drop counts towards running
 //! out only while something is in flight; drop_exhausted comes only with something in
-//! flight and no cancel going or due; a refused cancel is given up once its operation comes
-//! back. These are the model's, so the request-limit and buffer-on-drop checks test the
-//! model and the machine together, not the machine alone.
+//! flight and no cancel going or due; a refused cancel goes again on the loop's own, with
+//! no event for the machine, and is given up once its operation comes back. These are the
+//! model's, so the request-limit and buffer-on-drop checks test the model and the machine
+//! together, not the machine alone.
 //!
 //! The run fails with `error.LimitMissed` unless every listed pair of state and sample
 //! event, every state, every action and every deadline came up, as did a connection served
 //! to the request limit, a refusal answered and closed, a refused submission sent again, a
-//! refused cancel, a cancel completing after its operation, and a buffer returned on a
-//! drop. Every loop is bounded; a failing seed replays exactly.
+//! refused cancel and one sent again, a cancel completing after its operation, and a buffer
+//! returned on a drop. Every loop is bounded; a failing seed replays exactly.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -125,6 +126,8 @@ const Counts = struct {
     refusals_closed: u32 = 0,
     refused: u32 = 0,
     refused_cancels: u32 = 0,
+    /// Refused cancels the loop sent again on its own.
+    cancels_resubmitted: u32 = 0,
     cancels_completed: u32 = 0,
     buffers_on_drop: u32 = 0,
     unlisted_checked: u32 = 0,
@@ -159,7 +162,7 @@ fn expect(from: State, event: Event) ?Transition {
             .close => t(.closing, .return_buffer, .write),
         } else if (closing) t(.closing, .return_buffer, .keep) else null,
         .send_failed => if (writing) t(.closing, .return_buffer, .write) else if (closing) t(.closing, .return_buffer, .keep) else null,
-        .retry => if (from == .free) null else t(from, .resubmit, .keep),
+        .retry => if (from == .free or closing) null else t(from, .resubmit, .keep),
         .deadline => if (from == .free) null else t(.closing, .drop, .write),
         .drop_exhausted => if (closing) t(.closing, .cancel, .keep) else null,
         .drained => if (closing) t(.free, .release, .clear) else null,
@@ -340,8 +343,9 @@ fn writingCandidates(conn: *const Conn, list: *Candidates) void {
     if (!conn.long) list.add(.send_failed, 1);
 }
 
-/// Events for closing: what is in flight comes back, drops pace on, a refused cancel goes
-/// again, drops run out, or nothing is left and the connection drains.
+/// Events for closing: what is in flight comes back, drops pace on, drops run out, or
+/// nothing is left and the connection drains. A refused cancel is no event: the loop sends
+/// it again on its own (`walkStep`).
 fn closingCandidates(random: std.Random, conn: *const Conn, list: *Candidates) void {
     assert(conn.state == .closing);
     assert(conn.refused == .none or conn.refused == .cancel);
@@ -363,7 +367,6 @@ fn closingCandidates(random: std.Random, conn: *const Conn, list: *Candidates) v
     if (conn.in_flight != .none and !conn.cancel_in_flight and conn.refused == .none and conn.drops == drops_max) {
         list.add(.drop_exhausted, 2);
     }
-    if (conn.refused == .cancel) list.add(.retry, 2);
     if (!outstanding) list.add(.drained, 4);
 }
 
@@ -445,13 +448,13 @@ fn applyRespond(random: std.Random, conn: *Conn, event: Event, got: Transition, 
     assert(conn.responses == responses_before + 1);
 }
 
-/// Sends the refused submission again; in closing only a cancel is ever refused.
+/// Sends the refused receive or send again; a refused cancel never reaches the machine.
 fn applyResubmit(random: std.Random, conn: *Conn, event: Event, got: Transition, counts: *Counts) Error!void {
     assert(got.action == .resubmit);
     assert(conn.refused == .none or conn.in_flight == .none or conn.refused == .cancel);
     const op = conn.refused;
     if (op == .none) return mismatch(conn, event, got, "a resubmit with nothing refused");
-    if ((op == .cancel) != (got.to == .closing)) return mismatch(conn, event, got, "a resubmit of the wrong kind");
+    if (op == .cancel or got.to == .closing) return mismatch(conn, event, got, "a resubmit of a cancel, or in closing");
     conn.refused = .none;
     submit(random, conn, op, counts);
 }
@@ -570,6 +573,14 @@ fn walkStep(random: std.Random, conn: *Conn, counts: *Counts) Error!void {
         conn.cancel_in_flight = false;
         counts.cancels_completed += 1;
     }
+    // The loop sends a refused cancel again on its own, with no event for the machine; it
+    // is owed only while its operation is in flight (`applyEvent` gives it up after).
+    if (conn.refused == .cancel and random.boolean()) {
+        assert(conn.state == .closing and conn.in_flight != .none);
+        conn.refused = .none;
+        counts.cancels_resubmitted += 1;
+        submit(random, conn, .cancel, counts);
+    }
     const event = pickEvent(random, conn);
     const from = conn.state;
     const want = expect(from, event);
@@ -611,7 +622,8 @@ fn reachedAll(counts: *const Counts) bool {
     for (counts.actions) |met| if (met == 0) return false;
     for (counts.deadlines) |met| if (met == 0) return false;
     return counts.at_limit > 0 and counts.refusals_closed > 0 and counts.refused > 0 and
-        counts.refused_cancels > 0 and counts.cancels_completed > 0 and counts.buffers_on_drop > 0 and
+        counts.refused_cancels > 0 and counts.cancels_resubmitted > 0 and counts.cancels_completed > 0 and
+        counts.buffers_on_drop > 0 and
         counts.released > 0;
 }
 
@@ -628,8 +640,8 @@ fn report(counts: *const Counts, seed: u64) void {
         seed, counts.steps, counts.connections, counts.released, counts.at_limit, counts.refusals_closed,
     });
     std.debug.print("  states={any}\n  actions={any}\n  deadlines={any}\n", .{ counts.states, counts.actions, counts.deadlines });
-    std.debug.print("  refused={d} refused_cancels={d} cancels_completed={d} buffers_on_drop={d} unlisted={d} fewest steps for one listed pair={d}\n", .{
-        counts.refused, counts.refused_cancels, counts.cancels_completed, counts.buffers_on_drop, counts.unlisted_checked, pairs_min,
+    std.debug.print("  refused={d} refused_cancels={d} cancels_resubmitted={d} cancels_completed={d} buffers_on_drop={d} unlisted={d} fewest steps for one listed pair={d}\n", .{
+        counts.refused, counts.refused_cancels, counts.cancels_resubmitted, counts.cancels_completed, counts.buffers_on_drop, counts.unlisted_checked, pairs_min,
     });
 }
 

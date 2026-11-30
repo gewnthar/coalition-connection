@@ -114,6 +114,12 @@ pub const Counts = struct {
     write_deadlines: u32 = 0,
     drops: u32 = 0,
     exhausted: u32 = 0,
+    /// Drops that ran out whose receive or send came back before the cancel went: nothing
+    /// was left to cancel, so none was submitted.
+    exhausted_settled: u32 = 0,
+    /// Cancels refused for room whose receive or send came back before they went again:
+    /// given up, as nothing was left to cancel.
+    cancels_given_up: u32 = 0,
     cancels: u32 = 0,
     canceled: u32 = 0,
     releases: u32 = 0,
@@ -147,7 +153,8 @@ const Conn = struct {
     retry: ?io.Kind = null,
     retry_tick: u32 = 0,
     /// A drop returned DropsExhausted: the sweep hands the machine `drop_exhausted` next,
-    /// outside the transition that dropped, so no transition runs inside another.
+    /// outside the transition that dropped, so no transition runs inside another, unless
+    /// the receive or send came back first and left nothing to cancel.
     exhausted: bool = false,
 };
 
@@ -291,6 +298,8 @@ fn submitCancel(w: *Workload, index: u32) Error!void {
     const conn = try connOf(w, index);
     assert(conn.cancel == null and conn.retry == null);
     assert(w.table.get(conn.peer).state == .closing);
+    // A cancel goes only while a receive or send is in flight for it to reach.
+    if (!operationInFlight(w.table.get(conn.peer))) return error.InvariantBroken;
     const id = nextId(w, index);
     const operation: io.Operation = .{ .cancel = .{ .peer = conn.peer } };
     if (try submitted(w, conn, .{ .id = id, .operation = operation })) w.counts.cancels += 1;
@@ -507,18 +516,25 @@ fn onCompletion(w: *Workload, completion: io.Completion) Error!void {
 }
 
 /// Resubmits what was refused on an earlier tick, then, for each entry in one bounded pass
-/// over the table, hands the machine what is due: drops that ran out, deadlines that
-/// passed, and closing connections with nothing left in flight.
+/// over the table, hands the machine what is due: drops that ran out while something is
+/// still in flight, deadlines that passed, and closing connections with nothing left in
+/// flight. A receive or send that came back since its drops ran out, or since its cancel
+/// was refused, leaves nothing to cancel.
 fn sweep(w: *Workload) Error!void {
     assert(w.table.count() <= capacity);
     var index: u32 = 0;
     while (index < capacity) : (index += 1) {
         if (w.conns[index] == null) continue;
-        try resubmit(w, index);
         const conn = try connOf(w, index);
+        const reachable = operationInFlight(w.table.get(conn.peer));
+        if (conn.retry == .cancel and !reachable) {
+            conn.retry = null;
+            w.counts.cancels_given_up += 1;
+        }
+        try resubmit(w, index);
         if (conn.exhausted) {
             conn.exhausted = false;
-            try apply(w, index, .drop_exhausted);
+            if (reachable) try apply(w, index, .drop_exhausted) else w.counts.exhausted_settled += 1;
         }
         const state = w.table.get(conn.peer).state;
         if (conn.deadline) |deadline| if (w.sim.ticks >= deadline) {
@@ -528,10 +544,19 @@ fn sweep(w: *Workload) Error!void {
         };
         if (w.conns[index] == null) continue;
         const entry = w.table.get(conn.peer);
+        // A refused cancel still owed has its receive or send in flight.
+        if (conn.retry == .cancel and !operationInFlight(entry)) return error.InvariantBroken;
         const drained = !entry.busy() and conn.retry == null and !conn.exhausted;
         if (entry.state == .closing and drained) try apply(w, index, .drained);
     }
     assert(index == capacity);
+}
+
+/// Whether a receive or send is in flight on `entry`: what a cancel reaches.
+fn operationInFlight(entry: *const connections.Entry) bool {
+    assert(entry.sends_in_flight <= 1); // Half-duplex.
+    assert(!(entry.receiving and entry.sends_in_flight > 0));
+    return entry.receiving or entry.sends_in_flight > 0;
 }
 
 /// Submits again what was refused, or said retry, on an earlier tick.

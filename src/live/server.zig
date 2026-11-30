@@ -31,8 +31,8 @@
 //! One tick, bounded: poll completions in batches of `server_completions_batch`, at most
 //! `polls_per_tick_max` polls, handling each as it comes; read the clock; then one pass over
 //! the table (resubmit what was refused on an earlier tick, hand the machine the drops that
-//! ran out, the deadlines that passed and the closing connections with nothing left in
-//! flight); then submit the accept if none is in flight and no wait after Backpressure
+//! ran out while a receive or send is still in flight, the deadlines that passed and the
+//! closing connections with nothing left in flight); then submit the accept if none is in flight and no wait after Backpressure
 //! runs. A refused submission waits for the next tick, never retried in the same one.
 //!
 //! A connection that finds the response pool empty, or others already waiting, queues in
@@ -160,6 +160,12 @@ pub const Counts = struct {
     deadlines_closing: u64 = 0,
     drops: u64 = 0,
     exhausted: u64 = 0,
+    /// Drops that ran out whose receive or send came back before the cancel went: nothing
+    /// was left to cancel, so none was submitted.
+    exhausted_settled: u64 = 0,
+    /// Cancels refused for room whose receive or send came back before they went again:
+    /// given up, as nothing was left to cancel.
+    cancels_given_up: u64 = 0,
     cancels: u64 = 0,
     releases: u64 = 0,
     trace: u64 = fnv_offset,
@@ -203,7 +209,8 @@ const Conn = struct {
     /// Whether the connection closes once the response has gone.
     after: machine.After = .keep_open,
     /// A drop returned DropsExhausted: the next pass hands the machine `drop_exhausted`,
-    /// outside the transition that dropped, so no transition runs inside another.
+    /// outside the transition that dropped, so no transition runs inside another, unless
+    /// the receive or send came back first and left nothing to cancel.
     exhausted: bool = false,
 };
 
@@ -708,6 +715,8 @@ pub fn Server(comptime IO: type) type {
             const conn = self.connAt(index);
             assert(conn.cancel == null and conn.retry == null);
             assert(self.table.get(conn.peer).state == .closing);
+            // A cancel goes only while a receive or send is in flight for it to reach.
+            assert(operationInFlight(self.table.get(conn.peer)));
             const operation: io.Operation = .{ .cancel = .{ .peer = conn.peer } };
             if (self.submitted(conn, .{ .id = self.nextId(index), .operation = operation })) {
                 self.counts.cancels += 1;
@@ -877,8 +886,10 @@ pub fn Server(comptime IO: type) type {
         }
 
         /// One bounded pass over the table: what was refused goes again, then the machine
-        /// gets each drop that ran out, each deadline that passed, and each closing
-        /// connection with nothing left in flight.
+        /// gets each drop that ran out while something is still in flight, each deadline
+        /// that passed, and each closing connection with nothing left in flight. This
+        /// tick's completions came in before it, so a receive or send that came back since
+        /// its drops ran out, or since its cancel was refused, leaves nothing to cancel.
         fn sweep(self: *Self) void {
             assert(self.table.count() <= self.conns.len);
             var index: u32 = 0;
@@ -886,11 +897,16 @@ pub fn Server(comptime IO: type) type {
             while (index < self.conns.len) : (index += 1) {
                 if (self.conns[index] == null) continue;
                 live += 1;
-                self.resubmit(index);
                 const conn = self.connAt(index);
+                const reachable = operationInFlight(self.table.get(conn.peer));
+                if (conn.retry == .cancel and !reachable) {
+                    conn.retry = null;
+                    self.counts.cancels_given_up += 1;
+                }
+                self.resubmit(index);
                 if (conn.exhausted) {
                     conn.exhausted = false;
-                    self.apply(index, .drop_exhausted);
+                    if (reachable) self.apply(index, .drop_exhausted) else self.counts.exhausted_settled += 1;
                 }
                 if (conn.deadline) |deadline| if (self.now >= deadline) {
                     switch (self.table.get(conn.peer).state) {
@@ -902,9 +918,8 @@ pub fn Server(comptime IO: type) type {
                     self.apply(index, .deadline);
                 };
                 const entry = self.table.get(conn.peer);
-                // A cancel refused for room has nothing left to reach once nothing is in
-                // flight, so it isn't owed any more and the entry can drain.
-                if (entry.state == .closing and !entry.busy() and conn.retry == .cancel) conn.retry = null;
+                // A refused cancel still owed has its receive or send in flight.
+                assert(conn.retry != .cancel or operationInFlight(entry));
                 const drained = !entry.busy() and conn.retry == null and !conn.exhausted;
                 if (entry.state == .closing and drained) self.apply(index, .drained);
             }
@@ -969,6 +984,14 @@ pub fn Server(comptime IO: type) type {
             assert(self.free_count == 0 or self.waiters_count == 0);
         }
     };
+}
+
+/// Whether a receive or send is in flight on `entry`: what a cancel reaches. A cancel in
+/// flight beside it doesn't count.
+fn operationInFlight(entry: *const connections.Entry) bool {
+    assert(entry.sends_in_flight <= 1); // Half-duplex.
+    assert(!(entry.receiving and entry.sends_in_flight > 0));
+    return entry.receiving or entry.sends_in_flight > 0;
 }
 
 /// Whether a request asks the server to close after answering it: HTTP/1.0, or a
@@ -1271,6 +1294,73 @@ test "server: faults, silent clients and failing drops: every path is taken, and
     // Some accept came back with Backpressure, and the loop waited it out (drive checks
     // the I/O type refused none as too soon).
     try testing.expect(backpressure > 0);
+}
+
+test "server: a slow send that comes back on the tick after its drops run out gets no cancel" {
+    // Every drop fails and the write deadline is one tick, so a response's send is dropped
+    // on each tick until its drops run out, while it completes on its own drawn tick. When
+    // it comes back on the tick after the drops ran out, before that tick's pass, nothing
+    // is left to cancel: the pass gives the machine no drop_exhausted, and drained follows.
+    // submitCancel asserts that a cancel goes only with something to reach.
+    var settled: u64 = 0;
+    var cancels: u64 = 0;
+    var seed: u64 = 1;
+    while (seed <= 4) : (seed += 1) {
+        const run = &sim_runs[0];
+        try run.setUp(seed, .{ .drop_fail_percent = 100 }, 16, 4, simSettings(1));
+        try run.drive(400);
+        const counts = run.server.counts;
+        run.tearDown();
+        // No cancel was refused for room here, so none was given up.
+        try testing.expectEqual(@as(u64, 0), counts.cancels_given_up);
+        settled += counts.exhausted_settled;
+        cancels += counts.cancels;
+    }
+    // Both sides of the race came up: sends that came back first, and ones still out.
+    try testing.expect(settled > 0);
+    try testing.expect(cancels > 0);
+}
+
+test "server: a refused cancel whose send comes back first is given up, never sent" {
+    // As above, but each cancel the machine would ask for is turned into one the I/O type
+    // refused for room, as a full cancel share would: the loop must send it again on a
+    // later tick while its send is out, and give it up once the send came back.
+    var given_up: u64 = 0;
+    var cancels: u64 = 0;
+    var seed: u64 = 1;
+    while (seed <= 4) : (seed += 1) {
+        const run = &sim_runs[0];
+        try run.setUp(seed, .{ .drop_fail_percent = 100 }, 16, 4, simSettings(1));
+        var tick: u32 = 0;
+        while (tick < 400) : (tick += 1) {
+            run.step();
+            refuseDueCancels(&run.server);
+        }
+        run.server.stopAccepting();
+        try run.finish(tick);
+        const counts = run.server.counts;
+        run.tearDown();
+        given_up += counts.cancels_given_up;
+        cancels += counts.cancels;
+    }
+    try testing.expect(given_up > 0);
+    try testing.expect(cancels > 0); // And some went again while their send was out.
+}
+
+/// Turns each drop_exhausted the next pass would hand the machine into a cancel the I/O
+/// type refused on this tick, as `submitted` records one. At most one step per entry.
+fn refuseDueCancels(server: *Server(Sim)) void {
+    var refused: u32 = 0;
+    for (server.conns) |*maybe| {
+        const conn = if (maybe.*) |*conn| conn else continue;
+        if (!conn.exhausted) continue;
+        assert(conn.retry == null and conn.cancel == null);
+        conn.exhausted = false;
+        conn.retry = .cancel;
+        conn.retry_tick = server.ticks;
+        refused += 1;
+    }
+    assert(refused <= server.conns.len);
 }
 
 /// Ticks a test over a real socket may take. Reason: each tick that finds nothing waits a

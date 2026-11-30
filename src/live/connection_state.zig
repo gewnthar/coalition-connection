@@ -46,10 +46,15 @@
 //!   writing, sent_all close or send_failed: closing, return the buffer, write
 //!   closing, a receive's completion: closing, none (its bytes are ignored), kept
 //!   closing, a send's completion: closing, return the buffer, kept
-//!   closing, retry (a refused cancel): closing, resubmit, kept
 //!   closing, deadline: closing, drop again, write
 //!   closing, drop_exhausted: closing, cancel, kept
 //!   closing, drained: free, release, cleared
+//!
+//! Events are what happened to the connection: a completion, a parse result, a deadline,
+//! drops running out, or nothing left in flight. A submission the I/O type refuses for
+//! room (QueueFull, SlotsKeptForAccepts or CancelsFull) is not one: nothing came back and
+//! nothing moves, so the loop submits it again on a later tick on its own, and a refused cancel is given up once nothing it could
+//! reach is in flight. Closing takes no retry: a Backpressure there ends the receive or send.
 //!
 //! Every pair of state and event this file doesn't list is a bug in the caller, and
 //! `transition` stops the process on it. `step` answers the same question with null
@@ -103,12 +108,13 @@ pub const Event = union(enum) {
     sent_all: After,
     /// A send came back PeerDown.
     send_failed,
-    /// A receive, send or cancel was refused for now (Backpressure, QueueFull or
-    /// SlotsKeptForAccepts).
+    /// A receive or send came back Backpressure while reading or writing: a moment's
+    /// shortage, so the loop submits it again on a later tick.
     retry,
     /// The state's deadline passed.
     deadline,
-    /// A drop returned DropsExhausted.
+    /// A drop returned DropsExhausted, and a receive or send is still in flight for the
+    /// cancel to reach (one that came back first leaves nothing to cancel).
     drop_exhausted,
     /// In closing, nothing is in flight any more.
     drained,
@@ -125,7 +131,7 @@ pub const Action = union(enum) {
     respond: After,
     /// Send this status's static response, then close.
     send_refusal: http_response.Status,
-    /// Submit the refused receive, send or cancel again on the next tick.
+    /// Submit the receive or send that came back Backpressure again on a later tick.
     resubmit,
     /// Send the rest of a response a short send left.
     send_rest,
@@ -165,14 +171,12 @@ pub const Transition = struct {
 /// The next state, action and deadline for `event` in `from`. A pair this machine doesn't
 /// list is a bug in the caller, so it stops the process.
 pub fn transition(from: State, event: Event) Transition {
-    const result = step(from, event) orelse std.debug.panic(
+    // `step` checks what it returns against `fits` and `consistent`; a null is the caller's
+    // bug, and the panic is this function's check.
+    return step(from, event) orelse std.debug.panic(
         "connection state {t}: event {t} not allowed",
         .{ from, std.meta.activeTag(event) },
     );
-    // Only an accept takes a free entry, and only release gives one back.
-    assert((from == .free) == (event == .accepted));
-    assert((result.to == .free) == (event == .drained));
-    return result;
 }
 
 /// The same as `transition`, but null for a pair the machine doesn't list.
@@ -186,7 +190,7 @@ pub fn step(from: State, event: Event) ?Transition {
     };
     if (result) |listed| {
         assert(fits(listed));
-        assert(consistent(from, listed));
+        assert(consistent(from, event, listed));
     }
     return result;
 }
@@ -287,13 +291,12 @@ fn fromClosing(from: State, event: Event) ?Transition {
         // A receive's bytes are ignored; a send's buffer goes back to the pool.
         .received, .receive_ended => .{ .to = .closing, .action = .none, .deadline = .keep },
         .sent_part, .sent_all, .send_failed => .{ .to = .closing, .action = .return_buffer, .deadline = .keep },
-        // Only a cancel is submitted while closing, so a refusal here is the cancel's,
-        // which goes again on the next tick.
-        .retry => .{ .to = .closing, .action = .resubmit, .deadline = .keep },
         .deadline => .{ .to = .closing, .action = .drop, .deadline = .write },
         .drop_exhausted => .{ .to = .closing, .action = .cancel, .deadline = .keep },
         .drained => .{ .to = .free, .action = .release, .deadline = .clear },
-        .accepted => null,
+        // A Backpressure while closing ends its receive or send, and a refused cancel is
+        // the loop's alone, so closing takes no retry.
+        .accepted, .retry => null,
     };
 }
 
@@ -326,20 +329,27 @@ fn fits(result: Transition) bool {
     return result_fits;
 }
 
-/// Whether a transition agrees with where it came from: a retry or a short send stays put
-/// and keeps its deadline, a state is left for closing only with the write deadline set
-/// for its drop, closing leaves only for free, and a kept deadline means the same state or
-/// a head turning into a body.
-fn consistent(from: State, result: Transition) bool {
-    assert(from != .free or result.to == .idle);
-    assert(fits(result));
+/// Whether a transition agrees with where it came from and the event that moved it: a
+/// retry or a short send stays put and keeps its deadline, a state is left for closing
+/// only with the write deadline set for its drop, closing leaves only for free, a kept
+/// deadline means the same state or a head turning into a body, only an accept leaves
+/// free, and only drained reaches it, from closing.
+fn consistent(from: State, event: Event, result: Transition) bool {
     const stays = result.to == from;
     const keeps_ok = result.deadline != .keep or stays or
         (from == .reading_head and result.to == .reading_body);
     const resubmit_ok = result.action != .resubmit or stays;
     const into_closing_ok = result.to != .closing or from == .closing or result.deadline == .write;
     const out_of_closing_ok = from != .closing or result.to == .closing or result.to == .free;
-    return keeps_ok and resubmit_ok and into_closing_ok and out_of_closing_ok;
+    const out_of_free_ok = (from == .free) == (event == .accepted) and (from != .free or result.to == .idle);
+    const into_free_ok = (result.to == .free) == (event == .drained) and (result.to != .free or from == .closing);
+    const result_ok = keeps_ok and resubmit_ok and into_closing_ok and out_of_closing_ok and
+        out_of_free_ok and into_free_ok;
+    // Together the rules let no transition stay in free, and make drained always free an
+    // entry; a mutated rule that admits otherwise fails here.
+    assert(!result_ok or from != .free or result.to != .free);
+    assert(!result_ok or event != .drained or result.to == .free);
+    return result_ok;
 }
 
 /// Whether an event's payload is one the loop can produce: a refusal carries an error
@@ -499,7 +509,6 @@ const listed_cases = [_]Case{
     .{ .from = .closing, .event = .{ .sent_all = .keep_open }, .to = .closing, .action = .return_buffer, .deadline = .keep },
     .{ .from = .closing, .event = .{ .sent_all = .close }, .to = .closing, .action = .return_buffer, .deadline = .keep },
     .{ .from = .closing, .event = .send_failed, .to = .closing, .action = .return_buffer, .deadline = .keep },
-    .{ .from = .closing, .event = .retry, .to = .closing, .action = .resubmit, .deadline = .keep },
     .{ .from = .closing, .event = .deadline, .to = .closing, .action = .drop, .deadline = .write },
     .{ .from = .closing, .event = .drop_exhausted, .to = .closing, .action = .cancel, .deadline = .keep },
     .{ .from = .closing, .event = .drained, .to = .free, .action = .release, .deadline = .clear },
@@ -680,11 +689,10 @@ test "connection_state: drops run out, then cancel, drained and free" {
         .deadline, // The drop failed: drop again.
         .deadline,
         .drop_exhausted,
-        .retry, // The cancel was refused for now.
         .send_failed, // The cancelled send comes back.
         .drained,
     };
-    const states = [_]State{ .idle, .writing, .closing, .closing, .closing, .closing, .closing, .closing, .free };
+    const states = [_]State{ .idle, .writing, .closing, .closing, .closing, .closing, .closing, .free };
     var state: State = .free;
     var actions: [events.len]Action = undefined;
     for (events, states, 0..) |event, expected, index| {
@@ -694,9 +702,20 @@ test "connection_state: drops run out, then cancel, drained and free" {
         state = got.to;
     }
     try testing.expectEqual(Action.cancel, actions[5]);
-    try testing.expectEqual(Action.resubmit, actions[6]);
-    try testing.expectEqual(Action.return_buffer, actions[7]);
-    try testing.expectEqual(Action.release, actions[8]);
+    try testing.expectEqual(Action.return_buffer, actions[6]);
+    try testing.expectEqual(Action.release, actions[7]);
+}
+
+test "connection_state: closing takes no retry, and a retry elsewhere stays put" {
+    // A Backpressure while closing ends its operation, and a refused cancel is the loop's
+    // alone, so the loop never sends retry there.
+    try testing.expectEqual(@as(?Transition, null), step(.closing, .retry));
+    for ([_]State{ .idle, .reading_head, .reading_body, .writing }) |from| {
+        const got = transition(from, .retry);
+        try testing.expectEqual(from, got.to);
+        try testing.expectEqual(Action.resubmit, got.action);
+        try testing.expectEqual(Deadline.keep, got.deadline);
+    }
 }
 
 test "connection_state: every listed transition fits the state it lands in" {
@@ -731,23 +750,35 @@ test "connection_state: every listed transition fits the state it lands in" {
 
 test "connection_state: consistent and eventValid refuse what no listed pair does" {
     // Each breaks one of consistent's rules while fitting the state it lands in.
-    const breaks = [_]struct { from: State, result: Transition }{
+    const breaks = [_]struct { from: State, event: Event, result: Transition }{
         // A kept deadline across a move other than head to body.
-        .{ .from = .idle, .result = .{ .to = .writing, .action = .{ .respond = .close }, .deadline = .keep } },
+        .{ .from = .idle, .event = .{ .received = .{ .complete = .close } }, .result = .{ .to = .writing, .action = .{ .respond = .close }, .deadline = .keep } },
         // A resubmit that moves.
-        .{ .from = .idle, .result = .{ .to = .reading_head, .action = .resubmit, .deadline = .read } },
+        .{ .from = .idle, .event = .retry, .result = .{ .to = .reading_head, .action = .resubmit, .deadline = .read } },
         // Into closing without the write deadline its drop needs.
-        .{ .from = .writing, .result = .{ .to = .closing, .action = .drop, .deadline = .keep } },
+        .{ .from = .writing, .event = .deadline, .result = .{ .to = .closing, .action = .drop, .deadline = .keep } },
         // Out of closing to anything but free.
-        .{ .from = .closing, .result = .{ .to = .writing, .action = .send_rest, .deadline = .write } },
+        .{ .from = .closing, .event = .sent_part, .result = .{ .to = .writing, .action = .send_rest, .deadline = .write } },
+        // Free left by anything but an accept.
+        .{ .from = .free, .event = .retry, .result = .{ .to = .idle, .action = .receive, .deadline = .idle } },
+        // An accept into a live entry.
+        .{ .from = .idle, .event = .accepted, .result = .{ .to = .idle, .action = .receive, .deadline = .idle } },
+        // Free left for anything but idle.
+        .{ .from = .free, .event = .accepted, .result = .{ .to = .reading_head, .action = .receive, .deadline = .read } },
+        // Drained into free from anything but closing.
+        .{ .from = .writing, .event = .drained, .result = .{ .to = .free, .action = .release, .deadline = .clear } },
+        // Free reached by anything but drained.
+        .{ .from = .closing, .event = .send_failed, .result = .{ .to = .free, .action = .release, .deadline = .clear } },
+        // Drained that stays in closing.
+        .{ .from = .closing, .event = .drained, .result = .{ .to = .closing, .action = .none, .deadline = .keep } },
     };
     for (breaks) |case| {
         try testing.expect(fits(case.result));
-        try testing.expect(!consistent(case.from, case.result));
+        try testing.expect(!consistent(case.from, case.event, case.result));
     }
     for (listed_cases) |case| {
         const result: Transition = .{ .to = case.to, .action = case.action, .deadline = case.deadline };
-        try testing.expect(consistent(case.from, result));
+        try testing.expect(consistent(case.from, case.event, result));
     }
     // A refusal never carries a success status.
     try testing.expect(!eventValid(.{ .received = .{ .invalid = .ok } }));
