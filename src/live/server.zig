@@ -1066,14 +1066,28 @@ const SimRun = struct {
     }
 
     fn setUp(run: *SimRun, seed: u64, faults: Faults, capacity: u32, buffers: u32, settings: Settings) !void {
+        try run.setUpStream(seed, faults, client_stream, capacity, buffers, settings);
+    }
+
+    /// As `setUp`, with every client sending `stream`, a byte at a time, instead.
+    fn setUpStream(
+        run: *SimRun,
+        seed: u64,
+        faults: Faults,
+        stream: []const u8,
+        capacity: u32,
+        buffers: u32,
+        settings: Settings,
+    ) !void {
         assert(capacity > 0 and buffers > 0);
+        assert(stream.len > 0);
         assert(faults.percent <= constants.sim_fault_percent_max);
         run.startup = .init(testing.allocator, budget(capacity, buffers));
         run.gpa = run.startup.allocator();
         run.table = try Table.init(run.gpa, capacity);
         run.sim = .init(seed, faults.percent);
         run.sim.setDropFaults(faults.stick_percent, faults.drop_fail_percent);
-        run.sim.setClientStream(client_stream, 1);
+        run.sim.setClientStream(stream, 1);
         if (faults.stranger_percent > 0) run.sim.setStrangers(faults.stranger_percent);
         run.sim.attachTable(&run.table);
         run.server = try .init(&run.startup, &run.sim, &run.table, listener, buffers, settings);
@@ -1387,6 +1401,319 @@ fn refuseDueCancels(server: *Server(Sim)) void {
         refused += 1;
     }
     assert(refused <= server.conns.len);
+}
+
+/// Deadlines in ticks for the timing test, each different, so a deadline that took
+/// another's value closes on the wrong tick.
+const timing_idle_ticks: u32 = 900;
+const timing_read_ticks: u32 = 600;
+const timing_write_ticks: u32 = 70;
+
+/// What each client sends in the timing test: a GET, answered and kept alive, then a POST
+/// whose body is far longer than the read deadline lets arrive (about a byte a tick), so
+/// reading ends only at the deadline.
+const slow_body_filler: [3_000]u8 = @splat('a');
+const request_slow_body = request_get ++ "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3000\r\n\r\n" ++
+    slow_body_filler;
+
+comptime {
+    assert(request_slow_body.len < constants.http_request_size_max);
+    // The GET's head arrives within the read deadline even at the slowest drawn delay;
+    // the POST's body can't, even at a byte a tick.
+    assert(request_get.len * (constants.sim_completion_delay_ticks_max + 1) < timing_read_ticks);
+    assert(slow_body_filler.len > 2 * timing_read_ticks);
+}
+
+/// What a test sees of the loop between ticks, one record per table entry, for the rules
+/// a run's totals can't show: when each deadline fires, when a refused submission goes
+/// again, and the order buffers go to waiters.
+const Watch = struct {
+    const entries_max: u32 = 64;
+
+    entries: [entries_max]Seen = @splat(.{}),
+    /// Connections closed at each deadline: idle after an accept, idle after an answer,
+    /// reading (the head, or the body), and writing.
+    closes_idle_new: u32 = 0,
+    closes_idle_kept: u32 = 0,
+    closes_reading_head: u32 = 0,
+    closes_reading_body: u32 = 0,
+    closes_writing: u32 = 0,
+    /// Retries the loop had counted by the last step, and the fresh ones seen pending:
+    /// all of them, and those of sends.
+    retries: u64 = 0,
+    retries_seen: u64 = 0,
+    send_retries_seen: u64 = 0,
+    /// The waiting queue at the last step, oldest first, by peer.
+    queue: [entries_max]io.PeerId = undefined,
+    queue_len: u32 = 0,
+    /// Buffers handed out; ones handed out while an earlier waiter still waited (must stay
+    /// 0); and waiters whose order changed while they waited (must stay 0).
+    grants: u32 = 0,
+    jumps: u32 = 0,
+    reorders: u32 = 0,
+
+    const Phase = enum { none, idle, reading, writing };
+
+    const Seen = struct {
+        live: bool = false,
+        peer: io.PeerId = 0,
+        /// The phase the connection was last seen in, and the step it began.
+        phase: Phase = .none,
+        since: u32 = 0,
+        /// It was answered once (its idle phase is a kept-alive one), and it read a body.
+        answered: bool = false,
+        body: bool = false,
+        closed: bool = false,
+        /// The step it was first seen waiting for a buffer, and whether it held one.
+        asked_at: ?u32 = null,
+        holds_buffer: bool = false,
+    };
+
+    /// The record for `index`, started afresh when a new connection holds the entry.
+    fn seen(watch: *Watch, server: *const Server(Sim), index: u32) ?*Seen {
+        assert(index < entries_max and index < server.conns.len);
+        const record = &watch.entries[index];
+        const conn = server.conns[index] orelse {
+            record.* = .{};
+            return null;
+        };
+        if (!record.live or record.peer != conn.peer) record.* = .{ .live = true, .peer = conn.peer };
+        // A live connection's peer names its entry.
+        assert(@as(connections.IdParts, @bitCast(record.peer)).index == index);
+        return record;
+    }
+
+    /// After a step: a connection that closes was closed by the deadline of the phase it
+    /// was in, exactly that many ticks after the phase began: idle from its accept or its
+    /// last answer, reading from the head's first byte (never moved by later bytes, of the
+    /// head or the body), writing from the request's last byte.
+    fn checkDeadlines(watch: *Watch, run: *SimRun) anyerror!void {
+        const step = run.sim.ticks;
+        assert(step == run.server.ticks);
+        var index: u32 = 0;
+        while (index < run.server.conns.len) : (index += 1) {
+            const record = watch.seen(&run.server, index) orelse continue;
+            if (record.closed) continue;
+            const phase: Phase = switch (run.table.get(record.peer).state) {
+                .free => unreachable, // A live entry is never free.
+                .idle => .idle,
+                .reading_head, .reading_body => .reading,
+                .writing => .writing,
+                .closing => {
+                    record.closed = true;
+                    try watch.closed(record, step);
+                    continue;
+                },
+            };
+            if (run.table.get(record.peer).state == .reading_body) record.body = true;
+            if (phase == .idle and record.phase == .writing) record.answered = true;
+            if (phase != record.phase) {
+                record.phase = phase;
+                record.since = step;
+            }
+        }
+        assert(index == run.server.conns.len);
+    }
+
+    /// Checks and counts one close seen at `step`: only a deadline closes in this run.
+    fn closed(watch: *Watch, record: *const Seen, step: u32) !void {
+        assert(record.closed and step >= record.since);
+        const ticks: u32 = switch (record.phase) {
+            .none => return error.TestUnexpectedResult, // Closed before it was seen.
+            .idle => timing_idle_ticks,
+            .reading => timing_read_ticks,
+            .writing => timing_write_ticks,
+        };
+        try testing.expectEqual(ticks, step - record.since);
+        switch (record.phase) {
+            .none => unreachable,
+            .idle => if (record.answered) {
+                watch.closes_idle_kept += 1;
+            } else {
+                watch.closes_idle_new += 1;
+            },
+            .reading => if (record.body) {
+                watch.closes_reading_body += 1;
+            } else {
+                watch.closes_reading_head += 1;
+            },
+            .writing => watch.closes_writing += 1,
+        }
+    }
+
+    /// After a step: every retry the loop counted during it is still pending, marked with
+    /// this tick, so none went again on the tick it was refused; and none is older, so
+    /// each went again on the very next tick. Only for runs in which no deadline fires,
+    /// since a drop gives up a pending retry.
+    fn checkRetries(watch: *Watch, run: *SimRun) anyerror!void {
+        const server = &run.server;
+        assert(server.ticks == run.sim.ticks);
+        var fresh: u64 = 0;
+        for (server.conns) |maybe| {
+            const conn = maybe orelse continue;
+            const kind = conn.retry orelse continue;
+            try testing.expectEqual(server.ticks, conn.retry_tick);
+            fresh += 1;
+            if (kind == .send) watch.send_retries_seen += 1;
+        }
+        assert(server.counts.retries >= watch.retries);
+        try testing.expectEqual(server.counts.retries - watch.retries, fresh);
+        watch.retries = server.counts.retries;
+        watch.retries_seen += fresh;
+    }
+
+    /// After a step: buffers went to waiters in the order they asked. Waiters still waiting
+    /// keep their order at the front of the queue; none took a buffer while one that asked
+    /// before it still waits; and one that took a buffer without being seen waiting asked
+    /// on this step, after every waiter seen before.
+    fn checkQueue(watch: *Watch, run: *SimRun) anyerror!void {
+        const step = run.sim.ticks;
+        assert(step == run.server.ticks);
+        var earliest_waiting: u32 = std.math.maxInt(u32);
+        var index: u32 = 0;
+        while (index < run.server.conns.len) : (index += 1) {
+            const record = watch.seen(&run.server, index) orelse continue;
+            if (run.server.conns[index].?.waiting == null) continue;
+            if (record.asked_at == null) record.asked_at = step;
+            earliest_waiting = @min(earliest_waiting, record.asked_at.?);
+        }
+        index = 0;
+        while (index < run.server.conns.len) : (index += 1) {
+            const record = watch.seen(&run.server, index) orelse continue;
+            const holds = run.server.conns[index].?.response != null;
+            if (holds and !record.holds_buffer) {
+                const asked = record.asked_at orelse step;
+                if (asked > earliest_waiting) watch.jumps += 1;
+                watch.grants += 1;
+                record.asked_at = null;
+            }
+            record.holds_buffer = holds;
+        }
+        watch.checkQueueOrder(&run.server);
+    }
+
+    /// The waiters left from the last step stand first in the queue, in the order they
+    /// stood, and each that left it before one of them took no buffer out of turn.
+    fn checkQueueOrder(watch: *Watch, server: *const Server(Sim)) void {
+        assert(server.waiters_count <= entries_max);
+        var now: [entries_max]io.PeerId = undefined;
+        var position: u32 = 0;
+        while (position < server.waiters_count) : (position += 1) {
+            const index = server.waiters[(server.waiters_head + position) % server.waitersLen()];
+            now[position] = server.conns[index].?.peer;
+        }
+        // The last step's waiters still waiting, in their old order, against the front of
+        // the queue now; and none left with a buffer while one ahead of it still waits.
+        var kept: u32 = 0;
+        var old: u32 = 0;
+        while (old < watch.queue_len) : (old += 1) {
+            const peer = watch.queue[old];
+            if (std.mem.findScalar(io.PeerId, now[0..server.waiters_count], peer) == null) {
+                const index: u32 = @as(connections.IdParts, @bitCast(peer)).index;
+                const conn = if (server.conns[index]) |*conn| conn else continue;
+                if (kept > 0 and conn.peer == peer and conn.response != null) watch.jumps += 1;
+                continue;
+            }
+            if (kept >= server.waiters_count or now[kept] != peer) watch.reorders += 1;
+            kept += 1;
+        }
+        assert(kept <= server.waiters_count);
+        @memcpy(watch.queue[0..server.waiters_count], now[0..server.waiters_count]);
+        watch.queue_len = server.waiters_count;
+    }
+};
+
+/// Steps `run` for `accepting` ticks, then without accepting until nothing is left, calling
+/// `check` on the watch after every step, as `SimRun.drive` and `SimRun.finish` do.
+fn driveWatched(run: *SimRun, watch: *Watch, accepting: u32, comptime check: fn (*Watch, *SimRun) anyerror!void) !void {
+    assert(accepting < constants.sim_ticks_max);
+    assert(run.server.conns.len <= Watch.entries_max);
+    var tick: u32 = 0;
+    while (tick < accepting) : (tick += 1) {
+        run.step();
+        try check(watch, run);
+    }
+    run.server.stopAccepting();
+    while (!run.server.finished() or run.sim.in_flight > 0) : (tick += 1) {
+        if (tick == constants.sim_ticks_max - 1) return error.TestUnexpectedResult;
+        run.step();
+        try check(watch, run);
+    }
+    try run.finish(tick);
+    assert(tick < constants.sim_ticks_max);
+}
+
+test "server: each deadline closes its phase exactly on time: idle, kept-alive idle, head, body and write" {
+    const run = &sim_runs[0];
+    var watch: Watch = .{};
+    const settings: Settings = .{
+        .idle_ns = timing_idle_ticks * constants.tick_ns,
+        .read_ns = timing_read_ticks * constants.tick_ns,
+        .write_ns = timing_write_ticks * constants.tick_ns,
+    };
+    // A few receives and sends stick, as on clients gone silent: a connection stalls idle,
+    // part way through a head, while its answer goes out, or idle after it; and the POST's
+    // body is too long to finish before the read deadline. Sticking is kept low so most
+    // GETs are answered, and the run long, so every phase stalls many times.
+    try run.setUpStream(5, .{ .stick_percent = 3 }, request_slow_body, 48, 4, settings);
+    try driveWatched(run, &watch, 20_000, Watch.checkDeadlines);
+    const counts = run.server.counts;
+    run.tearDown();
+    // Every phase met its deadline, and only deadlines closed connections.
+    try testing.expect(watch.closes_idle_new > 10 and watch.closes_idle_kept > 10);
+    try testing.expect(watch.closes_reading_head > 10 and watch.closes_reading_body > 10);
+    try testing.expect(watch.closes_writing > 5);
+    const closes = watch.closes_idle_new + watch.closes_idle_kept + watch.closes_reading_head +
+        watch.closes_reading_body + watch.closes_writing;
+    try testing.expectEqual(counts.accepts, closes);
+    try testing.expectEqual(counts.accepts, counts.deadlines_reading + counts.deadlines_writing);
+}
+
+test "server: a submission refused or handed back goes again on the next tick, never the same one" {
+    const run = &sim_runs[0];
+    // Faults hand receives and sends back with Backpressure, part way through polls. The
+    // deadlines are far past the run, so no drop gives a retry up.
+    var watch: Watch = .{};
+    const far: Settings = .{
+        .idle_ns = 20_000 * constants.tick_ns,
+        .read_ns = 20_000 * constants.tick_ns,
+        .write_ns = 20_000 * constants.tick_ns,
+    };
+    try run.setUp(9, .{ .percent = 3 }, 32, 4, far);
+    try driveWatched(run, &watch, 3_000, Watch.checkRetries);
+    const counts = run.server.counts;
+    run.tearDown();
+    try testing.expect(watch.retries_seen > 20 and watch.send_retries_seen > 0);
+    try testing.expectEqual(counts.retries, watch.retries_seen);
+    try testing.expectEqual(@as(u64, 0), counts.deadlines_reading + counts.deadlines_writing + counts.deadlines_closing);
+}
+
+test "server: buffers go to waiting connections in the order they asked, and no new reply jumps the queue" {
+    const run = &sim_runs[0];
+    var watch: Watch = .{};
+    // One buffer for 32 connections: most replies wait, and a buffer comes back part way
+    // through a tick's polls, while later completions may finish another request.
+    try run.setUp(2, .{}, 32, 1, simSettings(2_000));
+    try driveWatched(run, &watch, 2_000, Watch.checkQueue);
+    const counts = run.server.counts;
+    run.tearDown();
+    try testing.expectEqual(@as(u32, 0), watch.jumps + watch.reorders);
+    try testing.expect(counts.buffer_waits > 100);
+    try testing.expectEqual(counts.responses, watch.grants);
+}
+
+test "server: waiters dropped from the middle of the queue leave the others in order" {
+    const run = &sim_runs[0];
+    var watch: Watch = .{};
+    // Two buffers, and a write deadline shorter than the queue takes: waiters are dropped
+    // from anywhere in it, and two buffers may come free in one tick.
+    try run.setUp(4, .{}, 32, 2, simSettings(20));
+    try driveWatched(run, &watch, 2_000, Watch.checkQueue);
+    const counts = run.server.counts;
+    run.tearDown();
+    try testing.expectEqual(@as(u32, 0), watch.jumps + watch.reorders);
+    try testing.expect(counts.waits_dropped > 0 and counts.buffer_waits > counts.waits_dropped);
+    try testing.expect(watch.grants >= counts.responses);
 }
 
 /// Ticks a test over a real socket may take. Reason: each tick that finds nothing waits a
