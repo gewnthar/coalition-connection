@@ -14,10 +14,12 @@
 //! its edges, right next to it, or elsewhere; an in-place case ends startup, then writes
 //! one in-place response whose body offset or length sits inside, at or one past a bound;
 //! a state-machine case ends startup, then asks the connection state machine for one
-//! pair's transition. A case that `trips` must stop the process on an assertion (before the
-//! child allocator is touched, for the allocator), or, for a submitted execute, on the real
-//! type's placeholder panic, or, for a pair the state machine doesn't list, on its own
-//! panic; a control case makes a call its target allows and must finish normally.
+//! pair's transition; a receive-and-cancel case runs on the real type's or the simulator's
+//! setup above, and a table-count case on the simulator's table (sim/startup_trip_stops.zig).
+//! A case that `trips` must stop the process on an assertion (before the child allocator is
+//! touched, for the allocator), or, for a submitted execute, on the real type's placeholder
+//! panic, or, for a pair the state machine doesn't list, on its own panic; a control case
+//! makes a call its target allows and must finish normally.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -224,6 +226,76 @@ pub const SimCall = enum(u8) {
     send_queue_full,
 };
 
+/// A receive or a cancel the caller must never make, or a completion it must never get,
+/// tried on the real I/O type and on the simulator alike, with the same tables as the
+/// `RealCall` and `SimCall` cases. Each trip case first puts in the one operation its call
+/// meets (a receive or a send on the entry in use, or a cancel on the stop entry, still in
+/// flight or, for `_done`, completed), then makes its call. A `_queue_full` twin also fills
+/// every other slot, so the stop must come before the queue's QueueFull. The controls make
+/// the calls the contract allows. sim/startup_trip_stops.zig says what each proves.
+pub const StopCall = enum(u8) {
+    /// A receive while one is already in flight on the same connection.
+    receive_second,
+    receive_second_queue_full,
+    /// A send, or a receive, while a cancel of the connection is in flight.
+    send_after_cancel,
+    send_after_cancel_queue_full,
+    receive_after_cancel,
+    receive_after_cancel_queue_full,
+    /// A send, or a receive, after a cancel of the connection has completed: the entry
+    /// stays cancelled until it is released.
+    send_after_cancel_done,
+    send_after_cancel_done_queue_full,
+    receive_after_cancel_done,
+    receive_after_cancel_done_queue_full,
+    /// A cancel while one is already in flight on the same connection.
+    cancel_second,
+    cancel_second_queue_full,
+    /// A receive, or a send, that completes Canceled on a connection nobody cancelled: the
+    /// poll must stop.
+    receive_canceled_unasked,
+    send_canceled_unasked,
+    /// The caller writes into a receive's buffer while the receive is in flight: the
+    /// simulator's poll must stop. The real type checks no buffer, so only the simulator
+    /// has this case.
+    receive_written_in_flight,
+    // Controls.
+    /// A receive to the entry in use: completes with the client's bytes, in its buffer.
+    receive_peer,
+    /// A receive after the first has completed: reads the client's next bytes.
+    receive_after_receive,
+    /// A cancel while a receive, or a send, is in flight: that one completes Canceled and
+    /// the cancel reaches it.
+    cancel_receive,
+    cancel_send,
+    /// A cancel after the first has completed: the entry is cancelled, but no cancel is in
+    /// flight.
+    cancel_after_cancel,
+    /// A receive and a cancel to the entry in use with every slot filled: QueueFull, so the
+    /// queue-full trip cases above would return it if their stop were missing.
+    receive_queue_full,
+    cancel_queue_full,
+};
+
+/// Which I/O type a `StopCall` case runs on.
+pub const StopOn = enum(u8) { real, sim };
+
+/// A call straight to the connection table's counts for one entry in use, with no I/O type
+/// in between: through an I/O type `assertRoomFor` and the count checks come first, so
+/// only these cases can show each count's own assertion.
+pub const CountCall = enum(u8) {
+    /// receiveSubmitted twice.
+    receive_second,
+    /// cancelSubmitted, then sendSubmitted or receiveSubmitted.
+    send_after_cancel,
+    receive_after_cancel,
+    /// cancelSubmitted twice.
+    cancel_second,
+    // Controls: the second receive or cancel after the first has completed.
+    receive_after_receive,
+    cancel_after_cancel,
+};
+
 /// A call to the response writer (`cc.live.http_response.write`) on a buffer the harness
 /// cuts from the middle of a larger array. Each response has status 200, one header field
 /// and a four-byte body (empty in one control). A `_refused` case adds a field the writer
@@ -415,6 +487,8 @@ pub const Target = union(enum) {
     connection_table: TableCall,
     real_io: RealCall,
     sim_io: SimCall,
+    stop: struct { on: StopOn, call: StopCall },
+    table_count: CountCall,
     http_response: ResponseCall,
     http_response_in_place: InPlaceCall,
     connection_state: StateCall,
@@ -470,6 +544,30 @@ fn onSim(name: []const u8, call: SimCall, outcome: Outcome) Case {
     return .{ .name = name, .target = .{ .sim_io = call }, .trips = outcome == .trips };
 }
 
+fn onStop(name: []const u8, on: StopOn, call: StopCall, outcome: Outcome) Case {
+    // Named by their I/O type, so the build log groups them with its other cases.
+    const prefix = switch (on) {
+        .real => "real_",
+        .sim => "sim_",
+    };
+    assert(name.len > prefix.len);
+    assert(std.mem.startsWith(u8, name, prefix));
+    // The real type checks no receive buffer.
+    assert(on == .sim or call != .receive_written_in_flight);
+    return .{
+        .name = name,
+        .target = .{ .stop = .{ .on = on, .call = call } },
+        .trips = outcome == .trips,
+    };
+}
+
+fn onCount(name: []const u8, call: CountCall, outcome: Outcome) Case {
+    // Grouped with the other connection-table cases in the build log.
+    assert(name.len > "table_".len);
+    assert(std.mem.startsWith(u8, name, "table_"));
+    return .{ .name = name, .target = .{ .table_count = call }, .trips = outcome == .trips };
+}
+
 fn onResponse(name: []const u8, call: ResponseCall, outcome: Outcome) Case {
     assert(name.len > 0);
     // Response-writer case names start with "response_", so the build log groups them.
@@ -518,7 +616,7 @@ pub fn expectedExit(case: Case) u8 {
 
 /// Cases in the list. Each is one child process `zig build test` starts, and the compile
 /// time checks over the list grow with it (their branch quotas are counted from this).
-pub const cases_max: u32 = 128;
+pub const cases_max: u32 = 192;
 
 pub const cases = cases: {
     // Each entry's constructor checks its name at compile time: under 64 bytes, so at most
@@ -638,6 +736,92 @@ pub const cases = cases: {
         // Controls: a send to the entry in use, and that send with every slot in use.
         onSim("sim_send_peer", .send_peer, .finishes),
         onSim("sim_send_queue_full", .send_queue_full, .finishes),
+        // Receives and cancels, on both types: a second receive or a second cancel in
+        // flight, and a send or a receive after a cancel (in flight or completed), each
+        // stopped before the queue is checked; a Canceled nobody asked for, stopped at its
+        // completion; and, on the simulator, a receive buffer written while in flight.
+        onStop("real_receive_second", .real, .receive_second, .trips),
+        onStop("real_receive_second_queue_full", .real, .receive_second_queue_full, .trips),
+        onStop("real_send_after_cancel", .real, .send_after_cancel, .trips),
+        onStop("real_send_after_cancel_queue_full", .real, .send_after_cancel_queue_full, .trips),
+        onStop("real_receive_after_cancel", .real, .receive_after_cancel, .trips),
+        onStop(
+            "real_receive_after_cancel_queue_full",
+            .real,
+            .receive_after_cancel_queue_full,
+            .trips,
+        ),
+        onStop("real_send_after_cancel_done", .real, .send_after_cancel_done, .trips),
+        onStop(
+            "real_send_after_cancel_done_queue_full",
+            .real,
+            .send_after_cancel_done_queue_full,
+            .trips,
+        ),
+        onStop("real_receive_after_cancel_done", .real, .receive_after_cancel_done, .trips),
+        onStop(
+            "real_receive_after_cancel_done_queue_full",
+            .real,
+            .receive_after_cancel_done_queue_full,
+            .trips,
+        ),
+        onStop("real_cancel_second", .real, .cancel_second, .trips),
+        onStop("real_cancel_second_queue_full", .real, .cancel_second_queue_full, .trips),
+        onStop("real_receive_canceled_unasked", .real, .receive_canceled_unasked, .trips),
+        onStop("real_send_canceled_unasked", .real, .send_canceled_unasked, .trips),
+        onStop("sim_receive_second", .sim, .receive_second, .trips),
+        onStop("sim_receive_second_queue_full", .sim, .receive_second_queue_full, .trips),
+        onStop("sim_send_after_cancel", .sim, .send_after_cancel, .trips),
+        onStop("sim_send_after_cancel_queue_full", .sim, .send_after_cancel_queue_full, .trips),
+        onStop("sim_receive_after_cancel", .sim, .receive_after_cancel, .trips),
+        onStop(
+            "sim_receive_after_cancel_queue_full",
+            .sim,
+            .receive_after_cancel_queue_full,
+            .trips,
+        ),
+        onStop("sim_send_after_cancel_done", .sim, .send_after_cancel_done, .trips),
+        onStop(
+            "sim_send_after_cancel_done_queue_full",
+            .sim,
+            .send_after_cancel_done_queue_full,
+            .trips,
+        ),
+        onStop("sim_receive_after_cancel_done", .sim, .receive_after_cancel_done, .trips),
+        onStop(
+            "sim_receive_after_cancel_done_queue_full",
+            .sim,
+            .receive_after_cancel_done_queue_full,
+            .trips,
+        ),
+        onStop("sim_cancel_second", .sim, .cancel_second, .trips),
+        onStop("sim_cancel_second_queue_full", .sim, .cancel_second_queue_full, .trips),
+        onStop("sim_receive_canceled_unasked", .sim, .receive_canceled_unasked, .trips),
+        onStop("sim_send_canceled_unasked", .sim, .send_canceled_unasked, .trips),
+        onStop("sim_receive_written_in_flight", .sim, .receive_written_in_flight, .trips),
+        // Controls on both types: the sequences the contract allows, and the fills the
+        // queue-full cases use, which refuse a receive or a cancel the contract allows.
+        onStop("real_receive_peer", .real, .receive_peer, .finishes),
+        onStop("real_receive_after_receive", .real, .receive_after_receive, .finishes),
+        onStop("real_cancel_receive", .real, .cancel_receive, .finishes),
+        onStop("real_cancel_send", .real, .cancel_send, .finishes),
+        onStop("real_cancel_after_cancel", .real, .cancel_after_cancel, .finishes),
+        onStop("real_receive_queue_full", .real, .receive_queue_full, .finishes),
+        onStop("real_cancel_queue_full", .real, .cancel_queue_full, .finishes),
+        onStop("sim_receive_peer", .sim, .receive_peer, .finishes),
+        onStop("sim_receive_after_receive", .sim, .receive_after_receive, .finishes),
+        onStop("sim_cancel_receive", .sim, .cancel_receive, .finishes),
+        onStop("sim_cancel_send", .sim, .cancel_send, .finishes),
+        onStop("sim_cancel_after_cancel", .sim, .cancel_after_cancel, .finishes),
+        onStop("sim_receive_queue_full", .sim, .receive_queue_full, .finishes),
+        onStop("sim_cancel_queue_full", .sim, .cancel_queue_full, .finishes),
+        // The table's counts called straight: each check of its own, with controls.
+        onCount("table_receive_submitted_second", .receive_second, .trips),
+        onCount("table_send_submitted_after_cancel", .send_after_cancel, .trips),
+        onCount("table_receive_submitted_after_cancel", .receive_after_cancel, .trips),
+        onCount("table_cancel_submitted_second", .cancel_second, .trips),
+        onCount("table_receive_submitted_after_receive", .receive_after_receive, .finishes),
+        onCount("table_cancel_submitted_after_cancel", .cancel_after_cancel, .finishes),
         // The response writer: the body, a header name or a header value that shares a byte
         // with the buffer being written would be read while it is overwritten. The `_head` and
         // `_refused` cases pin the earliest check, which no later copy backs up.
@@ -759,7 +943,15 @@ comptime {
         var found: u32 = 0;
         for (cases) |case| switch (case.target) {
             .connection_table => |case_call| found += @intFromBool(case_call == call),
-            .startup_allocator, .real_io, .sim_io, .http_response, .http_response_in_place, .connection_state => {},
+            .startup_allocator,
+            .real_io,
+            .sim_io,
+            .http_response,
+            .http_response_in_place,
+            .connection_state,
+            .stop,
+            .table_count,
+            => {},
         };
         assert(found == 1);
     }
@@ -768,7 +960,15 @@ comptime {
         var found: u32 = 0;
         for (cases) |case| switch (case.target) {
             .real_io => |case_call| found += @intFromBool(case_call == call),
-            .startup_allocator, .connection_table, .sim_io, .http_response, .http_response_in_place, .connection_state => {},
+            .startup_allocator,
+            .connection_table,
+            .sim_io,
+            .http_response,
+            .http_response_in_place,
+            .connection_state,
+            .stop,
+            .table_count,
+            => {},
         };
         assert(found == 1);
     }
@@ -777,7 +977,15 @@ comptime {
         var found: u32 = 0;
         for (cases) |case| switch (case.target) {
             .sim_io => |case_call| found += @intFromBool(case_call == call),
-            .startup_allocator, .connection_table, .real_io, .http_response, .http_response_in_place, .connection_state => {},
+            .startup_allocator,
+            .connection_table,
+            .real_io,
+            .http_response,
+            .http_response_in_place,
+            .connection_state,
+            .stop,
+            .table_count,
+            => {},
         };
         assert(found == 1);
     }
@@ -786,7 +994,15 @@ comptime {
         var found: u32 = 0;
         for (cases) |case| switch (case.target) {
             .http_response => |case_call| found += @intFromBool(case_call == call),
-            .startup_allocator, .connection_table, .real_io, .sim_io, .http_response_in_place, .connection_state => {},
+            .startup_allocator,
+            .connection_table,
+            .real_io,
+            .sim_io,
+            .http_response_in_place,
+            .connection_state,
+            .stop,
+            .table_count,
+            => {},
         };
         assert(found == 1);
     }
@@ -795,7 +1011,15 @@ comptime {
         var found: u32 = 0;
         for (cases) |case| switch (case.target) {
             .http_response_in_place => |case_call| found += @intFromBool(case_call == call),
-            .startup_allocator, .connection_table, .real_io, .sim_io, .http_response, .connection_state => {},
+            .startup_allocator,
+            .connection_table,
+            .real_io,
+            .sim_io,
+            .http_response,
+            .connection_state,
+            .stop,
+            .table_count,
+            => {},
         };
         assert(found == 1);
     }
@@ -804,7 +1028,51 @@ comptime {
         var found: u32 = 0;
         for (cases) |case| switch (case.target) {
             .connection_state => |case_call| found += @intFromBool(case_call == call),
-            .startup_allocator, .connection_table, .real_io, .sim_io, .http_response, .http_response_in_place => {},
+            .startup_allocator,
+            .connection_table,
+            .real_io,
+            .sim_io,
+            .http_response,
+            .http_response_in_place,
+            .stop,
+            .table_count,
+            => {},
+        };
+        assert(found == 1);
+    }
+    // Every receive-and-cancel call has exactly one case on each I/O type, but the poisoned
+    // buffer, which only the simulator checks.
+    for (std.enums.values(StopCall)) |call| {
+        var found: [2]u32 = .{ 0, 0 };
+        for (cases) |case| switch (case.target) {
+            .stop => |stop| found[@backingInt(stop.on)] += @intFromBool(stop.call == call),
+            .startup_allocator,
+            .connection_table,
+            .real_io,
+            .sim_io,
+            .http_response,
+            .http_response_in_place,
+            .connection_state,
+            .table_count,
+            => {},
+        };
+        assert(found[@backingInt(StopOn.real)] == @intFromBool(call != .receive_written_in_flight));
+        assert(found[@backingInt(StopOn.sim)] == 1);
+    }
+    // Every table-count call has exactly one case.
+    for (std.enums.values(CountCall)) |call| {
+        var found: u32 = 0;
+        for (cases) |case| switch (case.target) {
+            .table_count => |case_call| found += @intFromBool(case_call == call),
+            .startup_allocator,
+            .connection_table,
+            .real_io,
+            .sim_io,
+            .http_response,
+            .http_response_in_place,
+            .connection_state,
+            .stop,
+            => {},
         };
         assert(found == 1);
     }
@@ -818,6 +1086,8 @@ comptime {
         .sim_io,
         .http_response,
         .http_response_in_place,
+        .stop,
+        .table_count,
         => assert(case.panic == .assertion),
     };
 }
