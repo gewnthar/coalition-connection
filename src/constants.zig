@@ -305,6 +305,14 @@ pub const io_random_attempts_max: u32 = 8;
 /// Provisional: the server loop (roadmap core 3) confirms it.
 pub const io_accept_backpressure_wait_ns: u64 = 100 * 1_000_000;
 
+/// The least time between two log lines about connections refused because someone other
+/// than the proxy's user made them. Reason: each refusal is cheap for whoever connects, so
+/// a line per refusal would let any local process that may reach the socket flood the log;
+/// the first refusal is logged at once and later ones are summed into one line at most
+/// every 10 s, which names the count and the latest stranger. A line also comes at the
+/// first refusal after a quiet interval, so a single stranger is never hidden.
+pub const io_peer_refusal_log_interval_ns: u64 = 10 * 1_000_000_000;
+
 /// Failed drops one connection may have over its life, counted on its entry, before the I/O
 /// type stops trying and refuses every further drop of it with `error.DropsExhausted`. A
 /// drop fails only on an errno shutdown(2) doesn't document, a fact about the kernel this

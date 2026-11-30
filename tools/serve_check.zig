@@ -5,7 +5,9 @@
 //! path, /run/coalition-connection/app.sock, needs a directory set up for the service, so
 //! the check rewrites that one path to `app.sock` in a fresh directory of its own (mode
 //! 0700 under /tmp), writes the result there as a 0600 file, and starts the server on it.
-//! Everything else in the example reaches the server unchanged.
+//! The check's own requests stand in for nginx's, so it also rewrites the example's proxy
+//! user to the user the check runs as; the server closes every connection from anyone
+//! else. Everything else in the example reaches the server unchanged.
 //!
 //! The server must print its version line once it is ready, answer a kept-alive GET of /
 //! with 200 OK, then on SIGTERM close that connection (the client reads to end of stream)
@@ -21,6 +23,9 @@ const linux = std.os.linux;
 
 /// The example's socket path, which the check replaces. It must appear exactly once.
 const example_socket_path = "\"/run/coalition-connection/app.sock\"";
+/// The example's proxy user, which the check replaces with its own. It must appear exactly
+/// once.
+const example_proxy_user = ".proxy_user = 101,";
 
 /// The largest config handled. Reason: the config file's own limit (4 KiB), with room.
 const config_size_max: u32 = 16 * 1024;
@@ -156,8 +161,8 @@ fn check(server: [:0]const u8, example: [:0]const u8, version: []const u8, paths
     }
 }
 
-/// Reads the example config, replaces its socket path with the check's own, and writes it
-/// as a 0600 file in the check's directory.
+/// Reads the example config, replaces its socket path and its proxy user with the check's
+/// own, and writes it as a 0600 file in the check's directory.
 fn writeConfig(example: [:0]const u8, paths: *const Paths) CheckError!void {
     assert(example.len > 0);
     var source: [config_size_max]u8 = undefined;
@@ -166,13 +171,17 @@ fn writeConfig(example: [:0]const u8, paths: *const Paths) CheckError!void {
         defer _ = linux.close(fd);
         break :len readAll(fd, &source) catch return error.ConfigUnusable;
     };
-    const text = source[0..len];
-    if (std.mem.count(u8, text, example_socket_path) != 1) return error.ConfigUnusable;
-    const at = std.mem.find(u8, text, example_socket_path).?;
-    var config: [config_size_max + 128]u8 = undefined;
-    const rewritten = std.fmt.bufPrint(&config, "{s}\"{s}\"{s}", .{
-        text[0..at], std.mem.sliceTo(&paths.socket, 0), text[at + example_socket_path.len ..],
-    }) catch return error.ConfigUnusable;
+    // The socket path and its two quotes.
+    var socket_quoted: [@typeInfo(@TypeOf(paths.socket)).array.len + 2]u8 = undefined;
+    const socket = std.fmt.bufPrint(&socket_quoted, "\"{s}\"", .{std.mem.sliceTo(&paths.socket, 0)}) catch
+        return error.ConfigUnusable;
+    var user_field: [64]u8 = undefined;
+    const user = std.fmt.bufPrint(&user_field, ".proxy_user = {d},", .{linux.geteuid()}) catch
+        return error.ConfigUnusable;
+    var moved: [config_size_max + 128]u8 = undefined;
+    const with_socket = try replaceOnce(source[0..len], example_socket_path, socket, &moved);
+    var config: [config_size_max + 256]u8 = undefined;
+    const rewritten = try replaceOnce(with_socket, example_proxy_user, user, &config);
     const flags: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true };
     const out = try openFile(&paths.config, flags, 0o600);
     defer _ = linux.close(out);
@@ -180,6 +189,19 @@ fn writeConfig(example: [:0]const u8, paths: *const Paths) CheckError!void {
     // other mode, so it is set explicitly.
     if (linux.errno(linux.fchmod(out, 0o600)) != .SUCCESS) return error.SetupFailed;
     try writeAll(out, rewritten);
+}
+
+/// Writes `text` into `out` with its one `needle` replaced by `replacement`, and returns the
+/// result. `ConfigUnusable` when `needle` isn't there exactly once, or the result won't fit.
+fn replaceOnce(text: []const u8, needle: []const u8, replacement: []const u8, out: []u8) CheckError![]const u8 {
+    assert(needle.len > 0);
+    assert(replacement.len > 0);
+    if (std.mem.count(u8, text, needle) != 1) return error.ConfigUnusable;
+    const at = std.mem.find(u8, text, needle).?;
+    const result = std.fmt.bufPrint(out, "{s}{s}{s}", .{
+        text[0..at], replacement, text[at + needle.len ..],
+    }) catch return error.ConfigUnusable;
+    return result;
 }
 
 fn openFile(path: [*:0]const u8, flags: linux.O, mode: linux.mode_t) CheckError!linux.fd_t {

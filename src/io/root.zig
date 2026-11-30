@@ -65,7 +65,12 @@
 //! arrives, then completes with the new connection's `PeerId`: the I/O type itself takes
 //! an entry in the connection table for it, so the caller never holds a raw socket. When
 //! the table is full, the connection is closed at once and the accept completes with
-//! `error.TableFull`; the caller decides when to accept again. Each accept takes one
+//! `error.TableFull`; the caller decides when to accept again. Before that, the I/O type
+//! checks who connected (`PeerCheck`): a connection from any user but the proxy's (nginx,
+//! the config's `proxy_user`) is closed at once and the accept completes with
+//! `error.PeerRefused`, taking no entry, so nobody but nginx reaches the server or hands
+//! it a client's address. The peer is checked before the table, so a stranger is refused
+//! as a stranger even when the table is full. Each accept takes one
 //! connection: to keep accepting, submit another. After an accept completes with
 //! `error.Backpressure`, every accept submitted within
 //! `constants.io_accept_backpressure_wait_ns` is refused with `error.AcceptTooSoon` and
@@ -182,8 +187,45 @@ pub const ReleaseError = error{OperationsInFlight};
 /// failed before it could be accepted. `Backpressure`: the system is short of descriptors
 /// or memory, or the call was interrupted; the I/O type refuses the next accept with
 /// `error.AcceptTooSoon` until `constants.io_accept_backpressure_wait_ns` has passed, so a
-/// retry that would fail the same way can't spin the loop.
-pub const AcceptError = error{ TableFull, PeerDown, Backpressure };
+/// retry that would fail the same way can't spin the loop. `PeerRefused`: a connection
+/// arrived from a user other than the proxy's, or one whose user couldn't be read
+/// (`PeerCheck`), so it was closed without taking an entry.
+pub const AcceptError = error{ TableFull, PeerDown, Backpressure, PeerRefused };
+
+/// The user ID of a peer whose credentials couldn't be read: the kernel's "no user" value
+/// (-1 as a uid_t), which no process runs as and the config refuses as the proxy's user,
+/// so `PeerCheck` always refuses it.
+pub const user_unknown: u32 = std.math.maxInt(u32);
+
+/// Who may connect: the proxy's user alone. Kept by every I/O type that meets the contract
+/// and called through the same `admit` on each accepted connection, before it takes an
+/// entry, so the real type (which reads the user from the socket, SO_PEERCRED) and the
+/// simulator (which draws strangers) refuse the same way. Only nginx connects in
+/// production; anything else on the socket is a local process that could hand the server
+/// a made-up client address, so it is refused and never served.
+pub const PeerCheck = struct {
+    /// The user ID nginx connects as (the config's `proxy_user`): never `user_unknown`,
+    /// which the config refuses and `admit` asserts.
+    proxy_user: u32,
+    /// Connections refused. For metrics and tests.
+    refused: u64 = 0,
+    /// The user of the latest refused connection, or `user_unknown` when its user couldn't
+    /// be read or none has been refused, so a log line or a test can name it.
+    refused_last: u32 = user_unknown,
+
+    /// Lets a connection from `user` in when it is the proxy's, or refuses it with
+    /// `error.PeerRefused`, counting it and keeping `user`. Changes nothing else.
+    pub fn admit(self: *PeerCheck, user: u32) error{PeerRefused}!void {
+        // Set through `init`, never to the value every connection fails.
+        assert(self.proxy_user != user_unknown);
+        // A user is kept only with a refusal counted.
+        assert(self.refused > 0 or self.refused_last == user_unknown);
+        if (user == self.proxy_user) return;
+        self.refused += 1;
+        self.refused_last = user;
+        return error.PeerRefused;
+    }
+};
 
 /// The wait after an accept completes with `error.Backpressure`, kept by every I/O type
 /// that meets the contract, so the real type and the simulator make the same checks through
@@ -884,6 +926,31 @@ test "AcceptWait: refuses until one wait past the latest Backpressure, then clea
     try testing.expectEqual(@as(?Instant, null), accept_wait.resume_at);
     try accept_wait.admit(1_500 + wait);
     try testing.expectEqual(@as(u64, 3), accept_wait.refused);
+}
+
+test "PeerCheck: only the proxy's user is let in; any other, and an unknown one, are refused and kept" {
+    var check: PeerCheck = .{ .proxy_user = 101 };
+    try check.admit(101);
+    try std.testing.expectEqual(@as(u64, 0), check.refused);
+    try std.testing.expectEqual(user_unknown, check.refused_last);
+    // Next to the proxy's user on either side, root, and the server's usual users.
+    const strangers = [_]u32{ 100, 102, 0, 1000, user_unknown - 1 };
+    for (strangers, 1..) |user, count| {
+        try std.testing.expectError(error.PeerRefused, check.admit(user));
+        try std.testing.expectEqual(@as(u64, count), check.refused);
+        try std.testing.expectEqual(user, check.refused_last);
+    }
+    // A peer whose credentials couldn't be read is refused too.
+    try std.testing.expectError(error.PeerRefused, check.admit(user_unknown));
+    try std.testing.expectEqual(@as(u64, strangers.len + 1), check.refused);
+    try std.testing.expectEqual(user_unknown, check.refused_last);
+    // The proxy is still let in afterwards, and changes nothing.
+    try check.admit(101);
+    try std.testing.expectEqual(@as(u64, strangers.len + 1), check.refused);
+    // Root as the proxy lets root in and nobody else.
+    var rooted: PeerCheck = .{ .proxy_user = 0 };
+    try rooted.admit(0);
+    try std.testing.expectError(error.PeerRefused, rooted.admit(101));
 }
 
 test "SlotShare: accepts are counted to their limit, apart from the share" {

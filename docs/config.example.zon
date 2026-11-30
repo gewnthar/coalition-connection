@@ -11,4 +11,9 @@
     .socket_path = "/run/coalition-connection/app.sock",
     // The most client connections at once, at most http_connections_max.
     .connections_max = 1024,
+    // The user ID nginx's workers connect as, as the server sees it (inside a container,
+    // the ID in the server's user namespace). The server closes every connection from any
+    // other user, so only nginx reaches it. 101 is the nginx user of the official nginx
+    // image. Not 4294967295, and not the kernel's overflow user.
+    .proxy_user = 101,
 }

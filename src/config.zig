@@ -23,12 +23,21 @@
 //!   http_connections_max: the largest connection limit the file may set.
 //!
 //! The file holds only what the first release needs: where the local socket lives, which
-//! nginx reaches, and how many client connections to accept. For example:
+//! nginx reaches, how many client connections to accept, and the user nginx connects as.
+//! For example:
 //!
 //!   .{
 //!       .socket_path = "/run/coalition-connection/app.sock",
 //!       .connections_max = 1024,
+//!       .proxy_user = 101,
 //!   }
+//!
+//! `proxy_user` is the user ID nginx's workers run as, as the server sees it (inside a
+//! container, the ID in the server's user namespace). Every connection from any other
+//! user is closed as it is accepted (src/io/root.zig, `PeerCheck`), so only nginx can reach
+//! the server, and only nginx can hand it a client's address. The "no user" value
+//! (4294967295) is refused; the server also refuses the kernel's overflow user at startup
+//! (src/overflow_user.zig), since every unmapped user shows as that one.
 //!
 //! Every field is required and unknown fields are refused, so a typo can't silently fall
 //! back to a default.
@@ -116,6 +125,9 @@ pub const ParseError = error{
     ConnectionsZero,
     /// More connections than `http_connections_max`, the table's compile-time size.
     ConnectionsOverMax,
+    /// The proxy's user ID is the kernel's "no user" value (-1 as a uid_t), which no
+    /// process runs as, so no connection could ever be accepted.
+    ProxyUserNone,
 };
 
 pub const LoadError = ReadError || ParseError || error{OutOfMemory};
@@ -139,6 +151,8 @@ pub const Config = struct {
     socket_path_bytes: [socket_path_max]u8,
     socket_path_len: u8,
     connections_max: u32,
+    /// The user ID nginx connects as: the only peer the server accepts.
+    proxy_user: linux.uid_t,
 
     pub fn socketPath(self: *const Config) []const u8 {
         assert(self.socket_path_len > 0);
@@ -152,6 +166,7 @@ pub const Config = struct {
 const FileFields = struct {
     socket_path: []const u8,
     connections_max: u32,
+    proxy_user: linux.uid_t,
 };
 
 /// Reads and parses the config file at `path`, using `startup` for the file buffer and the
@@ -564,15 +579,18 @@ fn check(fields: FileFields) ParseError!Config {
     if (findControl(path) != null) return error.SocketPathHasControl;
     if (fields.connections_max == 0) return error.ConnectionsZero;
     if (fields.connections_max > constants.http_connections_max) return error.ConnectionsOverMax;
+    if (fields.proxy_user == uid_none) return error.ProxyUserNone;
 
     var config: Config = .{
         .socket_path_bytes = @splat(0),
         .socket_path_len = @intCast(path.len),
         .connections_max = fields.connections_max,
+        .proxy_user = fields.proxy_user,
     };
     @memcpy(config.socket_path_bytes[0..path.len], path);
     assert(std.mem.eql(u8, config.socketPath(), path));
     assert(config.connections_max > 0 and config.connections_max <= constants.http_connections_max);
+    assert(config.proxy_user != uid_none);
     return config;
 }
 
@@ -583,6 +601,7 @@ const valid_source =
     \\.{
     \\    .socket_path = "/run/coalition-connection/app.sock",
     \\    .connections_max = 1024,
+    \\    .proxy_user = 101,
     \\}
 ;
 
@@ -603,12 +622,26 @@ test "config: a valid file parses to its values" {
     const config = try parseTest(valid_source);
     try testing.expectEqualStrings("/run/coalition-connection/app.sock", config.socketPath());
     try testing.expectEqual(@as(u32, 1024), config.connections_max);
+    try testing.expectEqual(@as(linux.uid_t, 101), config.proxy_user);
+}
+
+test "config: the proxy's user may be any user ID but the \"no user\" value" {
+    const cases = [_]struct { source: [:0]const u8, user: linux.uid_t }{
+        .{ .source = ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 0 }", .user = 0 },
+        .{ .source = ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 4294967294 }", .user = uid_none - 1 },
+    };
+    for (cases) |case| try testing.expectEqual(case.user, (try parseTest(case.source)).proxy_user);
+    const none = ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 4294967295 }";
+    try testing.expectError(error.ProxyUserNone, parseTest(none));
+    // The connection limit is checked before the proxy's user, so both wrong names the first.
+    const both = ".{ .socket_path = \"/run/app.sock\", .connections_max = 0, .proxy_user = 4294967295 }";
+    try testing.expectError(error.ConnectionsZero, parseTest(both));
 }
 
 test "config: limits at their maximum are accepted" {
     const a_run: [socket_path_max - 1]u8 = @splat('a');
     const path = "/" ++ a_run;
-    const source = std.fmt.comptimePrint(".{{ .socket_path = \"{s}\", .connections_max = {d} }}", .{
+    const source = std.fmt.comptimePrint(".{{ .socket_path = \"{s}\", .connections_max = {d}, .proxy_user = 101 }}", .{
         path, constants.http_connections_max,
     });
     const config = try parseTest(source);
@@ -619,30 +652,30 @@ test "config: limits at their maximum are accepted" {
 test "config: each bad value has its own error" {
     const a_run: [socket_path_max]u8 = @splat('a');
     const cases = [_]struct { source: [:0]const u8, expected: ParseError }{
-        .{ .source = ".{ .socket_path = \"\", .connections_max = 1 }", .expected = error.SocketPathEmpty },
-        .{ .source = ".{ .socket_path = \"run/app.sock\", .connections_max = 1 }", .expected = error.SocketPathNotAbsolute },
-        .{ .source = ".{ .socket_path = \"/run/a\\x00b\", .connections_max = 1 }", .expected = error.SocketPathHasNul },
-        .{ .source = ".{ .socket_path = \"/run/a\\nb\", .connections_max = 1 }", .expected = error.SocketPathHasControl },
-        .{ .source = ".{ .socket_path = \"/run/\\x1b[2J\", .connections_max = 1 }", .expected = error.SocketPathHasControl },
-        .{ .source = ".{ .socket_path = \"/run/a\\x7f\", .connections_max = 1 }", .expected = error.SocketPathHasControl },
-        .{ .source = ".{ .socket_path = \"/run/a\\x1f\", .connections_max = 1 }", .expected = error.SocketPathHasControl },
-        .{ .source = ".{ .socket_path = \"/run/a\\tb\", .connections_max = 1 }", .expected = error.SocketPathHasControl },
-        .{ .source = ".{ .socket_path = \"/run/a\\rb\", .connections_max = 1 }", .expected = error.SocketPathHasControl },
-        .{ .source = ".{ .socket_path = \"/run/\\u{9b}2J\", .connections_max = 1 }", .expected = error.SocketPathHasControl },
-        .{ .source = ".{ .socket_path = \"/run/a\\u{85}b\", .connections_max = 1 }", .expected = error.SocketPathHasControl },
-        .{ .source = ".{ .socket_path = \"/run/\\x9b2J\", .connections_max = 1 }", .expected = error.SocketPathNotUtf8 },
-        .{ .source = ".{ .socket_path = \"/run/\\xff\", .connections_max = 1 }", .expected = error.SocketPathNotUtf8 },
+        .{ .source = ".{ .socket_path = \"\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathEmpty },
+        .{ .source = ".{ .socket_path = \"run/app.sock\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathNotAbsolute },
+        .{ .source = ".{ .socket_path = \"/run/a\\x00b\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasNul },
+        .{ .source = ".{ .socket_path = \"/run/a\\nb\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasControl },
+        .{ .source = ".{ .socket_path = \"/run/\\x1b[2J\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasControl },
+        .{ .source = ".{ .socket_path = \"/run/a\\x7f\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasControl },
+        .{ .source = ".{ .socket_path = \"/run/a\\x1f\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasControl },
+        .{ .source = ".{ .socket_path = \"/run/a\\tb\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasControl },
+        .{ .source = ".{ .socket_path = \"/run/a\\rb\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasControl },
+        .{ .source = ".{ .socket_path = \"/run/\\u{9b}2J\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasControl },
+        .{ .source = ".{ .socket_path = \"/run/a\\u{85}b\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasControl },
+        .{ .source = ".{ .socket_path = \"/run/\\x9b2J\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathNotUtf8 },
+        .{ .source = ".{ .socket_path = \"/run/\\xff\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathNotUtf8 },
         // A lead byte with nothing after it: refused before findControl looks past it.
-        .{ .source = ".{ .socket_path = \"/run/a\\xc2\", .connections_max = 1 }", .expected = error.SocketPathNotUtf8 },
-        .{ .source = ".{ .socket_path = \"/run/app.sock\", .connections_max = 0 }", .expected = error.ConnectionsZero },
+        .{ .source = ".{ .socket_path = \"/run/a\\xc2\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathNotUtf8 },
+        .{ .source = ".{ .socket_path = \"/run/app.sock\", .connections_max = 0, .proxy_user = 101 }", .expected = error.ConnectionsZero },
         .{
-            .source = std.fmt.comptimePrint(".{{ .socket_path = \"/run/app.sock\", .connections_max = {d} }}", .{
+            .source = std.fmt.comptimePrint(".{{ .socket_path = \"/run/app.sock\", .connections_max = {d}, .proxy_user = 101 }}", .{
                 constants.http_connections_max + 1,
             }),
             .expected = error.ConnectionsOverMax,
         },
         .{
-            .source = ".{ .socket_path = \"/" ++ a_run ++ "\", .connections_max = 1 }",
+            .source = ".{ .socket_path = \"/" ++ a_run ++ "\", .connections_max = 1, .proxy_user = 101 }",
             .expected = error.SocketPathTooLong,
         },
     };
@@ -659,20 +692,20 @@ test "config: printable ASCII and UTF-8 pass the control check; every control is
     try testing.expectEqual(@as(?u32, 2), findControl("/a\x1fb"));
     try testing.expectEqual(@as(?u32, 5), findControl("/run/\xc2\x80"));
     try testing.expectEqual(@as(?u32, 1), findControl("/\xc2\x9fb"));
-    const config = try parseTest(".{ .socket_path = \"/run/caf\\u{e9}.sock\", .connections_max = 1 }");
+    const config = try parseTest(".{ .socket_path = \"/run/caf\\u{e9}.sock\", .connections_max = 1, .proxy_user = 101 }");
     try testing.expectEqualStrings("/run/caf\xc3\xa9.sock", config.socketPath());
 }
 
 test "config: a network address in place of the socket path is SocketPathNotAbsolute" {
     // The server listens only on a local socket, so the field takes a path and nothing else.
     const sources = [_][:0]const u8{
-        ".{ .socket_path = \"0.0.0.0:8080\", .connections_max = 1 }",
-        ".{ .socket_path = \"127.0.0.1:8080\", .connections_max = 1 }",
-        ".{ .socket_path = \"[::]:443\", .connections_max = 1 }",
-        ".{ .socket_path = \"localhost:8080\", .connections_max = 1 }",
-        ".{ .socket_path = \"tcp://0.0.0.0:80\", .connections_max = 1 }",
-        ".{ .socket_path = \"unix:/run/app.sock\", .connections_max = 1 }",
-        ".{ .socket_path = \"\\x00app\", .connections_max = 1 }",
+        ".{ .socket_path = \"0.0.0.0:8080\", .connections_max = 1, .proxy_user = 101 }",
+        ".{ .socket_path = \"127.0.0.1:8080\", .connections_max = 1, .proxy_user = 101 }",
+        ".{ .socket_path = \"[::]:443\", .connections_max = 1, .proxy_user = 101 }",
+        ".{ .socket_path = \"localhost:8080\", .connections_max = 1, .proxy_user = 101 }",
+        ".{ .socket_path = \"tcp://0.0.0.0:80\", .connections_max = 1, .proxy_user = 101 }",
+        ".{ .socket_path = \"unix:/run/app.sock\", .connections_max = 1, .proxy_user = 101 }",
+        ".{ .socket_path = \"\\x00app\", .connections_max = 1, .proxy_user = 101 }",
     };
     for (sources) |source| try testing.expectError(error.SocketPathNotAbsolute, parseTest(source));
 }
@@ -682,21 +715,25 @@ test "config: bad syntax, missing, unknown and mistyped fields are syntax errors
         "",
         ".{ .socket_path = \"/run/app.sock\", .connections_max = 1",
         ".{ .socket_path = \"/run/app.sock\" }",
-        ".{ .connections_max = 1 }",
-        ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .port = 80 }",
-        ".{ .socket_path = 7, .connections_max = 1 }",
-        ".{ .socket_path = \"/run/app.sock\", .connections_max = -1 }",
-        ".{ .socket_path = \"/run/app.sock\", .connections_max = 4294967296 }",
-        ".{ .socket_path = \"/run/app.sock\", .connections_max = 1.5 }",
+        ".{ .connections_max = 1, .proxy_user = 101 }",
+        ".{ .socket_path = \"/run/app.sock\", .connections_max = 1 }",
+        ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = -1 }",
+        ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 4294967296 }",
+        ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = \"nginx\" }",
+        ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 101, .port = 80 }",
+        ".{ .socket_path = 7, .connections_max = 1, .proxy_user = 101 }",
+        ".{ .socket_path = \"/run/app.sock\", .connections_max = -1, .proxy_user = 101 }",
+        ".{ .socket_path = \"/run/app.sock\", .connections_max = 4294967296, .proxy_user = 101 }",
+        ".{ .socket_path = \"/run/app.sock\", .connections_max = 1.5, .proxy_user = 101 }",
     };
     for (sources) |source| try testing.expectError(error.ConfigSyntax, parseTest(source));
 }
 
 test "config: a syntax error reports its line and column" {
     var report: SyntaxReport = .{};
-    const source = ".{\n    .socket_path = \"/run/app.sock\",\n    .connections_max = 1,\n    .port = 80,\n}";
+    const source = ".{\n    .socket_path = \"/run/app.sock\",\n    .connections_max = 1,\n    .proxy_user = 101,\n    .port = 80,\n}";
     try testing.expectError(error.ConfigSyntax, parse(source, &test_scratch, &report));
-    try testing.expectEqual(@as(u32, 4), report.line);
+    try testing.expectEqual(@as(u32, 5), report.line);
     try testing.expect(report.column > 0);
     try testing.expect(report.errors > 0);
 }
@@ -711,9 +748,10 @@ test "config: too little scratch memory is ConfigTooComplex, not a crash" {
 test "config: comments, tabs, CR LF and strings holding any printable byte are accepted" {
     const source = "// The local socket nginx reaches: (any [text] {here} is fine) -!\r\n" ++
         ".{\r\n\t.socket_path = \"/run/a (b) [c] {d} \\\"e\\\" \\\\ !\", // trailing note\n" ++
-        "\t.connections_max = 8 , }\n// done";
+        "\t.connections_max = 8 , .proxy_user=0}\n// done";
     const config = try parseTest(source);
     try testing.expectEqualStrings("/run/a (b) [c] {d} \"e\" \\ !", config.socketPath());
+    try testing.expectEqual(@as(linux.uid_t, 0), config.proxy_user);
 }
 
 test "config: anything but the flat shape is a syntax error at its own place" {
@@ -793,8 +831,8 @@ test "config: the largest files the prescan accepts fit the scratch region" {
     // string of nothing but escapes, and one number of thousands of digits.
     var source: [file_size_max:0]u8 = undefined;
     const shapes = [_]struct { head: []const u8, fill: u8, tail: []const u8 }{
-        .{ .head = ".{ .socket_path = \"", .fill = 'a', .tail = "\", .connections_max = 1 }" },
-        .{ .head = ".{ .socket_path = \"/", .fill = 0, .tail = "\", .connections_max = 1 }" },
+        .{ .head = ".{ .socket_path = \"", .fill = 'a', .tail = "\", .connections_max = 1, .proxy_user = 101 }" },
+        .{ .head = ".{ .socket_path = \"/", .fill = 0, .tail = "\", .connections_max = 1, .proxy_user = 101 }" },
         .{ .head = ".{ .socket_path = \"/r\", .connections_max = 1", .fill = '0', .tail = " }" },
         .{ .head = ".{ .", .fill = 'n', .tail = " = 1 }" },
     };
@@ -1039,7 +1077,7 @@ test "config: load reads and checks a file, then frees everything it allocated" 
 }
 
 test "config: load of a file with a bad value frees everything too" {
-    var file = try TestFile.init(".{ .socket_path = \"/run/app.sock\", .connections_max = 0 }");
+    var file = try TestFile.init(".{ .socket_path = \"/run/app.sock\", .connections_max = 0, .proxy_user = 101 }");
     defer file.deinit();
     var startup = StartupAllocator.init(testing.allocator, load_bytes);
     try testing.expectError(error.ConnectionsZero, load(startup.allocator(), file.path()));

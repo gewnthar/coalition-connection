@@ -292,7 +292,9 @@ pub fn main() SimError!void {
         return err;
     };
     std.debug.print("sim: accepts submitted={d} accepted={d} refused={d}\n", .{ accepts.submitted, accepts.accepted, accepts.refused });
-    std.debug.print("sim: accepts peer_down={d} backpressure={d} too_soon={d}\n", .{ accepts.peer_down, accepts.backpressure, accepts.too_soon });
+    std.debug.print("sim: accepts peer_down={d} backpressure={d} too_soon={d} strangers={d}\n", .{
+        accepts.peer_down, accepts.backpressure, accepts.too_soon, accepts.strangers,
+    });
     std.debug.print("sim: accepts departures={d}\n", .{accepts.departures});
     std.debug.print("sim: accepts trace={x:0>16} ok\n", .{accepts.trace});
 
