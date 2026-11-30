@@ -439,6 +439,51 @@ here, never a ref or source taken from an open pull request, so outside pull req
 never run code on the server. It is set up by hand once the
 server exists.
 
+A merged commit can still hold a mistake, and its `build.zig`, tests and smoke test all
+run on that server, so the runner keeps that code away from everything else on it.
+**Rules (2026-11-30):**
+
+- **A fresh VM per job.** Each job runs in a new virtual machine made from a clean
+  AlmaLinux 10 image and destroyed afterwards. The runner process itself runs inside that
+  VM and is registered with `--ephemeral`, so it takes one job and is gone; the flag alone
+  isolates nothing, the VM does. A container isn't enough: it shares the host's kernel and
+  SELinux policy, and the smoke test needs its own.
+- **Root only inside the VM.** The smoke test needs root inside the VM (to load the ranges
+  into firewalld, confirm SELinux is enforcing and read AVC denials from the audit log).
+  On the host, the VM is started by its own unprivileged user, never the service user or
+  root, and nothing from the VM runs on the host.
+- **No secrets in reach.** The one credential the setup needs is the one that registers a
+  runner for each new VM. It is scoped to the private repository alone and stays on the
+  host, outside every VM. The VM holds no deploy keys, no cloud or DNS tokens, no
+  production config or certificates, and the private repository keeps no Actions secrets.
+  The smoke test makes its own: a self-signed certificate and generated secrets, with test
+  source addresses inside and outside the Cloudflare ranges rather than real Cloudflare
+  traffic.
+- **No way out.** The VM reaches only GitHub and the package mirrors a build needs, never
+  the host's LAN, the host itself or the production servers.
+- **One exact commit, checked before anything from it runs.** GitHub serves a commit from
+  a fork or an open pull request by its SHA from the main repository, so an exact SHA
+  alone doesn't keep such code out. The job takes the SHA as a dispatch input through an
+  environment variable (never spliced into a command), refuses anything but exactly 40 hex
+  characters, fetches that commit and this repository's main with full history from the
+  public repository's own URL (never a URL from an input), checks the commit out, requires
+  `git rev-parse HEAD` to equal the SHA, and stops unless
+  `git merge-base --is-ancestor HEAD origin/main` passes. The workflow and this check live
+  only in the private repository; no step, script or action from the checked-out tree
+  runs before it. A scheduled run has no input: it builds main's head from the same fresh
+  fetch, through the same checks.
+- **Started only by schedule or by hand.** The private repository has one workflow, with
+  `schedule` and `workflow_dispatch` as its only triggers, and it is the only workflow that
+  targets the runner. Only the maintainer has write access there, which is what dispatching
+  needs. The workflow's token is read-only (`permissions: contents: read`), and checkout
+  keeps no credentials (`persist-credentials: false`), so merged code can't start more
+  runs.
+
+Once the server exists, each rule is checked by hand: dispatching an open pull request's
+head commit (fetchable by SHA, but not on main), a branch name and a short SHA each stop
+before the build; a second job finds nothing the first left behind; and the job can reach
+neither the registration credential nor the host's LAN.
+
 ## Status
 
 The first pieces of the core are built: the startup allocator and the memory table, the I/O
