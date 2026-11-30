@@ -585,7 +585,7 @@ pub fn runReal(startup: *cc.StartupAllocator, call: StopCall, case: trip.Case) n
     assert(call != .receive_written_in_flight); // The cases file never names it here.
     const pair = harness.socketPair(case);
     var table = harness.realTable(startup, case, pair[0]);
-    var real = Real.init(startup, &table) catch |err| {
+    var real = Real.init(startup, &table, linux.geteuid()) catch |err| {
         const message = "startup_trip: {s} setup failed: no io_uring ring ({t})\n";
         std.debug.print(message, .{ case.name, err });
         std.process.exit(harness.exit_setup_failed);

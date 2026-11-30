@@ -434,8 +434,9 @@ fn checkAccept(w: *Workload, completion: io.Completion) Error!void {
     const arrival = completion.result.accept catch |err| {
         switch (err) {
             error.PeerDown, error.Backpressure => {},
-            // The model keeps an entry free for the one accept in flight.
-            error.TableFull => return error.InvariantBroken,
+            // The model keeps an entry free for the one accept in flight, and strangers are
+            // off, so every arrival is the proxy's.
+            error.TableFull, error.PeerRefused => return error.InvariantBroken,
         }
         trace(w, 4 | (completion.id << 8));
         return;

@@ -742,6 +742,7 @@ const ConfigModel = struct {
     socket_path: [cc.constants.config_socket_path_max]u8,
     socket_path_len: u32,
     connections_max: u32,
+    proxy_user: u32,
 };
 
 /// How a config input was made, so the result can be judged.
@@ -771,9 +772,10 @@ const ConfigCounts = struct {
 };
 
 comptime {
-    // A generated file is the path, a limit of at most ten digits and under 64 bytes of
-    // ZON around them, so it always fits: configGenerate's print can't fail.
-    assert(cc.constants.config_socket_path_max + 10 + 64 < config_file_size_max);
+    // A generated file is the path, a limit and a user ID of at most ten digits each and
+    // under 96 bytes of ZON around them, so it always fits: configGenerate's print can't
+    // fail.
+    assert(cc.constants.config_socket_path_max + 10 + 10 + 96 < config_file_size_max);
 }
 
 /// Writes a valid config file into `buffer` and returns its length and the values in it.
@@ -786,10 +788,19 @@ fn configGenerate(random: std.Random, buffer: *[config_file_size_max:0]u8, model
         model.socket_path[index] = path_chars[random.uintLessThan(u32, path_chars.len)];
     }
     model.connections_max = random.intRangeAtMost(u32, 1, cc.constants.http_connections_max);
+    // Any user ID but the "no user" value, the largest; now and then one of the edges,
+    // root and the largest allowed, which a uniform draw would almost never reach.
+    model.proxy_user = switch (random.uintLessThan(u8, 16)) {
+        0 => 0,
+        1 => std.math.maxInt(u32) - 1,
+        else => random.uintLessThan(u32, std.math.maxInt(u32)),
+    };
     const path = model.socket_path[0..model.socket_path_len];
-    const written = std.mem.print(buffer, ".{{\n    .socket_path = \"{s}\",\n    .connections_max = {d},\n}}\n", .{
-        path, model.connections_max,
-    }) catch unreachable; // The comptime block above proves it fits.
+    const written = std.mem.print(
+        buffer,
+        ".{{\n    .socket_path = \"{s}\",\n    .connections_max = {d},\n    .proxy_user = {d},\n}}\n",
+        .{ path, model.connections_max, model.proxy_user },
+    ) catch unreachable; // The comptime block above proves it fits.
     assert(written.len < config_file_size_max);
     assert(index == model.socket_path_len);
     return @intCast(written.len);
@@ -909,7 +920,7 @@ fn configAppendFrom(random: std.Random, buffer: *[config_file_size_max:0]u8, len
 /// up to `config_fields_max` fields with long names (keywords too), long numbers and long
 /// strings full of escapes and non-ASCII bytes, filling the file.
 fn configHeavy(random: std.Random, buffer: *[config_file_size_max:0]u8) u32 {
-    const names = [_][]const u8{ "socket_path", "connections_max", "struct", "try", "comptime", "_", "a" };
+    const names = [_][]const u8{ "socket_path", "connections_max", "proxy_user", "struct", "try", "comptime", "_", "a" };
     const string_chunks = [_][]const u8{ "\\u{10ffff}", "\\x41", "\\\"", "\\\\", "\xc3\xa9", "\xff", "a", " ", "\\n" };
     const fields = random.intRangeAtMost(u32, 1, cc.constants.config_fields_max);
     const room: u32 = config_file_size_max / fields - 8;
@@ -990,6 +1001,7 @@ fn configStep(random: std.Random, buffer: *[config_file_size_max:0]u8, scratch: 
     };
     if (!std.mem.eql(u8, parsed.socketPath(), model.socket_path[0..model.socket_path_len])) return error.Mismatch;
     if (parsed.connections_max != model.connections_max) return error.Mismatch;
+    if (parsed.proxy_user != model.proxy_user) return error.Mismatch;
 }
 
 fn runConfig(seed: u64) FuzzError!void {

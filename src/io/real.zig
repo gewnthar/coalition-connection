@@ -78,7 +78,12 @@
 //! deadline tries again.
 //!
 //! Accepts: `IORING_OP_ACCEPT` on the caller's listening socket, with `SOCK_CLOEXEC` on the
-//! new socket. The completion takes an entry in the connection table for the new socket and
+//! new socket. The completion first reads who connected (`SO_PEERCRED`, the user the
+//! connecting process ran as when it called connect) and hands it to `peer_check`
+//! (`io.PeerCheck`, shared with the simulator): a connection from anyone but the proxy's
+//! user, or one whose user can't be read, is closed at once, logged with that user's ID,
+//! and the accept completes with `error.PeerRefused`, before the table is touched. The
+//! completion then takes an entry in the connection table for the new socket and
 //! hands back its `PeerId`. When the table is full, the new socket is closed at once, so the
 //! client sees the connection end instead of waiting, and the accept completes with
 //! `error.TableFull`; `refused` counts these. Each errno accept(2) documents maps to
@@ -227,6 +232,19 @@ pub const Real = struct {
     enters_deferred: u64,
     /// Connections accepted and closed at once because the table was full. For metrics.
     refused: u64,
+    /// Who may connect, and the connections closed at once because someone else did.
+    peer_check: io.PeerCheck,
+    /// When the latest line about refused connections was logged, or null before the first,
+    /// and the refusal count it reported, so the next line sums the ones since.
+    peer_log_at: ?io.Instant,
+    peer_log_refused: u64,
+    /// Peer queries that failed with an errno getsockopt(2) doesn't document; each
+    /// connection was refused as an unknown user. For metrics: any count above zero means
+    /// `peerOutcome` is missing a case.
+    peer_errno_undocumented_count: u64,
+    /// The latest of those errnos, or `.SUCCESS` if there has been none. Print it with
+    /// `@backingInt`, as for sends.
+    peer_errno_undocumented_last: linux.E,
     /// Sends that failed with an errno send(2) doesn't document; each completed as
     /// `PeerDown`. For metrics: any count above zero means `sendErrno` is missing a case.
     send_errno_undocumented_count: u64,
@@ -275,11 +293,13 @@ pub const Real = struct {
     close_errno_undocumented_last: linux.E,
 
     /// Sets up the ring. `startup` proves the call happens during startup; nothing is
-    /// mapped or allocated afterwards.
-    pub fn init(startup: *const StartupAllocator, table: *connections.Table) InitError!Real {
+    /// mapped or allocated afterwards. `proxy_user` is the only user whose connections are
+    /// accepted (the config's `proxy_user`).
+    pub fn init(startup: *const StartupAllocator, table: *connections.Table, proxy_user: u32) InitError!Real {
         comptime assertLinux();
         assert(startup.allocationAllowed());
         assert(table.capacity() > 0);
+        assert(proxy_user != io.user_unknown);
         const ring = try ringInit();
         var result: Real = .{
             .epoch = monotonicNow(),
@@ -297,6 +317,11 @@ pub const Real = struct {
             .dropped = 0,
             .enters_deferred = 0,
             .refused = 0,
+            .peer_check = .{ .proxy_user = proxy_user },
+            .peer_log_at = null,
+            .peer_log_refused = 0,
+            .peer_errno_undocumented_count = 0,
+            .peer_errno_undocumented_last = .SUCCESS,
             .send_errno_undocumented_count = 0,
             .send_errno_undocumented_last = .SUCCESS,
             .accept_errno_undocumented_count = 0,
@@ -769,6 +794,9 @@ pub const Real = struct {
         }
         const socket: io.Socket = res;
         const count_before = self.table.count();
+        // Before the table, so a stranger takes no entry and is refused as one when the
+        // table is full too.
+        try self.admitPeer(socket);
         const peer = self.table.acquire(socket) catch |err| switch (err) {
             error.TableFull => {
                 assert(count_before == self.table.capacity());
@@ -782,6 +810,69 @@ pub const Real = struct {
         assert(self.table.count() == count_before + 1);
         assert(self.table.get(peer).socket == socket);
         return peer;
+    }
+
+    /// Lets the connection on the new `socket` in when the proxy's user made it; otherwise
+    /// closes the socket, logs the refusal (paced, `logRefusals`) and returns
+    /// `error.PeerRefused`.
+    fn admitPeer(self: *Real, socket: io.Socket) error{PeerRefused}!void {
+        assert(socket >= 0);
+        const refused_before = self.peer_check.refused;
+        const peer = self.peerOf(socket);
+        self.peer_check.admit(peer.uid) catch |err| {
+            // `admit` counts each refusal once, which the log's sums rely on.
+            assert(self.peer_check.refused == refused_before + 1);
+            // The same rule as a full table's close: never retried.
+            self.closeResult(linux.errno(linux.close(socket)));
+            self.logRefusals(peer);
+            return err;
+        };
+        assert(self.peer_check.refused == refused_before);
+    }
+
+    /// Logs the refusals since the last line, naming the latest stranger, when the first
+    /// refusal or `constants.io_peer_refusal_log_interval_ns` since the last line allows;
+    /// otherwise leaves them to be summed into the next line.
+    fn logRefusals(self: *Real, latest: PeerCredentials) void {
+        assert(self.peer_check.refused > self.peer_log_refused);
+        assert(self.peer_check.refused_last == latest.uid);
+        const reading = self.now();
+        if (!refusalLogDue(self.peer_log_at, reading)) return;
+        const since = self.peer_check.refused - self.peer_log_refused;
+        const proxy = self.peer_check.proxy_user;
+        if (latest.uid == io.user_unknown) {
+            std.log.info("accept: refused {d} connections not from the proxy's user {d}; the latest " ++
+                "from a peer whose user the kernel didn't give", .{ since, proxy });
+        } else {
+            std.log.info("accept: refused {d} connections not from the proxy's user {d}; the latest " ++
+                "from user {d}, process {d}", .{ since, proxy, latest.uid, latest.pid });
+        }
+        self.peer_log_at = reading;
+        self.peer_log_refused = self.peer_check.refused;
+    }
+
+    /// Who connected on the new Unix stream `socket`: the credentials SO_PEERCRED gives,
+    /// with the user `io.user_unknown` when the kernel doesn't give one. An errno only a bug
+    /// causes stops the process; an undocumented one is counted.
+    fn peerOf(self: *Real, socket: io.Socket) PeerCredentials {
+        assert(socket >= 0);
+        var query: PeerQuery = .{ .err = .SUCCESS, .len = @sizeOf(PeerCredentials), .credentials = .unknown };
+        const rc = linux.getsockopt(socket, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&query.credentials), &query.len);
+        query.err = linux.errno(rc);
+        const unknown: PeerCredentials = .unknown;
+        switch (peerOutcome(query)) {
+            .known => {
+                assert(query.credentials.uid != io.user_unknown);
+                return query.credentials;
+            },
+            .unknown => return unknown,
+            .bug => std.debug.panic("SO_PEERCRED on an accepted socket: errno {d}", .{@backingInt(query.err)}),
+            .undocumented => {
+                self.peer_errno_undocumented_count += 1;
+                self.peer_errno_undocumented_last = query.err;
+                return unknown;
+            },
+        }
     }
 
     /// The error a failed accept's errno means. An undocumented errno completes as
@@ -805,6 +896,68 @@ pub const Real = struct {
         return result;
     }
 };
+
+/// Credentials of a Unix socket's peer, as SO_PEERCRED answers (struct ucred): the process
+/// and the user and group it ran as when it connected.
+const PeerCredentials = extern struct {
+    pid: linux.pid_t,
+    uid: linux.uid_t,
+    gid: linux.gid_t,
+
+    /// No credentials: the kernel's own answer for a socket that carries none.
+    const unknown: PeerCredentials = .{ .pid = 0, .uid = io.user_unknown, .gid = io.user_unknown };
+};
+
+comptime {
+    // The kernel's struct ucred is a 32-bit pid, uid and gid, in that order. Fails if std
+    // ever widens one of the types this struct is built from.
+    assert(@sizeOf(PeerCredentials) == 12 and @offsetOf(PeerCredentials, "uid") == 4);
+}
+
+/// One SO_PEERCRED query as the kernel answered it: its errno, the length it wrote, and the
+/// credentials.
+const PeerQuery = struct {
+    err: linux.E,
+    len: linux.socklen_t,
+    credentials: PeerCredentials,
+};
+
+/// What a SO_PEERCRED answer means. `known`: a user. `unknown`: no user, either an answer
+/// of another length (a kernel this file doesn't know) or the kernel's -1 for a socket with
+/// no credentials (any but a Unix one); either is refused, so this fails closed. `bug`: an
+/// errno getsockopt(2) documents, each of which means this file passed the wrong
+/// descriptor or buffer, or a kernel without SO_PEERCRED on Unix sockets (every Linux since
+/// 2.2 has it). `undocumented`: any other errno, a fact about the kernel this file didn't
+/// know, refused as unknown and counted rather than taking the server down. Pure, so every
+/// arm is tested.
+const PeerOutcome = enum { known, unknown, bug, undocumented };
+
+fn peerOutcome(query: PeerQuery) PeerOutcome {
+    // The kernel's errno range is 0 to 4095.
+    assert(@backingInt(query.err) < 4096);
+    const outcome: PeerOutcome = switch (query.err) {
+        .SUCCESS => if (query.len != @sizeOf(PeerCredentials) or query.credentials.uid == io.user_unknown)
+            .unknown
+        else
+            .known,
+        .BADF, .FAULT, .INVAL, .NOPROTOOPT, .NOTSOCK => .bug,
+        else => .undocumented,
+    };
+    // Only a whole answer naming a user is a user; an errno never is.
+    assert(outcome != .known or (query.err == .SUCCESS and query.len == @sizeOf(PeerCredentials)));
+    return outcome;
+}
+
+/// Whether a line about refused connections may be logged at `reading`: always the first,
+/// and afterwards once `constants.io_peer_refusal_log_interval_ns` has passed since
+/// `last_at`, the reading the latest line was logged at. Pure, so the pacing is tested.
+fn refusalLogDue(last_at: ?io.Instant, reading: io.Instant) bool {
+    const last = last_at orelse return true;
+    // Readings come from one monotonic clock.
+    assert(last <= reading);
+    assert(constants.io_peer_refusal_log_interval_ns > 0);
+    return reading - last >= constants.io_peer_refusal_log_interval_ns;
+}
 
 /// Fills a submission entry for a send, a receive, an accept or a cancel, and returns the
 /// slot that tracks it.
@@ -1293,7 +1446,7 @@ const Fixture = struct {
         self.table = try connections.Table.init(self.gpa, fixture_table_size);
         errdefer self.table.deinit(self.gpa);
         self.peer = try self.table.acquire(self.local);
-        self.real = try Real.init(&self.startup, &self.table);
+        self.real = try Real.init(&self.startup, &self.table, linux.geteuid());
         self.startup.finishStartup();
         assert(self.real.inFlight() == 0);
         assert(self.table.count() == 1);
@@ -2395,34 +2548,39 @@ test "real: the memory table covers the ring the kernel maps" {
 
 const ring_row_name = "io_uring ring and in-flight table of the real I/O type";
 
-/// A TCP listener on 127.0.0.1, at a port the kernel picks, and a client socket for it.
+/// A Unix stream listener under an abstract name the kernel picks (autobind), and a client
+/// socket for it. A Unix socket, as nginx's is, so the accept can read who connected: the
+/// test's own user, which the fixtures make the proxy's.
 const Loopback = struct {
     listener: linux.fd_t,
     client: linux.fd_t,
-    address: linux.sockaddr.in,
+    address: linux.sockaddr.un,
+    address_len: linux.socklen_t,
 
     fn open(self: *Loopback) !void {
         const flags = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
-        self.listener = try socketOpen(linux.AF.INET, flags);
+        self.listener = try socketOpen(linux.AF.UNIX, flags);
         errdefer _ = linux.close(self.listener);
-        self.address = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f00_0001) };
-        var length: linux.socklen_t = @sizeOf(linux.sockaddr.in);
-        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.bind(self.listener, @ptrCast(&self.address), length)));
+        self.address = .{ .path = @splat(0) };
+        // Binding the family alone asks the kernel to pick an abstract name; read it back.
+        const family_len: linux.socklen_t = @offsetOf(linux.sockaddr.un, "path");
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.bind(self.listener, @ptrCast(&self.address), family_len)));
         try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.listen(self.listener, 4)));
-        // Port 0 asked the kernel to pick one; read back which.
-        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockname(self.listener, @ptrCast(&self.address), &length)));
-        try testing.expect(self.address.port != 0);
-        self.client = try socketOpen(linux.AF.INET, flags);
+        self.address_len = @sizeOf(linux.sockaddr.un);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockname(self.listener, @ptrCast(&self.address), &self.address_len)));
+        // An abstract name: a NUL, then the kernel's five hex digits.
+        try testing.expect(self.address_len > family_len + 1 and self.address.path[0] == 0);
+        self.client = try socketOpen(linux.AF.UNIX, flags);
         assert(self.listener != self.client);
-        assert(self.address.family == linux.AF.INET);
+        assert(self.address.family == linux.AF.UNIX);
     }
 
-    /// Connects the client. On loopback the kernel completes the handshake from the
-    /// listener's backlog, before anything accepts it.
+    /// Connects the client. The kernel completes a Unix connection into the listener's
+    /// backlog, before anything accepts it.
     fn connect(self: *Loopback) !void {
         assert(self.client >= 0);
-        assert(self.address.port != 0);
-        const rc = linux.connect(self.client, @ptrCast(&self.address), @sizeOf(linux.sockaddr.in));
+        assert(self.address_len > @offsetOf(linux.sockaddr.un, "path"));
+        const rc = linux.connect(self.client, @ptrCast(&self.address), self.address_len);
         try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
     }
 
@@ -2441,6 +2599,154 @@ fn socketOpen(domain: u32, flags: u32) !linux.fd_t {
     const socket: linux.fd_t = @intCast(rc);
     assert(socket >= 0);
     return socket;
+}
+
+/// Reads from `client` without waiting, up to `poll_attempts_max` times 1 ms apart, until
+/// something other than EAGAIN comes back, and checks it is end of stream: the connection
+/// was closed on the far side. A connection left open fails the test instead of hanging it.
+fn expectClosedByPeer(client: linux.fd_t) !void {
+    assert(client >= 0);
+    var received: [1]u8 = undefined;
+    var rc: usize = 0;
+    var attempts: u32 = 0;
+    while (attempts < poll_attempts_max) : (attempts += 1) {
+        rc = linux.recvfrom(client, &received, received.len, linux.MSG.DONTWAIT, null, null);
+        if (linux.errno(rc) != .AGAIN) break;
+        const pause: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = linux.nanosleep(&pause, null);
+    }
+    assert(attempts <= poll_attempts_max);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    try testing.expectEqual(@as(usize, 0), rc);
+}
+
+test "real: a connection from a user other than the proxy's is closed and refused, taking no entry" {
+    var fixture: Fixture = undefined;
+    try fixture.setUp();
+    defer fixture.tearDown();
+    // The test's own user stands in for a stranger: the proxy's is set to someone else.
+    const user = linux.geteuid();
+    fixture.real.peer_check = .{ .proxy_user = if (user == 0) 1 else user - 1 };
+    var loopback: Loopback = undefined;
+    try loopback.open();
+    defer loopback.close();
+    const count_before = fixture.table.count();
+
+    try fixture.real.submit(.{ .id = 6, .operation = .{ .accept = .{ .listener = loopback.listener } } });
+    try loopback.connect();
+    var completions: [1]io.Completion = undefined;
+    try pollUntil(&fixture.real, &completions, 1, -1);
+    try testing.expectEqual(@as(io.OperationId, 6), completions[0].id);
+    try testing.expectError(error.PeerRefused, completions[0].result.accept);
+    try testing.expectEqual(@as(u64, 1), fixture.real.peer_check.refused);
+    try testing.expectEqual(user, fixture.real.peer_check.refused_last);
+    // Refused for the user, never for room, and the table is as it was.
+    try testing.expectEqual(@as(u64, 0), fixture.real.refused);
+    try testing.expectEqual(count_before, fixture.table.count());
+    try testing.expectEqual(@as(u32, 0), fixture.real.inFlight());
+    // Closed before the completion was handed back, so the client reads end of stream.
+    try expectClosedByPeer(loopback.client);
+}
+
+test "real: peerOutcome names a user only for a whole answer with a user; each errno has its outcome" {
+    const own: PeerCredentials = .{ .pid = 7, .uid = 1000, .gid = 1000 };
+    const whole: linux.socklen_t = @sizeOf(PeerCredentials);
+    try testing.expectEqual(PeerOutcome.known, peerOutcome(.{ .err = .SUCCESS, .len = whole, .credentials = own }));
+    // Root is a user like any other here; the check against the proxy's comes later.
+    const root: PeerCredentials = .{ .pid = 1, .uid = 0, .gid = 0 };
+    try testing.expectEqual(PeerOutcome.known, peerOutcome(.{ .err = .SUCCESS, .len = whole, .credentials = root }));
+    // The kernel's -1 for a socket with no credentials, and answers of any other length.
+    try testing.expectEqual(PeerOutcome.unknown, peerOutcome(.{ .err = .SUCCESS, .len = whole, .credentials = .unknown }));
+    for ([_]linux.socklen_t{ 0, 4, 8, whole - 1 }) |len| {
+        try testing.expectEqual(PeerOutcome.unknown, peerOutcome(.{ .err = .SUCCESS, .len = len, .credentials = own }));
+    }
+    // Every errno getsockopt(2) documents is a bug here, whatever the buffer holds.
+    for ([_]linux.E{ .BADF, .FAULT, .INVAL, .NOPROTOOPT, .NOTSOCK }) |err| {
+        try testing.expectEqual(PeerOutcome.bug, peerOutcome(.{ .err = err, .len = whole, .credentials = own }));
+    }
+    for ([_]linux.E{ .NOMEM, .INTR, .PERM, @fromBackingInt(4095), @fromBackingInt(1000) }) |err| {
+        try testing.expectEqual(PeerOutcome.undocumented, peerOutcome(.{ .err = err, .len = whole, .credentials = own }));
+    }
+}
+
+test "real: peerOf reads the connecting process's user and pid from a Unix socket" {
+    var fixture: Fixture = undefined;
+    try fixture.setUp();
+    defer fixture.tearDown();
+    // The fixture's socketpair was made by this process, so its peer is this process.
+    const peer = fixture.real.peerOf(fixture.local);
+    try testing.expectEqual(linux.geteuid(), peer.uid);
+    try testing.expectEqual(linux.getpid(), peer.pid);
+    try testing.expectEqual(@as(u64, 0), fixture.real.peer_errno_undocumented_count);
+}
+
+test "real: refusal lines are paced: the first at once, then one an interval after the last" {
+    const interval = constants.io_peer_refusal_log_interval_ns;
+    try testing.expect(refusalLogDue(null, 0));
+    try testing.expect(refusalLogDue(null, 5 * interval));
+    try testing.expect(!refusalLogDue(1_000, 1_000));
+    try testing.expect(!refusalLogDue(1_000, 1_000 + interval - 1));
+    try testing.expect(refusalLogDue(1_000, 1_000 + interval));
+    try testing.expect(refusalLogDue(1_000, 1_000 + 3 * interval));
+}
+
+test "real: refusals between lines are summed into the next one, and none is lost" {
+    var fixture: Fixture = undefined;
+    try fixture.setUp();
+    defer fixture.tearDown();
+    const user = linux.geteuid();
+    fixture.real.peer_check = .{ .proxy_user = if (user == 0) 1 else user - 1 };
+    var index: u32 = 0;
+    while (index < 3) : (index += 1) {
+        var fds: [2]linux.fd_t = undefined;
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
+        defer _ = linux.close(fds[1]);
+        // admitPeer closes the refused end itself.
+        try testing.expectError(error.PeerRefused, fixture.real.admitPeer(fds[0]));
+    }
+    // The first refusal was logged at once; the next two, within the interval, wait for
+    // the next line, which will report both.
+    try testing.expectEqual(@as(u64, 3), fixture.real.peer_check.refused);
+    try testing.expectEqual(@as(u64, 1), fixture.real.peer_log_refused);
+    try testing.expect(fixture.real.peer_log_at != null);
+    // Once the interval has passed, the next refusal's line sums all three since. The
+    // monotonic clock counts from boot, which was longer ago than one interval.
+    try testing.expect(fixture.real.peer_log_at.? >= constants.io_peer_refusal_log_interval_ns);
+    fixture.real.peer_log_at = fixture.real.peer_log_at.? - constants.io_peer_refusal_log_interval_ns;
+    var fds: [2]linux.fd_t = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
+    defer _ = linux.close(fds[1]);
+    try testing.expectError(error.PeerRefused, fixture.real.admitPeer(fds[0]));
+    try testing.expectEqual(@as(u64, 4), fixture.real.peer_log_refused);
+}
+
+test "real: a TCP connection carries no credentials, so the kernel's -1 refuses it as an unknown user" {
+    var fixture: Fixture = undefined;
+    try fixture.setUp();
+    defer fixture.tearDown();
+    const flags = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const tcp = try socketOpen(linux.AF.INET, flags);
+    defer _ = linux.close(tcp);
+    var address: linux.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f00_0001) };
+    var length: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.bind(tcp, @ptrCast(&address), length)));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.listen(tcp, 4)));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockname(tcp, @ptrCast(&address), &length)));
+    const client = try socketOpen(linux.AF.INET, flags);
+    defer _ = linux.close(client);
+
+    // The test's own user is the proxy's here, so only the missing credentials refuse it.
+    try fixture.real.submit(.{ .id = 7, .operation = .{ .accept = .{ .listener = tcp } } });
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(client, @ptrCast(&address), @sizeOf(linux.sockaddr.in))));
+    var completions: [1]io.Completion = undefined;
+    try pollUntil(&fixture.real, &completions, 1, -1);
+    try testing.expectError(error.PeerRefused, completions[0].result.accept);
+    try testing.expectEqual(@as(u64, 1), fixture.real.peer_check.refused);
+    try testing.expectEqual(io.user_unknown, fixture.real.peer_check.refused_last);
+    // Refused for the kernel's -1, not for an errno.
+    try testing.expectEqual(@as(u64, 0), fixture.real.peer_errno_undocumented_count);
+    try testing.expectEqual(@as(u32, 1), fixture.table.count());
+    try expectClosedByPeer(client);
 }
 
 test "real: an accept over a loopback listener takes a table entry for the connection" {
@@ -2570,6 +2876,21 @@ test "real: an accept into a full table closes the connection and completes with
     }
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
     try testing.expectEqual(@as(usize, 0), rc);
+
+    // A stranger with the table still full is refused as a stranger: the peer is checked
+    // before the table, so the full table never sees it.
+    const user = linux.geteuid();
+    fixture.real.peer_check = .{ .proxy_user = if (user == 0) 1 else user - 1 };
+    var stranger: Loopback = undefined;
+    try stranger.open();
+    defer stranger.close();
+    try fixture.real.submit(.{ .id = 5, .operation = .{ .accept = .{ .listener = stranger.listener } } });
+    try stranger.connect();
+    try pollUntil(&fixture.real, &completions, 1, -1);
+    try testing.expectError(error.PeerRefused, completions[0].result.accept);
+    try testing.expectEqual(@as(u64, 1), fixture.real.refused);
+    try testing.expectEqual(@as(u64, 1), fixture.real.peer_check.refused);
+    try expectClosedByPeer(stranger.client);
 }
 
 const accept_errnos_peer_down = [_]linux.E{
@@ -2972,7 +3293,7 @@ const Soak = struct {
             remote.* = fds[1];
             peer.* = try self.table.acquire(fds[0]);
         }
-        self.real = try Real.init(&self.startup, &self.table);
+        self.real = try Real.init(&self.startup, &self.table, linux.geteuid());
         self.startup.finishStartup();
         self.submitted = 0;
         self.completed = 0;
@@ -3448,7 +3769,7 @@ const AcceptSoak = struct {
         errdefer self.table.deinit(self.gpa);
         try self.setUpFiller();
         errdefer self.closeFiller();
-        self.real = try Real.init(&self.startup, &self.table);
+        self.real = try Real.init(&self.startup, &self.table, linux.geteuid());
         self.startup.finishStartup();
         self.filler_sends = 0;
         self.submitted = 0;
@@ -3851,8 +4172,9 @@ const AcceptSoak = struct {
                     refused_here += 1;
                 },
                 // A local listener's connection can't fail on the network, and the soak
-                // stays far below the descriptor limit.
-                error.PeerDown, error.Backpressure => return error.TestUnexpectedAcceptError,
+                // stays far below the descriptor limit. Its clients are the test's own
+                // user, the proxy's here.
+                error.PeerDown, error.Backpressure, error.PeerRefused => return error.TestUnexpectedAcceptError,
             }
         }
         try testing.expectEqual(@min(count, room), taken);
