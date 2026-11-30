@@ -288,10 +288,11 @@ jobs:
           units="$RUNNER_TEMP/units"
           mkdir -p "$units"
           cp deploy/nginx.container deploy/coalition-connection-run.volume deploy/ci/coalition-connection.pod "$units/"
-          # A moving tag: Quadlet's checks are a build tool's, and the unit says which
-          # Podman it needs (5.1).
+          # Podman's own image, pinned by digest like the actions: what its v5 tag named on
+          # 2026-11-30. The unit says which Podman it needs (5.1 or later).
           docker run --rm -v "$units:/units:ro" -e QUADLET_UNIT_DIRS=/units \
-            quay.io/podman/stable:v5 /usr/libexec/podman/quadlet -dryrun -user > "$RUNNER_TEMP/quadlet.out"
+            quay.io/podman/stable@sha256:f7a17ef911a2b9b866ada8a9426a07e29a6e4f8109ef8c0e0b7010c2541b4e49 \
+            /usr/libexec/podman/quadlet -dryrun -user > "$RUNNER_TEMP/quadlet.out"
           cat "$RUNNER_TEMP/quadlet.out"
           # nginx's generated service alone, from its header to the next one.
           awk '/^---nginx\.service---$/ { on = 1; next } /^---.*---$/ { on = 0 } on' \
@@ -303,14 +304,16 @@ jobs:
               exit 1
             fi
           }
-          has '(^| )--read-only( |$)' "a read-only root"
-          has '(^| )--user 101:101( |$)' "nginx's user and group"
-          has '(^| )--group-add 10001( |$)' "the app's group"
-          has '(^| )--cap-drop all( |$)' "no capabilities"
+          # Podman reads `--flag value` and `--flag=value` alike, and Quadlet writes some
+          # flags each way (it writes --entrypoint=), so each check takes either.
+          has '(^| )--read-only(=true)?( |$)' "a read-only root"
+          has '(^| )--user[= ]101:101( |$)' "nginx's user and group"
+          has '(^| )--group-add[= ]10001( |$)' "the app's group"
+          has '(^| )--cap-drop[= ]all( |$)' "no capabilities"
           has 'no-new-privileges' "no new privileges"
-          has '(^| )--tmpfs /tmp:' "the tmpfs"
-          has '(^| )--pod coalition-connection( |$)' "the pod"
-          has '(^| )--entrypoint /usr/sbin/nginx( |$)' "nginx as the entrypoint"
+          has '(^| )--tmpfs[= ]/tmp:' "the tmpfs"
+          has '(^| )--pod[= ]coalition-connection( |$)' "the pod"
+          has '(^| )--entrypoint[= ]/usr/sbin/nginx( |$)' "nginx as the entrypoint"
           has ':/etc/coalition-connection/nginx:ro,Z( |$)' "the config, read-only and labeled"
           has ':/run/coalition-connection:ro,Z( |$)' "the socket directory, read-only and labeled"
           has 'coalition-connection-origin-key,type=mount,target=/run/secrets/origin.key,uid=101,gid=101,mode=0400' "the origin key as nginx's secret"
