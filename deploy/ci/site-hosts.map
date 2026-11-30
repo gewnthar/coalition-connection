@@ -1,0 +1,2 @@
+# CI fixture only: the names the site answers to, with a documentation name (RFC 2606).
+auth.example.org 1;
