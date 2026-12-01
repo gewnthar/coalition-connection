@@ -261,7 +261,9 @@ jobs:
           mkdir -p "$conf/cloudflare" "$secrets"
           cp deploy/nginx/nginx.conf deploy/ci/site-hosts.map "$conf/"
           # Documentation ranges and names stand in for the site's, and throwaway
-          # certificates for the origin certificate and the origin-pull CA.
+          # certificates for the origin certificate and the origin-pull CA. The two range
+          # files are coalition-connection-ranges' output from deploy/ci's two lists, which
+          # zig build test checks, so nginx -t reads the generated rules.
           cp deploy/ci/real-ip.conf deploy/ci/ranges.geo "$conf/cloudflare/"
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=origin-pull-ca \
             -keyout "$RUNNER_TEMP/ca.key" -out "$conf/cloudflare/origin-pull-ca.pem" 2>/dev/null
