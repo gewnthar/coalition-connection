@@ -8,6 +8,10 @@
 //!                  limit with the exact error expected, and a check that the run reached
 //!                  every one of those limits. Every input is also fed again in reads of
 //!                  random sizes, split at random points, and must get the same answer.
+//!   overflow_user  the overflow user file's parser against a model that prints the value
+//!                  back: drawn IDs near every edge, the "no user" value and past it, those
+//!                  mutated, and random bytes, with every refusal required to come up (see
+//!                  fuzz/overflow_user.zig).
 //!   http_response  generated responses, valid or with a name or value fault in a field,
 //!                  written into buffers of the exact length, one byte short or at random,
 //!                  checked byte for byte against a model in fuzz/http_response.zig, with
@@ -42,6 +46,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const cc = @import("coalition_connection");
 const build_options = @import("build_options");
+const overflow_user_fuzz = @import("overflow_user.zig");
 const http_response_fuzz = @import("http_response.zig");
 const connection_state_fuzz = @import("connection_state.zig");
 const startup_allocator_fuzz = @import("startup_allocator.zig");
@@ -1074,6 +1079,7 @@ pub fn main() FuzzError!void {
     comptime assert(http_buffer_size > 0);
     try runQueue(seed);
     try runHttp(seed);
+    try overflow_user_fuzz.run(seed);
     try http_response_fuzz.run(seed);
     try connection_state_fuzz.run(seed);
     try startup_allocator_fuzz.run(seed);
