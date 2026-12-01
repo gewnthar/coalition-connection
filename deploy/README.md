@@ -24,10 +24,11 @@ closed unanswered), and a `cloudflare/` folder with three files:
   certificate). Never Cloudflare's shared origin-pull CA: every Cloudflare zone's requests
   carry that one, so anyone could point a zone of their own at the origin.
 
-The two range files must list the same ranges. A later slice writes both from one list of
-Cloudflare's ranges; until then they are kept in step by hand. The origin certificate and
-its key are Podman secrets, `coalition-connection-origin-cert` and
-`coalition-connection-origin-key`, mounted readable by nginx's user alone.
+The two range files must list the same ranges, so neither is written by hand:
+`coalition-connection-ranges` writes both from Cloudflare's two published lists (see
+[The Cloudflare ranges](#the-cloudflare-ranges)). The origin certificate and its key are
+Podman secrets, `coalition-connection-origin-cert` and `coalition-connection-origin-key`,
+mounted readable by nginx's user alone.
 
 ## Users
 
@@ -48,3 +49,42 @@ job pulls the pinned image and checks that it is a stable release (an even minor
 at 1.30.8 or later; runs `nginx -t` in it with the unit's user, groups, capabilities,
 read-only root and file modes; checks the config's rules (`ci/check-nginx.sh`); and runs
 Quadlet's dry run on the units. It also prints the digest the stable tag names that day.
+
+## The Cloudflare ranges
+
+`coalition-connection-ranges`, built and installed with the server (`zig build`), turns
+Cloudflare's two published lists into every file that holds the ranges, so nginx's
+real-IP rules, its peer check and firewalld's ipsets come from one list:
+
+```sh
+curl -fsS --proto '=https' -o ips-v4 https://www.cloudflare.com/ips-v4
+curl -fsS --proto '=https' -o ips-v6 https://www.cloudflare.com/ips-v6
+coalition-connection-ranges ips-v4 ips-v6 <output directory>
+```
+
+It writes four files into the output directory:
+
+| File | For |
+| --- | --- |
+| `real-ip.conf` | nginx: a `set_real_ip_from` line per range |
+| `ranges.geo` | nginx: a `<range> 1;` line per range, for the peer check |
+| `cloudflare-ipv4.xml` | firewalld: the `cloudflare-ipv4` ipset (`hash:net`, `inet`) |
+| `cloudflare-ipv6.xml` | firewalld: the `cloudflare-ipv6` ipset (`hash:net`, `inet6`) |
+
+Both lists are checked whole before anything is written. Each line must be one range,
+with no address bits set past its prefix, no IPv6 range in the IPv4 list or the other way
+round, no two ranges that overlap, none wider than a /12 (IPv4) or a /24 (IPv6), and none
+touching a special-purpose block (private, loopback, link-local, multicast, IPv4-mapped,
+NAT64, Teredo or 6to4 space). A refused list leaves the files already there as they were,
+and the command exits 1 naming the file and the line. A download cut short at the end of a
+line still parses, so run the command only when `curl -f` reports success, as above. Each
+file is written under a temporary name in the same directory and renamed into place once
+all four are written; a run takes an exclusive lock on the directory, and a second run at
+the same time exits 1 with `OutputBusy`.
+
+`ci/ips-v4` and `ci/ips-v6` hold documentation ranges (RFC 5737 and RFC 3849) in place of
+Cloudflare's; `ci/real-ip.conf`, `ci/ranges.geo` and the two ipset files are what the
+command writes from them, and `zig build test` fails if they differ. CI runs `nginx -t` on
+the two nginx files; the ipset files are checked only against those fixtures until the
+slice that loads them into firewalld. That later slice also refreshes all four files on a
+timer.

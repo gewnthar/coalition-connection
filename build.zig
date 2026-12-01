@@ -34,12 +34,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_tests.step);
 
     addServer(b, root, target, optimize, test_step);
+    addRanges(b, root, target, optimize, test_step);
     addRunners(b, root, target, optimize, seed);
     addStartupTrip(b, target, test_step);
     // The unit tests, the server's tests and its start, one run per refused server command
-    // line, one per trip case and one per bad argument list.
+    // line, the range generator's tests and its two runs, one per trip case and one per bad
+    // argument list.
     assert(test_step.dependencies.items.len ==
-        3 + server_refusals.len + trip.cases.len + trip.bad_arguments.len);
+        3 + server_refusals.len + 3 + trip.cases.len + trip.bad_arguments.len);
 }
 
 /// A command line the server must refuse, what it must log and the status it must exit with.
@@ -128,6 +130,63 @@ fn addServer(
         test_step.dependOn(&refused.step);
     }
     assert(test_step.dependencies.items.len == dependencies_before + 2 + server_refusals.len);
+}
+
+/// The files deploy/ci keeps for CI: the two lists it generates from, and what they
+/// generate, which src/ranges_main.zig's tests require to match.
+const ranges_fixtures = [_]struct { name: []const u8, path: []const u8 }{
+    .{ .name = "ci_ips_v4", .path = "deploy/ci/ips-v4" },
+    .{ .name = "ci_ips_v6", .path = "deploy/ci/ips-v6" },
+    .{ .name = "ci_real_ip", .path = "deploy/ci/real-ip.conf" },
+    .{ .name = "ci_ranges_geo", .path = "deploy/ci/ranges.geo" },
+    .{ .name = "ci_ipset_ipv4", .path = "deploy/ci/cloudflare-ipv4.xml" },
+    .{ .name = "ci_ipset_ipv6", .path = "deploy/ci/cloudflare-ipv6.xml" },
+};
+
+/// The range generator (src/ranges_main.zig), installed beside the server. `zig build test`
+/// runs its tests, then runs it on deploy/ci's lists, which must succeed silently, and with
+/// no arguments, which must be refused as a bad command line.
+fn addRanges(
+    b: *std.Build,
+    root: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    test_step: *std.Build.Step,
+) void {
+    assert(root.root_source_file != null);
+    const dependencies_before = test_step.dependencies.items.len;
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/ranges_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "coalition_connection", .module = root }},
+    });
+    for (ranges_fixtures) |fixture| {
+        module.addAnonymousImport(fixture.name, .{ .root_source_file = b.path(fixture.path) });
+    }
+    const exe = b.addExecutable(.{ .name = "coalition-connection-ranges", .root_module = module });
+    b.installArtifact(exe);
+    const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = module }));
+    test_step.dependOn(&run_tests.step);
+
+    const run = b.addRunArtifact(exe);
+    run.setName("coalition-connection-ranges generates deploy/ci's files");
+    run.addFileArg(b.path("deploy/ci/ips-v4"));
+    run.addFileArg(b.path("deploy/ci/ips-v6"));
+    _ = run.addOutputDirectoryArg("ranges");
+    run.expectExitCode(0);
+    run.expectStdErrEqual("");
+    run.step.dependOn(&run_tests.step);
+    test_step.dependOn(&run.step);
+
+    const refused = b.addRunArtifact(exe);
+    refused.setName("coalition-connection-ranges refuses no arguments");
+    refused.expectExitCode(2);
+    refused.expectStdErrEqual("error: usage: coalition-connection-ranges <IPv4 list> <IPv6 list> " ++
+        "<output directory> (ArgumentCount)\n");
+    refused.step.dependOn(&run_tests.step);
+    test_step.dependOn(&refused.step);
+    assert(test_step.dependencies.items.len == dependencies_before + 3);
 }
 
 /// The run of tools/serve_check.zig that starts the built server on the example config,
