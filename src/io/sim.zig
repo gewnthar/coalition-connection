@@ -6,13 +6,14 @@
 //! contract names, and short sends, are drawn from a seeded PRNG and counted. A failing seed
 //! replays exactly.
 //!
-//! Six seeded streams keep each kind of draw independent of the others:
+//! Seven seeded streams keep each kind of draw independent of the others:
 //!   outcomes   each operation's delay and result, drawn when it is submitted
 //!   schedule   which free slot an operation takes and where each poll starts its scan
 //!   random     the bytes `randomBytes` hands out
 //!   stick      whether a send or a receive sticks, drawn for each while sticking is on
 //!   drops      which drops fail, and how a drop or a cancel ends each pending operation
 //!   peers      which arrivals come from a stranger, drawn for each while strangers are on
+//!   misses     which cancels reach nothing, drawn for each while misses are on
 //! So how often a workload polls, how many nonces it draws, or when it drops or cancels a
 //! connection never changes any operation's own drawn result, or which operations stick
 //! by draw.
@@ -45,8 +46,11 @@
 //! `error.OperationsInFlight` meanwhile. Code that releases early or sends on a stale id
 //! fails in simulation, not first on the real type.
 //!
-//! Receives: every connection's client sends the same bytes, set with `setClientStream`,
-//! and then closes. Each receive draws at submit how much of what is left it reads: 1 to
+//! Receives: every connection's client sends the bytes set with `setClientStream`, and then
+//! closes. Each byte equal to `client_stamp` is sent as one hex digit of the connection's
+//! own id (`clientByte`), so a run of `client_stamp_len` of them spells the whole id and
+//! no two connections send the same bytes: a receive that lands in the wrong connection's
+//! buffer shows. Each receive draws at submit how much of what is left it reads: 1 to
 //! the least of its buffer, what is left and the chunk bound, so a client can send a byte
 //! at a time; or, as a fault, a reset (`error.PeerDown`), a moment's shortage
 //! (`error.Backpressure`) or a client that closes early, mid-request (0 bytes). Once the
@@ -60,7 +64,9 @@
 //! that isn't due yet or is stuck: each completes with `error.Canceled` within the longest
 //! delay, drawn from the drop stream. One due already had finished, and one a drop ended is
 //! settled, so each keeps its result. The cancel completes after its own drawn delay with
-//! the number it reached.
+//! the number it reached. After `setCancelMisses`, a cancel may miss, drawn at submit from
+//! its own stream: it reaches nothing and completes with 0, and whatever is in flight to
+//! its connection, stuck or not, carries on as if no cancel had gone.
 //!
 //! Sticking and dropping: after `setDropFaults`, each send may stick, drawn at submit: it
 //! never completes on its own, as a send to a client that stopped reading never does on the
@@ -113,6 +119,7 @@ const random_salt: u64 = 0xc2b2_ae3d_27d4_eb4f;
 const drop_salt: u64 = 0x1656_67b1_9e37_79f9;
 const stick_salt: u64 = 0x27d4_eb2f_1656_67c5;
 const peer_salt: u64 = 0x85eb_ca77_c2b2_ae63;
+const miss_salt: u64 = 0x94d0_49bb_1331_11eb;
 
 /// The user every arrival comes from while strangers are off: the proxy's, as nginx is
 /// in production. The same as the example config's, though nothing depends on that.
@@ -138,6 +145,26 @@ pub const receive_poison: u8 = 0xa5;
 /// Bytes one client may send: what one connection's request buffer holds, several times
 /// over, so a stream can carry a few requests kept alive.
 pub const client_stream_bytes_max: u32 = 4 * constants.http_request_size_max;
+
+/// A client stream's byte that stands for one hex digit of the receiving connection's id.
+/// Not a byte any request needs: a client that sends it means the id there.
+pub const client_stamp: u8 = '~';
+/// Stamp bytes in a row that spell a whole id, one hex digit each.
+pub const client_stamp_len: u32 = 2 * @sizeOf(io.PeerId);
+
+/// The byte `peer`'s client sends at offset `at` of `stream`: the stream's own byte, or,
+/// for a `client_stamp`, the id's hex digit picked by `at`, so any `client_stamp_len`
+/// stamps in a row carry every digit of the id once.
+pub fn clientByte(stream: []const u8, peer: io.PeerId, at: u32) u8 {
+    assert(at < stream.len);
+    const byte = stream[at];
+    if (byte != client_stamp) return byte;
+    const shift: u6 = @intCast(4 * (at % client_stamp_len));
+    const digit: u8 = @intCast((peer >> shift) & 0xf);
+    const result = "0123456789abcdef"[digit];
+    assert(result != client_stamp);
+    return result;
+}
 
 comptime {
     // The sentinel's index is past every entry the table may have.
@@ -216,7 +243,12 @@ pub const Sim = struct {
     stick_source: std.Random.DefaultPrng,
     drop_source: std.Random.DefaultPrng,
     peer_source: std.Random.DefaultPrng,
+    miss_source: std.Random.DefaultPrng,
     fault_percent: u8,
+    /// Chance, in percent, that a cancel reaches nothing. Set through `setCancelMisses`.
+    cancel_miss_percent: u8,
+    /// Cancels that missed, reaching nothing, as drawn.
+    cancels_missed: u32,
     /// Chance, in percent, that an arrival which didn't fail comes from a stranger. Set
     /// through `setStrangers`; tests in this file also change it between arrivals.
     stranger_percent: u8,
@@ -291,7 +323,10 @@ pub const Sim = struct {
             .stick_source = .init(seed ^ stick_salt),
             .drop_source = .init(seed ^ drop_salt),
             .peer_source = .init(seed ^ peer_salt),
+            .miss_source = .init(seed ^ miss_salt),
             .fault_percent = fault_percent,
+            .cancel_miss_percent = 0,
+            .cancels_missed = 0,
             .stranger_percent = 0,
             .peer_check = .{ .proxy_user = proxy_user },
             .stick_percent = 0,
@@ -389,6 +424,16 @@ pub const Sim = struct {
         assert(drop_fail_percent <= 100);
         self.stick_percent = stick_percent;
         self.drop_fail_percent = drop_fail_percent;
+    }
+
+    /// Lets a cancel miss at its chance in percent, at most 100: it reaches nothing and
+    /// completes with 0, and what it would have reached carries on. Call it before the
+    /// first submission, so a seed replays the same run; it starts at 0, and then every
+    /// cancel reaches what it can.
+    pub fn setCancelMisses(self: *Sim, miss_percent: u8) void {
+        assert(self.submitted == 0);
+        assert(miss_percent <= 100);
+        self.cancel_miss_percent = miss_percent;
     }
 
     /// Advances simulated time by one tick.
@@ -717,7 +762,10 @@ pub const Sim = struct {
             .send => |send| send,
             .receive => return self.fatedReceive(slot),
             .cancel => |cancel| {
-                result.drawn = .{ .cancel = self.cancelReach(cancel.peer) };
+                if (self.cancelMisses()) {
+                    self.cancels_missed += 1;
+                    result.drawn = .{ .cancel = 0 };
+                } else result.drawn = .{ .cancel = self.cancelReach(cancel.peer) };
                 return result;
             },
             .execute, .accept => return result,
@@ -789,6 +837,16 @@ pub const Sim = struct {
         self.stream_read[parts.index] = at + count;
         assert(self.streamRead(peer) == at + count);
         return at;
+    }
+
+    /// One roll of the miss stream at `cancel_miss_percent`; draws nothing while it is 0, so
+    /// a run without misses leaves the stream untouched and every other draw as it was.
+    fn cancelMisses(self: *Sim) bool {
+        assert(self.cancel_miss_percent <= 100);
+        if (self.cancel_miss_percent == 0) return false;
+        const roll = self.miss_source.random().uintLessThan(u8, 100);
+        assert(roll < 100);
+        return roll < self.cancel_miss_percent;
     }
 
     /// One roll of the stick stream at `stick_percent`; draws nothing while it is 0, so a
@@ -1012,7 +1070,10 @@ pub const Sim = struct {
         assert(!slot.by_drop and !slot.by_cancel);
         const stream = self.client_stream.?;
         assert(slot.stream_at + count <= stream.len); // Taken from the stream at submit.
-        @memcpy(receive.buffer[0..count], stream[slot.stream_at..][0..count]);
+        // Each byte as this connection's client sends it, its stamps spelling its own id.
+        for (receive.buffer[0..count], slot.stream_at..) |*byte, at| {
+            byte.* = clientByte(stream, receive.peer, @intCast(at));
+        }
         self.bytes_received += count;
         assert(self.faults.total() == faults_before);
         return count;
@@ -2863,4 +2924,124 @@ test "sim: a cancel leaves an operation that was due already with its own result
         .accept, .execute, .receive => return error.TestUnexpectedResult,
     };
     try testing.expectEqual(@as(u32, 0), sim.canceled);
+}
+
+/// A request whose path is a whole run of stamps, so each client spells its id there.
+const stamped_request = "GET /~~~~~~~~~~~~~~~~ HTTP/1.1\r\nHost: a\r\n\r\n";
+const stamped_at: u32 = 5;
+
+/// The id spelled by the stamps of `bytes`, which hold `stamped_request` as received.
+fn spelledId(bytes: []const u8) !io.PeerId {
+    var id: io.PeerId = 0;
+    var at: u32 = stamped_at;
+    while (at < stamped_at + client_stamp_len) : (at += 1) {
+        const digit = try std.fmt.charToDigit(bytes[at], 16);
+        const shift: u6 = @intCast(4 * (at % client_stamp_len));
+        id |= @as(io.PeerId, digit) << shift;
+    }
+    return id;
+}
+
+test "sim: each connection's client spells its own id in its stamps, a reused entry's new id too" {
+    comptime assert(std.mem.count(u8, stamped_request, &.{client_stamp}) == client_stamp_len);
+    var fixture: TableFixture = undefined;
+    try fixture.setUpPeers(test_peers);
+    defer fixture.tearDown();
+    var sim = Sim.init(41, 0);
+    sim.attachTable(&fixture.table);
+    sim.setClientStream(stamped_request, 4);
+    const reused_old: io.PeerId = 3;
+    try testing.expectEqual(peerSocket(3), try closeThenRelease(&fixture.table, reused_old));
+    const reused = try fixture.table.acquire(peerSocket(3));
+    try testing.expect(reused != reused_old); // The entry's next generation.
+    const peers = [_]io.PeerId{ 2, 5, reused };
+    var buffers: [peers.len][stamped_request.len + 1]u8 = undefined;
+    for (peers, &buffers, 0..) |peer, *buffer, index| {
+        var ended: ?io.ReceiveError!u32 = null;
+        const first: io.OperationId = @intCast(index * 1000);
+        const filled = try receiveAll(&sim, peer, buffer, first, &ended);
+        try testing.expectEqual(@as(?io.ReceiveError!u32, 0), ended);
+        try testing.expectEqual(@as(u32, stamped_request.len), filled);
+        // Every byte but the stamps is the stream's own, and the stamps spell this id.
+        for (buffer[0..filled], stamped_request, 0..) |got, sent, at| {
+            if (sent != client_stamp) try testing.expectEqual(sent, got);
+            try testing.expectEqual(clientByte(stamped_request, peer, @intCast(at)), got);
+        }
+        try testing.expectEqual(peer, try spelledId(buffer));
+    }
+    // So no two connections read the same bytes, an entry's old and new ids included.
+    try testing.expect(!std.mem.eql(u8, &buffers[0], &buffers[1]));
+    try testing.expect(!std.mem.eql(u8, &buffers[0], &buffers[2]));
+    try testing.expect(!std.mem.eql(u8, &buffers[1], &buffers[2]));
+    try testing.expect(reused_old != try spelledId(&buffers[2]));
+}
+
+test "sim: a missed cancel reaches nothing, and the send it missed stays stuck until a drop" {
+    var fixture: TableFixture = undefined;
+    try fixture.setUpPeers(test_peers);
+    defer fixture.tearDown();
+    var sim = Sim.init(43, 0);
+    sim.setDropFaults(constants.sim_fault_percent_max, 0);
+    sim.setCancelMisses(100);
+    sim.attachTable(&fixture.table);
+    const peer: io.PeerId = 2;
+    const stuck_id = try submitUntilStuck(&sim, peer, 0, 32);
+    const stuck = sim.stuckTo(peer);
+    try sim.submit(.{ .id = 100, .operation = .{ .cancel = .{ .peer = peer } } });
+    try testing.expectEqual(@as(u32, 1), sim.cancels_missed);
+    try testing.expect(fixture.table.get(peer).canceled);
+    try testing.expectEqual(stuck, sim.stuckTo(peer));
+    // Long past every delay, only the cancel came back, with nothing reached; sends that
+    // weren't stuck came back as drawn, never Canceled.
+    var completions: [slots_count]io.Completion = undefined;
+    var count: u32 = 0;
+    var ticks: u32 = 0;
+    while (ticks < 4 * constants.sim_completion_delay_ticks_max) : (ticks += 1) {
+        sim.tick();
+        count += sim.poll(completions[count..]);
+    }
+    var cancels: u32 = 0;
+    for (completions[0..count]) |completion| switch (completion.result) {
+        .cancel => |reached| {
+            try testing.expectEqual(@as(io.OperationId, 100), completion.id);
+            try testing.expectEqual(@as(u32, 0), reached);
+            cancels += 1;
+        },
+        .send => |sent| {
+            try testing.expect(completion.id < stuck_id);
+            try testing.expect(sent != error.Canceled);
+        },
+        .accept, .execute, .receive => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(u32, 1), cancels);
+    try testing.expectEqual(@as(u32, 0), sim.canceled);
+    try testing.expectEqual(stuck, sim.in_flight);
+    try testing.expectEqual(stuck, sim.stuckTo(peer));
+    // The drop the loop sends next ends what the cancel missed.
+    try sim.drop(peer);
+    try testing.expectEqual(stuck, drainAll(&sim, &completions));
+    for (completions[0..stuck]) |completion| {
+        try testing.expect(completion.id >= stuck_id);
+        try testing.expectError(error.PeerDown, completion.result.send);
+    }
+    try testing.expect(!fixture.table.get(peer).busy());
+}
+
+test "sim: with misses off a cancel reaches what is stuck and the miss stream is never drawn" {
+    var fixture: TableFixture = undefined;
+    try fixture.setUpPeers(test_peers);
+    defer fixture.tearDown();
+    var sim = Sim.init(43, 0);
+    sim.setDropFaults(constants.sim_fault_percent_max, 0);
+    sim.attachTable(&fixture.table);
+    const untouched = sim.miss_source.s;
+    const stuck_id = try submitUntilStuck(&sim, 2, 0, 32);
+    try sim.submit(.{ .id = 100, .operation = .{ .cancel = .{ .peer = 2 } } });
+    try testing.expectEqual(@as(u32, 0), sim.cancels_missed);
+    try testing.expectEqual(@as(u32, 0), sim.stuckTo(2));
+    var completions: [slots_count]io.Completion = undefined;
+    _ = drainAll(&sim, &completions);
+    try testing.expect(sim.canceled >= 1);
+    try testing.expect(stuck_id < 32);
+    try testing.expectEqualSlices(u64, &untouched, &sim.miss_source.s);
 }
