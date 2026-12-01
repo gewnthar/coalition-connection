@@ -88,10 +88,11 @@ jobs:
           # put where the unit names them: the program as built above, the script as is.
           sudo install -D -m 0755 zig-out/bin/coalition-connection-ranges /usr/local/bin/coalition-connection-ranges
           sudo install -D -m 0755 deploy/ranges-install.sh /usr/local/libexec/coalition-connection/ranges-install
+          # It also warns about the runner's own units, so only lines naming ours count.
           systemd-analyze verify --man=no deploy/coalition-connection-ranges@.service \
             deploy/coalition-connection-ranges@.timer 2>&1 | tee "$RUNNER_TEMP/verify.out"
-          if [ -s "$RUNNER_TEMP/verify.out" ]; then
-            echo "systemd-analyze verify reported the lines above" >&2
+          if grep -q 'coalition-connection-ranges' "$RUNNER_TEMP/verify.out"; then
+            echo "systemd-analyze verify reported the lines above for the ranges units" >&2
             exit 1
           fi
           # The unprivileged steps stay sandboxed, and only the install runs as root.
