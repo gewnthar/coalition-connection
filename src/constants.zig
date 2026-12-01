@@ -313,6 +313,13 @@ pub const io_accept_backpressure_wait_ns: u64 = 100 * 1_000_000;
 /// first refusal after a quiet interval, so a single stranger is never hidden.
 pub const io_peer_refusal_log_interval_ns: u64 = 10 * 1_000_000_000;
 
+/// The least time between two log lines about requests whose X-Real-IP named no single
+/// address, so the server answered them as the proxy's own (src/live/client_ip.zig).
+/// Reason: nginx always sets the field to one address, so a fallback means a
+/// misconfigured proxy, and one per request would flood the log; the first is logged at
+/// once and later ones are summed into one line at most every 10 s, as for refused peers.
+pub const client_ip_fallback_log_interval_ns: u64 = 10 * 1_000_000_000;
+
 /// Failed drops one connection may have over its life, counted on its entry, before the I/O
 /// type stops trying and refuses every further drop of it with `error.DropsExhausted`. A
 /// drop fails only on an errno shutdown(2) doesn't document, a fact about the kernel this

@@ -41,7 +41,9 @@ const wait_ms: i32 = 10_000;
 const exit_polls_max: u32 = 2_000;
 const exit_poll_ns: u32 = 5 * std.time.ns_per_ms;
 
-const request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+/// The check stands in for nginx, so it names the client in X-Real-IP as nginx does;
+/// without it the server would log the request as having no client address.
+const request = "GET / HTTP/1.1\r\nHost: localhost\r\nX-Real-IP: 127.0.0.1\r\n\r\n";
 const status_line = "HTTP/1.1 200 OK\r\n";
 
 const CheckError = error{ SetupFailed, ConfigUnusable, ServerFailed };

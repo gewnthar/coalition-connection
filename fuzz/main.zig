@@ -26,6 +26,10 @@
 //!                  one under, one over and far past the room left in a small budget, over a
 //!                  child that refuses or moves on request and checks every call it gets;
 //!                  every outcome must come up (see fuzz/startup_allocator.zig).
+//!   client_ip      addresses as nginx writes them, IPv6 in every RFC 4291 text form, those
+//!                  mutated, and random text from the address alphabet, each checked against
+//!                  the standard library's address parsers and the bytes the generator
+//!                  made (see fuzz/client_ip.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -36,6 +40,7 @@ const build_options = @import("build_options");
 const http_response_fuzz = @import("http_response.zig");
 const connection_state_fuzz = @import("connection_state.zig");
 const startup_allocator_fuzz = @import("startup_allocator.zig");
+const client_ip_fuzz = @import("client_ip.zig");
 
 const capacity: u32 = 16;
 const Queue = cc.BoundedQueue(u32, capacity);
@@ -1066,6 +1071,7 @@ pub fn main() FuzzError!void {
     try http_response_fuzz.run(seed);
     try connection_state_fuzz.run(seed);
     try startup_allocator_fuzz.run(seed);
+    try client_ip_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };

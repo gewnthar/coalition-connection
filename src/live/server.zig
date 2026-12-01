@@ -44,9 +44,12 @@
 //! and the connection closes. A whole request is routed (`router.zig`) and answered. The
 //! connection closes after the response when the request asks for it (HTTP/1.0, or
 //! "Connection: close"), when bytes followed the request's end (no pipelining), or when it
-//! was the connection's last allowed request. Routing reads the request again from the
-//! connection's buffer, which holds it untouched until the response has gone, so nothing
-//! of a request outlives the transition that saw it whole.
+//! was the connection's last allowed request. Each request's client is named when its head
+//! parses (`client_ip.zig`): the address in its X-Real-IP, or, with no single address
+//! there, the peer, nginx itself; those fallbacks are counted by reason and logged, paced.
+//! Routing reads the request again from the connection's buffer, which holds it untouched
+//! until the response has gone, so nothing of a request outlives the transition that saw
+//! it whole.
 //!
 //! Stopping: `stop` stops accepting (`stopAccepting`: no new accept is submitted, and the
 //! one in flight still completes), and hands every idle connection (one waiting for a request, kept alive or new)
@@ -68,6 +71,7 @@ const machine = @import("connection_state.zig");
 const http_request = @import("http_request.zig");
 const http_response = @import("http_response.zig");
 const router = @import("router.zig");
+const client_ip = @import("client_ip.zig");
 const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
 
 const Table = connections.Table;
@@ -146,6 +150,13 @@ pub const Counts = struct {
     /// Whole requests read, and heads the parser refused.
     requests: u64 = 0,
     refusals: u64 = 0,
+    /// Heads parsed whose X-Real-IP gave the client's address, and those answered as the
+    /// peer's own instead, by reason (`client_ip.Fallback`).
+    client_addresses: u64 = 0,
+    client_missing: u64 = 0,
+    client_empty: u64 = 0,
+    client_list: u64 = 0,
+    client_invalid: u64 = 0,
     sends: u64 = 0,
     bytes_sent: u64 = 0,
     /// Responses whose last byte went out.
@@ -184,6 +195,11 @@ const Reply = union(enum) {
     refusal: http_response.Status,
 };
 
+/// A connection's client before its request's head parses: the value a request with no
+/// X-Real-IP gets too. An optional would tell the two apart, but takes the loop's state
+/// past `server_connection_state_size_max`; `head_len` tells them apart instead.
+const client_none: client_ip.Client = .{ .peer = .missing };
+
 /// The loop's own state for one connection, beside its table entry.
 const Conn = struct {
     peer: io.PeerId,
@@ -205,6 +221,9 @@ const Conn = struct {
     request_len: u32 = 0,
     /// Requests read on this connection.
     requests: u32 = 0,
+    /// The client of the request being answered, named once its head parsed; until then,
+    /// and between requests, `client_none`.
+    client: client_ip.Client = client_none,
     /// The response buffer held, the response's length in it, and how much has gone.
     response: ?u16 = null,
     response_len: u32 = 0,
@@ -252,6 +271,8 @@ pub fn Server(comptime IO: type) type {
         accept_resume_at: ?io.Instant,
         /// An accept came back with Backpressure during this tick's polls.
         accept_backpressure: bool,
+        /// Paces the log lines about requests answered as the peer's own.
+        fallback_log: client_ip.FallbackLog,
         counts: Counts,
 
         /// Sizes everything from the table and `buffers_count` response buffers, during
@@ -305,6 +326,7 @@ pub fn Server(comptime IO: type) type {
                 .stopping = false,
                 .accept_resume_at = null,
                 .accept_backpressure = false,
+                .fallback_log = .{},
                 .counts = .{},
             };
             assert(result.free[result.free_count - 1] == 0); // The first taken is buffer 0.
@@ -555,6 +577,7 @@ pub fn Server(comptime IO: type) type {
                     conn.head_len = 0;
                     conn.request_len = 0;
                     conn.after = .keep_open;
+                    conn.client = client_none;
                     self.submitReceive(index);
                 },
                 .return_buffer => self.returnBuffer(conn),
@@ -662,6 +685,8 @@ pub fn Server(comptime IO: type) type {
                         std.debug.panic("server: a parsed head failed to parse again: {t}", .{err});
                     };
                     assert(request.head_len == conn.head_len);
+                    // The client named when the head parsed is this request's.
+                    assert(std.meta.eql(conn.client, client_ip.fromRequest(&request)));
                     var routed = router.route(&request);
                     routed.close = after == .close;
                     break :respond routed;
@@ -811,6 +836,7 @@ pub fn Server(comptime IO: type) type {
                 conn.head_len = request.head_len;
                 conn.request_len = request.head_len + request.content_length;
                 conn.after = if (requestCloses(&request)) .close else .keep_open;
+                self.nameClient(conn, &request);
             }
             assert(conn.head_len > 0 and conn.request_len <= request_size);
             if (conn.filled < conn.request_len) return .body_short;
@@ -822,6 +848,43 @@ pub fn Server(comptime IO: type) type {
             const last = conn.requests == self.settings.requests_max;
             // A stopping server answers, then closes: nothing waits for another request.
             return .{ .complete = if (last or pipelined or self.stopping) .close else conn.after };
+        }
+
+        /// Names the client of the request whose head just parsed, from its X-Real-IP, and
+        /// counts which way it went; a fallback to the peer is logged, paced.
+        fn nameClient(self: *Self, conn: *Conn, request: *const http_request.Request) void {
+            assert(conn.head_len == request.head_len and conn.head_len > 0);
+            // Named once per request: `next_request` clears it.
+            assert(std.meta.eql(conn.client, client_none));
+            const named_before = self.clientsNamed();
+            const client = client_ip.fromRequest(request);
+            conn.client = client;
+            switch (client) {
+                .address => self.counts.client_addresses += 1,
+                .peer => |reason| {
+                    switch (reason) {
+                        .missing => self.counts.client_missing += 1,
+                        .empty => self.counts.client_empty += 1,
+                        .list => self.counts.client_list += 1,
+                        .invalid => self.counts.client_invalid += 1,
+                    }
+                    if (self.fallback_log.record(self.now, reason)) |line| {
+                        std.log.info("request: {d} without one address in X-Real-IP, the latest {t}; " ++
+                            "named as the proxy's own", .{ line.since, line.latest });
+                    }
+                },
+            }
+            assert(self.clientsNamed() == named_before + 1);
+        }
+
+        /// Heads parsed whose client was named, either way. Every fallback counted by reason
+        /// went through the log's pacing too.
+        fn clientsNamed(self: *const Self) u64 {
+            const fallbacks = self.counts.client_missing + self.counts.client_empty +
+                self.counts.client_list + self.counts.client_invalid;
+            assert(fallbacks == self.fallback_log.fallbacks);
+            assert(self.fallback_log.lines <= fallbacks);
+            return self.counts.client_addresses + fallbacks;
         }
 
         fn onSent(self: *Self, index: u32, result: io.SendError!u32) void {
@@ -973,6 +1036,8 @@ pub fn Server(comptime IO: type) type {
                 assert((conn.operation != null) == (entry.receiving or entry.sends_in_flight == 1));
                 assert((conn.cancel != null) == entry.cancel_in_flight);
                 assert(conn.waiting == null or (conn.response == null and conn.retry == null));
+                // No client is named before a head parses.
+                assert(conn.head_len > 0 or std.meta.eql(conn.client, client_none));
                 switch (entry.state) {
                     .free => unreachable,
                     .idle, .reading_head, .reading_body => {
@@ -986,6 +1051,8 @@ pub fn Server(comptime IO: type) type {
             }
             assert(live == self.table.count());
             assert(waiting == self.waiters_count);
+            // Every whole request had its client named when its head parsed.
+            assert(self.clientsNamed() >= self.counts.requests);
             assert(self.free_count == 0 or self.waiters_count == 0);
         }
     };
@@ -1229,6 +1296,65 @@ test "server: strangers are refused at the accept and never served, while the pr
     try testing.expectEqual(counts.accepts * client_answered, counts.requests);
     try testing.expectEqual(counts.accepts * (client_answered + 1), counts.responses);
     try testing.expectEqual(counts.accepts * client_stream.len, counts.bytes_received);
+}
+
+/// Requests as a client of nginx might send them with X-Real-IP spoofed, had nginx not
+/// replaced it: one address of each kind, then a list, an empty field, a word, and only
+/// the fields the server must never read. Then a refused request, which closes.
+const spoofed_requests = [_][]const u8{
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Real-IP: 192.0.2.7\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nx-real-ip: 2001:db8::7\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Real-IP: 192.0.2.7, 198.51.100.9\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Real-IP:\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Real-IP: unknown\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 203.0.113.5\r\nCF-Connecting-IP: 203.0.113.6\r\n\r\n",
+};
+const spoofed_stream = spoofed: {
+    var stream: []const u8 = "";
+    for (spoofed_requests) |text| stream = stream ++ text;
+    break :spoofed stream ++ request_refused;
+};
+
+test "server: spoofed X-Real-IP fields and strangers: one address names the client, anything else is the peer's, and all are answered alike" {
+    comptime assert(spoofed_stream.len < constants.http_request_size_max);
+    const run = &sim_runs[0];
+    // Strangers are refused at the accept, so only nginx's connections carry a field.
+    try run.setUpStream(10, .{ .stranger_percent = 30 }, spoofed_stream, 16, 4, simSettings(400));
+    // Each answer is checked against the client named for it (`writeReply`).
+    try run.drive(4_000);
+    const counts = run.server.counts;
+    const log = run.server.fallback_log;
+    const refused_peers = run.sim.peer_check.refused;
+    // The simulated clock starts at 0.
+    const span_ns = run.server.now;
+    run.tearDown();
+    try testing.expect(counts.accepts > 16);
+    try testing.expect(refused_peers > 0 and refused_peers == counts.accept_refused_peers);
+    // Every client sent its whole stream and got every answer, the refusal last.
+    try testing.expectEqual(counts.accepts * spoofed_requests.len, counts.requests);
+    try testing.expectEqual(counts.accepts, counts.refusals);
+    try testing.expectEqual(counts.accepts * (spoofed_requests.len + 1), counts.responses);
+    try testing.expectEqual(counts.accepts * spoofed_stream.len, counts.bytes_received);
+    // Each request was named once, as its field says.
+    try testing.expectEqual(counts.accepts * 2, counts.client_addresses);
+    try testing.expectEqual(counts.accepts, counts.client_list);
+    try testing.expectEqual(counts.accepts, counts.client_empty);
+    try testing.expectEqual(counts.accepts, counts.client_invalid);
+    try testing.expectEqual(counts.accepts, counts.client_missing);
+    // Only the fallbacks reached the log. The run spans several of the log's intervals,
+    // so it logged more than one line, and summed the rest into them.
+    try testing.expectEqual(counts.accepts * 4, log.fallbacks);
+    try testing.expect(span_ns > 2 * constants.client_ip_fallback_log_interval_ns);
+    try testing.expect(log.lines > 1 and log.lines < log.fallbacks);
+    try testing.expect(log.lines <= span_ns / constants.client_ip_fallback_log_interval_ns + 1);
+    // The answer never depends on the field: the server sent every client the page for
+    // each request, then the refusal, and nothing else.
+    var buffer: [2048]u8 = undefined;
+    var per_client: u64 = 0;
+    for (spoofed_requests) |text| per_client += (try expectedResponse(text, false, &buffer)).len;
+    const status = http_response.statusForParseError(error.MethodUnsupported).?;
+    per_client += try http_response.write(&buffer, .{ .status = status, .close = true });
+    try testing.expectEqual(counts.accepts * per_client, counts.bytes_sent);
 }
 
 test "server: a stop closes idle connections at once, well before their idle deadline" {
@@ -1928,6 +2054,47 @@ test "server: over a real Unix socket, a client gets the page, then a HEAD that 
     try testing.expectEqual(@as(u64, 2), run.server.counts.responses);
     try run.finish();
     try testing.expectEqual(@as(u64, 2), run.server.counts.accepts);
+    run.tearDown();
+}
+
+test "server: over a real Unix socket, a listed X-Real-IP is the peer's and one address is the client's, both answered" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var run: RealRun = undefined;
+    try run.setUp();
+    const client = try run.connect();
+    defer _ = linux.close(client);
+    var expected_bytes: [2048]u8 = undefined;
+
+    // A list, as a client might append to nginx's address: answered as the proxy's own.
+    const listed = "GET / HTTP/1.1\r\nHost: a\r\nX-Real-IP: 192.0.2.1, 198.51.100.2\r\n\r\n";
+    try clientWrite(client, listed);
+    const page = try expectedResponse(listed, false, &expected_bytes);
+    expectRead(&run, page.len);
+    try run.tickUntil(readDone, client);
+    try testing.expectEqualStrings(page, run.reading.bytes[0..run.reading.len]);
+    try testing.expectEqual(@as(u64, 1), run.server.counts.client_list);
+    try testing.expectEqual(@as(u64, 0), run.server.counts.client_addresses);
+    try testing.expectEqual(@as(u64, 1), run.server.fallback_log.lines);
+
+    // An empty field moments later is counted, and summed for a later line, not logged.
+    const empty = "GET / HTTP/1.1\r\nHost: a\r\nX-Real-IP:\r\n\r\n";
+    try clientWrite(client, empty);
+    expectRead(&run, page.len);
+    try run.tickUntil(readDone, client);
+    try testing.expectEqualStrings(page, run.reading.bytes[0..run.reading.len]);
+    try testing.expectEqual(@as(u64, 1), run.server.counts.client_empty);
+    try testing.expectEqual(@as(u64, 1), run.server.fallback_log.lines);
+
+    // One address on the same connection names the client; the request closes.
+    const single = "GET / HTTP/1.1\r\nHost: a\r\nX-Real-IP: 2001:db8::2\r\nConnection: close\r\n\r\n";
+    try clientWrite(client, single);
+    const closing = try expectedResponse(single, true, &expected_bytes);
+    expectRead(&run, 0);
+    try run.tickUntil(readDone, client);
+    try testing.expectEqualStrings(closing, run.reading.bytes[0..run.reading.len]);
+    try testing.expectEqual(@as(u64, 1), run.server.counts.client_addresses);
+    try testing.expectEqual(@as(u64, 2), run.server.fallback_log.fallbacks);
+    try run.finish();
     run.tearDown();
 }
 
