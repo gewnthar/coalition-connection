@@ -122,8 +122,10 @@
 //! `now` takes `*IO`, not `*const IO`, so an I/O type can keep its last reading and check
 //! every new one against it.
 //!
-//! Status: the contract, the simulator, and the real type for Linux (`real.zig`), which
-//! meets the contract with an io_uring ring for sends, receives, accepts and cancels. `listener.zig` opens
+//! Status: the contract, the simulator, and two real types for Linux: `real.zig`, which
+//! meets the contract with an io_uring ring for sends, receives, accepts and cancels, and
+//! `epoll.zig`, which meets it with epoll and non-blocking calls where io_uring is
+//! switched off. `listener.zig` opens
 //! the one socket accepts are taken on: a Unix socket at the config's path, never a network
 //! address. The contract grows (connect, timers) slice by slice.
 
@@ -134,6 +136,7 @@ const constants = @import("../constants.zig");
 
 pub const sim = @import("sim.zig");
 pub const real = @import("real.zig");
+pub const epoll = @import("epoll.zig");
 pub const listener = @import("listener.zig");
 
 /// Nanoseconds on a monotonic clock. Never wall-clock time.
@@ -906,6 +909,7 @@ test {
     // The real type is Linux only; on another target its tests aren't analyzed at all.
     if (builtin.target.os.tag == .linux) {
         _ = real;
+        _ = epoll;
         _ = listener;
     }
 }

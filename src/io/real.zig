@@ -107,6 +107,11 @@
 //! non-exhaustive, and printing a value std has no name for stops the process with "invalid
 //! enum value" instead of the message meant.
 //!
+//! The handlers that turn a result into an error and check a new connection's user
+//! (`sendResult`, `receiveResult`, `acceptFailed`, `admitPeer` and the ones they call) take
+//! `self: anytype`: the epoll type (`epoll.zig`) calls them with its own counters under the
+//! same names, so both types map every errno and refuse every stranger the same way.
+//!
 //! `execute` is a simulator placeholder until Postgres is framed over sockets (roadmap
 //! core 11); submitting one here stops the process with that reason.
 //!
@@ -536,7 +541,7 @@ pub const Real = struct {
 
     /// Handles a released socket's close errno: nothing when it closed, a stop for a bug,
     /// a count for an errno close(2) isn't documented to return for a socket.
-    fn closeResult(self: *Real, err: linux.E) void {
+    pub fn closeResult(self: anytype, err: linux.E) void {
         if (err == .SUCCESS) return;
         const undocumented_before = self.close_errno_undocumented_count;
         // The count and the latest errno change together, so neither is set without the other.
@@ -575,7 +580,7 @@ pub const Real = struct {
     /// the drop failed, which only an undocumented errno means: that connection may still
     /// have sends pending, so the caller drops it again later (the server loop's write
     /// deadline), and the count says it happened.
-    fn shutdownResult(self: *Real, err: linux.E) bool {
+    pub fn shutdownResult(self: anytype, err: linux.E) bool {
         if (err == .SUCCESS) return false;
         const undocumented_before = self.drop_errno_undocumented_count;
         // The count and the latest errno change together, so neither is set without the other.
@@ -694,7 +699,7 @@ pub const Real = struct {
 
     /// A send's result from its completion: the bytes sent, or the error its errno means.
     /// An undocumented errno completes as `PeerDown` and is counted.
-    fn sendResult(self: *Real, res: i32, length: u32) io.SendError!u32 {
+    pub fn sendResult(self: anytype, res: i32, length: u32) io.SendError!u32 {
         assert(length > 0);
         assert(length <= constants.http_response_size_max);
         if (res > 0) {
@@ -727,7 +732,7 @@ pub const Real = struct {
 
     /// A receive's result from its completion: the bytes read (0 for end of stream), or the
     /// error its errno means. An undocumented errno completes as `PeerDown` and is counted.
-    fn receiveResult(self: *Real, res: i32, length: u32) io.ReceiveError!u32 {
+    pub fn receiveResult(self: anytype, res: i32, length: u32) io.ReceiveError!u32 {
         assert(length > 0);
         assert(length <= constants.http_request_size_max);
         if (res >= 0) {
@@ -815,7 +820,7 @@ pub const Real = struct {
     /// Lets the connection on the new `socket` in when the proxy's user made it; otherwise
     /// closes the socket, logs the refusal (paced, `logRefusals`) and returns
     /// `error.PeerRefused`.
-    fn admitPeer(self: *Real, socket: io.Socket) error{PeerRefused}!void {
+    pub fn admitPeer(self: anytype, socket: io.Socket) error{PeerRefused}!void {
         assert(socket >= 0);
         const refused_before = self.peer_check.refused;
         const peer = self.peerOf(socket);
@@ -833,7 +838,7 @@ pub const Real = struct {
     /// Logs the refusals since the last line, naming the latest stranger, when the first
     /// refusal or `constants.io_peer_refusal_log_interval_ns` since the last line allows;
     /// otherwise leaves them to be summed into the next line.
-    fn logRefusals(self: *Real, latest: PeerCredentials) void {
+    pub fn logRefusals(self: anytype, latest: PeerCredentials) void {
         assert(self.peer_check.refused > self.peer_log_refused);
         assert(self.peer_check.refused_last == latest.uid);
         const reading = self.now();
@@ -854,7 +859,7 @@ pub const Real = struct {
     /// Who connected on the new Unix stream `socket`: the credentials SO_PEERCRED gives,
     /// with the user `io.user_unknown` when the kernel doesn't give one. An errno only a bug
     /// causes stops the process; an undocumented one is counted.
-    fn peerOf(self: *Real, socket: io.Socket) PeerCredentials {
+    pub fn peerOf(self: anytype, socket: io.Socket) PeerCredentials {
         assert(socket >= 0);
         var query: PeerQuery = .{ .err = .SUCCESS, .len = @sizeOf(PeerCredentials), .credentials = .unknown };
         const rc = linux.getsockopt(socket, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&query.credentials), &query.len);
@@ -877,7 +882,7 @@ pub const Real = struct {
 
     /// The error a failed accept's errno means. An undocumented errno completes as
     /// `Backpressure` and is counted.
-    fn acceptFailed(self: *Real, err: linux.E) io.AcceptError {
+    pub fn acceptFailed(self: anytype, err: linux.E) io.AcceptError {
         assert(err != .SUCCESS);
         // The count and the latest errno change together, so neither is set without the other.
         assert((self.accept_errno_undocumented_count == 0) == (self.accept_errno_undocumented_last == .SUCCESS));
@@ -899,7 +904,7 @@ pub const Real = struct {
 
 /// Credentials of a Unix socket's peer, as SO_PEERCRED answers (struct ucred): the process
 /// and the user and group it ran as when it connected.
-const PeerCredentials = extern struct {
+pub const PeerCredentials = extern struct {
     pid: linux.pid_t,
     uid: linux.uid_t,
     gid: linux.gid_t,
@@ -1007,7 +1012,7 @@ fn slotOperation(slot: Slot) io.Operation {
 
 /// Preconditions on the bytes a send or a receive names: a caller that breaks one has a
 /// bug, so these assert.
-fn assertOperationBytes(operation: io.Operation) void {
+pub fn assertOperationBytes(operation: io.Operation) void {
     switch (operation) {
         .send => |send| {
             assert(send.bytes.len > 0);
@@ -1029,7 +1034,7 @@ const AcceptOutcome = enum { peer_down, backpressure, backpressure_undocumented,
 
 /// Maps a failed accept's errno to its outcome. Pure, so tests can check every arm,
 /// including the ones that stop the process.
-fn acceptErrno(err: linux.E) AcceptOutcome {
+pub fn acceptErrno(err: linux.E) AcceptOutcome {
     // Preconditions for any caller, tests included: a failure, in the kernel's errno
     // range of 1 to 4095.
     assert(err != .SUCCESS);
@@ -1153,7 +1158,7 @@ const SendOutcome = enum { peer_down, backpressure, canceled, peer_down_undocume
 
 /// Maps a failed send's errno to its outcome. Pure, so tests can check every arm,
 /// including the ones that stop the process.
-fn sendErrno(err: linux.E) SendOutcome {
+pub fn sendErrno(err: linux.E) SendOutcome {
     // Preconditions for any caller, tests included: a failure, in the kernel's errno
     // range of 1 to 4095.
     assert(err != .SUCCESS);
@@ -1183,7 +1188,7 @@ fn sendErrno(err: linux.E) SendOutcome {
 
 /// Maps a failed receive's errno to its outcome, as `sendErrno` does for sends. Pure, so
 /// tests can check every arm, including the ones that stop the process.
-fn receiveErrno(err: linux.E) SendOutcome {
+pub fn receiveErrno(err: linux.E) SendOutcome {
     // Preconditions for any caller, tests included: a failure, in the kernel's errno
     // range of 1 to 4095.
     assert(err != .SUCCESS);
@@ -1236,7 +1241,7 @@ const CloseOutcome = enum { closed, bug, undocumented };
 
 /// Maps a close's errno to its outcome. Pure, so tests can check every arm, including the
 /// one that stops the process.
-fn closeErrno(err: linux.E) CloseOutcome {
+pub fn closeErrno(err: linux.E) CloseOutcome {
     // Preconditions for any caller, tests included: a failure, in the kernel's errno range
     // of 1 to 4095.
     assert(err != .SUCCESS);
@@ -1261,7 +1266,7 @@ const DropOutcome = enum { dropped, bug, undocumented };
 
 /// Maps a shutdown's errno to its outcome. Pure, so tests can check every arm, including
 /// the one that stops the process.
-fn shutdownErrno(err: linux.E) DropOutcome {
+pub fn shutdownErrno(err: linux.E) DropOutcome {
     // Preconditions for any caller, tests included: a failure, in the kernel's errno range
     // of 1 to 4095.
     assert(err != .SUCCESS);
@@ -1280,7 +1285,7 @@ fn shutdownErrno(err: linux.E) DropOutcome {
 }
 
 /// The kernel's shutdown(2), both ways, as the source `drop` passes to `dropThrough`.
-const ShutdownKernel = struct {
+pub const ShutdownKernel = struct {
     pub fn shutdown(self: *ShutdownKernel, socket: io.Socket) linux.E {
         _ = self;
         assert(socket >= 0);
@@ -1293,7 +1298,7 @@ const ShutdownKernel = struct {
 };
 
 /// Reads `CLOCK_MONOTONIC` as nanoseconds.
-fn monotonicNow() io.Instant {
+pub fn monotonicNow() io.Instant {
     var time: linux.timespec = undefined;
     const rc = linux.clock_gettime(.MONOTONIC, &time);
     switch (linux.errno(rc)) {
@@ -1350,7 +1355,7 @@ fn classify(err: linux.E) Step {
 }
 
 /// The kernel's getrandom, as the source `randomBytes` passes to `fill`.
-const Kernel = struct {
+pub const Kernel = struct {
     pub fn getrandom(self: *Kernel, buf: [*]u8, count: usize, flags: u32) usize {
         _ = self;
         assert(count > 0);
@@ -1362,7 +1367,7 @@ const Kernel = struct {
 /// Fills `buffer` from `source.getrandom`, which returns what the getrandom syscall
 /// returns. Production passes `Kernel`; tests pass stand-ins that fail or read short on
 /// purpose. Zeroes `buffer` on failure. A success of 0 bytes uses up an attempt.
-fn fill(comptime Source: type, source: *Source, buffer: []u8) io.RandomError!void {
+pub fn fill(comptime Source: type, source: *Source, buffer: []u8) io.RandomError!void {
     assert(buffer.len > 0);
     assert(buffer.len <= constants.io_random_bytes_max);
     var filled: u32 = 0;
