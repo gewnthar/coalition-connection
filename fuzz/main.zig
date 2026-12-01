@@ -22,6 +22,10 @@
 //!                  checked against a second copy of the table, the books and the machine's
 //!                  rules, with every listed pair required to come up (see
 //!                  fuzz/connection_state.zig).
+//!   startup_allocator  allocs, resizes, remaps and frees against a model, with lengths at,
+//!                  one under, one over and far past the room left in a small budget, over a
+//!                  child that refuses or moves on request and checks every call it gets;
+//!                  every outcome must come up (see fuzz/startup_allocator.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -31,6 +35,7 @@ const cc = @import("coalition_connection");
 const build_options = @import("build_options");
 const http_response_fuzz = @import("http_response.zig");
 const connection_state_fuzz = @import("connection_state.zig");
+const startup_allocator_fuzz = @import("startup_allocator.zig");
 
 const capacity: u32 = 16;
 const Queue = cc.BoundedQueue(u32, capacity);
@@ -1060,6 +1065,7 @@ pub fn main() FuzzError!void {
     try runHttp(seed);
     try http_response_fuzz.run(seed);
     try connection_state_fuzz.run(seed);
+    try startup_allocator_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };
