@@ -3,13 +3,13 @@
 //! Job: start the process in the order every later component follows: close inherited
 //! descriptors, refuse to run as the kernel's overflow user, read the config, make sure the
 //! open-file limit covers every connection it allows, take the stop signals, size memory
-//! through the startup allocator (the connection table, the local listener, the io_uring
-//! ring and the server loop's buffers), end startup, check the listener, say it is ready,
+//! through the startup allocator (the connection table, the local listener, the I/O type
+//! and the server loop's buffers), end startup, check the listener, say it is ready,
 //! then serve until a stop signal, and stop in order.
 //!
-//! Inputs: one command-line argument, the path of the config file, which src/config.zig
-//! reads and checks: `coalition-connection <config file>`. The server takes no options yet,
-//! so an argument starting with `-` is refused rather than read as a path. SIGTERM (what a
+//! Inputs: the path of the config file, which src/config.zig reads and checks, after one
+//! optional option: `coalition-connection [--io=epoll] <config file>`. `--io=epoll` is the
+//! only option; a path starting with `-` is refused rather than read as one. SIGTERM (what a
 //! supervisor such as systemd or Podman sends) or SIGINT (Ctrl-C) stops it.
 //!
 //! Outputs: one line on stdout, `coalition-connection <version>`, once the listener is open
@@ -36,7 +36,14 @@
 //! and the hard limit allows it, startup raises the soft limit to exactly the need,
 //! silently; otherwise it refuses to start, logging the limits it read and the need.
 //!
-//! Serving: one thread runs the server loop (src/live/server.zig) on the real I/O type. A
+//! I/O type: the io_uring ring (`io.real.Real`) by default. When the kernel refuses the ring
+//! (`RingUnavailable`: io_uring switched off by the `kernel.io_uring_disabled` sysctl, as on
+//! RHEL 10 and AlmaLinux 10, or blocked by a container's seccomp profile), startup logs one
+//! info line naming io_uring_setup's errno and serves on epoll (`io.epoll.Epoll`) instead;
+//! any other error setting up the ring still stops it. `--io=epoll` skips the ring and logs
+//! one info line saying so. So a server that logged no `io:` line runs on io_uring.
+//!
+//! Serving: one thread runs the server loop (src/live/server.zig) on that I/O type. A
 //! tick that handled nothing waits up to `idle_wait_ns` on the stop signals' descriptor, so
 //! an idle server sleeps rather than spins, and a stop is seen within a tick. The loop keeps
 //! no allocation: everything was sized during startup.
@@ -50,7 +57,7 @@
 //! and closes that connection at once; the accept completes with it, and the loop closes it
 //! like any client that sent nothing. Then it ticks until no connection is left, at most
 //! `Settings.stopNs` (every connection ends within its read and write deadlines and the
-//! drops after them), and closes the ring, the listener and the table in order. A second
+//! drops after them), and closes the I/O type, the listener and the table in order. A second
 //! signal, or that bound passing, stops at once instead: it logs how many connections were
 //! left and exits 1 without closing them one by one, leaving the kernel to end them with
 //! the process.
@@ -59,14 +66,13 @@
 //! of at most `config_file_path_max` bytes; at most `write_attempts_max` write calls for the
 //! version line; `serve_ticks_max` ticks of serving and `stopNs` of stopping.
 //!
-//! The server's I/O type is `io.real.Real`, the io_uring ring, checked against the I/O
-//! contract at compile time.
+//! Both I/O types are checked against the I/O contract at compile time.
 //!
 //! This root file must never declare `io_simulation`: the simulator (src/io/sim.zig)
 //! compiles into any program whose root declares it, and its seeded random bytes would make
 //! every token predictable. The comptime block below refuses such a build.
 //!
-//! Linux only: the event loop is io_uring.
+//! Linux only: the event loop is io_uring or epoll.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -77,12 +83,12 @@ const build_options = @import("build_options");
 
 const version_line = "coalition-connection " ++ build_options.version ++ "\n";
 
-/// The I/O type every component in the server is built with: the real one. The comptime
-/// block below checks it meets the I/O contract; this is the one place that picks it.
-pub const IO = cc.io.real.Real;
+/// The I/O types the server can run on: the io_uring ring, and epoll where the ring is
+/// refused or `--io=epoll` asks for it. The comptime block below checks both meet the I/O
+/// contract; `serve` is the one place that picks between them.
+const Real = cc.io.real.Real;
+const Epoll = cc.io.epoll.Epoll;
 
-/// The server loop on the real I/O type.
-const Server = cc.live.server.Server(IO);
 const Table = cc.live.connections.Table;
 const Listener = cc.io.listener.Listener;
 
@@ -137,7 +143,8 @@ comptime {
     if (builtin.target.os.tag != .linux) {
         @compileError("the server runs on Linux only (io_uring, CLOCK_MONOTONIC, getrandom)");
     }
-    cc.io.assertContract(IO);
+    cc.io.assertContract(Real);
+    cc.io.assertContract(Epoll);
     assert(version_line.len > "coalition-connection \n".len);
     assert(version_line.len <= version_line_max);
     assert(config_path_max > 0);
@@ -150,8 +157,10 @@ pub const UsageError = error{
     ArgumentCount,
     /// The argument is the empty string.
     PathEmpty,
-    /// The argument starts with `-`: the server takes no options yet.
+    /// The path starts with `-`, so it can't be told from an option.
     PathIsOption,
+    /// Two arguments, and the first isn't `--io=epoll`, the only option.
+    OptionUnknown,
     /// The argument is longer than `config_file_path_max` bytes.
     PathTooLong,
 };
@@ -167,9 +176,23 @@ pub const StopError = error{
     StopUnfinished,
 };
 
-/// Everything setting up the connection table, the listener, the ring and the server loop
-/// can fail with.
-pub const ServeError = cc.io.listener.OpenError || cc.io.real.InitError || cc.live.server.InitError;
+/// Everything setting up the connection table, the listener, the I/O type and the server
+/// loop can fail with.
+pub const ServeError = cc.io.listener.OpenError || cc.io.real.InitError || cc.io.epoll.InitError ||
+    cc.live.server.InitError;
+
+/// Which I/O type the server runs on: `automatic` sets up the ring and falls back to epoll
+/// only when the kernel refuses it; `epoll` (`--io=epoll`) skips the ring.
+pub const IoChoice = enum { automatic, epoll };
+
+/// The command line, read by `command`.
+pub const Command = struct {
+    config_path: [:0]const u8,
+    io: IoChoice,
+};
+
+/// The one option, before the config path.
+const option_epoll = "--io=epoll";
 
 pub const FileLimitError = error{
     /// close_range failed, so descriptors the process inherited may still take numbers
@@ -205,24 +228,50 @@ pub const FileLimitAction = union(enum) {
 };
 
 pub fn main(init: std.process.Init.Minimal) u8 {
-    const config_path = configPath(init.args) catch |err| {
-        std.log.err("usage: coalition-connection <config file> ({t})", .{err});
+    const parsed = command(init.args) catch |err| {
+        std.log.err("usage: coalition-connection [" ++ option_epoll ++ "] <config file> ({t})", .{err});
         return exit_usage;
     };
-    assert(config_path.len > 0);
-    assert(config_path.len <= config_path_max);
+    assert(parsed.config_path.len > 0);
+    assert(parsed.config_path.len <= config_path_max);
     // run logs each error where it happens, with what it was doing.
-    run(config_path, cc.overflow_user.overflow_uid_path) catch return exit_failure;
+    run(parsed.config_path, cc.overflow_user.overflow_uid_path, parsed.io) catch return exit_failure;
     return exit_success;
 }
 
-/// The config file's path: the one argument after the program's name. The scan for the
-/// argument's end reads at most `config_file_path_max + 1` bytes, all inside the argument,
-/// since it stops at the first NUL.
-fn configPath(arguments: std.process.Args) UsageError![:0]const u8 {
+/// The command line: the config file's path, the last argument, after `--io=epoll` or
+/// nothing.
+fn command(arguments: std.process.Args) UsageError!Command {
     const vector = arguments.vector;
-    if (vector.len != 2) return error.ArgumentCount;
-    const argument = vector[1];
+    if (vector.len != 2 and vector.len != 3) return error.ArgumentCount;
+    var io: IoChoice = .automatic;
+    if (vector.len == 3) {
+        if (!isOptionEpoll(vector[1])) return error.OptionUnknown;
+        io = .epoll;
+    }
+    const path = try configPath(vector[vector.len - 1]);
+    assert(path.len > 0 and path[0] != '-');
+    // The path is the last argument itself, not a copy.
+    assert(path.ptr == vector[vector.len - 1]);
+    return .{ .config_path = path, .io = io };
+}
+
+/// Whether `argument` is exactly `--io=epoll`. The scan for its end reads at most
+/// `option_epoll.len + 1` bytes, all inside the argument, since it stops at the first NUL.
+fn isOptionEpoll(argument: [*:0]const u8) bool {
+    var len: u32 = 0;
+    while (len <= option_epoll.len and argument[len] != 0) : (len += 1) {}
+    assert(len <= option_epoll.len + 1);
+    if (len != option_epoll.len) return false;
+    const word = argument[0..len];
+    assert(word.len == option_epoll.len);
+    return std.mem.eql(u8, word, option_epoll);
+}
+
+/// The config file's path. The scan for the argument's end reads at most
+/// `config_file_path_max + 1` bytes, all inside the argument, since it stops at the first
+/// NUL.
+fn configPath(argument: [*:0]const u8) UsageError![:0]const u8 {
     var len: u32 = 0;
     while (len <= config_path_max and argument[len] != 0) : (len += 1) {}
     assert(len <= config_path_max + 1);
@@ -238,13 +287,13 @@ fn configPath(arguments: std.process.Args) UsageError![:0]const u8 {
 /// Runs startup in order (`prepare`), then serves until a stop signal (`serve`).
 /// `overflow_uid_path` names the overflow user's file: the kernel's in the server, a test's
 /// own in tests.
-fn run(config_path: [:0]const u8, overflow_uid_path: [:0]const u8) RunError!void {
+fn run(config_path: [:0]const u8, overflow_uid_path: [:0]const u8, io: IoChoice) RunError!void {
     assert(config_path.len > 0);
     assert(overflow_uid_path.len > 0);
     var startup: cc.StartupAllocator = .init(std.heap.page_allocator, cc.constants.memory_budget_bytes);
     assert(startup.allocationAllowed());
     const config = try prepare(&startup, config_path, overflow_uid_path);
-    try serve(&startup, &config);
+    try serve(&startup, &config, io);
     assert(startup.bytes_live == 0);
 }
 
@@ -285,30 +334,54 @@ fn prepare(
     return config;
 }
 
-/// Takes the stop signals, sets up the server's components, ends startup, checks the
-/// listener and says the server is ready, then serves until a stop and stops in order. A
-/// failed setup frees what it took during startup; a failure before serving closes every
-/// component in order; a stop that doesn't finish (`StopUnfinished`) leaves the rest to
-/// the process's exit, since connections are still in flight.
-fn serve(startup: *cc.StartupAllocator, config: *const cc.config.Config) RunError!void {
+/// Takes the stop signals, then serves on the I/O type `io` picks: on `automatic`, the ring,
+/// or epoll when the kernel refuses the ring (logged once, with io_uring_setup's errno); on
+/// `epoll`, epoll (logged once). A refused ring has freed the table set up before it, so
+/// epoll starts from the table again; the listener is opened only after the I/O type.
+fn serve(startup: *cc.StartupAllocator, config: *const cc.config.Config, io: IoChoice) RunError!void {
     assert(startup.allocationAllowed());
     assert(config.connections_max > 0);
     var stop: Stop = try .init();
     defer stop.deinit();
-    var serving: Serving = undefined;
-    try serving.open(startup, config);
-    startup.finishStartup();
-    assert(!startup.allocationAllowed());
-    // Nothing has gone out on the ring yet, so on failure everything closes as it is.
-    assert(serving.real.inFlight() == 0);
-    announceReady(serving.listener.socket, serving.listener.path()) catch |err| {
-        serving.close(startup);
-        return err;
-    };
-    serving.serveUntilStopped(&stop);
-    try serving.stopInOrder(&stop);
-    serving.close(startup);
-    assert(startup.bytes_live == 0);
+    switch (io) {
+        .epoll => std.log.info("io: epoll, chosen with " ++ option_epoll, .{}),
+        .automatic => {
+            if (Serving(Real).serve(startup, config, &stop)) |_| return else |err| switch (err) {
+                error.RingUnavailable => {},
+                else => return err,
+            }
+            // Only setting up the ring returns RingUnavailable, during startup, and a failed
+            // setup frees the table set up before it.
+            assert(startup.allocationAllowed());
+            assert(startup.bytes_live == 0);
+            const refused = ringSetupErrno();
+            if (refused == .SUCCESS) {
+                std.log.info("io: io_uring refused after io_uring_setup succeeded, using epoll", .{});
+            } else {
+                std.log.info("io: io_uring refused (io_uring_setup errno {d}), using epoll", .{@backingInt(refused)});
+            }
+        },
+    }
+    try Serving(Epoll).serve(startup, config, &stop);
+}
+
+/// The errno io_uring_setup returns, for the log line after the ring was refused: a
+/// one-entry probe, made at once, closed at once if it succeeds. The standard library's
+/// ring setup keeps no errno, and what refuses io_uring here (the sysctl, a seccomp
+/// profile, a kernel without it) refuses every call the same way. `.SUCCESS` means the
+/// refusal came after the call itself, from the mapping or the queue sizes.
+fn ringSetupErrno() linux.E {
+    var params = std.mem.zeroes(linux.io_uring_params);
+    const rc = linux.io_uring_setup(1, &params);
+    const err = linux.errno(rc);
+    if (err == .SUCCESS) {
+        // Startup closed every inherited descriptor above standard error.
+        assert(rc > linux.STDERR_FILENO and rc <= std.math.maxInt(linux.fd_t));
+        // The kernel fills in the queue it made, of at least the one entry asked for.
+        assert(params.sq_entries >= 1);
+        closeLogged(@intCast(rc), "io_uring probe");
+    }
+    return err;
 }
 
 /// The stop signals, SIGTERM and SIGINT, blocked for the whole process and read from a
@@ -384,116 +457,166 @@ const Stop = struct {
     }
 };
 
-/// The server's components, at the fixed address the caller gives `open`: the loop holds
-/// pointers to the ring and the table, and the ring to the table.
-const Serving = struct {
-    /// The startup allocator's interface, taken during startup, which frees everything at
-    /// shutdown.
-    gpa: std.mem.Allocator,
-    table: Table,
-    listener: Listener,
-    real: IO,
-    server: Server,
+/// The server's components on the I/O type `IO`, in static memory (`instance`): the loop
+/// holds pointers to the I/O type and the table, and the I/O type to the table, and the
+/// epoll type is too large for the stack.
+fn Serving(comptime IO: type) type {
+    comptime cc.io.assertContract(IO);
+    comptime assert(IO == Real or IO == Epoll);
+    return struct {
+        const Self = @This();
+        const Server = cc.live.server.Server(IO);
+        const name = if (IO == Real) "io_uring ring" else "epoll";
 
-    /// Sets up the table sized from the config's `connections_max` (the limit the open-file
-    /// check counted), the listener at the config's socket path, the ring and the loop,
-    /// during startup. Logs and returns the first failure, with everything before it closed.
-    fn open(self: *Serving, startup: *cc.StartupAllocator, config: *const cc.config.Config) ServeError!void {
-        assert(startup.allocationAllowed());
-        assert(config.connections_max > 0 and config.connections_max <= cc.constants.http_connections_max);
-        const gpa = startup.allocator();
-        self.gpa = gpa;
-        self.table = Table.init(gpa, config.connections_max) catch |err| {
-            std.log.err("connection table of {d}: {t}", .{ config.connections_max, err });
-            return err;
-        };
-        errdefer self.table.deinit(gpa);
-        self.listener = cc.io.listener.open(config.socketPath()) catch |err| {
-            std.log.err("listener {s}: {t}", .{ config.socketPath(), err });
-            return err;
-        };
-        errdefer self.listener.close();
-        self.real = IO.init(startup, &self.table, config.proxy_user) catch |err| {
-            std.log.err("io_uring ring: {t}", .{err});
-            return err;
-        };
-        errdefer self.real.deinit();
-        const buffers = cc.constants.http_response_buffers_max;
-        self.server = Server.init(startup, &self.real, &self.table, self.listener.socket, buffers, .{}) catch |err| {
-            std.log.err("server loop: {t}", .{err});
-            return err;
-        };
-        assert(self.server.accepting and self.server.finished());
-        assert(self.table.capacity() == config.connections_max);
-    }
+        /// The one instance. Each server process serves once, on one of the two types.
+        var instance: Self = undefined;
 
-    /// Ticks the loop until a stop signal, waiting on the signal after a tick that handled
-    /// nothing.
-    fn serveUntilStopped(self: *Serving, signals: *Stop) void {
-        assert(self.server.accepting);
-        var ticks: u64 = 0;
-        while (ticks < serve_ticks_max) : (ticks += 1) {
-            const handled = self.server.tick();
-            switch (signals.requested(if (handled == 0) idle_wait_ns else 0)) {
-                .none => {},
-                .signal, .broken => break,
+        /// The startup allocator's interface, taken during startup, which frees everything
+        /// at shutdown.
+        gpa: std.mem.Allocator,
+        table: Table,
+        listener: Listener,
+        io: IO,
+        server: Server,
+
+        /// Sets up the components (`open`), ends startup, checks the listener and says the
+        /// server is ready, then serves until a stop and stops in order. A failed setup
+        /// frees what it took during startup; a failure before serving closes every
+        /// component in order; a stop that doesn't finish (`StopUnfinished`) leaves the rest
+        /// to the process's exit, since connections are still in flight.
+        fn serve(startup: *cc.StartupAllocator, config: *const cc.config.Config, stop: *Stop) RunError!void {
+            assert(startup.allocationAllowed());
+            assert(stop.fd > linux.STDERR_FILENO);
+            const self = &instance;
+            try self.open(startup, config);
+            startup.finishStartup();
+            assert(!startup.allocationAllowed());
+            // Nothing has gone out yet, so on failure everything closes as it is.
+            assert(self.io.inFlight() == 0);
+            announceReady(self.listener.socket, self.listener.path()) catch |err| {
+                self.close(startup);
+                return err;
+            };
+            self.serveUntilStopped(stop);
+            try self.stopInOrder(stop);
+            self.close(startup);
+            assert(startup.bytes_live == 0);
+        }
+
+        /// Sets up the table sized from the config's `connections_max` (the limit the
+        /// open-file check counted), the I/O type, the listener at the config's socket path
+        /// and the loop, during startup. Logs and returns the first failure, with everything
+        /// before it closed, except a refused ring, which `serve` logs.
+        fn open(self: *Self, startup: *cc.StartupAllocator, config: *const cc.config.Config) ServeError!void {
+            assert(startup.allocationAllowed());
+            assert(config.connections_max > 0 and config.connections_max <= cc.constants.http_connections_max);
+            const gpa = startup.allocator();
+            self.gpa = gpa;
+            self.table = Table.init(gpa, config.connections_max) catch |err| {
+                std.log.err("connection table of {d}: {t}", .{ config.connections_max, err });
+                return err;
+            };
+            errdefer self.table.deinit(gpa);
+            // Before the listener, so a refused ring leaves only the table to free, and the
+            // socket path is never given up and taken again for the fallback.
+            initIo(&self.io, startup, &self.table, config.proxy_user) catch |err| {
+                if (err != error.RingUnavailable) std.log.err(name ++ ": {t}", .{err});
+                return err;
+            };
+            errdefer self.io.deinit();
+            self.listener = cc.io.listener.open(config.socketPath()) catch |err| {
+                std.log.err("listener {s}: {t}", .{ config.socketPath(), err });
+                return err;
+            };
+            errdefer self.listener.close();
+            const buffers = cc.constants.http_response_buffers_max;
+            self.server = Server.init(startup, &self.io, &self.table, self.listener.socket, buffers, .{}) catch |err| {
+                std.log.err("server loop: {t}", .{err});
+                return err;
+            };
+            assert(self.server.accepting and self.server.finished());
+            assert(self.table.capacity() == config.connections_max);
+        }
+
+        /// Sets up the I/O type in place: the ring's `init` returns it, epoll's fills it.
+        fn initIo(io: *IO, startup: *cc.StartupAllocator, table: *Table, proxy_user: linux.uid_t) ServeError!void {
+            assert(startup.allocationAllowed());
+            assert(table.capacity() > 0);
+            if (IO == Real) {
+                io.* = try Real.init(startup, table, proxy_user);
+            } else {
+                try io.init(startup, table, proxy_user);
             }
         }
-        // Only a stop ends the loop: the loop never stops accepting by itself.
-        assert(self.server.accepting);
-    }
 
-    /// Stops the loop (`Server.stop`), ends the accept in flight by connecting once, and
-    /// ticks until no connection is left. A second stop signal, or `stopNs` passing, ends it early with
-    /// `StopUnfinished`, logged.
-    fn stopInOrder(self: *Serving, signals: *Stop) StopError!void {
-        assert(self.server.accepting);
-        // Read first, so every deadline the stop leads to is set after it.
-        const started = self.real.now();
-        self.server.stop();
-        if (self.server.accept != null) connectOnce(&self.listener.address);
-        // Each tick may set a deadline up to a tick and an idle wait after the reading
-        // above; the margin covers that, so a connection keeping to its deadlines is never
-        // cut off by the bound.
-        const bound = self.server.settings.stopNs() + stop_margin_ns;
-        var ticks: u64 = 0;
-        while (!self.server.finished() and ticks < serve_ticks_max) : (ticks += 1) {
-            if (self.real.now() - started > bound) return self.unfinished("its bound passed");
-            const handled = self.server.tick();
-            switch (signals.requested(if (handled == 0) idle_wait_ns else 0)) {
-                .none => {},
-                .signal => return self.unfinished("a second signal came"),
-                .broken => return self.unfinished("the stop signals' descriptor failed"),
+        /// Ticks the loop until a stop signal, waiting on the signal after a tick that handled
+        /// nothing.
+        fn serveUntilStopped(self: *Self, signals: *Stop) void {
+            assert(self.server.accepting);
+            var ticks: u64 = 0;
+            while (ticks < serve_ticks_max) : (ticks += 1) {
+                const handled = self.server.tick();
+                switch (signals.requested(if (handled == 0) idle_wait_ns else 0)) {
+                    .none => {},
+                    .signal, .broken => break,
+                }
             }
+            // Only a stop ends the loop: the loop never stops accepting by itself.
+            assert(self.server.accepting);
         }
-        // finished means no connection and no accept, and a connection is released only
-        // with nothing in flight, so the ring is empty too.
-        assert(self.real.inFlight() == 0);
-        assert(self.table.count() == 0);
-    }
 
-    fn unfinished(self: *const Serving, why: []const u8) StopError {
-        assert(why.len > 0);
-        assert(!self.server.finished());
-        const err = error.StopUnfinished;
-        std.log.err("stop: {s} with {d} connections open and the accept {s}: {t}", .{
-            why, self.table.count(), if (self.server.accept == null) "done" else "in flight", err,
-        });
-        return err;
-    }
+        /// Stops the loop (`Server.stop`), ends the accept in flight by connecting once, and
+        /// ticks until no connection is left. A second stop signal, or `stopNs` passing, ends it early with
+        /// `StopUnfinished`, logged.
+        fn stopInOrder(self: *Self, signals: *Stop) StopError!void {
+            assert(self.server.accepting);
+            // Read first, so every deadline the stop leads to is set after it.
+            const started = self.io.now();
+            self.server.stop();
+            if (self.server.accept != null) connectOnce(&self.listener.address);
+            // Each tick may set a deadline up to a tick and an idle wait after the reading
+            // above; the margin covers that, so a connection keeping to its deadlines is never
+            // cut off by the bound.
+            const bound = self.server.settings.stopNs() + stop_margin_ns;
+            var ticks: u64 = 0;
+            while (!self.server.finished() and ticks < serve_ticks_max) : (ticks += 1) {
+                if (self.io.now() - started > bound) return self.unfinished("its bound passed");
+                const handled = self.server.tick();
+                switch (signals.requested(if (handled == 0) idle_wait_ns else 0)) {
+                    .none => {},
+                    .signal => return self.unfinished("a second signal came"),
+                    .broken => return self.unfinished("the stop signals' descriptor failed"),
+                }
+            }
+            // finished means no connection and no accept, and a connection is released only
+            // with nothing in flight, so the I/O type is empty too.
+            assert(self.io.inFlight() == 0);
+            assert(self.table.count() == 0);
+        }
 
-    /// Closes the ring, then the listener, then frees the loop's and the table's memory,
-    /// once nothing is left in flight.
-    fn close(self: *Serving, startup: *cc.StartupAllocator) void {
-        assert(self.server.finished());
-        assert(self.real.inFlight() == 0);
-        self.real.deinit();
-        self.listener.close();
-        startup.beginShutdown();
-        self.server.deinit(self.gpa);
-        self.table.deinit(self.gpa);
-    }
-};
+        fn unfinished(self: *const Self, why: []const u8) StopError {
+            assert(why.len > 0);
+            assert(!self.server.finished());
+            const err = error.StopUnfinished;
+            std.log.err("stop: {s} with {d} connections open and the accept {s}: {t}", .{
+                why, self.table.count(), if (self.server.accept == null) "done" else "in flight", err,
+            });
+            return err;
+        }
+
+        /// Closes the I/O type, then the listener, then frees the loop's and the table's memory,
+        /// once nothing is left in flight.
+        fn close(self: *Self, startup: *cc.StartupAllocator) void {
+            assert(self.server.finished());
+            assert(self.io.inFlight() == 0);
+            self.io.deinit();
+            self.listener.close();
+            startup.beginShutdown();
+            self.server.deinit(self.gpa);
+            self.table.deinit(self.gpa);
+        }
+    };
+}
 
 /// Checks the listener the loop is about to accept on (`listenerReady`), then writes the
 /// version line, which says the server is ready. Each failure is logged, and a refused
@@ -736,36 +859,62 @@ const program = "coalition-connection";
 
 test "main: the config path is the one argument after the program's name" {
     const absolute = [_][*:0]const u8{ program, "/etc/coalition-connection/config.zon" };
-    const path = try configPath(.{ .vector = &absolute });
+    const path = try pathOf(&absolute);
     try testing.expectEqualStrings("/etc/coalition-connection/config.zon", path);
     try testing.expectEqual(@as(u8, 0), path[path.len]);
     // A relative path resolves against the working directory, which is the caller's choice.
     const relative = [_][*:0]const u8{ program, "config.zon" };
-    try testing.expectEqualStrings("config.zon", try configPath(.{ .vector = &relative }));
+    try testing.expectEqualStrings("config.zon", try pathOf(&relative));
     // A dash anywhere but first is part of the path.
     const dashed = [_][*:0]const u8{ program, "/etc/coalition-connection/-config.zon" };
-    const dashed_path = try configPath(.{ .vector = &dashed });
+    const dashed_path = try pathOf(&dashed);
     try testing.expectEqualStrings("/etc/coalition-connection/-config.zon", dashed_path);
 }
 
-test "main: no argument, or more than one, is ArgumentCount" {
+/// The config path `command` reads from `vector`, which must choose the automatic I/O type.
+fn pathOf(vector: []const [*:0]const u8) ![:0]const u8 {
+    const parsed = try command(.{ .vector = vector });
+    try testing.expectEqual(IoChoice.automatic, parsed.io);
+    return parsed.config_path;
+}
+
+test "main: no argument, or more than two, is ArgumentCount" {
     const empty_vector = [_][*:0]const u8{};
-    try testing.expectError(error.ArgumentCount, configPath(.{ .vector = &empty_vector }));
+    try testing.expectError(error.ArgumentCount, pathOf(&empty_vector));
     const name_only = [_][*:0]const u8{program};
-    try testing.expectError(error.ArgumentCount, configPath(.{ .vector = &name_only }));
-    const two = [_][*:0]const u8{ program, "/a.zon", "/b.zon" };
-    try testing.expectError(error.ArgumentCount, configPath(.{ .vector = &two }));
-    const empty_second = [_][*:0]const u8{ program, "/a.zon", "" };
-    try testing.expectError(error.ArgumentCount, configPath(.{ .vector = &empty_second }));
+    try testing.expectError(error.ArgumentCount, pathOf(&name_only));
+    const three = [_][*:0]const u8{ program, option_epoll, "/a.zon", "/b.zon" };
+    try testing.expectError(error.ArgumentCount, pathOf(&three));
+}
+
+test "main: --io=epoll before the path chooses epoll; anything else first is OptionUnknown" {
+    const epoll = [_][*:0]const u8{ program, option_epoll, "/etc/coalition-connection/config.zon" };
+    const parsed = try command(.{ .vector = &epoll });
+    try testing.expectEqual(IoChoice.epoll, parsed.io);
+    try testing.expectEqualStrings("/etc/coalition-connection/config.zon", parsed.config_path);
+    // Two paths, a prefix, a longer word, another case, the option's value alone, or an
+    // empty first argument: none is the option.
+    const firsts = [_][*:0]const u8{ "/a.zon", "--io=epol", "--io=epolll", "--io=EPOLL", "epoll", "--io", "" };
+    for (firsts) |first| {
+        const vector = [_][*:0]const u8{ program, first, "/b.zon" };
+        try testing.expectError(error.OptionUnknown, command(.{ .vector = &vector }));
+    }
+    // The path after the option is checked as ever.
+    const alone = [_][*:0]const u8{ program, option_epoll };
+    try testing.expectError(error.PathIsOption, command(.{ .vector = &alone }));
+    const twice = [_][*:0]const u8{ program, option_epoll, option_epoll };
+    try testing.expectError(error.PathIsOption, command(.{ .vector = &twice }));
+    const empty = [_][*:0]const u8{ program, option_epoll, "" };
+    try testing.expectError(error.PathEmpty, command(.{ .vector = &empty }));
 }
 
 test "main: an empty argument is PathEmpty, and one starting with - is PathIsOption" {
     const empty = [_][*:0]const u8{ program, "" };
-    try testing.expectError(error.PathEmpty, configPath(.{ .vector = &empty }));
+    try testing.expectError(error.PathEmpty, pathOf(&empty));
     const options = [_][*:0]const u8{ "-", "-h", "--help", "--version", "--", "-/etc/config.zon" };
     for (options) |option| {
         const vector = [_][*:0]const u8{ program, option };
-        try testing.expectError(error.PathIsOption, configPath(.{ .vector = &vector }));
+        try testing.expectError(error.PathIsOption, pathOf(&vector));
     }
 }
 
@@ -774,7 +923,7 @@ test "main: a path of config_file_path_max bytes is accepted; one byte more is P
     buffer[0] = '/';
     buffer[config_path_max] = 0;
     const longest = [_][*:0]const u8{ program, buffer[0..config_path_max :0] };
-    const path = try configPath(.{ .vector = &longest });
+    const path = try pathOf(&longest);
     try testing.expectEqual(@as(usize, config_path_max), path.len);
     // The path is the argument itself, not a copy.
     try testing.expectEqual(@intFromPtr(&buffer), @intFromPtr(path.ptr));
@@ -783,7 +932,7 @@ test "main: a path of config_file_path_max bytes is accepted; one byte more is P
     buffer[config_path_max] = 'a';
     buffer[config_path_max + 1] = 0;
     const over = [_][*:0]const u8{ program, buffer[0 .. config_path_max + 1 :0] };
-    try testing.expectError(error.PathTooLong, configPath(.{ .vector = &over }));
+    try testing.expectError(error.PathTooLong, pathOf(&over));
 }
 
 test "main: the version line names the program and ends in a newline" {
@@ -1101,7 +1250,7 @@ fn childStartRefusesOverflowUserBeforeConfig() u8 {
     const opened = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(opened) != .SUCCESS) return child_setup_failed;
     if (linux.errno(linux.dup2(@intCast(opened), linux.STDIN_FILENO)) != .SUCCESS) return child_setup_failed;
-    run(config_missing_path, "/proc/self/fd/0") catch |err| return if (err == error.OverflowUser) child_ok else child_wrong_result;
+    run(config_missing_path, "/proc/self/fd/0", .automatic) catch |err| return if (err == error.OverflowUser) child_ok else child_wrong_result;
     return child_wrong_result;
 }
 
@@ -1174,7 +1323,7 @@ fn childRefusesMissingOverflowFile() u8 {
 /// config path that doesn't either. The start must stop at the overflow user file, never
 /// guessing a default, before it reads the config.
 fn childStartRefusesMissingOverflowFile() u8 {
-    run(config_missing_path, "/nonexistent/overflowuid") catch |err| {
+    run(config_missing_path, "/nonexistent/overflowuid", .automatic) catch |err| {
         return if (err == error.OverflowUidUnavailable) child_ok else child_wrong_result;
     };
     return child_wrong_result;
@@ -1259,12 +1408,50 @@ test "main: a TCP listener, or a Unix one on no path, is refused before the loop
     try testing.expect(std.mem.find(u8, logged, "listener unnamed: ListenerNotOnPath\n") != null);
 }
 
+/// A classic BPF instruction, as seccomp filters take them (`struct sock_filter`).
+const SockFilter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
+/// A filter program (`struct sock_fprog`).
+const SockFprog = extern struct { len: u16, filter: [*]const SockFilter };
+
+/// The calling convention a seccomp filter sees (AUDIT_ARCH_*, linux/audit.h). Written
+/// out because the standard library's `linux.AUDIT.ARCH.current` doesn't compile in 0.17.1.
+const audit_arch: u32 = switch (builtin.cpu.arch) {
+    .x86_64 => 0xc000003e,
+    .aarch64 => 0xc00000b7,
+    else => @compileError("refuseRing: add this architecture's AUDIT_ARCH value"),
+};
+
+/// Makes io_uring_setup fail with `errno` for this process from here on, and lets every
+/// other call through, with a seccomp filter, as a container's profile or the
+/// `kernel.io_uring_disabled` sysctl would. For a forked test child only: it can't be undone.
+fn refuseRing(errno: linux.E) error{SeccompFailed}!void {
+    assert(errno != .SUCCESS);
+    assert(@backingInt(errno) <= 0xffff); // SECCOMP_RET_DATA holds 16 bits.
+    const bpf = linux.BPF;
+    const load: u16 = bpf.LD | bpf.W | bpf.ABS;
+    const equal: u16 = bpf.JMP | bpf.JEQ | bpf.K;
+    const filter = [_]SockFilter{
+        .{ .code = load, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "arch") },
+        // Another calling convention: let it through (to the last instruction).
+        .{ .code = equal, .jt = 0, .jf = 3, .k = audit_arch },
+        .{ .code = load, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "nr") },
+        .{ .code = equal, .jt = 0, .jf = 1, .k = @backingInt(linux.SYS.io_uring_setup) },
+        .{ .code = bpf.RET | bpf.K, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(errno)) },
+        .{ .code = bpf.RET | bpf.K, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ALLOW },
+    };
+    const filter_program: SockFprog = .{ .len = filter.len, .filter = &filter };
+    // Without it an unprivileged process may not install a filter.
+    if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)) != .SUCCESS) return error.SeccompFailed;
+    if (linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &filter_program)) != .SUCCESS) return error.SeccompFailed;
+}
+
 /// Connections the served child's table holds.
 const served_connections: u32 = 4;
 
 /// A server run through `serve` in a forked child, on a socket in a directory of the
 /// test's own, as the parent sees it: the child's pid and the read ends of its stdout and
-/// stderr.
+/// stderr. `start` takes the child's I/O choice, and an errno its seccomp filter makes
+/// io_uring_setup fail with (`.SUCCESS` for none), so a test can refuse the ring.
 const ServedChild = struct {
     pid: linux.pid_t,
     stdout: linux.fd_t,
@@ -1273,7 +1460,7 @@ const ServedChild = struct {
     config: cc.config.Config,
 
     /// Makes the directory, then forks a child that serves on `<dir>/s` until stopped.
-    fn start(self: *ServedChild) !void {
+    fn start(self: *ServedChild, io: IoChoice, ring_errno: linux.E) !void {
         var random: [8]u8 = undefined;
         try testing.expectEqual(random.len, linux.getrandom(&random, random.len, 0));
         const tag = std.mem.readInt(u64, &random, .little);
@@ -1298,8 +1485,11 @@ const ServedChild = struct {
         if (pid_rc == 0) {
             if (linux.errno(linux.dup2(out[1], linux.STDOUT_FILENO)) != .SUCCESS) linux.exit_group(child_setup_failed);
             if (linux.errno(linux.dup2(err[1], linux.STDERR_FILENO)) != .SUCCESS) linux.exit_group(child_setup_failed);
+            if (ring_errno != .SUCCESS) refuseRing(ring_errno) catch linux.exit_group(child_setup_failed);
+            // The test runner logs warnings and errors only; the I/O type's line is info.
+            testing.log_level = .info;
             var startup: cc.StartupAllocator = .init(std.heap.page_allocator, cc.constants.memory_budget_bytes);
-            serve(&startup, &self.config) catch linux.exit_group(exit_failure);
+            serve(&startup, &self.config, io) catch linux.exit_group(exit_failure);
             linux.exit_group(if (startup.bytes_live == 0) exit_success else child_wrong_result);
         }
         _ = linux.close(out[1]);
@@ -1411,11 +1601,18 @@ fn clientRead(fd: linux.fd_t, buffer: []u8, want: u32) !u32 {
     return len;
 }
 
-const served_get = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+/// nginx names the client in X-Real-IP; without it the server logs the request at info.
+const served_get = "GET / HTTP/1.1\r\nHost: a\r\nX-Real-IP: 127.0.0.1\r\n\r\n";
 
-test "main: the server answers on its socket, then a stop signal closes the idle connection and exits 0" {
+/// Starts a served child on `io`, with io_uring_setup failing with `ring_errno` unless that
+/// is `.SUCCESS`; gets the page over a kept-alive connection; stops it with SIGTERM, which
+/// closes that idle connection; and checks it exits 0, having logged nothing when `logged`
+/// is empty, and otherwise one line ending in `logged` (the test runner prefixes its own
+/// scope and level).
+fn servesAndStops(io: IoChoice, ring_errno: linux.E, logged: []const u8) !void {
+    assert(io == .automatic or ring_errno == .SUCCESS);
     var child: ServedChild = undefined;
-    try child.start();
+    try child.start(io, ring_errno);
     errdefer child.abandon();
     try child.waitReady();
     const client = try child.connect();
@@ -1433,13 +1630,51 @@ test "main: the server answers on its socket, then a stop signal closes the idle
     const result = try child.finish();
     if (result.status != exit_success) std.debug.print("{s}\n", .{result.stderr[0..result.stderr_len]});
     try testing.expectEqual(exit_success, result.status);
-    // A clean start and stop log nothing.
-    try testing.expectEqual(@as(u32, 0), result.stderr_len);
+    const stderr = result.stderr[0..result.stderr_len];
+    if (logged.len == 0) return testing.expectEqualStrings("", stderr);
+    try testing.expect(std.mem.endsWith(u8, stderr, logged));
+    try testing.expectEqual(@as(usize, 1), std.mem.countScalar(u8, stderr, '\n'));
+}
+
+test "main: the server answers on its socket, then a stop signal closes the idle connection and exits 0" {
+    // A clean start and stop on the ring log nothing.
+    try servesAndStops(.automatic, .SUCCESS, "");
+}
+
+test "main: --io=epoll serves on epoll, saying so in one info line, and stops the same way" {
+    try servesAndStops(.epoll, .SUCCESS, "(info): io: epoll, chosen with --io=epoll\n");
+}
+
+test "main: a ring the kernel refuses falls back to epoll, naming io_uring_setup's errno" {
+    // EPERM is what kernel.io_uring_disabled=2 and Docker's default seccomp profile give;
+    // ENOSYS is what a kernel without io_uring, or a profile that hides it, gives.
+    try servesAndStops(.automatic, .PERM, "(info): io: io_uring refused (io_uring_setup errno 1), using epoll\n");
+    try servesAndStops(.automatic, .NOSYS, "(info): io: io_uring refused (io_uring_setup errno 38), using epoll\n");
+}
+
+test "main: any other error setting up the ring stops the server, without trying epoll" {
+    // ENOMEM is RingResources: the system is short of memory, not refusing io_uring.
+    var child: ServedChild = undefined;
+    try child.start(.automatic, .NOMEM);
+    errdefer child.abandon();
+    const result = try child.finish();
+    try testing.expectEqual(exit_failure, result.status);
+    const stderr = result.stderr[0..result.stderr_len];
+    try testing.expect(std.mem.endsWith(u8, stderr, "(err): io_uring ring: RingResources\n"));
+    // Nothing tried epoll: one line, the error.
+    try testing.expectEqual(@as(usize, 1), std.mem.countScalar(u8, stderr, '\n'));
 }
 
 test "main: a second stop signal with a request still arriving stops at once with StopUnfinished" {
+    try stopsAtSecondSignal(.automatic);
+    try stopsAtSecondSignal(.epoll);
+}
+
+/// On `io`: a stop with a request still arriving waits for it, and a second signal then
+/// stops at once with `StopUnfinished`, logged.
+fn stopsAtSecondSignal(io: IoChoice) !void {
     var child: ServedChild = undefined;
-    try child.start();
+    try child.start(io, .SUCCESS);
     errdefer child.abandon();
     try child.waitReady();
     const client = try child.connect();

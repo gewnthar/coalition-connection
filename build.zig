@@ -37,11 +37,11 @@ pub fn build(b: *std.Build) void {
     addRanges(b, root, target, optimize, test_step);
     addRunners(b, root, target, optimize, seed);
     addStartupTrip(b, target, test_step);
-    // The unit tests, the server's tests and its start, one run per refused server command
-    // line, the range generator's tests and its two runs, one per trip case and one per bad
-    // argument list.
+    // The unit tests, the server's tests and its two starts (one per I/O type), one run per
+    // refused server command line, the range generator's tests and its two runs, one per
+    // trip case and one per bad argument list.
     assert(test_step.dependencies.items.len ==
-        3 + server_refusals.len + 3 + trip.cases.len + trip.bad_arguments.len);
+        4 + server_refusals.len + 3 + trip.cases.len + trip.bad_arguments.len);
 }
 
 /// A command line the server must refuse, what it must log and the status it must exit with.
@@ -60,13 +60,19 @@ const server_refusals = [_]ServerRefusal{
     .{
         .name = "no config path",
         .arguments = &.{},
-        .stderr = "error: usage: coalition-connection <config file> (ArgumentCount)\n",
+        .stderr = "error: usage: coalition-connection [--io=epoll] <config file> (ArgumentCount)\n",
         .exit_code = 2,
     },
     .{
         .name = "an option",
         .arguments = &.{"--help"},
-        .stderr = "error: usage: coalition-connection <config file> (PathIsOption)\n",
+        .stderr = "error: usage: coalition-connection [--io=epoll] <config file> (PathIsOption)\n",
+        .exit_code = 2,
+    },
+    .{
+        .name = "an option other than --io=epoll",
+        .arguments = &.{ "--io=uring", config_missing },
+        .stderr = "error: usage: coalition-connection [--io=epoll] <config file> (OptionUnknown)\n",
         .exit_code = 2,
     },
     .{
@@ -78,10 +84,11 @@ const server_refusals = [_]ServerRefusal{
 };
 
 /// The server program, installed by the default step. `zig build test` runs its tests, then
-/// starts it through tools/serve_check.zig on docs/config.example.zon, with the example's
-/// socket path moved into a directory of the check's own: it must say it is ready, answer a
-/// GET of / with the page over its local socket, and on SIGTERM close the connection and
-/// exit 0, logging nothing. Then it starts it with each command line in `server_refusals`.
+/// starts it through tools/serve_check.zig on docs/config.example.zon, once on each I/O type,
+/// with the example's socket path moved into a directory of the check's own: it must say it
+/// is ready, answer a GET of / with the page over its local socket, and on SIGTERM close the
+/// connection and exit 0, logging nothing but its I/O type's line. Then it starts it with
+/// each command line in `server_refusals`.
 fn addServer(
     b: *std.Build,
     root: *std.Build.Module,
@@ -112,10 +119,12 @@ fn addServer(
 
     const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = module }));
     test_step.dependOn(&run_tests.step);
-    const run = serveCheck(b, exe);
-    // The start runs after the tests, so a failing write shows up as a test first.
-    run.step.dependOn(&run_tests.step);
-    test_step.dependOn(&run.step);
+    for ([_][]const u8{ "automatic", "epoll" }) |io| {
+        const run = serveCheck(b, exe, io);
+        // The start runs after the tests, so a failing write shows up as a test first.
+        run.step.dependOn(&run_tests.step);
+        test_step.dependOn(&run.step);
+    }
     for (server_refusals) |refusal| {
         const refused = b.addRunArtifact(exe);
         refused.setName(b.fmt("coalition-connection refuses {s}", .{refusal.name}));
@@ -129,7 +138,7 @@ fn addServer(
         refused.step.dependOn(&run_tests.step);
         test_step.dependOn(&refused.step);
     }
-    assert(test_step.dependencies.items.len == dependencies_before + 2 + server_refusals.len);
+    assert(test_step.dependencies.items.len == dependencies_before + 3 + server_refusals.len);
 }
 
 /// The files deploy/ci keeps for CI: the two lists it generates from, and what they
@@ -189,10 +198,13 @@ fn addRanges(
     assert(test_step.dependencies.items.len == dependencies_before + 3);
 }
 
-/// The run of tools/serve_check.zig that starts the built server on the example config,
-/// asks it for the page and stops it. The check prints why on failure and exits 1.
-fn serveCheck(b: *std.Build, exe: *std.Build.Step.Compile) *std.Build.Step.Run {
+/// The run of tools/serve_check.zig that starts the built server on the example config, on
+/// the I/O type `io` names (`automatic`, the server's own choice, or `epoll`, through
+/// `--io=epoll`), asks it for the page and stops it. The check prints why on failure and
+/// exits 1.
+fn serveCheck(b: *std.Build, exe: *std.Build.Step.Compile, io: []const u8) *std.Build.Step.Run {
     assert(std.mem.eql(u8, exe.name, "coalition-connection"));
+    assert(std.mem.eql(u8, io, "automatic") or std.mem.eql(u8, io, "epoll"));
     const tool = b.addExecutable(.{
         .name = "serve_check",
         .root_module = b.createModule(.{
@@ -202,10 +214,11 @@ fn serveCheck(b: *std.Build, exe: *std.Build.Step.Compile) *std.Build.Step.Run {
         }),
     });
     const run = b.addRunArtifact(tool);
-    run.setName("coalition-connection serves the page and stops on SIGTERM");
+    run.setName(b.fmt("coalition-connection serves the page and stops on SIGTERM ({s})", .{io}));
     run.addArtifactArg(exe);
     run.addFileArg(b.path("docs/config.example.zon"));
     run.addArg(package.version);
+    run.addArg(io);
     run.expectExitCode(0);
     // Checking stderr also captures it: a passing check prints nothing.
     run.expectStdErrEqual("");

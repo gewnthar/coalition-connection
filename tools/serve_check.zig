@@ -11,9 +11,14 @@
 //!
 //! The server must print its version line once it is ready, answer a kept-alive GET of /
 //! with 200 OK, then on SIGTERM close that connection (the client reads to end of stream)
-//! and exit 0, having written nothing else to stdout and nothing at all to stderr.
+//! and exit 0, having written nothing else to stdout. On stderr it may write only the line
+//! that names its I/O type: on `epoll` (the server started with `--io=epoll`) exactly
+//! `info: io: epoll, chosen with --io=epoll`; on `automatic` nothing where io_uring_setup
+//! works for the check itself, and otherwise exactly the line saying the kernel refused the
+//! ring, with the errno the check gets, so the check passes on a host where io_uring is
+//! switched off without letting a needless fallback through.
 //!
-//! Usage: serve_check <server program> <example config> <version>. Exits 0 when every
+//! Usage: serve_check <server program> <example config> <version> <automatic|epoll>. Exits 0 when every
 //! check holds, 1 otherwise, with the reason and the server's stderr on stderr. Linux
 //! only, like the server.
 
@@ -48,6 +53,14 @@ const status_line = "HTTP/1.1 200 OK\r\n";
 
 const CheckError = error{ SetupFailed, ConfigUnusable, ServerFailed };
 
+/// Which I/O type the server is started on: its own choice, or epoll by `--io=epoll`.
+const Io = enum { automatic, epoll };
+
+/// What the server logs on `--io=epoll`, and what it logs when it falls back to epoll on
+/// its own, with io_uring_setup's errno.
+const logged_epoll = "info: io: epoll, chosen with --io=epoll\n";
+const logged_fallback = "info: io: io_uring refused (io_uring_setup errno {d}), using epoll\n";
+
 /// Paths of the check's own files: the directory, the config in it, and the socket the
 /// server opens there (and the lock file beside it).
 const Paths = struct {
@@ -66,13 +79,15 @@ const Child = struct {
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     const vector = init.args.vector;
-    if (vector.len != 4) {
-        std.debug.print("usage: serve_check <server program> <example config> <version>\n", .{});
+    if (vector.len != 5) {
+        std.debug.print("usage: serve_check <server program> <example config> <version> <automatic|epoll>\n", .{});
         return 1;
     }
     const server = argument(vector[1]) orelse return usage("server path");
     const example = argument(vector[2]) orelse return usage("config path");
     const version = argument(vector[3]) orelse return usage("version");
+    const io = std.meta.stringToEnum(Io, argument(vector[4]) orelse return usage("I/O type")) orelse
+        return usage("I/O type");
     assert(server.len <= argument_max and example.len <= argument_max);
     var paths: Paths = .{};
     makePaths(&paths) catch |err| {
@@ -81,7 +96,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     };
     // Every path lies inside the check's own directory, so removing them touches nothing else.
     assert(std.mem.startsWith(u8, std.mem.sliceTo(&paths.socket, 0), std.mem.sliceTo(&paths.dir, 0)));
-    const checked = check(server, example, version, &paths);
+    const checked = check(server, example, version, io, &paths);
     removePaths(&paths);
     checked catch |err| {
         std.debug.print("serve_check: {t}\n", .{err});
@@ -135,11 +150,11 @@ fn removePaths(paths: *const Paths) void {
 }
 
 /// Writes the config, starts the server, talks to it, stops it and checks its exit.
-fn check(server: [:0]const u8, example: [:0]const u8, version: []const u8, paths: *const Paths) CheckError!void {
+fn check(server: [:0]const u8, example: [:0]const u8, version: []const u8, io: Io, paths: *const Paths) CheckError!void {
     assert(server.len > 0 and example.len > 0);
     assert(version.len > 0);
     try writeConfig(example, paths);
-    const child = try spawn(server, &paths.config);
+    const child = try spawn(server, &paths.config, io);
     defer _ = linux.close(child.stdout);
     defer _ = linux.close(child.stderr);
     const talked = talk(child, version, &paths.socket);
@@ -147,14 +162,19 @@ fn check(server: [:0]const u8, example: [:0]const u8, version: []const u8, paths
     const status = waitExit(child.pid);
     var stderr: [4096]u8 = undefined;
     const stderr_len = readAll(child.stderr, &stderr) catch 0;
-    if (stderr_len > 0) std.debug.print("serve_check: the server's stderr:\n{s}\n", .{stderr[0..stderr_len]});
+    // A clean start and stop log nothing but the I/O type's line.
+    const logged_only = loggedOnly(io, stderr[0..stderr_len]);
+    const failed = if (talked) |_| status != 0 else |_| true;
+    if (stderr_len > 0 and (failed or !logged_only)) {
+        std.debug.print("serve_check: the server's stderr:\n{s}\n", .{stderr[0..stderr_len]});
+    }
     try talked;
     const exit = status orelse return error.ServerFailed;
     if (exit != 0) {
         std.debug.print("serve_check: the server exited {d} after SIGTERM\n", .{exit});
         return error.ServerFailed;
     }
-    if (stderr_len > 0) return error.ServerFailed; // A clean start and stop log nothing.
+    if (!logged_only) return error.ServerFailed;
     var rest: [64]u8 = undefined;
     const extra = readAll(child.stdout, &rest) catch return error.ServerFailed;
     if (extra > 0) {
@@ -215,8 +235,16 @@ fn openFile(path: [*:0]const u8, flags: linux.O, mode: linux.mode_t) CheckError!
 
 /// Starts `server` with the config as its one argument and an empty environment, its
 /// stdout and stderr on pipes.
-fn spawn(server: [:0]const u8, config: [*:0]const u8) CheckError!Child {
+fn spawn(server: [:0]const u8, config: [*:0]const u8, io: Io) CheckError!Child {
     assert(server.len > 0);
+    const argv_automatic = [_:null]?[*:0]const u8{ server, config };
+    const argv_epoll = [_:null]?[*:0]const u8{ server, "--io=epoll", config };
+    const argv: [*:null]const ?[*:0]const u8 = switch (io) {
+        .automatic => &argv_automatic,
+        .epoll => &argv_epoll,
+    };
+    // The check's own config, in its own directory under /tmp.
+    assert(config[0] == '/');
     var out: [2]linux.fd_t = undefined;
     var err: [2]linux.fd_t = undefined;
     if (linux.errno(linux.pipe2(&out, .{ .CLOEXEC = true })) != .SUCCESS) return error.SetupFailed;
@@ -226,9 +254,8 @@ fn spawn(server: [:0]const u8, config: [*:0]const u8) CheckError!Child {
     if (pid_rc == 0) {
         if (linux.errno(linux.dup2(out[1], linux.STDOUT_FILENO)) != .SUCCESS) linux.exit_group(126);
         if (linux.errno(linux.dup2(err[1], linux.STDERR_FILENO)) != .SUCCESS) linux.exit_group(126);
-        const argv = [_:null]?[*:0]const u8{ server, config };
         const envp = [_:null]?[*:0]const u8{};
-        _ = linux.execve(server, &argv, &envp);
+        _ = linux.execve(server, argv, &envp);
         linux.exit_group(127); // execve returns only when it failed.
     }
     _ = linux.close(out[1]);
@@ -236,6 +263,45 @@ fn spawn(server: [:0]const u8, config: [*:0]const u8) CheckError!Child {
     const child: Child = .{ .pid = @intCast(pid_rc), .stdout = out[0], .stderr = err[0] };
     assert(child.pid > 0);
     return child;
+}
+
+/// Whether `stderr` is exactly what a clean start and stop on `io` logs: on `epoll`, its
+/// line; on `automatic`, nothing where this host's io_uring_setup works, and otherwise the
+/// fallback's line with the errno it fails with here (`ringErrno`), so a server that falls
+/// back where it shouldn't, or names the wrong errno, fails the check.
+fn loggedOnly(io: Io, stderr: []const u8) bool {
+    var expected_bytes: [128]u8 = undefined;
+    const expected: []const u8 = switch (io) {
+        .epoll => logged_epoll,
+        .automatic => switch (ringErrno()) {
+            .SUCCESS => "",
+            else => |err| std.fmt.bufPrint(&expected_bytes, logged_fallback, .{@backingInt(err)}) catch
+                return false,
+        },
+    };
+    assert(expected.len == 0 or expected[expected.len - 1] == '\n');
+    assert(expected.len < expected_bytes.len);
+    if (!std.mem.eql(u8, stderr, expected)) {
+        std.debug.print("serve_check: expected the server to log {s}\n", .{if (expected.len == 0) "nothing" else expected});
+        return false;
+    }
+    return true;
+}
+
+/// The errno io_uring_setup fails with in this process, `.SUCCESS` when it works, as the
+/// server's own start sees it: the check and the server run under the same kernel and the
+/// same seccomp filter.
+fn ringErrno() linux.E {
+    var params = std.mem.zeroes(linux.io_uring_params);
+    const rc = linux.io_uring_setup(1, &params);
+    const err = linux.errno(rc);
+    if (err == .SUCCESS) {
+        // The kernel fills in the queue it made, of at least the one entry asked for.
+        assert(params.sq_entries >= 1);
+        assert(rc <= std.math.maxInt(linux.fd_t));
+        _ = linux.close(@intCast(rc));
+    }
+    return err;
 }
 
 /// Waits for the version line, asks for the page on a kept-alive connection, checks the

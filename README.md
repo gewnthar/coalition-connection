@@ -24,8 +24,8 @@ zig build fuzz --release=safe -Dseed=1   # seeded fuzzer
 zig build sim --release=safe -Dseed=1    # seeded deterministic simulation
 ```
 
-The first line installs the server as `zig-out/bin/coalition-connection`. It takes one
-argument, the path of its config file, and [docs/config.example.zon](docs/config.example.zon)
+The first line installs the server as `zig-out/bin/coalition-connection`. It takes the
+path of its config file, optionally preceded by `--io=epoll` (below), and [docs/config.example.zon](docs/config.example.zon)
 is a working example. It serves on a local socket at the config's `socket_path`, whose
 directory must be owned by you (or root), writable by nobody else, and carry no ACL. The
 example's `/run/coalition-connection` is the service's, so once the first line has made
@@ -50,6 +50,15 @@ stops it: it closes idle connections, answers requests already arriving, and exi
 every connection is closed. A stop waits at most about three minutes for a slow client
 (the read and write timeouts and the retries after them), so a supervisor's stop timeout
 should allow that long. A second Ctrl-C stops it at once.
+
+The server runs on io_uring where the kernel allows it and on epoll where it doesn't:
+RHEL 10 and AlmaLinux 10 switch io_uring off (`kernel.io_uring_disabled=2`), and container
+seccomp profiles usually block it. On io_uring it logs nothing about it. When the kernel
+refuses the ring it logs one line, `info: io: io_uring refused (io_uring_setup errno 1),
+using epoll`, and serves the same way on epoll. To run on epoll where io_uring works, for a
+test or by choice, put `--io=epoll` before the config path; it then logs `info: io: epoll,
+chosen with --io=epoll`. Any other error setting up io_uring still stops the server. `zig
+build test` starts the server once each way.
 
 The config file must be owned by the user the server runs as or by root, and the server
 refuses one that its group or others can write. A checkout made under a umask such as 002
