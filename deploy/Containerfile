@@ -1,0 +1,15 @@
+# The app's image: the ReleaseSafe server binary and nothing else, on an empty base. Build
+# the binary first (`zig build --release=safe`), then, from the repository's root, build
+# with the binary's folder as the context, so nothing else in the checkout reaches the
+# image or the build:
+#
+#   podman build -f deploy/Containerfile -t localhost/coalition-connection:local zig-out/bin
+#
+# The binary is static and makes its own system calls, so it needs no libc, shell or other
+# file from a base image. The runtime gives the container /proc, which startup reads, and
+# makes the mount points the unit names.
+FROM scratch
+COPY --chmod=0555 coalition-connection /usr/bin/coalition-connection
+# The app's own user and group, never root. deploy/README.md says why 10001.
+USER 10001:10001
+ENTRYPOINT ["/usr/bin/coalition-connection"]
