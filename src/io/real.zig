@@ -721,7 +721,7 @@ pub const Real = struct {
             // A bad descriptor (a socket closed while its send was in flight), address, flag
             // or length, or a Fast Open this type never asks for: each means a bug in this
             // file or its caller, so the process stops with the reason.
-            .bug => std.debug.panic("io_uring send: errno {d}", .{@backingInt(err)}),
+            .bug => std.debug.panic("send: errno {d}", .{@backingInt(err)}),
             .peer_down_undocumented => {
                 self.send_errno_undocumented_count += 1;
                 self.send_errno_undocumented_last = err;
@@ -748,7 +748,7 @@ pub const Real = struct {
             .peer_down => return error.PeerDown,
             .backpressure => return error.Backpressure,
             .canceled => return error.Canceled,
-            .bug => std.debug.panic("io_uring receive: errno {d}", .{@backingInt(err)}),
+            .bug => std.debug.panic("receive: errno {d}", .{@backingInt(err)}),
             .peer_down_undocumented => {
                 self.receive_errno_undocumented_count += 1;
                 self.receive_errno_undocumented_last = err;
@@ -889,7 +889,7 @@ pub const Real = struct {
         const result: io.AcceptError = switch (acceptErrno(err)) {
             .peer_down => error.PeerDown,
             .backpressure => error.Backpressure,
-            .bug => std.debug.panic("io_uring accept: errno {d}", .{@backingInt(err)}),
+            .bug => std.debug.panic("accept: errno {d}", .{@backingInt(err)}),
             .backpressure_undocumented => undocumented: {
                 self.accept_errno_undocumented_count += 1;
                 self.accept_errno_undocumented_last = err;
