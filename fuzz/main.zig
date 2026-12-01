@@ -35,6 +35,10 @@
 //!                  exactly the ranges written and render into an ipset in order; those
 //!                  mutated once, which must be refused whole or keep only ranges that meet
 //!                  every rule (see fuzz/cloudflare_ranges.zig).
+//!   router         valid heads with any method, version, path, query and fields, through
+//!                  the parser, the router and the writer, checked byte for byte against a
+//!                  model that knows the answer from what was drawn, in a buffer of exactly
+//!                  the response's length and one byte short (see fuzz/router.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -47,6 +51,7 @@ const connection_state_fuzz = @import("connection_state.zig");
 const startup_allocator_fuzz = @import("startup_allocator.zig");
 const client_ip_fuzz = @import("client_ip.zig");
 const cloudflare_ranges_fuzz = @import("cloudflare_ranges.zig");
+const router_fuzz = @import("router.zig");
 
 const capacity: u32 = 16;
 const Queue = cc.BoundedQueue(u32, capacity);
@@ -1079,6 +1084,7 @@ pub fn main() FuzzError!void {
     try startup_allocator_fuzz.run(seed);
     try client_ip_fuzz.run(seed);
     try cloudflare_ranges_fuzz.run(seed);
+    try router_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };
