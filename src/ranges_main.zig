@@ -693,3 +693,96 @@ test "ranges: deploy/ci's range files are exactly what its two lists generate" {
     try testing.expectEqualStrings(@embedFile("ci_ipset_ipv4"), try ranges.renderIpset(&ip4, &buffer));
     try testing.expectEqualStrings(@embedFile("ci_ipset_ipv6"), try ranges.renderIpset(&ip6, &buffer));
 }
+
+/// A Unix SEQPACKET socketpair: each read returns one packet, at most, so a test can make
+/// `readAll` see exactly as many short reads as it sends packets.
+const PacketPair = struct {
+    reader: linux.fd_t,
+    writer: linux.fd_t,
+
+    fn init() !PacketPair {
+        var fds: [2]linux.fd_t = undefined;
+        const flags = linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC;
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, flags, 0, &fds)));
+        return .{ .reader = fds[0], .writer = fds[1] };
+    }
+
+    /// Sends `count` one-byte packets, '0', '1', ... in turn.
+    fn send(pair: *const PacketPair, count: u32) !void {
+        assert(count <= 10);
+        var index: u32 = 0;
+        while (index < count) : (index += 1) {
+            const byte: [1]u8 = .{'0' + @as(u8, @intCast(index))};
+            try testing.expectEqual(@as(usize, 1), linux.write(pair.writer, &byte, byte.len));
+        }
+    }
+
+    /// Closes the writing end, so a read past the packets sent reports end of file.
+    fn closeWriter(pair: *PacketPair) void {
+        assert(pair.writer >= 0);
+        _ = linux.close(pair.writer);
+        pair.writer = -1;
+    }
+
+    fn deinit(pair: *PacketPair) void {
+        if (pair.writer >= 0) _ = linux.close(pair.writer);
+        _ = linux.close(pair.reader);
+    }
+};
+
+test "ranges: readAll takes short reads up to its bound, then end of file" {
+    var pair: PacketPair = try .init();
+    defer pair.deinit();
+    // One read fewer than the bound brings bytes; the last read the bound allows sees end
+    // of file.
+    comptime assert(io_attempts_max == 8); // The bytes checked below are seven packets.
+    try pair.send(io_attempts_max - 1);
+    pair.closeWriter();
+    var room: [64]u8 = @splat(0);
+    var errno: linux.E = .SUCCESS;
+    const len = try readAll(pair.reader, &room, &errno);
+    try testing.expectEqual(io_attempts_max - 1, len);
+    try testing.expectEqualStrings("0123456", room[0..len]);
+    try testing.expectEqual(linux.E.SUCCESS, errno);
+}
+
+test "ranges: readAll fails as ListReadFailed with EIO when the bound runs out before end of file" {
+    var pair: PacketPair = try .init();
+    defer pair.deinit();
+    // Every read the bound allows brings a byte, so end of file is never seen.
+    try pair.send(io_attempts_max);
+    pair.closeWriter();
+    var room: [64]u8 = @splat(0);
+    var errno: linux.E = .SUCCESS;
+    try testing.expectError(error.ListReadFailed, readAll(pair.reader, &room, &errno));
+    try testing.expectEqual(linux.E.IO, errno);
+}
+
+test "ranges: readAll stops at a full buffer without reading on" {
+    var pair: PacketPair = try .init();
+    defer pair.deinit();
+    // The writer stays open: one more read would find nothing and fail as EAGAIN.
+    var flags_rc = linux.fcntl(pair.reader, linux.F.GETFL, 0);
+    flags_rc |= @as(u32, @bitCast(linux.O{ .NONBLOCK = true }));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(pair.reader, linux.F.SETFL, flags_rc)));
+    try pair.send(3);
+    var room: [3]u8 = @splat(0);
+    var errno: linux.E = .SUCCESS;
+    try testing.expectEqual(@as(u32, 3), try readAll(pair.reader, &room, &errno));
+    try testing.expectEqualStrings("012", &room);
+    try testing.expectEqual(linux.E.SUCCESS, errno);
+}
+
+test "ranges: readAll names the errno of a read that fails" {
+    var pair: PacketPair = try .init();
+    defer pair.deinit();
+    var flags_rc = linux.fcntl(pair.reader, linux.F.GETFL, 0);
+    flags_rc |= @as(u32, @bitCast(linux.O{ .NONBLOCK = true }));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(pair.reader, linux.F.SETFL, flags_rc)));
+    // Two bytes come, then a read finds nothing with the writer still open.
+    try pair.send(2);
+    var room: [8]u8 = @splat(0);
+    var errno: linux.E = .SUCCESS;
+    try testing.expectError(error.ListReadFailed, readAll(pair.reader, &room, &errno));
+    try testing.expectEqual(linux.E.AGAIN, errno);
+}
