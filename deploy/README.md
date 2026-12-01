@@ -10,9 +10,13 @@ later slices. The units need Podman 5.1 or later.
 | `nginx.container` | nginx: ends TLS from Cloudflare, applies the Cloudflare rules, proxies to the app's local socket | `~/.config/containers/systemd/` | `nginx.service` |
 | `coalition-connection-run.volume` | The directory the app makes its socket in, shared with nginx | `~/.config/containers/systemd/` | `coalition-connection-run-volume.service` |
 | `nginx/nginx.conf` | nginx's config | `~/.config/coalition-connection/nginx/` | - |
+| `coalition-connection-ranges@.service` | Root system unit: refreshes Cloudflare's ranges for nginx and firewalld | `/etc/systemd/system/` | `coalition-connection-ranges@<user>.service` |
+| `coalition-connection-ranges@.timer` | Starts the refresh once a day | `/etc/systemd/system/` | `coalition-connection-ranges@<user>.timer` |
+| `ranges-install.sh` | The refresh's root step: installs the checked files and reloads | `/usr/local/libexec/coalition-connection/ranges-install` | - |
 | `ci/` | Fixtures for CI only: never installed | - | - |
 
-All paths are under the service user's home. Beside `nginx.conf` go `site-hosts.map`, one
+The first three rows are under the service user's home; the refresh's three files are the
+host's, owned by root. Beside `nginx.conf` go `site-hosts.map`, one
 `<host> 1;` line for each name the site answers to (a request naming any other host is
 closed unanswered), and a `cloudflare/` folder with three files:
 
@@ -85,6 +89,38 @@ the same time exits 1 with `OutputBusy`.
 `ci/ips-v4` and `ci/ips-v6` hold documentation ranges (RFC 5737 and RFC 3849) in place of
 Cloudflare's; `ci/real-ip.conf`, `ci/ranges.geo` and the two ipset files are what the
 command writes from them, and `zig build test` fails if they differ. CI runs `nginx -t` on
-the two nginx files; the ipset files are checked only against those fixtures until the
-slice that loads them into firewalld. That later slice also refreshes all four files on a
-timer.
+the two nginx files; the ipset files are checked only against those fixtures.
+
+### Refreshing the ranges
+
+Cloudflare changes its ranges now and then, so a root system timer fetches them once a
+day (`coalition-connection-ranges@<user>.timer`, where `<user>` is the service user). Root
+is kept to the install:
+
+1. As a dynamic user in a sandbox, curl downloads both lists over HTTPS and
+   `coalition-connection-ranges` (installed at `/usr/local/bin/`) checks them and writes
+   the four files into its state directory. A failed download or a refused list stops the
+   run there, and the files in use stay as they were.
+2. `ranges-install` runs as root, but never opens a path in the service user's home: it
+   hands the nginx files over in a directory of its own under `/run`, and everything in
+   the home runs as the service user. When the files differ from those in use, each is
+   written beside the file it replaces, with that file's mode and SELinux label, so
+   nginx's container can still read it. The ipsets go into `/etc/firewalld/ipsets/` and
+   must pass `firewall-cmd --check-config`; the nginx files go in and must pass `nginx -t`
+   in the running container. Then firewalld and the service user's nginx reload
+   (`ReloadSignal=SIGHUP` in `nginx.container`). If any of this fails, every old file is
+   put back, so nothing new stays installed.
+
+The nginx files must already exist for a refresh to replace them, so set them up once by
+hand, running `coalition-connection-ranges` on the two lists as above. Then install and
+start the timer:
+
+```
+install -D -m 0755 ranges-install.sh /usr/local/libexec/coalition-connection/ranges-install
+install -m 0644 coalition-connection-ranges@.service coalition-connection-ranges@.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now coalition-connection-ranges@<user>.timer
+```
+
+`systemctl start coalition-connection-ranges@<user>.service` runs a refresh at once, and
+`journalctl -u coalition-connection-ranges@<user>.service` shows what it did.

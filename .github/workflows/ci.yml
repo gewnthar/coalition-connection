@@ -80,6 +80,28 @@ jobs:
       - name: Simulation (fixed seed)
         run: zig build sim --release=safe -Dseed=1
 
+      - name: The ranges refresh's units and install script
+        run: |
+          set -euo pipefail
+          shellcheck deploy/ranges-install.sh
+          # systemd-analyze verify checks every Exec line's program exists, so the two are
+          # put where the unit names them: the program as built above, the script as is.
+          sudo install -D -m 0755 zig-out/bin/coalition-connection-ranges /usr/local/bin/coalition-connection-ranges
+          sudo install -D -m 0755 deploy/ranges-install.sh /usr/local/libexec/coalition-connection/ranges-install
+          systemd-analyze verify --man=no deploy/coalition-connection-ranges@.service \
+            deploy/coalition-connection-ranges@.timer 2>&1 | tee "$RUNNER_TEMP/verify.out"
+          if [ -s "$RUNNER_TEMP/verify.out" ]; then
+            echo "systemd-analyze verify reported the lines above" >&2
+            exit 1
+          fi
+          # The unprivileged steps stay sandboxed, and only the install runs as root.
+          unit=deploy/coalition-connection-ranges@.service
+          for line in '^DynamicUser=yes$' '^NoNewPrivileges=yes$' '^ProtectSystem=strict$' \
+            '^ProtectHome=yes$' '^CapabilityBoundingSet=$' '^ExecStartPost=\+/usr/local/libexec/coalition-connection/ranges-install '; do
+            grep -Eq -- "$line" "$unit" || { echo "$unit is missing $line" >&2; exit 1; }
+          done
+          test "$(grep -c '^Exec[A-Za-z]*=+' "$unit")" -eq 1
+
   # Zig's next release can reject code 0.17.1 accepts: master's operator precedence rule
   # refuses `a | b << 8` and an unparenthesized mix of `or` and `and`. This job reads this
   # repository's .zig and .zon files with Zig master's `zig ast-check`, so such code is seen
@@ -320,6 +342,7 @@ jobs:
           has ':/run/coalition-connection:ro,Z( |$)' "the socket directory, read-only and labeled"
           has 'coalition-connection-origin-key,type=mount,target=/run/secrets/origin.key,uid=101,gid=101,mode=0400' "the origin key as nginx's secret"
           has '^LimitCORE=0$' "no core dumps"
+          has '^ExecReload=.*SIGHUP' "a reload that sends nginx SIGHUP"
           # Never privileged, never unlabeled, never a published port of its own.
           if grep -Eq -- '--privileged|label=disable|--publish|--read-only=false' "$RUNNER_TEMP/nginx.service"; then
             echo "nginx.service runs privileged, unlabeled, publishes a port or has a writable root" >&2
