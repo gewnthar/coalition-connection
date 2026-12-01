@@ -1,15 +1,17 @@
 //! Receive workload for the simulation run.
 //!
-//! Every connection's client sends the same three requests a byte at a time
-//! (`Sim.setClientStream` with a chunk bound of 1): a GET kept alive, a POST with a body,
-//! and a GET that asks to close. Connections come in through one accept kept in flight, and
+//! Every connection's client sends three requests a byte at a time (`Sim.setClientStream`
+//! with a chunk bound of 1): a GET kept alive, a POST with a body, and a GET that asks to
+//! close. Each request's path spells the connection's own id (`Sim.clientByte`), so no two
+//! connections send the same bytes. Connections come in through one accept kept in flight, and
 //! the workload drives each one through the connection state machine
 //! (`src/live/connection_state.zig`), as the server loop will: it turns every completion,
 //! parse result and deadline into an event, carries out the transition's action, and moves
 //! the entry only through `Table.setState`. A complete request is answered with a fixed
 //! response; a client that closes or resets mid-request ends its connection; a client that
 //! goes silent, or stops reading, meets its deadline and is dropped; a connection whose drops
-//! run out is cancelled; and a connection with nothing left in flight is released, its entry
+//! run out is cancelled, again on its next deadline when a cancel misses (drawn by the
+//! simulator, with `Sim.setCancelMisses`) and leaves its receive or send stuck; and a connection with nothing left in flight is released, its entry
 //! handed to the next arrival.
 //!
 //! Faults, short reads, silent clients, stuck sends and failing drops are all drawn by the
@@ -19,7 +21,7 @@
 //!   - a connection is half-duplex: never a receive and a send in flight at once, and never
 //!     two of either, with at most one cancel beside them, all as the table counts them;
 //!   - every complete request holds exactly the bytes its client sent for it, in order, so
-//!     no receive lost, repeated or misplaced a byte;
+//!     no receive lost, repeated or misplaced a byte, or took another connection's;
 //!   - a new connection, a reused entry's included, starts with an empty head scan and an
 //!     empty request buffer, its client's stream from the first byte;
 //!   - a cancelled receive or send completes once, with Canceled, only after a cancel;
@@ -47,9 +49,10 @@ pub const Error = error{InvariantBroken};
 const capacity: u32 = 64;
 
 /// What every client sends, then it closes: two requests kept alive and one that closes.
-const request_get = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-const request_post = "POST /f HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nok";
-const request_close = "GET /c HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+/// Each path is a run of `Sim.client_stamp`s, which the client sends as its connection's id.
+const request_get = "GET /~~~~~~~~~~~~~~~~ HTTP/1.1\r\nHost: a\r\n\r\n";
+const request_post = "POST /~~~~~~~~~~~~~~~~ HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nok";
+const request_close = "GET /~~~~~~~~~~~~~~~~ HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
 const client_stream = request_get ++ request_post ++ request_close;
 const client_requests: u32 = 3;
 
@@ -63,6 +66,8 @@ const fault_percent: u8 = 1;
 const stick_percent: u8 = 1;
 /// Half the drops fail, so some connections run out of drops and are cancelled.
 const drop_fail_percent: u8 = 50;
+/// A quarter of the cancels miss, so some connections are cancelled more than once.
+const cancel_miss_percent: u8 = 25;
 
 /// Deadlines in ticks, scaled down from the server's seconds so a run sees each of them
 /// many times: a byte takes at most `sim_completion_delay_ticks_max` ticks, so a request of
@@ -91,6 +96,23 @@ comptime {
     assert(request_post.len * (constants.sim_completion_delay_ticks_max + 1) < read_ticks);
     assert(workload_ticks + settle_ticks_max < constants.sim_ticks_max);
     assert(client_requests <= constants.http_requests_per_connection_max);
+    // Each request spells its connection's whole id.
+    for ([_][]const u8{ request_get, request_post, request_close }) |request| {
+        const stamps = std.mem.count(u8, request, &.{io.sim.client_stamp});
+        assert(stamps == io.sim.client_stamp_len);
+        const first = std.mem.indexOfScalar(u8, request, io.sim.client_stamp).?;
+        assert(std.mem.allEqual(u8, request[first..][0..stamps], io.sim.client_stamp));
+    }
+}
+
+/// Whether `bytes`, taken from offset `at` of the client stream, are what `peer`'s client
+/// sent there, byte for byte, its stamps spelling its own id.
+fn sentBy(peer: io.PeerId, at: u32, bytes: []const u8) bool {
+    assert(at + bytes.len <= client_stream.len);
+    for (bytes, at..) |byte, offset| {
+        if (byte != io.sim.clientByte(client_stream, peer, @intCast(offset))) return false;
+    }
+    return true;
 }
 
 /// What a run did. Two runs with the same seed must match field for field.
@@ -122,6 +144,8 @@ pub const Counts = struct {
     cancels_given_up: u32 = 0,
     cancels: u32 = 0,
     canceled: u32 = 0,
+    /// Cancels the simulator drew as missed: they reached nothing.
+    cancels_missed: u32 = 0,
     releases: u32 = 0,
     trace: u64 = fnv_offset,
 };
@@ -415,8 +439,7 @@ fn classify(w: *Workload, index: u32) Error!machine.Received {
     if (conn.filled > request_len) return error.InvariantBroken;
     if (conn.filled < request_len) return .body_short;
     // Every byte of the request is the client's, in order.
-    const expected = client_stream[conn.stream_at..][0..request_len];
-    if (!std.mem.eql(u8, buffer[0..request_len], expected)) return error.InvariantBroken;
+    if (!sentBy(conn.peer, conn.stream_at, buffer[0..request_len])) return error.InvariantBroken;
     conn.stream_at += request_len;
     conn.requests += 1;
     w.counts.requests += 1;
@@ -454,8 +477,7 @@ fn onReceived(w: *Workload, index: u32, result: io.ReceiveError!u32) Error!void 
     // Everything in so far is the client's stream from this request's start, byte for byte,
     // so a lost, repeated or misplaced byte is caught at once, in a head or a body.
     if (conn.stream_at + conn.filled > client_stream.len) return error.InvariantBroken;
-    const sent = client_stream[conn.stream_at..][0..conn.filled];
-    if (!std.mem.eql(u8, bufferOf(w, index)[0..conn.filled], sent)) return error.InvariantBroken;
+    if (!sentBy(conn.peer, conn.stream_at, bufferOf(w, index)[0..conn.filled])) return error.InvariantBroken;
     const received = try classify(w, index);
     // Short of the request's end, the next receive goes on after what is in.
     return apply(w, index, .{ .received = received });
@@ -638,6 +660,7 @@ fn checkEnd(w: *const Workload) Error!void {
     // A seed that reaches none of these paths tests too little.
     if (c.complete_clients == 0 or c.reused == 0 or c.receive_ended == 0) return error.InvariantBroken;
     if (c.read_deadlines == 0 or c.exhausted == 0 or c.cancels == 0 or c.canceled == 0) return error.InvariantBroken;
+    if (c.cancels_missed == 0) return error.InvariantBroken;
 }
 
 fn runOnce(seed: u64, w: *Workload) Error!Counts {
@@ -661,6 +684,7 @@ fn runOnce(seed: u64, w: *Workload) Error!Counts {
     };
     w.sim.setDropFaults(stick_percent, drop_fail_percent);
     w.sim.setClientStream(client_stream, 1);
+    w.sim.setCancelMisses(cancel_miss_percent);
     w.sim.attachTable(&table);
     errdefer std.debug.print("sim: receives failed at tick {d}\n", .{w.sim.ticks});
 
@@ -671,6 +695,7 @@ fn runOnce(seed: u64, w: *Workload) Error!Counts {
         if (tick == settle_ticks_max) return error.InvariantBroken;
         try step(w, false);
     }
+    w.counts.cancels_missed = w.sim.cancels_missed;
     try checkEnd(w);
     assert(w.sim.ticks <= constants.sim_ticks_max);
     startup.beginShutdown();

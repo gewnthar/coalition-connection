@@ -74,7 +74,8 @@ const pinned = struct {
     const connections: Pin = .{ .trace = 0xf6d979f476af13f8, .counts = 0x818efbdae248ebcc };
     const accepts: Pin = .{ .trace = 0xda27721bd366576c, .counts = 0xf6aadac9a838b64f };
     const drops: Pin = .{ .trace = 0x498bfd03c452efde, .counts = 0x4f740b1b9d67a17f };
-    const receives: Pin = .{ .trace = 0xbaf4ee6169dc07e4, .counts = 0x2d77c852a2f8de4a };
+    /// Moved when each client began spelling its connection's id and cancels began to miss.
+    const receives: Pin = .{ .trace = 0xb02bb48413142ef7, .counts = 0xad2a1731be61b9d9 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -410,7 +411,7 @@ fn runReceives(seed: u64) SimError!void {
     std.debug.print("sim: receives accepts={d} reused={d} receives={d} bytes={d}\n", .{ receives.accepts, receives.reused, receives.receives, receives.bytes });
     std.debug.print("sim: receives requests={d} complete_clients={d} ended={d} sends={d}\n", .{ receives.requests, receives.complete_clients, receives.receive_ended, receives.sends });
     std.debug.print("sim: receives refused={d} retries={d} read_deadlines={d} write_deadlines={d}\n", .{ receives.refused, receives.retries, receives.read_deadlines, receives.write_deadlines });
-    std.debug.print("sim: receives drops={d} exhausted={d} cancels={d} canceled={d} releases={d}\n", .{ receives.drops, receives.exhausted, receives.cancels, receives.canceled, receives.releases });
+    std.debug.print("sim: receives drops={d} exhausted={d} cancels={d} missed={d} canceled={d} releases={d}\n", .{ receives.drops, receives.exhausted, receives.cancels, receives.cancels_missed, receives.canceled, receives.releases });
     assert(receives.releases == receives.accepts);
     assert(receives.requests >= receives.complete_clients);
     try checkPinned(seed, "receives", "trace", receives.trace, pinned.receives.trace);
