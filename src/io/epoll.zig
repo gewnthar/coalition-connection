@@ -798,8 +798,11 @@ const stuck_polls: u32 = 20;
 const fill_chunk_bytes: u32 = 4096;
 const fill_writes_max: u32 = 4096;
 
-/// The fixture's table: the peer and three spare entries.
-const fixture_table_size: u32 = 4;
+/// Entries the cancel tests take: one for each cancel the shares keep room for.
+const cancel_entries: u32 = io.SlotShare.cancels_max;
+
+/// The fixture's table: the peer, three spare entries, and the cancels' entries.
+const fixture_table_size: u32 = 4 + cancel_entries;
 
 /// Sets up either real type in place: the io_uring type returns itself, the epoll type
 /// fills the memory given.
@@ -1442,5 +1445,216 @@ test "both types: a peer that resets the connection mid-send fails the send with
         try testing.expectEqual(@as(u64, 0), fixture.io.send_errno_undocumented_count);
         closeFirst(&fixture.table, peer);
         try testing.expectEqual(pair.server, try fixture.table.release(peer));
+    }
+}
+
+/// Polls until `want` completions have arrived, reading whatever `remote` has received
+/// after each empty poll so sends parked on a full socket buffer can finish; or fails.
+fn pollDraining(target: anytype, completions: []io.Completion, want: u32, remote: linux.fd_t) !void {
+    assert(want > 0 and want <= completions.len);
+    assert(remote >= 0);
+    var scratch: [fill_chunk_bytes]u8 = undefined;
+    var count: u32 = 0;
+    var attempts: u32 = 0;
+    while (count < want and attempts < poll_attempts_max) : (attempts += 1) {
+        const got = target.poll(completions[count..want]);
+        count += got;
+        if (got > 0) continue;
+        _ = linux.recvfrom(remote, &scratch, scratch.len, linux.MSG.DONTWAIT, null, null);
+        pause();
+    }
+    assert(attempts <= poll_attempts_max);
+    try testing.expectEqual(want, count);
+}
+
+/// Takes one entry per cancel the shares allow, each over `fixture.remote`, and submits a
+/// cancel on each; the shares' cancels are then all in flight.
+fn fillCancels(fixture: anytype, first: io.OperationId) ![cancel_entries]io.PeerId {
+    assert(fixture.remote >= 0);
+    assert(fixture.io.share.cancels_in_flight == 0);
+    var peers: [cancel_entries]io.PeerId = undefined;
+    var index: u32 = 0;
+    while (index < cancel_entries) : (index += 1) {
+        peers[index] = try fixture.table.acquire(fixture.remote);
+        try fixture.submit(first + index, .{ .cancel = .{ .peer = peers[index] } });
+    }
+    try testing.expectEqual(cancel_entries, fixture.io.share.cancels_in_flight);
+    return peers;
+}
+
+/// Gives back the entries `fillCancels` took, once their cancels have completed. The
+/// entries share `fixture.remote`, so the table hands the socket back and nothing closes it.
+fn releaseCancelled(fixture: anytype, peers: [cancel_entries]io.PeerId) !void {
+    for (peers) |peer| {
+        closeFirst(&fixture.table, peer);
+        try testing.expectEqual(fixture.remote, try fixture.table.release(peer));
+    }
+    try testing.expectEqual(@as(u32, 0), fixture.io.share.cancels_in_flight);
+    try testing.expectEqual(@as(u32, 1), fixture.table.count());
+}
+
+test "epoll: a full queue refuses a send and a cancel as QueueFull before their shares, and changes nothing" {
+    const fixture = try Fixture(Epoll).create();
+    defer fixture.destroy();
+    var loopback: Loopback = undefined;
+    try loopback.open();
+    defer loopback.close();
+    const sends_max = io.SlotShare.others_max;
+    // Nothing is polled until the queue is full, so every operation sits in the retry
+    // queue in the order it was submitted.
+    var id: io.OperationId = 0;
+    while (id < sends_max) : (id += 1) try fixture.submit(id, .{ .send = .{ .peer = fixture.peer, .bytes = "w" } });
+    try testing.expectError(error.SlotsKeptForAccepts, fixture.submit(id, .{ .send = .{ .peer = fixture.peer, .bytes = "w" } }));
+    try testing.expectEqual(sends_max, fixture.io.inFlight());
+    try testing.expectEqual(@as(u64, sends_max), fixture.io.submitted);
+    const accept_id: io.OperationId = sends_max;
+    try fixture.submit(accept_id, .{ .accept = .{ .listener = loopback.listener } });
+    const cancels_first: io.OperationId = accept_id + 1;
+    const cancelled = try fillCancels(fixture, cancels_first);
+    try testing.expectEqual(slots_count, fixture.io.inFlight());
+    try testing.expectEqual(@as(u32, 0), fixture.io.free_count);
+
+    const submitted_before = fixture.io.submitted;
+    const share_before = fixture.io.share;
+    const retry_before = fixture.io.retry.count;
+    const entry_before = fixture.table.get(fixture.peer).*;
+    const refused_id: io.OperationId = cancels_first + cancel_entries;
+    // A send meets the full queue and its full share; the full queue is the one reported.
+    try testing.expectError(error.QueueFull, fixture.submit(refused_id, .{ .send = .{ .peer = fixture.peer, .bytes = "w" } }));
+    // So does a cancel, its own share full too, and the refusal marks no entry cancelled.
+    try testing.expectError(error.QueueFull, fixture.submit(refused_id, .{ .cancel = .{ .peer = fixture.peer } }));
+    try testing.expectEqual(submitted_before, fixture.io.submitted);
+    try testing.expectEqual(share_before, fixture.io.share);
+    try testing.expectEqual(retry_before, fixture.io.retry.count);
+    try testing.expectEqual(entry_before, fixture.table.get(fixture.peer).*);
+    try testing.expectEqual(@as(u32, 0), fixture.io.free_count);
+
+    // Polling, with the far end drained, finishes the sends and the cancels, each once;
+    // the accept waits for a client.
+    const completions = try testing.allocator.alloc(io.Completion, slots_count);
+    defer testing.allocator.free(completions);
+    const finished: u32 = sends_max + cancel_entries;
+    try pollDraining(&fixture.io, completions, finished, fixture.remote);
+    const seen = try testing.allocator.alloc(bool, finished);
+    defer testing.allocator.free(seen);
+    @memset(seen, false);
+    for (completions[0..finished]) |completion| {
+        try testing.expect(completion.id != accept_id and completion.id < refused_id);
+        const slot: u32 = @intCast(if (completion.id < accept_id) completion.id else completion.id - 1);
+        try testing.expect(!seen[slot]);
+        seen[slot] = true;
+        if (completion.id < accept_id) {
+            try testing.expectEqual(@as(u32, 1), try completion.result.send);
+        } else {
+            try testing.expectEqual(@as(u32, 0), completion.result.cancel);
+        }
+    }
+    try testing.expectEqual(@as(u32, 1), fixture.io.inFlight());
+    try releaseCancelled(fixture, cancelled);
+    try loopback.connect();
+    try pollUntil(&fixture.io, completions, 1);
+    try testing.expectEqual(accept_id, completions[0].id);
+    const accepted = try completions[0].result.accept;
+    closeFirst(&fixture.table, accepted);
+    try fixture.io.release(accepted);
+    try testing.expectEqual(@as(u32, 0), fixture.io.inFlight());
+    try testing.expectEqual(fixture.io.submitted, fixture.io.completed);
+}
+
+test "both types: past the cancels' share a cancel is refused with CancelsFull and changes nothing" {
+    inline for (both) |IO| {
+        const fixture = try Fixture(IO).create();
+        defer fixture.destroy();
+        const first: io.OperationId = 100;
+        const cancelled = try fillCancels(fixture, first);
+        const in_flight_before = fixture.io.inFlight();
+        const submitted_before = fixture.io.submitted;
+        const share_before = fixture.io.share;
+        const entry_before = fixture.table.get(fixture.peer).*;
+        const refused_id: io.OperationId = first + cancel_entries;
+        try testing.expectError(error.CancelsFull, fixture.submit(refused_id, .{ .cancel = .{ .peer = fixture.peer } }));
+        try testing.expectEqual(in_flight_before, fixture.io.inFlight());
+        try testing.expectEqual(submitted_before, fixture.io.submitted);
+        try testing.expectEqual(share_before, fixture.io.share);
+        // The refused cancel marks nothing: the entry still takes a send.
+        try testing.expectEqual(entry_before, fixture.table.get(fixture.peer).*);
+
+        var completions: [cancel_entries]io.Completion = undefined;
+        try pollUntil(&fixture.io, &completions, cancel_entries);
+        var seen: [cancel_entries]bool = @splat(false);
+        for (completions) |completion| {
+            try testing.expect(completion.id >= first and completion.id < first + cancel_entries);
+            const slot: u32 = @intCast(completion.id - first);
+            try testing.expect(!seen[slot]);
+            seen[slot] = true;
+            try testing.expectEqual(@as(u32, 0), completion.result.cancel);
+        }
+        try releaseCancelled(fixture, cancelled);
+        try fixture.submit(refused_id + 1, .{ .send = .{ .peer = fixture.peer, .bytes = "x" } });
+        try pollUntil(&fixture.io, completions[0..1], 1);
+        try testing.expectEqual(refused_id + 1, completions[0].id);
+        try testing.expectEqual(@as(u32, 1), try completions[0].result.send);
+    }
+}
+
+test "both types: a poll takes no more completions than its buffer holds; the rest wait" {
+    inline for (both) |IO| {
+        const fixture = try Fixture(IO).create();
+        defer fixture.destroy();
+        try fixture.submit(1, .{ .send = .{ .peer = fixture.peer, .bytes = "a" } });
+        try fixture.submit(2, .{ .send = .{ .peer = fixture.peer, .bytes = "b" } });
+        try fixture.submit(3, .{ .send = .{ .peer = fixture.peer, .bytes = "c" } });
+        var seen: [4]bool = @splat(false);
+        var round: u32 = 0;
+        while (round < 3) : (round += 1) {
+            var one: [1]io.Completion = undefined;
+            try pollUntil(&fixture.io, &one, 1);
+            const id = one[0].id;
+            try testing.expect(id >= 1 and id <= 3);
+            try testing.expect(!seen[@intCast(id)]);
+            seen[@intCast(id)] = true;
+            // The epoll type hands completions back in the order they finished, and sends
+            // queued on one connection finish in the order they were submitted.
+            if (IO == Epoll) try testing.expectEqual(@as(io.OperationId, round + 1), id);
+            try testing.expectEqual(@as(u32, 1), try one[0].result.send);
+            try testing.expectEqual(3 - (round + 1), fixture.io.inFlight());
+        }
+        var none_left: [1]io.Completion = undefined;
+        try testing.expectEqual(@as(u32, 0), fixture.io.poll(&none_left));
+        var received: [4]u8 = undefined;
+        const rc = linux.read(fixture.remote, &received, received.len);
+        try testing.expectEqualStrings("abc", received[0..rc]);
+    }
+}
+
+test "both types: release refuses while a send is in flight, then frees the entry and closes its socket" {
+    inline for (both) |IO| {
+        const fixture = try Fixture(IO).create();
+        defer fixture.destroy();
+        var fds: [2]linux.fd_t = undefined;
+        const flags = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, flags, 0, &fds)));
+        defer _ = linux.close(fds[1]);
+        const other = try fixture.table.acquire(fds[0]);
+        try fixture.submit(1, .{ .send = .{ .peer = other, .bytes = "x" } });
+        // In flight: refused, and nothing changed, the socket still open.
+        closeFirst(&fixture.table, other);
+        try testing.expectError(error.OperationsInFlight, fixture.io.release(other));
+        try testing.expect(fixture.table.lookup(other) != null);
+        try testing.expectEqual(@as(u64, 0), fixture.io.released);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(fds[0], linux.F.GETFD, 0)));
+        var completions: [1]io.Completion = undefined;
+        try pollUntil(&fixture.io, &completions, 1);
+        try testing.expectEqual(@as(u32, 1), try completions[0].result.send);
+        try fixture.io.release(other);
+        // The entry is free, its id stale, and the socket closed: the far end reads the
+        // byte, then end of stream.
+        try testing.expectEqual(@as(?*const connections.Entry, null), fixture.table.lookup(other));
+        try testing.expectEqual(@as(u64, 1), fixture.io.released);
+        try testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(fds[0], linux.F.GETFD, 0)));
+        var byte: [2]u8 = undefined;
+        try testing.expectEqual(@as(usize, 1), linux.read(fds[1], &byte, byte.len));
+        try testing.expectEqual(@as(usize, 0), linux.read(fds[1], &byte, byte.len));
+        try testing.expectEqual(@as(u64, 0), fixture.io.close_errno_undocumented_count);
     }
 }
