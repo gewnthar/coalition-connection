@@ -1,0 +1,59 @@
+# Refreshes Cloudflare's published ranges for the origin's nginx and firewalld, as a root
+# system unit: firewalld's ipsets change only as root. Installed in /etc/systemd/system/
+# and started by coalition-connection-ranges@.timer; the instance name is the service
+# user, whose nginx gets the new files (coalition-connection-ranges@<user>.service).
+#
+# Root is kept to the install. The download and the check run unprivileged, as a dynamic
+# user in a sandbox: curl fetches both lists over HTTPS, and coalition-connection-ranges
+# refuses them whole on any bad line, keeping the files it wrote last time. Only then does
+# ranges-install, with full privileges (the + prefix), put the two ipsets in place for
+# firewalld and, as the service user, the two nginx files in its config, and reload both
+# once each has checked its config. A failed step stops the run or puts every old file
+# back, so nothing new stays installed.
+
+[Unit]
+Description=Coalition Connection: refresh Cloudflare's ranges for %i's nginx and firewalld
+Documentation=https://github.com/gewnthar/coalition-connection/blob/main/deploy/README.md
+Wants=network-online.target
+After=network-online.target firewalld.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=5min
+DynamicUser=yes
+# The lists as downloaded, removed when the run ends.
+RuntimeDirectory=coalition-connection-ranges-%i
+# The generated files, kept between runs: a refused list leaves the last good ones here.
+StateDirectory=coalition-connection-ranges-%i
+UMask=0022
+ExecStart=/usr/bin/curl --fail --silent --show-error --proto =https --tlsv1.2 --max-time 30 --retry 2 \
+    --max-filesize 65536 --output ${RUNTIME_DIRECTORY}/ips-v4 https://www.cloudflare.com/ips-v4
+ExecStart=/usr/bin/curl --fail --silent --show-error --proto =https --tlsv1.2 --max-time 30 --retry 2 \
+    --max-filesize 65536 --output ${RUNTIME_DIRECTORY}/ips-v6 https://www.cloudflare.com/ips-v6
+ExecStart=/usr/local/bin/coalition-connection-ranges ${RUNTIME_DIRECTORY}/ips-v4 ${RUNTIME_DIRECTORY}/ips-v6 ${STATE_DIRECTORY}
+ExecStartPost=+/usr/local/libexec/coalition-connection/ranges-install %i ${STATE_DIRECTORY}
+
+# The sandbox for the unprivileged steps; the + step above runs outside it.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+LimitCORE=0

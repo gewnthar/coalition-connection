@@ -1,0 +1,14 @@
+# Starts coalition-connection-ranges@<user>.service once a day, at a random time so many
+# origins don't fetch at once, and at boot if a run was missed. Installed in
+# /etc/systemd/system/ and enabled as coalition-connection-ranges@<user>.timer.
+
+[Unit]
+Description=Coalition Connection: refresh Cloudflare's ranges daily for %i
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

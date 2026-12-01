@@ -48,6 +48,11 @@ Volume=coalition-connection-run.volume:/run/coalition-connection:ro,Z
 Secret=coalition-connection-origin-cert,type=mount,target=/run/secrets/origin.crt,uid=101,gid=101,mode=0400
 Secret=coalition-connection-origin-key,type=mount,target=/run/secrets/origin.key,uid=101,gid=101,mode=0400
 
+# systemctl reload sends nginx SIGHUP: it rereads its config, the Cloudflare range files
+# among it, and keeps the old config if the new one fails to load. The ranges refresh
+# (coalition-connection-ranges@.service) reloads it this way.
+ReloadSignal=SIGHUP
+
 [Service]
 Restart=always
 LimitCORE=0
