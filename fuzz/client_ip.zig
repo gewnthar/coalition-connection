@@ -20,6 +20,12 @@
 //! library's pure parser can't resolve one. Texts are at most `text_max` bytes, past the
 //! longest address, so text too long to be an address is tried too.
 //!
+//! Each text is then also used as an X-Real-IP value, missing, empty, alone, or in a list
+//! with another address, and checked through `fromField` and, inside a whole request with
+//! the spaces and tabs nginx may put around it and decoy X-Forwarded-For and
+//! CF-Connecting-IP fields, through `fromRequest`. Both must give the address or the
+//! fallback reason a model judges from the value the parser hands over.
+//!
 //! The run fails with `error.LimitMissed` unless it reached IPv4 and IPv6 addresses, a
 //! compressed and an uncompressed IPv6, an IPv4 tail, mutated texts both accepted and
 //! refused, and random texts refused. Every loop is bounded; a failing seed replays
@@ -50,6 +56,10 @@ const Counts = struct {
     mutated_refused: u32 = 0,
     random_refused: u32 = 0,
     too_long: u32 = 0,
+    /// Requests the HTTP parser accepted, by what their X-Real-IP named.
+    field_fallbacks: [4]u32 = @splat(0),
+    field_address: u32 = 0,
+    field_request_refused: u32 = 0,
 };
 
 const Text = struct {
@@ -249,9 +259,98 @@ fn step(random: std.Random, counts: *Counts) Error!void {
         if (got == null) counts.mutated_refused += 1 else counts.mutated_accepted += 1;
     }
     if (kind == 3 and got == null) counts.random_refused += 1;
+    try checkField(random, text.slice(), counts);
     // A mutated or random text is counted at most once.
     const checked = counts.mutated_accepted + counts.mutated_refused + counts.random_refused;
     assert(checked <= checked_before + 1);
+}
+
+/// What a value of X-Real-IP names, judged in the order the module's comment gives:
+/// missing, empty, a list, then one address or not.
+fn modelClient(value: ?[]const u8) client_ip.Client {
+    const text = value orelse return .{ .peer = .missing };
+    if (text.len == 0) return .{ .peer = .empty };
+    if (std.mem.findAny(u8, text, ", \t") != null) return .{ .peer = .list };
+    if (text.len > client_ip.address_text_max) return .{ .peer = .invalid };
+    const address = stdParse(text) orelse return .{ .peer = .invalid };
+    return .{ .address = address };
+}
+
+/// The longest field value built: a text, a separator and a second address.
+const field_max: u32 = text_max + 2 + "192.0.2.1".len;
+const request_max: u32 = 512;
+
+/// `text` as an X-Real-IP value: missing, empty, alone or in a list; null when missing.
+fn buildField(random: std.Random, text: []const u8, field: *[field_max]u8) ?[]const u8 {
+    assert(text.len <= text_max);
+    const separators = [_][]const u8{ ",", ", ", " ", "\t" };
+    switch (random.uintLessThan(u8, 8)) {
+        0 => return null,
+        1 => return field[0..0],
+        2 => {
+            const separator = separators[random.uintLessThan(usize, separators.len)];
+            const written = std.fmt.bufPrint(field, "{s}{s}192.0.2.1", .{ text, separator }) catch unreachable;
+            assert(written.len <= field_max);
+            return written;
+        },
+        else => {
+            @memcpy(field[0..text.len], text);
+            return field[0..text.len];
+        },
+    }
+}
+
+/// Builds a request around `value`, with decoy fields and the name in either case.
+fn buildRequest(random: std.Random, value: ?[]const u8, buffer: *[request_max]u8) []const u8 {
+    var writer: std.Io.Writer = .fixed(buffer);
+    const spaces = [_][]const u8{ "", " ", "\t", " \t ", "  " };
+    writer.writeAll("GET / HTTP/1.1\r\nHost: a\r\n") catch unreachable;
+    if (random.boolean()) writer.writeAll("X-Forwarded-For: 203.0.113.5\r\n") catch unreachable;
+    if (value) |text| {
+        const names = [_][]const u8{ "X-Real-IP", "x-real-ip", "X-REAL-IP" };
+        const name = names[random.uintLessThan(usize, names.len)];
+        const before = spaces[random.uintLessThan(usize, spaces.len)];
+        const after = spaces[random.uintLessThan(usize, spaces.len)];
+        writer.print("{s}:{s}{s}{s}\r\n", .{ name, before, text, after }) catch unreachable;
+    }
+    if (random.boolean()) writer.writeAll("CF-Connecting-IP: 203.0.113.6\r\n") catch unreachable;
+    writer.writeAll("\r\n") catch unreachable;
+    assert(writer.end <= request_max);
+    return writer.buffered();
+}
+
+/// `fromField` and `fromRequest` against the model for one value built from `text`.
+fn checkField(random: std.Random, text: []const u8, counts: *Counts) Error!void {
+    comptime assert(std.enums.values(client_ip.Fallback).len == 4);
+    assert(text.len <= text_max);
+    var field: [field_max]u8 = undefined;
+    const value = buildField(random, text, &field);
+    const want = modelClient(value);
+    const direct = client_ip.fromField(value);
+    if (!std.meta.eql(direct, want)) {
+        std.debug.print("fuzz client_ip: field \"{?s}\" gave {any}, the model {any}\n", .{ value, direct, want });
+        return error.Mismatch;
+    }
+    var buffer: [request_max]u8 = undefined;
+    const request_text = buildRequest(random, value, &buffer);
+    var scan: cc.live.http_request.HeadScan = .{};
+    const request = cc.live.http_request.parse(request_text, &scan) catch {
+        // Bytes a field value can't hold; the parser refuses the request whole.
+        counts.field_request_refused += 1;
+        return;
+    };
+    // The parser hands over the value without the spaces and tabs around it.
+    const trimmed: ?[]const u8 = if (value) |bytes| std.mem.trim(u8, bytes, " \t") else null;
+    const want_trimmed = modelClient(trimmed);
+    const got = client_ip.fromRequest(&request);
+    if (!std.meta.eql(got, want_trimmed)) {
+        std.debug.print("fuzz client_ip: request \"{s}\" gave {any}, the model {any}\n", .{ request_text, got, want_trimmed });
+        return error.Mismatch;
+    }
+    switch (got) {
+        .address => counts.field_address += 1,
+        .peer => |reason| counts.field_fallbacks[@backingInt(reason)] += 1,
+    }
 }
 
 fn reachedAll(counts: *const Counts) bool {
@@ -259,7 +358,9 @@ fn reachedAll(counts: *const Counts) bool {
     assert(counts.mutated_accepted + counts.mutated_refused <= counts.iterations);
     return counts.ip4 > 0 and counts.ip6_compressed > 0 and counts.ip6_full > 0 and
         counts.ip6_tail > 0 and counts.mutated_accepted > 0 and counts.mutated_refused > 0 and
-        counts.random_refused > 0 and counts.too_long > 0;
+        counts.random_refused > 0 and counts.too_long > 0 and counts.field_address > 0 and
+        std.mem.findScalar(u32, &counts.field_fallbacks, 0) == null and
+        counts.field_request_refused > 0;
 }
 
 pub fn run(seed: u64) Error!void {
@@ -274,6 +375,9 @@ pub fn run(seed: u64) Error!void {
             return err;
         };
     }
+    std.debug.print("fuzz client_ip: seed={d} field address={d} missing, empty, list, invalid={any} request refused={d}\n", .{
+        seed, counts.field_address, counts.field_fallbacks, counts.field_request_refused,
+    });
     std.debug.print("fuzz client_ip: seed={d} ip4={d} ip6 compressed={d} full={d} tail={d} mutated accepted={d} refused={d} random refused={d} too long={d}\n", .{
         seed,                    counts.ip4,             counts.ip6_compressed, counts.ip6_full, counts.ip6_tail,
         counts.mutated_accepted, counts.mutated_refused, counts.random_refused, counts.too_long,
