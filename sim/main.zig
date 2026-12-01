@@ -16,7 +16,9 @@
 //! clients through the connection state machine with receives, deadlines, drops and
 //! cancels (sim/receives.zig). As
 //! components land, each one joins this loop as a real workload (logins, ESI polling, live
-//! updates). A failing seed replays exactly.
+//! updates). A failing seed replays exactly. On seed 1, the seed CI runs, each workload's
+//! trace and counts must also equal the values pinned below, so a change in what a run
+//! does fails even when both runs of the seed still agree.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -49,7 +51,58 @@ const workload_ticks: u32 = constants.sim_ticks_max - drain_ticks;
 /// never share an entry.
 const outstanding_window: u32 = 1024;
 
-const SimError = error{InvariantBroken};
+/// InvariantBroken: a workload broke a rule it checks. TraceChanged: a workload kept its
+/// rules, but on the pinned seed its trace or counts are no longer the pinned values.
+const SimError = error{ InvariantBroken, TraceChanged };
+
+/// The seed CI runs (`zig build sim -Dseed=1`); only this seed's runs are pinned.
+const pinned_seed: u64 = 1;
+
+/// What each workload must produce on `pinned_seed`, on commit 9bc005a with Zig 0.17.1, in
+/// Debug and ReleaseSafe alike: its trace (the value its "trace=" line prints) and a digest
+/// of every count it kept (`digest`). Each traced workload checks that two runs of one seed
+/// agree, but that passes when a change alters what a trace word means, which moves a run
+/// makes or how often it makes them; a pinned value fails it. A change that moves a value,
+/// to a workload, the simulator or the code they drive, updates it here in the same commit
+/// and says why it moved. So does a move to a new Zig release, since the runs draw from the
+/// standard library's PRNG, whose sequence a release may change: the mismatch line prints
+/// the new value to pin.
+const Pin = struct { trace: u64, counts: u64 };
+const pinned = struct {
+    /// The send workload keeps no trace; its counts are pinned alone.
+    const sends_counts: u64 = 0x04f075b418aed99e;
+    const connections: Pin = .{ .trace = 0xf6d979f476af13f8, .counts = 0x818efbdae248ebcc };
+    const accepts: Pin = .{ .trace = 0xda27721bd366576c, .counts = 0xf6aadac9a838b64f };
+    const drops: Pin = .{ .trace = 0x498bfd03c452efde, .counts = 0x4f740b1b9d67a17f };
+    const receives: Pin = .{ .trace = 0xbaf4ee6169dc07e4, .counts = 0x2d77c852a2f8de4a };
+};
+
+const fnv_offset: u64 = 0xcbf29ce484222325;
+const fnv_prime: u64 = 0x100000001b3;
+
+/// Folds every field of `counts`, each an unsigned integer of at most 64 bits, into one
+/// value (FNV-1a over the fields in declaration order), so a pin covers every count a run
+/// kept, including those main doesn't print.
+fn digest(counts: anytype) u64 {
+    const names = comptime std.meta.fieldNames(@TypeOf(counts));
+    comptime assert(names.len > 0 and names.len <= 64);
+    var hash: u64 = fnv_offset;
+    inline for (names) |name| {
+        const value: u64 = @field(counts, name);
+        hash = (hash ^ value) *% fnv_prime;
+    }
+    return hash;
+}
+
+/// On the pinned seed, one of a workload's values must equal its pinned value; any other
+/// seed passes. `what` names the value in the mismatch line ("trace" or "counts").
+fn checkPinned(seed: u64, workload: []const u8, what: []const u8, value: u64, expected: u64) SimError!void {
+    // A run that folded nothing leaves the offset: it did nothing worth pinning.
+    assert(value != fnv_offset);
+    if (seed != pinned_seed or value == expected) return;
+    std.debug.print("sim: seed={d} {s} {s}={x:0>16} but pinned={x:0>16}\n", .{ seed, workload, what, value, expected });
+    return error.TraceChanged;
+}
 
 const Run = struct {
     sim: Sim,
@@ -287,6 +340,13 @@ fn runSends(seed: u64) SimError!void {
     std.debug.print("sim: seed={d} ticks={d} completed={d}\n", .{ seed, sim.ticks, sim.completed });
     std.debug.print("sim: short_sends={d} queue_full={d}\n", .{ sim.short_sends, run.queue_full });
     std.debug.print("sim: peer_down={d} backpressure={d}\n", .{ faults.peer_down, faults.backpressure });
+    const counts = digest(.{
+        .completed = sim.completed,
+        .short_sends = sim.short_sends,
+        .queue_full = run.queue_full,
+        .faults = digest(faults),
+    });
+    try checkPinned(seed, "sends", "counts", counts, pinned.sends_counts);
     std.debug.print("sim: unavailable={d} timeout={d} ok\n", .{ faults.unavailable, faults.timeout });
 }
 
@@ -298,6 +358,8 @@ fn runConnections(seed: u64) SimError!void {
     };
     std.debug.print("sim: connections arrivals={d} accepted={d} refused={d}\n", .{ table.arrivals, table.accepted, table.refused });
     std.debug.print("sim: connections departures={d} reused={d} peak={d}\n", .{ table.departures, table.reused, table.peak });
+    try checkPinned(seed, "connections", "trace", table.trace, pinned.connections.trace);
+    try checkPinned(seed, "connections", "counts", digest(table), pinned.connections.counts);
     std.debug.print("sim: connections trace={x:0>16} ok\n", .{table.trace});
 }
 
@@ -312,6 +374,8 @@ fn runAccepts(seed: u64) SimError!void {
         accepts.peer_down, accepts.backpressure, accepts.too_soon, accepts.strangers,
     });
     std.debug.print("sim: accepts departures={d}\n", .{accepts.departures});
+    try checkPinned(seed, "accepts", "trace", accepts.trace, pinned.accepts.trace);
+    try checkPinned(seed, "accepts", "counts", digest(accepts), pinned.accepts.counts);
     std.debug.print("sim: accepts trace={x:0>16} ok\n", .{accepts.trace});
 }
 
@@ -332,6 +396,8 @@ fn runDrops(seed: u64) SimError!void {
     std.debug.print("sim: drops pending_ended={d} pending_kept={d} redrops={d}\n", .{ drops.pending_ended, drops.pending_kept, drops.redrops });
     std.debug.print("sim: drops deadline={d} closes={d} worked={d} failed={d} exhausted={d}\n", .{ drops.deadline_drops, drops.closes, drops.drops_worked, drops.drops_failed, drops.exhausted });
     std.debug.print("sim: drops reconnects={d} accepts={d} peer_down={d}\n", .{ drops.reconnects, drops.accepts, drops.peer_down });
+    try checkPinned(seed, "drops", "trace", drops.trace, pinned.drops.trace);
+    try checkPinned(seed, "drops", "counts", digest(drops), pinned.drops.counts);
     std.debug.print("sim: drops trace={x:0>16} ok\n", .{drops.trace});
 }
 
@@ -345,7 +411,9 @@ fn runReceives(seed: u64) SimError!void {
     std.debug.print("sim: receives requests={d} complete_clients={d} ended={d} sends={d}\n", .{ receives.requests, receives.complete_clients, receives.receive_ended, receives.sends });
     std.debug.print("sim: receives refused={d} retries={d} read_deadlines={d} write_deadlines={d}\n", .{ receives.refused, receives.retries, receives.read_deadlines, receives.write_deadlines });
     std.debug.print("sim: receives drops={d} exhausted={d} cancels={d} canceled={d} releases={d}\n", .{ receives.drops, receives.exhausted, receives.cancels, receives.canceled, receives.releases });
-    std.debug.print("sim: receives trace={x:0>16} ok\n", .{receives.trace});
     assert(receives.releases == receives.accepts);
     assert(receives.requests >= receives.complete_clients);
+    try checkPinned(seed, "receives", "trace", receives.trace, pinned.receives.trace);
+    try checkPinned(seed, "receives", "counts", digest(receives), pinned.receives.counts);
+    std.debug.print("sim: receives trace={x:0>16} ok\n", .{receives.trace});
 }
