@@ -9,6 +9,9 @@
 
 [Unit]
 Description=Coalition Connection nginx: TLS from Cloudflare, proxied to the app
+# Started after the app, so systemd stops nginx first: nothing new reaches the app while
+# it drains its connections on a stop.
+After=coalition-connection.service
 
 [Container]
 ContainerName=coalition-connection-nginx

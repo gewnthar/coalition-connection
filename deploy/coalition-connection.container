@@ -1,0 +1,56 @@
+# The Coalition Connection server, as a rootless Podman Quadlet unit in the app's pod. It
+# goes in the service user's ~/.config/containers/systemd/ beside the pod's other units,
+# and systemd makes it coalition-connection.service. Needs Podman 5.1 or later.
+#
+# It serves web requests only on its local socket, which nginx proxies to; it publishes no
+# port of its own. deploy/README.md says what goes where.
+
+[Unit]
+Description=Coalition Connection server, on its local socket behind nginx
+
+[Container]
+# Not the pod's name: Podman's pods and containers share one set of names.
+ContainerName=coalition-connection-app
+# Built from the ReleaseSafe binary with deploy/Containerfile; deploy/README.md says how.
+Image=localhost/coalition-connection:latest
+Pod=coalition-connection.pod
+
+# The app's own unprivileged user and group, which own its socket. Only nginx joins the
+# group, so with the socket's mode 0660 nothing else in the pod can connect to it.
+User=10001
+Group=10001
+Exec=/etc/coalition-connection/app/config.zon
+
+# Nothing is writable but the socket's directory, not even the tmpfs Podman would add on
+# /run, /tmp and /dev/shm, and it keeps no capability.
+ReadOnly=true
+ReadOnlyTmpfs=false
+DropCapability=all
+NoNewPrivileges=true
+# Podman's default seccomp profile, unchanged. Where it or the host refuses io_uring, the
+# server logs one line saying so and serves on epoll instead.
+
+# It will hold the token key in memory, so it never dumps core.
+Ulimit=core=0
+
+# Its config, read-only. :Z labels it for the pod alone.
+Volume=%h/.config/coalition-connection/app:/etc/coalition-connection/app:ro,Z
+# The directory it makes its socket in, the one volume it may write.
+Volume=coalition-connection-run.volume:/run/coalition-connection:Z
+# The Valkey password and the EVE client secret, readable by the app's user alone and
+# never in its config, image or unit.
+Secret=coalition-connection-valkey-password,type=mount,target=/run/secrets/valkey-password,uid=10001,gid=10001,mode=0400
+Secret=coalition-connection-eve-client-secret,type=mount,target=/run/secrets/eve-client-secret,uid=10001,gid=10001,mode=0400
+
+# A graceful stop drains every connection, which takes up to 191 s with the default
+# timeouts. Podman would kill it 10 s after SIGTERM by default, so it waits 200 s.
+StopTimeout=200
+
+[Service]
+Restart=always
+LimitCORE=0
+# Above StopTimeout, so systemd never kills the stop Podman is still waiting on.
+TimeoutStopSec=230
+
+[Install]
+WantedBy=default.target
