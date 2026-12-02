@@ -2,11 +2,13 @@
 
 Coalition Connection runs as rootless Podman Quadlet units in one pod, on AlmaLinux 10 with
 SELinux enforcing, behind Cloudflare ([docs/architecture.md](../docs/architecture.md#deployment)).
-This folder holds the units as they are written; the pod and the app's own unit come in
-later slices. The units need Podman 5.1 or later.
+This folder holds the units as they are written; the pod unit comes in a later slice. The
+units need Podman 5.1 or later.
 
 | File | What it is | Installed at | systemd unit |
 | --- | --- | --- | --- |
+| `coalition-connection.container` | The server: serves web requests on its local socket only | `~/.config/containers/systemd/` | `coalition-connection.service` |
+| `Containerfile` | The server's image: the ReleaseSafe binary on an empty base | - | - |
 | `nginx.container` | nginx: ends TLS from Cloudflare, applies the Cloudflare rules, proxies to the app's local socket | `~/.config/containers/systemd/` | `nginx.service` |
 | `coalition-connection-run.volume` | The directory the app makes its socket in, shared with nginx | `~/.config/containers/systemd/` | `coalition-connection-run-volume.service` |
 | `nginx/nginx.conf` | nginx's config | `~/.config/coalition-connection/nginx/` | - |
@@ -15,7 +17,7 @@ later slices. The units need Podman 5.1 or later.
 | `ranges-install.sh` | The refresh's root step: installs the checked files and reloads | `/usr/local/libexec/coalition-connection/ranges-install` | - |
 | `ci/` | Fixtures for CI only: never installed | - | - |
 
-The first three rows are under the service user's home; the refresh's three files are the
+The units and nginx's config are under the service user's home; the refresh's three files are the
 host's, owned by root. Beside `nginx.conf` go `site-hosts.map`, one
 `<host> 1;` line for each name the site answers to (a request naming any other host is
 closed unanswered), and a `cloudflare/` folder with three files:
@@ -36,12 +38,51 @@ mounted readable by nginx's user alone.
 
 ## Users
 
-nginx runs as the official image's unprivileged `nginx` user, 101, which the app's config
-names as `proxy_user`: the app closes any connection from another user. nginx also joins
-group 10001, the app's group, so it may connect to the app's socket; the socket's
-directory belongs to the app's user and group and nginx mounts it read-only. These IDs
-mean the same in every container only because the pod's containers share one user
-namespace, so no unit of the pod may set `UserNS=` on its own.
+The app runs as user and group 10001, a number no image in the pod uses for its own users,
+so no other container's process runs as the owner of the app's socket. nginx runs as the
+official image's unprivileged `nginx` user, 101, which the app's config names as
+`proxy_user`: the app closes any connection from another user. nginx also joins group
+10001, the app's group, so it may connect to the app's socket; the socket's directory
+belongs to the app's user and group and nginx mounts it read-only. These IDs mean the same
+in every container only because the pod's containers share one user namespace, so no unit
+of the pod may set `UserNS=` on its own.
+
+## The server
+
+Build the binary, then the image from the binary's folder alone, as the service user:
+
+```sh
+zig build --release=safe
+podman build -f deploy/Containerfile -t localhost/coalition-connection:latest zig-out/bin
+```
+
+The image holds the static binary and nothing else, and runs as the app's user and group,
+10001. Its config goes in `~/.config/coalition-connection/app/config.zon`, owned by the
+service user and naming nginx's user, 101, as `proxy_user`
+([docs/config.example.zon](../docs/config.example.zon) has every field). The unit mounts
+the Valkey password and the EVE client secret as Podman secrets, readable by the app's user
+alone, so make both before the first start:
+
+```sh
+podman secret create coalition-connection-valkey-password <file>
+podman secret create coalition-connection-eve-client-secret <file>
+```
+
+The unit keeps Podman's default seccomp profile, and the host keeps its io_uring setting.
+Where either refuses io_uring (AlmaLinux 10 does by default), the server logs one line
+saying so and serves on epoll. A stop drains every connection, which takes up to 191 s
+with the default timeouts, so Podman waits 200 s before killing it and systemd waits
+longer. On a shutdown, though, the service user's whole systemd instance
+(`user@<uid>.service`) is stopped within its own timeout, 120 s by default, which cuts a
+long drain short; a root drop-in raising that unit's `TimeoutStopSec=` above 230 s keeps
+it whole. nginx starts after the app, so when both stop together, as on a shutdown,
+systemd stops nginx first and nothing new arrives while the app drains; stopping or
+restarting the app alone leaves nginx running, answering with errors until it is back.
+
+CI builds the image, checks it holds only the binary, and starts it as the unit runs it
+under Docker's default seccomp profile (`ci/check-image.sh`): it must log the epoll
+fallback, answer nginx's user on its socket, refuse the connect to a user outside its
+group, and stop with 0. It also runs Quadlet's dry run on the unit.
 
 ## Bumping nginx
 

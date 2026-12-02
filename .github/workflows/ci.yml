@@ -80,6 +80,27 @@ jobs:
       - name: Simulation (fixed seed)
         run: zig build sim --release=safe -Dseed=1
 
+      - name: The app's image starts as its unit runs it, on epoll under the default seccomp
+        run: |
+          set -euo pipefail
+          shellcheck deploy/ci/check-image.sh
+          # Only the binary's folder is the build's context, so nothing else reaches the image.
+          docker build -q -f deploy/Containerfile -t localhost/coalition-connection:ci zig-out/bin
+          # The image holds the one binary and nothing else.
+          docker create --name image-files localhost/coalition-connection:ci > /dev/null
+          docker export image-files | tar -t | grep -v '/$' > "$RUNNER_TEMP/image-files"
+          docker rm image-files > /dev/null
+          cat "$RUNNER_TEMP/image-files"
+          test "$(grep -cv '^\(\.dockerenv\|proc/.*\|sys/.*\|dev/.*\|etc/\(hostname\|hosts\|resolv\.conf\|mtab\)\)$' "$RUNNER_TEMP/image-files")" -eq 1
+          grep -qx 'usr/bin/coalition-connection' "$RUNNER_TEMP/image-files"
+          # One layer (the binary), the app's user, and the binary as the entrypoint.
+          test "$(docker image inspect -f '{{len .RootFS.Layers}}|{{.Config.User}}|{{json .Config.Entrypoint}}' \
+            localhost/coalition-connection:ci)" = '1|10001:10001|["/usr/bin/coalition-connection"]'
+          # Under /tmp, not $RUNNER_TEMP, whose parents nginx's user can't search.
+          work=$(mktemp -d /tmp/image-check.XXXXXX)
+          chmod 0755 "$work"
+          sudo sh deploy/ci/check-image.sh localhost/coalition-connection:ci "$work"
+
       - name: The ranges refresh's units and install script
         run: |
           set -euo pipefail
@@ -307,12 +328,13 @@ jobs:
           run_nginx -t
           run_nginx -T 2>/dev/null | sh deploy/ci/check-nginx.sh
 
-      - name: Quadlet dry run of the nginx unit and the socket volume
+      - name: Quadlet dry run of the app and nginx units and the socket volume
         run: |
           set -euo pipefail
           units="$RUNNER_TEMP/units"
           mkdir -p "$units"
-          cp deploy/nginx.container deploy/coalition-connection-run.volume deploy/ci/coalition-connection.pod "$units/"
+          cp deploy/coalition-connection.container deploy/nginx.container \
+            deploy/coalition-connection-run.volume deploy/ci/coalition-connection.pod "$units/"
           # Podman's own image, pinned by digest like the actions: what its v5 tag named on
           # 2026-11-30. The unit says which Podman it needs (5.1 or later).
           docker run --rm -v "$units:/units:ro" -e QUADLET_UNIT_DIRS=/units \
@@ -344,8 +366,56 @@ jobs:
           has 'coalition-connection-origin-key,type=mount,target=/run/secrets/origin.key,uid=101,gid=101,mode=0400' "the origin key as nginx's secret"
           has '^LimitCORE=0$' "no core dumps"
           has '^ExecReload=.*SIGHUP' "a reload that sends nginx SIGHUP"
+          # Started after the app, so it stops first and nothing new reaches a draining app.
+          has '^After=.*coalition-connection\.service' "a start after the app"
           # Never privileged, never unlabeled, never a published port of its own.
           if grep -Eq -- '--privileged|label=disable|--publish|--read-only=false' "$RUNNER_TEMP/nginx.service"; then
             echo "nginx.service runs privileged, unlabeled, publishes a port or has a writable root" >&2
+            exit 1
+          fi
+
+          # The app's generated service, checked the same way.
+          awk '/^---coalition-connection\.service---$/ { on = 1; next } /^---.*---$/ { on = 0 } on' \
+            "$RUNNER_TEMP/quadlet.out" > "$RUNNER_TEMP/app.service"
+          test -s "$RUNNER_TEMP/app.service"
+          app_has() {
+            if ! grep -Eq -- "$1" "$RUNNER_TEMP/app.service"; then
+              echo "coalition-connection.service is missing: $2" >&2
+              exit 1
+            fi
+          }
+          app_has '(^| )--read-only(=true)?( |$)' "a read-only root"
+          app_has '(^| )--read-only-tmpfs[= ]false( |$)' "no tmpfs on the read-only root"
+          app_has '(^| )--name[= ]coalition-connection-app( |$)' "a container name apart from the pod's"
+          app_has '(^| )--user[= ]10001:10001( |$)' "the app's user and group"
+          app_has '(^| )--cap-drop[= ]all( |$)' "no capabilities"
+          app_has 'no-new-privileges' "no new privileges"
+          app_has '(^| )--pod[= ]coalition-connection( |$)' "the pod"
+          app_has '(^| )--ulimit[= ]core=0( |$)' "no core dumps in the container"
+          app_has '^LimitCORE=0$' "no core dumps from the service"
+          app_has ':/etc/coalition-connection/app:ro,Z( |$)' "the config, read-only and labeled"
+          app_has ':/run/coalition-connection:Z( |$)' "the socket directory, labeled"
+          app_has 'coalition-connection-valkey-password,type=mount,target=/run/secrets/valkey-password,uid=10001,gid=10001,mode=0400' "the Valkey password as the app's secret"
+          app_has 'coalition-connection-eve-client-secret,type=mount,target=/run/secrets/eve-client-secret,uid=10001,gid=10001,mode=0400' "the EVE client secret as the app's secret"
+          app_has '(^| )--stop-timeout[= ]200( |$)' "Podman's 200 s wait for a graceful stop"
+          app_has ' /etc/coalition-connection/app/config\.zon$' "the config file as its argument"
+          # A graceful stop takes up to 191 s with the default timeouts; Podman waits 200 s
+          # and systemd must wait longer than Podman.
+          # systemd takes the last TimeoutStopSec= line.
+          stop=$(sed -n 's/^TimeoutStopSec=//p' "$RUNNER_TEMP/app.service" | tail -n 1)
+          case "$stop" in
+            '' | *[!0-9]*) echo "coalition-connection.service's TimeoutStopSec isn't plain seconds: '$stop'" >&2; exit 1 ;;
+          esac
+          if [ "$stop" -le 200 ]; then
+            echo "coalition-connection.service's TimeoutStopSec ($stop) must be above its 200 s stop timeout" >&2
+            exit 1
+          fi
+          # Never privileged, never unlabeled, never a port of its own, never a changed seccomp
+          # profile: it serves only on its socket, under Podman's default profile.
+          # Only the command line counts: the generated file may carry the unit's comments.
+          grep '^ExecStart=' "$RUNNER_TEMP/app.service" > "$RUNNER_TEMP/app.exec"
+          test "$(wc -l < "$RUNNER_TEMP/app.exec")" -eq 1
+          if grep -Eq -- '--privileged|label=disable|--publish|--read-only=false|seccomp' "$RUNNER_TEMP/app.exec"; then
+            echo "coalition-connection.service runs privileged, unlabeled, publishes a port, has a writable root or changes seccomp" >&2
             exit 1
           fi
