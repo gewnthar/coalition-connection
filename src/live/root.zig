@@ -71,4 +71,5 @@ test {
     _ = http_response;
     _ = router;
     _ = server;
+    _ = @import("server_differential.zig");
 }
