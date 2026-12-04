@@ -410,7 +410,7 @@ jobs:
       # put its SHA-256 here, checked against that file's signature by hand. Once a newer
       # minor release ships, this one moves to vault.almalinux.org and the download fails.
       ALMA_IMAGE_URL: https://repo.almalinux.org/almalinux/10.3/cloud/x86_64/images/AlmaLinux-10-GenericCloud-10.3-20261116.0.x86_64.qcow2
-      ALMA_IMAGE_SHA256: ""
+      ALMA_IMAGE_SHA256: 845d3a4e41fde973bdbf9763b62a88538c1a1fadc2332a89f6ea01e2c17c78ee
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
