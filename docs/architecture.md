@@ -444,9 +444,11 @@ SELinux mode.
 GitHub's hosted runners are Ubuntu, and a container can't enforce SELinux: it shares the
 host's kernel and policy. **Decided (roadmap core 53, 2026-12-04):** the SELinux test
 runs in CI all the same, in a virtual machine. The `selinux-smoke` job boots AlmaLinux 10's
-cloud image, pinned by SHA-256 in the workflow, under KVM on the hosted runner, and
-cloud-init runs `deploy/ci/selinux-smoke.sh` inside it as root at first boot, then powers
-it off. There is no test server.
+cloud image, pinned by SHA-256 in the workflow, under KVM on the hosted runner; a job
+without KVM fails rather than fall back to slow emulation. A cloud-init seed gives the VM a
+one-time SSH key, made by the job and reachable only from the runner's loopback, and the job
+runs `deploy/ci/selinux-smoke.sh` over SSH as root through sudo, as an admin would. Every
+wait is bounded. There is no test server.
 
 - **Throwaway.** The VM is made from the pinned image for one job and lives on a disk
   layered over it, which goes with the runner. Nothing carries over between runs.

@@ -1,6 +1,7 @@
 #!/bin/sh
 # The SELinux smoke test. CI boots a throwaway AlmaLinux 10 VM and runs this inside it as
-# root (.github/workflows/ci.yml, job selinux-smoke); it is never run anywhere else. It
+# root, over SSH through sudo (.github/workflows/ci.yml, job selinux-smoke); it is never run
+# anywhere else. It
 # starts the pod's units as an unprivileged service user with SELinux enforcing, then:
 #
 #   1. sends a request from a source inside the Cloudflare ranges, which must come back
@@ -33,11 +34,16 @@ fail() {
     exit 1
 }
 
-# A command as the service user, run by its own systemd user instance, in its home: so it
-# gets the user's SELinux context and environment, as on a server, never cloud-init's.
+# A command as the service user, in its home, reaching its systemd user instance as its own
+# login would. CI runs this script from an admin's SSH login through sudo, so the command
+# keeps that login's SELinux context, the one the user's own login has too. A failure names
+# the command, since `set -e` would otherwise end the test without a word.
 as_user() {
-    systemd-run --quiet --machine="$user@" --user --pipe --wait \
-        --property=WorkingDirectory=~ -- "$@"
+    if ! (cd "$home" && runuser -u "$user" -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"); then
+        echo "selinux-smoke: FAIL: as $user: $*" >&2
+        return 1
+    fi
 }
 
 # The audit log's denials written after line $1: AVC and USER_AVC lines that deny (not the
@@ -61,7 +67,7 @@ check_no_denials() {
 [ "$(getenforce)" = Enforcing ] || fail "SELinux is $(getenforce), not Enforcing"
 
 say "installing podman"
-if ! installed=$(dnf -y install podman openssl audit iproute systemd-container 2>&1); then
+if ! installed=$(dnf -y install podman openssl audit iproute 2>&1); then
     printf '%s\n' "$installed" | tail -n 40
     fail "dnf couldn't install podman and its tools"
 fi
