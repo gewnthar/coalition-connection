@@ -84,6 +84,18 @@ under Docker's default seccomp profile (`ci/check-image.sh`): it must log the ep
 fallback, answer nginx's user on its socket, refuse the connect to a user outside its
 group, and stop with 0. It also runs Quadlet's dry run on the unit.
 
+## The SELinux smoke test
+
+CI's `selinux-smoke` job boots a throwaway AlmaLinux 10 VM under KVM, from the cloud image
+the workflow pins by SHA-256, and runs `ci/selinux-smoke.sh` in it as root. The script
+makes a service user, starts the app's and nginx's units as that user with SELinux
+enforcing (with `ci/smoke/coalition-connection.pod` standing in for the pod unit), and
+sends one request from an address inside the ranges and one from outside them. It fails on
+any SELinux denial, and then proves that check can fail with a container reading a file
+that has no `:Z` label ([docs/architecture.md](../docs/architecture.md#how-deployment-is-tested)).
+To move to a newer AlmaLinux image, put its URL and the SHA-256 from that folder's
+`CHECKSUM` file in the job's `env`.
+
 ## Bumping nginx
 
 `nginx.container` pins the official image's stable release by digest, so the image can't
