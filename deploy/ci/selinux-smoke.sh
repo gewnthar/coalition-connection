@@ -195,12 +195,25 @@ esac
 # nginx's access log: the in-range request under the client's address, since the real-IP
 # module took it from CF-Connecting-IP only because the peer was inside the ranges; the
 # other under its own source, the header ignored.
-access=$(journalctl --no-pager -q -o cat CONTAINER_NAME=coalition-connection-nginx)
+# The lines reach the journal a moment after the requests, so wait up to 10 s for both.
+logged() {
+    access=$(journalctl --no-pager -q -o cat CONTAINER_NAME=coalition-connection-nginx)
+    echo "$access" | grep -q "^$client \[.*\" 200 " &&
+        echo "$access" | grep -q "^$outside \[.*\" 444 "
+}
+polls=0
+until logged; do
+    polls=$((polls + 1))
+    if [ "$polls" -ge 20 ]; then
+        echo "nginx's journal:"
+        echo "$access"
+        echo "podman logs:"
+        as_user podman logs coalition-connection-nginx 2>&1 || true
+        fail "nginx didn't log the in-range request under the client's address ($client, 200) and the outside one under its source ($outside, 444)"
+    fi
+    sleep 0.5
+done
 echo "$access"
-echo "$access" | grep -q "^$client \[.*\" 200 " ||
-    fail "nginx didn't log the in-range request under the client's address"
-echo "$access" | grep -q "^$outside \[.*\" 444 " ||
-    fail "nginx didn't log the outside request under its real source address"
 
 say "checking the labels and the audit log"
 [ "$(getenforce)" = Enforcing ] || fail "SELinux left enforcing mode during the test"
