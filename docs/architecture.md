@@ -439,60 +439,34 @@ SELinux mode.
 | Cloudflare-only traffic | The SELinux smoke test sends a request from outside the ranges and expects it refused |
 | Quadlet units | CI builds the image and runs Quadlet's dry-run generator on each unit |
 | Voice link | No slice yet: with the voice server's setup, a check that Ice is refused from a public address and from a private address outside the tunnel |
-| SELinux | On an AlmaLinux 10 machine with SELinux enforcing: start the units, send a smoke request, and fail on any AVC denial, if nginx sees a peer other than the real one, or if a request from outside the ranges gets through |
+| SELinux | In CI, in a throwaway AlmaLinux 10 VM with SELinux enforcing: start the units, send a smoke request, and fail on any AVC denial, if nginx sees a peer other than the real one, or if a request from outside the ranges gets through |
 
-GitHub's hosted runners are Ubuntu and can't enforce SELinux, so the SELinux test runs
-on a separate AlmaLinux machine. **Decided (roadmap core 53, 2026-10-23):** it runs on the
-maintainer's AlmaLinux test server, through a GitHub runner attached to a separate private
-repository. That repository's workflow builds only commits already merged to main
-here, never a ref or source taken from an open pull request, so outside pull requests can
-never run code on the server. It is set up by hand once the
-server exists.
+GitHub's hosted runners are Ubuntu, and a container can't enforce SELinux: it shares the
+host's kernel and policy. **Decided (roadmap core 53, 2026-12-04):** the SELinux test
+runs in CI all the same, in a virtual machine. The `selinux-smoke` job boots AlmaLinux 10's
+cloud image, pinned by SHA-256 in the workflow, under KVM on the hosted runner; a job
+without KVM fails rather than fall back to slow emulation. A cloud-init seed gives the VM a
+one-time SSH key, made by the job and reachable only from the runner's loopback, and the job
+runs `deploy/ci/selinux-smoke.sh` over SSH as root through sudo, as an admin would. Every
+wait is bounded. There is no test server.
 
-A merged commit can still hold a mistake, and its `build.zig`, tests and smoke test all
-run on that server, so the runner keeps that code away from everything else on it.
-**Rules (2026-11-30):**
+- **Throwaway.** The VM is made from the pinned image for one job and lives on a disk
+  layered over it, which goes with the runner. Nothing carries over between runs.
+- **No secrets.** The VM gets the app's image, the units and nginx's config, and nothing
+  else: no credentials, keys or production files. The test makes its own self-signed
+  certificates and random secrets, and uses documentation addresses inside and outside the
+  Cloudflare ranges rather than real Cloudflare traffic. So a pull request's code runs in
+  it just as it already runs in every other CI job, with the same read-only token outside.
+- **Root only inside the VM.** The test needs root there, to make the service user, load
+  the units, route the test addresses and read AVC denials from the audit log. The units
+  themselves run rootless as that user, as on a server.
 
-- **A fresh VM per job.** Each job runs in a new virtual machine made from a clean
-  AlmaLinux 10 image and destroyed afterwards. The runner process itself runs inside that
-  VM and is registered with `--ephemeral`, so it takes one job and is gone; the flag alone
-  isolates nothing, the VM does. A container isn't enough: it shares the host's kernel and
-  SELinux policy, and the smoke test needs its own.
-- **Root only inside the VM.** The smoke test needs root inside the VM (to load the ranges
-  into firewalld, confirm SELinux is enforcing and read AVC denials from the audit log).
-  On the host, the VM is started by its own unprivileged user, never the service user or
-  root, and nothing from the VM runs on the host.
-- **No secrets in reach.** The one credential the setup needs is the one that registers a
-  runner for each new VM. It is scoped to the private repository alone and stays on the
-  host, outside every VM. The VM holds no deploy keys, no cloud or DNS tokens, no
-  production config or certificates, and the private repository keeps no Actions secrets.
-  The smoke test makes its own: a self-signed certificate and generated secrets, with test
-  source addresses inside and outside the Cloudflare ranges rather than real Cloudflare
-  traffic.
-- **No way out.** The VM reaches only GitHub and the package mirrors a build needs, never
-  the host's LAN, the host itself or the production servers.
-- **One exact commit, checked before anything from it runs.** GitHub serves a commit from
-  a fork or an open pull request by its SHA from the main repository, so an exact SHA
-  alone doesn't keep such code out. The job takes the SHA as a dispatch input through an
-  environment variable (never spliced into a command), refuses anything but exactly 40 hex
-  characters, fetches that commit and this repository's main with full history from the
-  public repository's own URL (never a URL from an input), checks the commit out, requires
-  `git rev-parse HEAD` to equal the SHA, and stops unless
-  `git merge-base --is-ancestor HEAD origin/main` passes. The workflow and this check live
-  only in the private repository; no step, script or action from the checked-out tree
-  runs before it. A scheduled run has no input: it builds main's head from the same fresh
-  fetch, through the same checks.
-- **Started only by schedule or by hand.** The private repository has one workflow, with
-  `schedule` and `workflow_dispatch` as its only triggers, and it is the only workflow that
-  targets the runner. Only the maintainer has write access there, which is what dispatching
-  needs. The workflow's token is read-only (`permissions: contents: read`), and checkout
-  keeps no credentials (`persist-credentials: false`), so merged code can't start more
-  runs.
-
-Once the server exists, each rule is checked by hand: dispatching an open pull request's
-head commit (fetchable by SHA, but not on main), a branch name and a short SHA each stop
-before the build; a second job finds nothing the first left behind; and the job can reach
-neither the registration credential nor the host's LAN.
+The test starts the pod's units, then sends a request from an address inside the ranges,
+which must get the app's page and be logged under its `CF-Connecting-IP` address, and one
+from outside them carrying the same header, which nginx must close unanswered and log under
+its real source address. It fails on any SELinux denial in the audit log since it began.
+Then it proves that check can fail: a container reads a file in the service user's home
+that has no `:Z` label, SELinux must refuse it, and the check must report the denial.
 
 ## Status
 

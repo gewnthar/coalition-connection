@@ -34,30 +34,7 @@ jobs:
           sudo apt-get install -y -q minisign
 
       - name: Install Zig ${{ env.ZIG_VERSION }} (signature and SHA-256 checked)
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 3 https://ziglang.org/download/index.json -o "$RUNNER_TEMP/index.json"
-          url=$(jq -r --arg v "$ZIG_VERSION" '.[$v]["x86_64-linux"].tarball' "$RUNNER_TEMP/index.json")
-          sha=$(jq -r --arg v "$ZIG_VERSION" '.[$v]["x86_64-linux"].shasum' "$RUNNER_TEMP/index.json")
-          if [ "$url" = "null" ] || [ "$sha" = "null" ]; then
-            echo "Zig $ZIG_VERSION for x86_64-linux is not in the download index" >&2
-            exit 1
-          fi
-          curl -fsSL --retry 3 "$url" -o "$RUNNER_TEMP/zig.tar.xz"
-          curl -fsSL --retry 3 "$url.minisig" -o "$RUNNER_TEMP/zig.tar.xz.minisig"
-          echo "$sha  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict -
-          # The signature must be Zig's, and its signed comment must name this very file,
-          # so another signed Zig tarball (an older version, say) can't stand in for it.
-          minisign -V -m "$RUNNER_TEMP/zig.tar.xz" -x "$RUNNER_TEMP/zig.tar.xz.minisig" \
-            -P "$ZIG_PUBLIC_KEY" | tee "$RUNNER_TEMP/minisign.out"
-          grep -q "file:$(basename "$url")\b" "$RUNNER_TEMP/minisign.out"
-          case "$(basename "$url")" in
-            *"-$ZIG_VERSION.tar.xz") ;;
-            *) echo "the index's tarball isn't Zig $ZIG_VERSION: $url" >&2; exit 1 ;;
-          esac
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
-          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+        run: bash .github/install-zig.sh
 
       - name: Check the Zig version
         run: test "$(zig version)" = "$ZIG_VERSION"
@@ -417,5 +394,126 @@ jobs:
           test "$(wc -l < "$RUNNER_TEMP/app.exec")" -eq 1
           if grep -Eq -- '--privileged|label=disable|--publish|--read-only=false|seccomp' "$RUNNER_TEMP/app.exec"; then
             echo "coalition-connection.service runs privileged, unlabeled, publishes a port, has a writable root or changes seccomp" >&2
+            exit 1
+          fi
+
+  # The SELinux smoke test (deploy/ci/selinux-smoke.sh). GitHub's runners are Ubuntu, and a
+  # container can't enforce SELinux, so the job boots a throwaway AlmaLinux 10 VM under
+  # KVM, from the cloud image pinned below by SHA-256, and runs the test inside it as root.
+  # The VM holds no secrets and is gone with the runner; the test makes its own certificates
+  # and secrets.
+  selinux-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      # To bump: take a newer GenericCloud image's name from the folder's CHECKSUM file and
+      # put its SHA-256 here, checked against that file's signature by hand. Once a newer
+      # minor release ships, this one moves to vault.almalinux.org and the download fails.
+      ALMA_IMAGE_URL: https://repo.almalinux.org/almalinux/10.3/cloud/x86_64/images/AlmaLinux-10-GenericCloud-10.3-20261116.0.x86_64.qcow2
+      ALMA_IMAGE_SHA256: 845d3a4e41fde973bdbf9763b62a88538c1a1fadc2332a89f6ea01e2c17c78ee
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: Install minisign, QEMU and genisoimage
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q minisign qemu-system-x86 qemu-utils genisoimage
+
+      - name: Install Zig ${{ env.ZIG_VERSION }} (signature and SHA-256 checked)
+        run: bash .github/install-zig.sh
+
+      - name: Build the app's image
+        run: |
+          set -euo pipefail
+          zig build --release=safe
+          docker build -q -f deploy/Containerfile -t localhost/coalition-connection:latest zig-out/bin
+          mkdir -p "$RUNNER_TEMP/smoke/units" "$RUNNER_TEMP/smoke/nginx"
+          docker save -o "$RUNNER_TEMP/smoke/app-image.tar" localhost/coalition-connection:latest
+
+      - name: The AlmaLinux 10 cloud image, checked against its pin
+        run: |
+          set -euo pipefail
+          curl -fsSL --proto '=https' --retry 3 "$ALMA_IMAGE_URL" -o "$RUNNER_TEMP/alma.qcow2"
+          actual=$(sha256sum "$RUNNER_TEMP/alma.qcow2" | cut -d' ' -f1)
+          echo "downloaded $(basename "$ALMA_IMAGE_URL"), SHA-256 $actual"
+          if [ "$actual" != "$ALMA_IMAGE_SHA256" ]; then
+            # The published list, to compare by hand when bumping the pin.
+            curl -fsSL --proto '=https' "$(dirname "$ALMA_IMAGE_URL")/CHECKSUM" | grep -F "$(basename "$ALMA_IMAGE_URL")" || true
+            echo "the image's SHA-256 isn't the pinned $ALMA_IMAGE_SHA256" >&2
+            exit 1
+          fi
+
+      - name: SELinux smoke test in the VM
+        run: |
+          set -euo pipefail
+          shellcheck deploy/ci/selinux-smoke.sh
+          # The runner's KVM device, opened to the job's user.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm.rules > /dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          # The trigger returns before udev applies the rule, so wait for it.
+          sudo udevadm settle --timeout=30
+          if ! test -w /dev/kvm; then
+            ls -l /dev/kvm >&2 || echo "this runner has no /dev/kvm" >&2
+            echo "KVM isn't usable on this runner, so the VM can't start" >&2
+            exit 1
+          fi
+          smoke="$RUNNER_TEMP/smoke"
+          cp deploy/ci/selinux-smoke.sh "$smoke/"
+          cp deploy/coalition-connection.container deploy/nginx.container \
+            deploy/coalition-connection-run.volume deploy/ci/smoke/coalition-connection.pod "$smoke/units/"
+          cp deploy/nginx/nginx.conf deploy/ci/site-hosts.map deploy/ci/real-ip.conf deploy/ci/ranges.geo "$smoke/nginx/"
+          # A one-time SSH key: cloud-init's NoCloud seed gives its public half to the image's
+          # default user, and the test runs over SSH as root through sudo, as an admin's
+          # shell would, so it runs in an ordinary login's SELinux context.
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/vm-key"
+          seed="$RUNNER_TEMP/seed"
+          mkdir -p "$seed"
+          printf 'instance-id: selinux-smoke\nlocal-hostname: selinux-smoke\n' > "$seed/meta-data"
+          printf '#cloud-config\nssh_authorized_keys:\n  - %s\n' "$(cat "$RUNNER_TEMP/vm-key.pub")" > "$seed/user-data"
+          genisoimage -quiet -V cidata -r -J -o "$RUNNER_TEMP/seed.iso" "$seed"
+          # A disk over the pinned image, which stays as downloaded.
+          qemu-img create -q -f qcow2 -F qcow2 -b "$RUNNER_TEMP/alma.qcow2" "$RUNNER_TEMP/disk.qcow2" 20G
+          log="$RUNNER_TEMP/serial.log"
+          # The VM's SSH port reaches the runner's loopback alone, nothing else.
+          qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 4096 \
+            -display none -serial "file:$log" \
+            -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
+            -drive "if=virtio,file=$RUNNER_TEMP/disk.qcow2" \
+            -drive "if=virtio,format=raw,readonly=on,file=$RUNNER_TEMP/seed.iso" &
+          qemu=$!
+          console() {
+            tr -d '\r' < "$log" | tail -n 150
+          }
+          # The VM is new each run, so its host key is new too and isn't kept.
+          vm() {
+            ssh -i "$RUNNER_TEMP/vm-key" -p 2222 -o BatchMode=yes -o ConnectTimeout=5 \
+              -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+              almalinux@127.0.0.1 "$@"
+          }
+          # Up for SSH within 5 minutes (60 tries), or the console says why not.
+          tries=0
+          until vm true 2> /dev/null; do
+            tries=$((tries + 1))
+            if [ "$tries" -ge 60 ] || ! kill -0 "$qemu" 2> /dev/null; then
+              console
+              echo "the VM didn't come up for SSH; its console is above" >&2
+              exit 1
+            fi
+            sleep 5
+          done
+          tar -C "$RUNNER_TEMP" -cf - smoke | vm tar -xf -
+          status=0
+          timeout 1500 ssh -i "$RUNNER_TEMP/vm-key" -p 2222 -o BatchMode=yes \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+            -o ServerAliveInterval=15 almalinux@127.0.0.1 \
+            sudo sh smoke/selinux-smoke.sh smoke || status=$?
+          kill "$qemu" 2> /dev/null || true
+          if [ "$status" -ne 0 ]; then
+            console
+            echo "the SELinux smoke test failed (exit $status); its output and the VM's console are above" >&2
             exit 1
           fi
