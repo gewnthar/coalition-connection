@@ -195,9 +195,10 @@ esac
 # nginx's access log: the in-range request under the client's address, since the real-IP
 # module took it from CF-Connecting-IP only because the peer was inside the ranges; the
 # other under its own source, the header ignored.
-# The lines reach the journal a moment after the requests, so wait up to 10 s for both.
+# The lines may land a moment after the requests, so wait up to 10 s for both. They're in
+# the service user's own journal, which podman logs reads as that user.
 logged() {
-    access=$(journalctl --no-pager -q -o cat CONTAINER_NAME=coalition-connection-nginx)
+    access=$(as_user podman logs coalition-connection-nginx 2> /dev/null)
     echo "$access" | grep -q "^$client \[.*\" 200 " &&
         echo "$access" | grep -q "^$outside \[.*\" 444 "
 }
@@ -205,9 +206,7 @@ polls=0
 until logged; do
     polls=$((polls + 1))
     if [ "$polls" -ge 20 ]; then
-        echo "nginx's journal:"
-        echo "$access"
-        echo "podman logs:"
+        echo "nginx's log:"
         as_user podman logs coalition-connection-nginx 2>&1 || true
         fail "nginx didn't log the in-range request under the client's address ($client, 200) and the outside one under its source ($outside, 444)"
     fi
