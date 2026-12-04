@@ -61,7 +61,10 @@ check_no_denials() {
 [ "$(getenforce)" = Enforcing ] || fail "SELinux is $(getenforce), not Enforcing"
 
 say "installing podman"
-dnf -y -q install podman openssl audit iproute systemd-container > /dev/null
+if ! installed=$(dnf -y install podman openssl audit iproute systemd-container 2>&1); then
+    printf '%s\n' "$installed" | tail -n 40
+    fail "dnf couldn't install podman and its tools"
+fi
 systemctl is-active -q auditd || fail "auditd isn't running, so denials can't be seen"
 [ -f "$audit_log" ] || fail "no audit log at $audit_log"
 mark=$(wc -l < "$audit_log")
