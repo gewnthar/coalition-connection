@@ -454,7 +454,13 @@ jobs:
             sudo tee /etc/udev/rules.d/99-kvm.rules > /dev/null
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-          test -w /dev/kvm
+          # The trigger returns before udev applies the rule, so wait for it.
+          sudo udevadm settle --timeout=30
+          if ! test -w /dev/kvm; then
+            ls -l /dev/kvm >&2 || echo "this runner has no /dev/kvm" >&2
+            echo "KVM isn't usable on this runner, so the VM can't start" >&2
+            exit 1
+          fi
           smoke="$RUNNER_TEMP/smoke"
           cp deploy/ci/selinux-smoke.sh "$smoke/"
           cp deploy/coalition-connection.container deploy/nginx.container \
