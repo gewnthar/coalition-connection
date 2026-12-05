@@ -3239,387 +3239,408 @@ const SoakOperation = struct {
     completions: u8,
 };
 
-/// A seeded run of many sends over several socketpairs, with far ends closed partway.
-/// Set up in place, because `Real` keeps a pointer to the table.
-const Soak = struct {
-    seed: u64,
-    /// The schedule: targets, peers, lengths, closes and how many to poll back.
-    schedule: std.Random.DefaultPrng,
-    /// Poll buffer sizes only; how many are drawn depends on kernel timing.
-    poll_sizes: std.Random.DefaultPrng,
-    startup: StartupAllocator,
-    gpa: std.mem.Allocator,
-    table: connections.Table,
-    real: Real,
-    locals: [soak_peers_count]linux.fd_t,
-    /// -1 once the soak has closed it.
-    remotes: [soak_peers_count]linux.fd_t,
-    peers: [soak_peers_count]io.PeerId,
-    operations: [soak_operations_max]SoakOperation,
-    /// Operation ids handed out so far; the next id is this.
-    submitted: u32,
-    completed: u32,
-    /// Times each slot was taken by a submission.
-    slot_uses: [slots_count]u32,
-    /// Bytes successful completions report sent, and bytes the far end has read, per peer.
-    sent: [soak_peers_count]u64,
-    received: [soak_peers_count]u64,
-    sends_after_close: u32,
-    peer_down: u32,
-    closes: u32,
-    /// Sends submitted and not yet recorded, per peer: what each entry's count must say.
-    peer_in_flight: [soak_peers_count]u32,
-    /// Releases the table refused because the peer had sends in flight.
-    busy_refusals: u32,
-    /// Idle peers released and taken again on the same socket, under a new id.
-    reuses: u32,
-    /// Every send points into this; it never changes, so no send's bytes move in flight.
-    bytes: [soak_send_bytes_max]u8,
+/// The types the send soak runs on: both real I/O types meet one contract, so the same
+/// schedule must hold on each.
+const soak_types = .{ Real, @import("epoll.zig").Epoll };
 
-    fn setUp(self: *Soak, seed: u64) !void {
-        self.seed = seed;
-        self.schedule = .init(seed);
-        self.poll_sizes = .init(seed ^ 0x9e37_79b9_7f4a_7c15);
-        self.locals = @splat(-1);
-        self.remotes = @splat(-1);
-        errdefer for (self.locals, self.remotes) |local, remote| {
-            if (local >= 0) _ = linux.close(local);
-            if (remote >= 0) _ = linux.close(remote);
-        };
-        self.startup = .init(testing.allocator, soak_peers_count * connections.entry_bytes);
-        self.gpa = self.startup.allocator();
-        self.table = try connections.Table.init(self.gpa, soak_peers_count);
-        errdefer self.table.deinit(self.gpa);
-        for (&self.locals, &self.remotes, &self.peers) |*local, *remote, *peer| {
-            var fds: [2]linux.fd_t = undefined;
-            const flags = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
-            try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, flags, 0, &fds)));
-            local.* = fds[0];
-            remote.* = fds[1];
-            peer.* = try self.table.acquire(fds[0]);
-        }
-        self.real = try Real.init(&self.startup, &self.table, linux.geteuid());
-        self.startup.finishStartup();
-        self.submitted = 0;
-        self.completed = 0;
-        self.slot_uses = @splat(0);
-        self.sent = @splat(0);
-        self.received = @splat(0);
-        self.sends_after_close = 0;
-        self.peer_down = 0;
-        self.closes = 0;
-        self.peer_in_flight = @splat(0);
-        self.busy_refusals = 0;
-        self.reuses = 0;
-        var position: u32 = 0;
-        while (position < soak_send_bytes_max) : (position += 1) self.bytes[position] = @truncate(position);
-        assert(self.real.inFlight() == 0);
-        assert(self.table.count() == soak_peers_count);
-    }
+/// A seeded run of many sends over several socketpairs, with far ends closed partway, on
+/// either real I/O type. Set up in place, because both types keep a pointer to the table.
+fn SendSoak(comptime IO: type) type {
+    return struct {
+        const Soak = @This();
+        seed: u64,
+        /// The schedule: targets, peers, lengths, closes and how many to poll back.
+        schedule: std.Random.DefaultPrng,
+        /// Poll buffer sizes only; how many are drawn depends on kernel timing.
+        poll_sizes: std.Random.DefaultPrng,
+        startup: StartupAllocator,
+        gpa: std.mem.Allocator,
+        table: connections.Table,
+        subject: IO,
+        locals: [soak_peers_count]linux.fd_t,
+        /// -1 once the soak has closed it.
+        remotes: [soak_peers_count]linux.fd_t,
+        peers: [soak_peers_count]io.PeerId,
+        operations: [soak_operations_max]SoakOperation,
+        /// Operation ids handed out so far; the next id is this.
+        submitted: u32,
+        completed: u32,
+        /// Times each slot was taken by a submission.
+        slot_uses: [slots_count]u32,
+        /// Bytes successful completions report sent, and bytes the far end has read, per peer.
+        sent: [soak_peers_count]u64,
+        received: [soak_peers_count]u64,
+        sends_after_close: u32,
+        peer_down: u32,
+        closes: u32,
+        /// Sends submitted and not yet recorded, per peer: what each entry's count must say.
+        peer_in_flight: [soak_peers_count]u32,
+        /// Releases the table refused because the peer had sends in flight.
+        busy_refusals: u32,
+        /// Idle peers released and taken again on the same socket, under a new id.
+        reuses: u32,
+        /// Every send points into this; it never changes, so no send's bytes move in flight.
+        bytes: [soak_send_bytes_max]u8,
 
-    /// Closes the ring first, so nothing in flight still names a socket. After a failed
-    /// check, operations may still be in flight: they are polled back and dropped. If some
-    /// never come back, the ring, the table and the sockets are left open and false is
-    /// returned, so the caller leaks this rather than free bytes the kernel may still read;
-    /// the check's failure shows instead of `deinit`'s assertion.
-    fn tearDown(self: *Soak) bool {
-        assert(self.table.count() == soak_peers_count);
-        assert(self.startup.phase == .running);
-        var completions: [slots_count]io.Completion = undefined;
-        var polls: u32 = 0;
-        while (self.real.inFlight() > 0 and polls < soak_empty_polls_max) : (polls += 1) {
-            if (self.real.poll(&completions) > 0) continue;
-            _ = self.drain();
-            const pause: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
-            _ = linux.nanosleep(&pause, null);
-        }
-        const settled = self.real.inFlight() == 0;
-        // Sends still in flight hold their peers' entries and sockets: the whole soak is
-        // left as it is, and the failed check shows instead.
-        if (!settled) return false;
-        self.real.deinit();
-        for (self.peers, self.locals) |peer, local| {
-            assert(!self.table.get(peer).busy());
-            const released = closeThenRelease(&self.table, peer) catch |err| switch (err) {
-                error.OperationsInFlight => unreachable, // Nothing is in flight.
+        fn setUp(self: *Soak, seed: u64) !void {
+            self.seed = seed;
+            self.schedule = .init(seed);
+            self.poll_sizes = .init(seed ^ 0x9e37_79b9_7f4a_7c15);
+            self.locals = @splat(-1);
+            self.remotes = @splat(-1);
+            errdefer for (self.locals, self.remotes) |local, remote| {
+                if (local >= 0) _ = linux.close(local);
+                if (remote >= 0) _ = linux.close(remote);
             };
-            assert(released == local);
-        }
-        self.startup.beginShutdown();
-        self.table.deinit(self.gpa);
-        assert(self.startup.bytes_live == 0);
-        for (self.locals, self.remotes) |local, remote| {
-            _ = linux.close(local);
-            if (remote >= 0) _ = linux.close(remote);
-        }
-        return true;
-    }
-
-    /// Submits one send of random length to a random peer, and checks the slot it took.
-    fn submitOne(self: *Soak) !void {
-        assert(self.real.inFlight() < soak_in_flight_max);
-        assert(self.submitted < soak_operations_max);
-        const random = self.schedule.random();
-        const peer = random.uintLessThan(u8, soak_peers_count);
-        const length = random.intRangeAtMost(u32, 1, soak_send_bytes_max);
-        const id = self.submitted;
-        const after_close = self.remotes[peer] < 0;
-        self.operations[id] = .{
-            .peer = peer,
-            .id = self.peers[peer],
-            .length = length,
-            .after_close = after_close,
-            .completions = 0,
-        };
-        try self.real.submit(.{
-            .id = id,
-            .operation = .{ .send = .{ .peer = self.peers[peer], .bytes = self.bytes[0..length] } },
-        });
-        self.submitted += 1;
-        self.peer_in_flight[peer] += 1;
-        if (after_close) self.sends_after_close += 1;
-        // Exactly one slot in use holds the new id; found by search, so the test doesn't
-        // depend on how the free list orders slots.
-        var found: ?u32 = null;
-        for (self.real.slots, 0..) |slot, index| {
-            if (!slot.in_use or slot.id != id) continue;
-            try testing.expect(found == null);
-            found = @intCast(index);
-        }
-        const index = found orelse return error.TestExpectedSlot;
-        self.slot_uses[index] += 1;
-        try testing.expectEqual(self.submitted - self.completed, self.real.inFlight());
-    }
-
-    /// Checks one completion against what was submitted, and counts it.
-    fn record(self: *Soak, completion: io.Completion) !void {
-        try testing.expect(self.completed < self.submitted);
-        try testing.expect(completion.id < self.submitted);
-        const operation = &self.operations[@intCast(completion.id)];
-        try testing.expectEqual(@as(u8, 0), operation.completions); // Exactly once.
-        operation.completions = 1;
-        self.completed += 1;
-        // The peer is still live and still holds the socket the send was submitted on.
-        try testing.expect(self.peer_in_flight[operation.peer] > 0);
-        self.peer_in_flight[operation.peer] -= 1;
-        // Idle peers are released and taken again each round, so a send that outlived its
-        // peer's release would find its id stale here.
-        const entry = self.table.lookup(operation.id) orelse return error.TestPeerReleased;
-        try testing.expectEqual(self.peers[operation.peer], operation.id);
-        try testing.expectEqual(self.locals[operation.peer], entry.socket);
-        if (completion.result.send) |sent| {
-            try testing.expect(!operation.after_close);
-            try testing.expect(sent > 0 and sent <= operation.length);
-            self.sent[operation.peer] += sent;
-        } else |err| switch (err) {
-            // Only a closed far end makes a send fail. A send in flight when its far end
-            // closed may still have gone through, but one submitted after can't.
-            error.PeerDown => {
-                try testing.expect(self.remotes[operation.peer] < 0);
-                self.peer_down += 1;
-            },
-            // A send on a blocking socketpair waits in the kernel instead of failing with
-            // EAGAIN; only a machine out of buffers (ENOBUFS, ENOMEM) could report this.
-            error.Backpressure => return error.TestUnexpectedBackpressure,
-            // Nothing in the soak cancels.
-            error.Canceled => return error.TestUnexpectedCanceled,
-        }
-        assert(self.completed <= self.submitted);
-    }
-
-    /// Reads whatever the open far ends have received, without waiting. Returns whether
-    /// every open far end was read until it had nothing more.
-    fn drain(self: *Soak) bool {
-        assert(self.closes < soak_peers_count);
-        assert(self.remotes[0] >= 0);
-        var empty: bool = true;
-        for (self.remotes, &self.received) |remote, *received| {
-            if (remote < 0) continue;
-            var scratch: [soak_scratch_bytes]u8 = undefined;
-            var reads: u32 = 0;
-            while (reads < soak_reads_max) : (reads += 1) {
-                const rc = linux.recvfrom(remote, &scratch, scratch.len, linux.MSG.DONTWAIT, null, null);
-                if (linux.errno(rc) != .SUCCESS or rc == 0) break;
-                assert(rc <= scratch.len);
-                received.* += @as(u32, @intCast(rc));
+            self.startup = .init(testing.allocator, soak_peers_count * connections.entry_bytes);
+            self.gpa = self.startup.allocator();
+            self.table = try connections.Table.init(self.gpa, soak_peers_count);
+            errdefer self.table.deinit(self.gpa);
+            for (&self.locals, &self.remotes, &self.peers) |*local, *remote, *peer| {
+                var fds: [2]linux.fd_t = undefined;
+                const flags = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+                try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, flags, 0, &fds)));
+                local.* = fds[0];
+                remote.* = fds[1];
+                peer.* = try self.table.acquire(fds[0]);
             }
-            if (reads == soak_reads_max) empty = false;
+            if (IO == Real) {
+                self.subject = try Real.init(&self.startup, &self.table, linux.geteuid());
+            } else {
+                try self.subject.init(&self.startup, &self.table, linux.geteuid());
+            }
+            self.startup.finishStartup();
+            self.submitted = 0;
+            self.completed = 0;
+            self.slot_uses = @splat(0);
+            self.sent = @splat(0);
+            self.received = @splat(0);
+            self.sends_after_close = 0;
+            self.peer_down = 0;
+            self.closes = 0;
+            self.peer_in_flight = @splat(0);
+            self.busy_refusals = 0;
+            self.reuses = 0;
+            var position: u32 = 0;
+            while (position < soak_send_bytes_max) : (position += 1) self.bytes[position] = @truncate(position);
+            assert(self.subject.inFlight() == 0);
+            assert(self.table.count() == soak_peers_count);
         }
-        return empty;
-    }
 
-    /// Polls until exactly `leftover` operations are in flight, never asking for more
-    /// completions than that leaves. Fails the test if the kernel stops completing.
-    fn pollDown(self: *Soak, leftover: u32) !void {
-        assert(leftover <= self.real.inFlight());
-        assert(leftover < slots_count);
-        var completions: [slots_count]io.Completion = undefined;
-        var empty_polls: u32 = 0;
-        var polls: u32 = 0;
-        // Each non-empty poll takes at least one completion, so at most slots_count of them,
-        // each after at most soak_empty_polls_max empty ones.
-        const polls_max: u32 = slots_count * (soak_empty_polls_max + 1);
-        while (self.real.inFlight() > leftover and empty_polls < soak_empty_polls_max) : (polls += 1) {
-            assert(polls < polls_max);
-            const wanted = self.real.inFlight() - leftover;
-            const size = self.poll_sizes.random().intRangeAtMost(u32, 1, wanted);
-            const got = self.real.poll(completions[0..size]);
-            for (completions[0..got]) |completion| try self.record(completion);
-            // A poll uncounts every send it hands back, so after the batch each entry's
-            // count is the sends still in flight on it.
+        /// Closes the ring first, so nothing in flight still names a socket. After a failed
+        /// check, operations may still be in flight: they are polled back and dropped. If some
+        /// never come back, the ring, the table and the sockets are left open and false is
+        /// returned, so the caller leaks this rather than free bytes the kernel may still read;
+        /// the check's failure shows instead of `deinit`'s assertion.
+        fn tearDown(self: *Soak) bool {
+            assert(self.table.count() == soak_peers_count);
+            assert(self.startup.phase == .running);
+            var completions: [slots_count]io.Completion = undefined;
+            var polls: u32 = 0;
+            while (self.subject.inFlight() > 0 and polls < soak_empty_polls_max) : (polls += 1) {
+                if (self.subject.poll(&completions) > 0) continue;
+                _ = self.drain();
+                const pause: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = linux.nanosleep(&pause, null);
+            }
+            const settled = self.subject.inFlight() == 0;
+            // Sends still in flight hold their peers' entries and sockets: the whole soak is
+            // left as it is, and the failed check shows instead.
+            if (!settled) return false;
+            self.subject.deinit();
+            for (self.peers, self.locals) |peer, local| {
+                assert(!self.table.get(peer).busy());
+                const released = closeThenRelease(&self.table, peer) catch |err| switch (err) {
+                    error.OperationsInFlight => unreachable, // Nothing is in flight.
+                };
+                assert(released == local);
+            }
+            self.startup.beginShutdown();
+            self.table.deinit(self.gpa);
+            assert(self.startup.bytes_live == 0);
+            for (self.locals, self.remotes) |local, remote| {
+                _ = linux.close(local);
+                if (remote >= 0) _ = linux.close(remote);
+            }
+            return true;
+        }
+
+        /// Submits one send of random length to a random peer, and checks the slot it took.
+        fn submitOne(self: *Soak) !void {
+            assert(self.subject.inFlight() < soak_in_flight_max);
+            assert(self.submitted < soak_operations_max);
+            const random = self.schedule.random();
+            const peer = random.uintLessThan(u8, soak_peers_count);
+            const length = random.intRangeAtMost(u32, 1, soak_send_bytes_max);
+            const id = self.submitted;
+            const after_close = self.remotes[peer] < 0;
+            self.operations[id] = .{
+                .peer = peer,
+                .id = self.peers[peer],
+                .length = length,
+                .after_close = after_close,
+                .completions = 0,
+            };
+            try self.subject.submit(.{
+                .id = id,
+                .operation = .{ .send = .{ .peer = self.peers[peer], .bytes = self.bytes[0..length] } },
+            });
+            self.submitted += 1;
+            self.peer_in_flight[peer] += 1;
+            if (after_close) self.sends_after_close += 1;
+            // Exactly one slot in use holds the new id; found by search, so the test doesn't
+            // depend on how the free list orders slots.
+            var found: ?u32 = null;
+            for (self.subject.slots, 0..) |slot, index| {
+                if (!slotInUse(slot) or slot.id != id) continue;
+                try testing.expect(found == null);
+                found = @intCast(index);
+            }
+            const index = found orelse return error.TestExpectedSlot;
+            self.slot_uses[index] += 1;
+            try testing.expectEqual(self.submitted - self.completed, self.subject.inFlight());
+        }
+
+        /// Checks one completion against what was submitted, and counts it.
+        fn record(self: *Soak, completion: io.Completion) !void {
+            try testing.expect(self.completed < self.submitted);
+            try testing.expect(completion.id < self.submitted);
+            const operation = &self.operations[@intCast(completion.id)];
+            try testing.expectEqual(@as(u8, 0), operation.completions); // Exactly once.
+            operation.completions = 1;
+            self.completed += 1;
+            // The peer is still live and still holds the socket the send was submitted on.
+            try testing.expect(self.peer_in_flight[operation.peer] > 0);
+            self.peer_in_flight[operation.peer] -= 1;
+            // Idle peers are released and taken again each round, so a send that outlived its
+            // peer's release would find its id stale here.
+            const entry = self.table.lookup(operation.id) orelse return error.TestPeerReleased;
+            try testing.expectEqual(self.peers[operation.peer], operation.id);
+            try testing.expectEqual(self.locals[operation.peer], entry.socket);
+            if (completion.result.send) |sent| {
+                try testing.expect(!operation.after_close);
+                try testing.expect(sent > 0 and sent <= operation.length);
+                self.sent[operation.peer] += sent;
+            } else |err| switch (err) {
+                // Only a closed far end makes a send fail. A send in flight when its far end
+                // closed may still have gone through, but one submitted after can't.
+                error.PeerDown => {
+                    try testing.expect(self.remotes[operation.peer] < 0);
+                    self.peer_down += 1;
+                },
+                // A send on a blocking socketpair waits in the kernel instead of failing with
+                // EAGAIN; only a machine out of buffers (ENOBUFS, ENOMEM) could report this.
+                error.Backpressure => return error.TestUnexpectedBackpressure,
+                // Nothing in the soak cancels.
+                error.Canceled => return error.TestUnexpectedCanceled,
+            }
+            assert(self.completed <= self.submitted);
+        }
+
+        /// Reads whatever the open far ends have received, without waiting. Returns whether
+        /// every open far end was read until it had nothing more.
+        fn drain(self: *Soak) bool {
+            assert(self.closes < soak_peers_count);
+            assert(self.remotes[0] >= 0);
+            var empty: bool = true;
+            for (self.remotes, &self.received) |remote, *received| {
+                if (remote < 0) continue;
+                var scratch: [soak_scratch_bytes]u8 = undefined;
+                var reads: u32 = 0;
+                while (reads < soak_reads_max) : (reads += 1) {
+                    const rc = linux.recvfrom(remote, &scratch, scratch.len, linux.MSG.DONTWAIT, null, null);
+                    if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+                    assert(rc <= scratch.len);
+                    received.* += @as(u32, @intCast(rc));
+                }
+                if (reads == soak_reads_max) empty = false;
+            }
+            return empty;
+        }
+
+        /// Polls until exactly `leftover` operations are in flight, never asking for more
+        /// completions than that leaves. Fails the test if the kernel stops completing.
+        fn pollDown(self: *Soak, leftover: u32) !void {
+            assert(leftover <= self.subject.inFlight());
+            assert(leftover < slots_count);
+            var completions: [slots_count]io.Completion = undefined;
+            var empty_polls: u32 = 0;
+            var polls: u32 = 0;
+            // Each non-empty poll takes at least one completion, so at most slots_count of them,
+            // each after at most soak_empty_polls_max empty ones.
+            const polls_max: u32 = slots_count * (soak_empty_polls_max + 1);
+            while (self.subject.inFlight() > leftover and empty_polls < soak_empty_polls_max) : (polls += 1) {
+                assert(polls < polls_max);
+                const wanted = self.subject.inFlight() - leftover;
+                const size = self.poll_sizes.random().intRangeAtMost(u32, 1, wanted);
+                const got = self.subject.poll(completions[0..size]);
+                for (completions[0..got]) |completion| try self.record(completion);
+                // A poll uncounts every send it hands back, so after the batch each entry's
+                // count is the sends still in flight on it.
+                for (self.peers, self.peer_in_flight) |peer, in_flight| {
+                    try testing.expectEqual(in_flight, self.table.get(peer).sends_in_flight);
+                }
+                _ = self.drain();
+                if (got > 0) {
+                    empty_polls = 0;
+                    continue;
+                }
+                empty_polls += 1;
+                const pause: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = linux.nanosleep(&pause, null);
+            }
+            try testing.expectEqual(leftover, self.subject.inFlight());
+            try testing.expectEqual(self.submitted - self.completed, self.subject.inFlight());
+        }
+
+        /// Closes one random far end other than peer 0, if any is still open. Our own end stays
+        /// open, as the contract requires while its sends are in flight.
+        fn closeOne(self: *Soak) !void {
+            assert(self.remotes[0] >= 0);
+            const closes_before = self.closes;
+            const start = self.schedule.random().intRangeAtMost(u32, 1, soak_peers_count - 1);
+            var probes: u32 = 0;
+            while (probes < soak_peers_count - 1) : (probes += 1) {
+                const peer = 1 + (start - 1 + probes) % (soak_peers_count - 1);
+                if (self.remotes[peer] < 0) continue;
+                try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(self.remotes[peer])));
+                self.remotes[peer] = -1;
+                self.closes += 1;
+                break;
+            }
+            assert(self.closes <= closes_before + 1);
+            assert(self.closes < soak_peers_count);
+        }
+
+        /// Every peer with sends in flight is refused release, and its entry stays as it was.
+        /// Every idle peer is released and taken again on the same socket, under a new id.
+        fn expectBusyRefusals(self: *Soak) !void {
+            assert(self.table.count() == soak_peers_count);
+            var in_flight_total: u32 = 0;
+            for (&self.peers, self.peer_in_flight, self.locals) |*peer, in_flight, local| {
+                closeFirst(&self.table, peer.*);
+                const entry_before = self.table.get(peer.*).*;
+                try testing.expectEqual(in_flight, entry_before.sends_in_flight);
+                in_flight_total += in_flight;
+                if (in_flight > 0) {
+                    try testing.expectError(error.OperationsInFlight, self.table.release(peer.*));
+                    try testing.expectEqual(entry_before, self.table.get(peer.*).*);
+                    self.busy_refusals += 1;
+                    continue;
+                }
+                try testing.expectEqual(local, try closeThenRelease(&self.table, peer.*));
+                const again = try self.table.acquire(local);
+                try testing.expect(again != peer.*);
+                peer.* = again;
+                self.reuses += 1;
+            }
+            try testing.expectEqual(soak_peers_count, self.table.count());
+            // The model's per-peer counts add up to what the ring has in flight.
+            assert(in_flight_total == self.subject.inFlight());
+        }
+
+        /// One round: top the ring up to a target, maybe close a far end, poll part of it back.
+        fn round(self: *Soak, number: u32) !void {
+            assert(number < soak_rounds_max);
+            assert(self.subject.inFlight() < soak_in_flight_max);
+            const random = self.schedule.random();
+            // At least one send a round, so there is always something to poll back.
+            const target = if (number % soak_fill_every == 0)
+                soak_in_flight_max
+            else
+                random.intRangeAtMost(u32, self.subject.inFlight() + 1, soak_in_flight_max);
+            var submissions: u32 = 0;
+            while (self.subject.inFlight() < target) : (submissions += 1) {
+                assert(submissions < soak_in_flight_max);
+                try self.submitOne();
+            }
+            // Random closes, plus one before the second full round if none came yet, so every
+            // seed sends to a closed far end.
+            const forced = number == soak_fill_every - 1 and self.closes == 0;
+            if (forced or random.uintLessThan(u32, soak_close_odds) == 0) try self.closeOne();
+            try self.expectBusyRefusals();
+            try self.pollDown(random.uintLessThan(u32, self.subject.inFlight()));
+            // Some peers may be idle now: they are released and taken again while the others'
+            // sends are still in flight.
+            try self.expectBusyRefusals();
+        }
+
+        /// Runs every round, then lets everything finish and checks the totals.
+        fn run(self: *Soak) !void {
+            assert(self.submitted == 0);
+            assert(self.subject.inFlight() == 0);
+            errdefer std.debug.print("{s}: send soak failed with seed 0x{x}\n", .{ @typeName(IO), self.seed });
+            var number: u32 = 0;
+            while (number < soak_rounds_max) : (number += 1) try self.round(number);
+            try self.pollDown(0);
+            // Nothing is in flight, so every peer is released and taken again.
+            try self.expectBusyRefusals();
+            try self.checkTotals();
+        }
+
+        /// After the run: every operation completed once, `soak_in_flight_max` slots were each
+        /// reused and the rest never taken, and each far end never closed read exactly the
+        /// bytes its sends reported.
+        fn checkTotals(self: *Soak) !void {
+            assert(self.subject.inFlight() == 0);
+            assert(self.submitted <= soak_operations_max);
+            try testing.expectEqual(self.submitted, self.completed);
+            try testing.expectEqual(@as(u64, self.submitted), self.subject.submitted);
+            try testing.expectEqual(self.subject.submitted, self.subject.completed);
+            for (self.operations[0..self.submitted]) |operation| {
+                try testing.expectEqual(@as(u8, 1), operation.completions);
+            }
+            // Sends hold at most soak_in_flight_max slots at once, and the free stack hands back
+            // the slot freed last, so the slots below that depth are never reached and the same
+            // soak_in_flight_max slots carry every send. A change to the free list's order would
+            // change this count.
+            var reused: u32 = 0;
+            var unused: u32 = 0;
+            for (self.slot_uses) |uses| {
+                if (uses >= 2) reused += 1;
+                if (uses == 0) unused += 1;
+            }
+            try testing.expectEqual(soak_in_flight_max, reused);
+            try testing.expectEqual(slots_count - soak_in_flight_max, unused);
             for (self.peers, self.peer_in_flight) |peer, in_flight| {
-                try testing.expectEqual(in_flight, self.table.get(peer).sends_in_flight);
+                try testing.expectEqual(@as(u32, 0), in_flight);
+                try testing.expectEqual(@as(connections.SendCount, 0), self.table.get(peer).sends_in_flight);
             }
-            _ = self.drain();
-            if (got > 0) {
-                empty_polls = 0;
-                continue;
+            try testing.expect(self.busy_refusals > 0);
+            try testing.expect(self.reuses > 0);
+            // Every send has completed, so every byte reported sent is already in a far end's
+            // buffer: one drain reads all of it.
+            try testing.expect(self.drain());
+            for (self.remotes, self.sent, self.received) |remote, sent, received| {
+                if (remote >= 0) try testing.expectEqual(sent, received);
             }
-            empty_polls += 1;
-            const pause: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
-            _ = linux.nanosleep(&pause, null);
+            try testing.expect(self.sent[0] > 0);
+            // The run did what it is for: sends after a close, each of which failed.
+            try testing.expect(self.sends_after_close >= 1);
         }
-        try testing.expectEqual(leftover, self.real.inFlight());
-        try testing.expectEqual(self.submitted - self.completed, self.real.inFlight());
-    }
 
-    /// Closes one random far end other than peer 0, if any is still open. Our own end stays
-    /// open, as the contract requires while its sends are in flight.
-    fn closeOne(self: *Soak) !void {
-        assert(self.remotes[0] >= 0);
-        const closes_before = self.closes;
-        const start = self.schedule.random().intRangeAtMost(u32, 1, soak_peers_count - 1);
-        var probes: u32 = 0;
-        while (probes < soak_peers_count - 1) : (probes += 1) {
-            const peer = 1 + (start - 1 + probes) % (soak_peers_count - 1);
-            if (self.remotes[peer] < 0) continue;
-            try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(self.remotes[peer])));
-            self.remotes[peer] = -1;
-            self.closes += 1;
-            break;
+        /// Whether a slot holds an operation: the io_uring type marks it, the epoll type's
+        /// slot is in use in every state but free.
+        fn slotInUse(slot: anytype) bool {
+            if (IO == Real) return slot.in_use;
+            return slot.state != .free;
         }
-        assert(self.closes <= closes_before + 1);
-        assert(self.closes < soak_peers_count);
-    }
+    };
+}
 
-    /// Every peer with sends in flight is refused release, and its entry stays as it was.
-    /// Every idle peer is released and taken again on the same socket, under a new id.
-    fn expectBusyRefusals(self: *Soak) !void {
-        assert(self.table.count() == soak_peers_count);
-        var in_flight_total: u32 = 0;
-        for (&self.peers, self.peer_in_flight, self.locals) |*peer, in_flight, local| {
-            closeFirst(&self.table, peer.*);
-            const entry_before = self.table.get(peer.*).*;
-            try testing.expectEqual(in_flight, entry_before.sends_in_flight);
-            in_flight_total += in_flight;
-            if (in_flight > 0) {
-                try testing.expectError(error.OperationsInFlight, self.table.release(peer.*));
-                try testing.expectEqual(entry_before, self.table.get(peer.*).*);
-                self.busy_refusals += 1;
-                continue;
-            }
-            try testing.expectEqual(local, try closeThenRelease(&self.table, peer.*));
-            const again = try self.table.acquire(local);
-            try testing.expect(again != peer.*);
-            peer.* = again;
-            self.reuses += 1;
+test "both types: a seeded send soak over socketpairs completes every send once and frees every slot" {
+    inline for (soak_types) |IO| {
+        const Soak = SendSoak(IO);
+        for (soak_seeds) |seed| {
+            const soak = try testing.allocator.create(Soak);
+            soak.setUp(seed) catch |err| {
+                testing.allocator.destroy(soak);
+                return err;
+            };
+            // A soak whose ring never settled is leaked on purpose; see `tearDown`.
+            defer if (soak.tearDown()) testing.allocator.destroy(soak);
+            try soak.run();
         }
-        try testing.expectEqual(soak_peers_count, self.table.count());
-        // The model's per-peer counts add up to what the ring has in flight.
-        assert(in_flight_total == self.real.inFlight());
-    }
-
-    /// One round: top the ring up to a target, maybe close a far end, poll part of it back.
-    fn round(self: *Soak, number: u32) !void {
-        assert(number < soak_rounds_max);
-        assert(self.real.inFlight() < soak_in_flight_max);
-        const random = self.schedule.random();
-        // At least one send a round, so there is always something to poll back.
-        const target = if (number % soak_fill_every == 0)
-            soak_in_flight_max
-        else
-            random.intRangeAtMost(u32, self.real.inFlight() + 1, soak_in_flight_max);
-        var submissions: u32 = 0;
-        while (self.real.inFlight() < target) : (submissions += 1) {
-            assert(submissions < soak_in_flight_max);
-            try self.submitOne();
-        }
-        // Random closes, plus one before the second full round if none came yet, so every
-        // seed sends to a closed far end.
-        const forced = number == soak_fill_every - 1 and self.closes == 0;
-        if (forced or random.uintLessThan(u32, soak_close_odds) == 0) try self.closeOne();
-        try self.expectBusyRefusals();
-        try self.pollDown(random.uintLessThan(u32, self.real.inFlight()));
-        // Some peers may be idle now: they are released and taken again while the others'
-        // sends are still in flight.
-        try self.expectBusyRefusals();
-    }
-
-    /// Runs every round, then lets everything finish and checks the totals.
-    fn run(self: *Soak) !void {
-        assert(self.submitted == 0);
-        assert(self.real.inFlight() == 0);
-        errdefer std.debug.print("real: send soak failed with seed 0x{x}\n", .{self.seed});
-        var number: u32 = 0;
-        while (number < soak_rounds_max) : (number += 1) try self.round(number);
-        try self.pollDown(0);
-        // Nothing is in flight, so every peer is released and taken again.
-        try self.expectBusyRefusals();
-        try self.checkTotals();
-    }
-
-    /// After the run: every operation completed once, `soak_in_flight_max` slots were each
-    /// reused and the rest never taken, and each far end never closed read exactly the
-    /// bytes its sends reported.
-    fn checkTotals(self: *Soak) !void {
-        assert(self.real.inFlight() == 0);
-        assert(self.submitted <= soak_operations_max);
-        try testing.expectEqual(self.submitted, self.completed);
-        try testing.expectEqual(@as(u64, self.submitted), self.real.submitted);
-        try testing.expectEqual(self.real.submitted, self.real.completed);
-        for (self.operations[0..self.submitted]) |operation| {
-            try testing.expectEqual(@as(u8, 1), operation.completions);
-        }
-        // Sends hold at most soak_in_flight_max slots at once, and the free stack hands back
-        // the slot freed last, so the slots below that depth are never reached and the same
-        // soak_in_flight_max slots carry every send. A change to the free list's order would
-        // change this count.
-        var reused: u32 = 0;
-        var unused: u32 = 0;
-        for (self.slot_uses) |uses| {
-            if (uses >= 2) reused += 1;
-            if (uses == 0) unused += 1;
-        }
-        try testing.expectEqual(soak_in_flight_max, reused);
-        try testing.expectEqual(slots_count - soak_in_flight_max, unused);
-        for (self.peers, self.peer_in_flight) |peer, in_flight| {
-            try testing.expectEqual(@as(u32, 0), in_flight);
-            try testing.expectEqual(@as(connections.SendCount, 0), self.table.get(peer).sends_in_flight);
-        }
-        try testing.expect(self.busy_refusals > 0);
-        try testing.expect(self.reuses > 0);
-        // Every send has completed, so every byte reported sent is already in a far end's
-        // buffer: one drain reads all of it.
-        try testing.expect(self.drain());
-        for (self.remotes, self.sent, self.received) |remote, sent, received| {
-            if (remote >= 0) try testing.expectEqual(sent, received);
-        }
-        try testing.expect(self.sent[0] > 0);
-        // The run did what it is for: sends after a close, each of which failed.
-        try testing.expect(self.sends_after_close >= 1);
-    }
-};
-
-test "real: a seeded send soak over socketpairs completes every send once and frees every slot" {
-    for (soak_seeds) |seed| {
-        const soak = try testing.allocator.create(Soak);
-        soak.setUp(seed) catch |err| {
-            testing.allocator.destroy(soak);
-            return err;
-        };
-        // A soak whose ring never settled is leaked on purpose; see `tearDown`.
-        defer if (soak.tearDown()) testing.allocator.destroy(soak);
-        try soak.run();
     }
 }
 
