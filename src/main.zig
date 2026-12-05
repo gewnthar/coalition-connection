@@ -125,6 +125,19 @@ const serve_ticks_max: u64 = std.math.maxInt(u64);
 /// readings a tick and an idle wait after the stop began; a second covers both many times.
 const stop_margin_ns: u64 = std.time.ns_per_s;
 
+/// The stop's whole bound: `Settings.stopNs` and `stop_margin_ns`. With the default
+/// timeouts it is 191 s, which the app's Quadlet unit waits out before it kills the server
+/// (deploy/coalition-connection.container; a test below checks the unit against it).
+fn stopBoundNs(settings: cc.live.server.Settings) u64 {
+    const stop_ns = settings.stopNs();
+    const result = stop_ns + stop_margin_ns;
+    // A connection part way through a request reads, then writes: the bound covers both,
+    // and every drop after them.
+    assert(result > settings.read_ns + settings.write_ns);
+    assert(result > settings.write_ns * cc.constants.io_drop_attempts_max);
+    return result;
+}
+
 /// Exit status for a command line the server doesn't accept. Reason: 2 is the usual status
 /// for a usage error, so a supervisor or a script can tell it from a refused config.
 const exit_usage: u8 = 2;
@@ -577,7 +590,7 @@ fn Serving(comptime IO: type) type {
             // Each tick may set a deadline up to a tick and an idle wait after the reading
             // above; the margin covers that, so a connection keeping to its deadlines is never
             // cut off by the bound.
-            const bound = self.server.settings.stopNs() + stop_margin_ns;
+            const bound = stopBoundNs(self.server.settings);
             var ticks: u64 = 0;
             while (!self.server.finished() and ticks < serve_ticks_max) : (ticks += 1) {
                 if (self.io.now() - started > bound) return self.unfinished("its bound passed");
@@ -1698,4 +1711,151 @@ fn stopsAtSecondSignal(io: IoChoice) !void {
     const logged = result.stderr[0..result.stderr_len];
     try testing.expect(std.mem.find(u8, logged, "stop: a second signal came with ") != null);
     try testing.expect(std.mem.endsWith(u8, logged, ": StopUnfinished\n"));
+}
+
+test "main: a stop with a request still arriving answers it, closes the connection and exits 0" {
+    try answersDuringStop(.automatic, "");
+    try answersDuringStop(.epoll, "(info): io: epoll, chosen with --io=epoll\n");
+}
+
+/// On `io`: SIGTERM while a client is part way through a request. The server reads the
+/// rest, answers with the whole page and "Connection: close", closes the connection, and
+/// exits 0, having logged nothing when `logged` is empty, and otherwise one line ending in
+/// `logged`. Exit 0 also means the stop kept to its bound: past `stopBoundNs`,
+/// `stopInOrder` gives up with StopUnfinished and the server exits 1.
+fn answersDuringStop(io: IoChoice, logged: []const u8) !void {
+    assert(logged.len == 0 or logged[logged.len - 1] == '\n');
+    var child: ServedChild = undefined;
+    try child.start(io, .SUCCESS);
+    errdefer child.abandon();
+    try child.waitReady();
+    const client = try child.connect();
+    defer _ = linux.close(client);
+    const partial = "GET / HTTP/1.1\r\n";
+    comptime assert(std.mem.startsWith(u8, served_get, partial) and served_get.len > partial.len);
+    try testing.expectEqual(partial.len, linux.write(client, partial, partial.len));
+    // As in stopsAtSecondSignal: time for the server to read the bytes, so the stop finds
+    // the connection mid-read rather than idle.
+    const pause: linux.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms };
+    _ = linux.nanosleep(&pause, null);
+    try child.signal(.TERM);
+    // Mid-read, the connection stays open past the stop.
+    var poll_fds = [1]linux.pollfd{.{ .fd = client, .events = linux.POLL.IN }};
+    try testing.expectEqual(@as(usize, 0), linux.poll(&poll_fds, poll_fds.len, 300));
+    const rest = served_get[partial.len..];
+    try testing.expectEqual(rest.len, linux.write(client, rest, rest.len));
+    var response: [2048]u8 = undefined;
+    const got = try clientRead(client, &response, response.len);
+    try expectClosingPage(client, response[0..got]);
+    const result = try child.finish();
+    const stderr = result.stderr[0..result.stderr_len];
+    if (result.status != exit_success) std.debug.print("{s}\n", .{stderr});
+    try testing.expectEqual(exit_success, result.status);
+    if (logged.len == 0) return testing.expectEqualStrings("", stderr);
+    try testing.expect(std.mem.endsWith(u8, stderr, logged));
+    try testing.expectEqual(@as(usize, 1), std.mem.countScalar(u8, stderr, '\n'));
+}
+
+/// Checks that `response` is a whole 200 OK page, its body exactly its Content-Length, with
+/// "Connection: close", and that `client` then reads end of stream.
+fn expectClosingPage(client: linux.fd_t, response: []const u8) !void {
+    assert(client >= 0);
+    // clientRead fills at most the buffer; a full one may have stopped short of the end.
+    assert(response.len <= 2048);
+    try testing.expect(response.len < 2048);
+    try testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
+    const head_end = std.mem.find(u8, response, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+    const head = response[0 .. head_end + 2];
+    try testing.expect(std.mem.find(u8, head, "\r\nConnection: close\r\n") != null);
+    const field = "\r\nContent-Length: ";
+    const at = std.mem.find(u8, head, field) orelse return error.TestUnexpectedResult;
+    const value_end = std.mem.findPos(u8, head, at + field.len, "\r\n") orelse return error.TestUnexpectedResult;
+    const length = try std.fmt.parseInt(u32, head[at + field.len .. value_end], 10);
+    try testing.expectEqual(@as(usize, length), response.len - (head_end + 4));
+    var poll_fds = [1]linux.pollfd{.{ .fd = client, .events = linux.POLL.IN }};
+    try testing.expectEqual(@as(usize, 1), linux.poll(&poll_fds, poll_fds.len, client_wait_ms));
+    var extra: [1]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), linux.read(client, &extra, extra.len));
+}
+
+/// The app's Quadlet unit, whose stop timeouts must cover the server's stop.
+const app_unit = @embedFile("app_unit");
+
+/// Lines read from the unit. Reason: it has about 60; four times that leaves room to grow.
+const unit_lines_max: u32 = 256;
+/// Digits in a value. Reason: ten digits of seconds, times a second's nanoseconds, still
+/// fit a u64, and no timeout needs more than ten digits.
+const unit_digits_max: u32 = 10;
+
+const UnitError = error{ UnitTooLong, UnitKeyMissing, UnitKeyRepeated, UnitValueInvalid };
+
+/// The value of the one `key=` line in `section` of `unit` (in systemd's syntax, where a
+/// key outside its section is ignored), a plain number of seconds: digits only, at most
+/// `unit_digits_max`, as systemd takes it.
+fn unitSeconds(unit: []const u8, section: []const u8, key: []const u8) UnitError!u64 {
+    assert(unit.len > 0 and section.len > 2 and section[0] == '[');
+    assert(key.len > 0 and std.mem.findScalar(u8, key, '=') == null);
+    var lines = std.mem.splitScalar(u8, unit, '\n');
+    var found: ?u64 = null;
+    var inside = false;
+    var count: u32 = 0;
+    while (count < unit_lines_max) : (count += 1) {
+        const line = lines.next() orelse break;
+        if (std.mem.startsWith(u8, line, "[")) inside = std.mem.eql(u8, line, section);
+        if (!inside or !std.mem.startsWith(u8, line, key) or line.len <= key.len or line[key.len] != '=') continue;
+        if (found != null) return error.UnitKeyRepeated;
+        found = try unitNumber(line[key.len + 1 ..]);
+    } else if (lines.next() != null) return error.UnitTooLong;
+    return found orelse error.UnitKeyMissing;
+}
+
+/// `text` as a number: one to `unit_digits_max` decimal digits and nothing else.
+fn unitNumber(text: []const u8) UnitError!u64 {
+    if (text.len == 0 or text.len > unit_digits_max) return error.UnitValueInvalid;
+    var result: u64 = 0;
+    for (text) |c| {
+        if (c < '0' or c > '9') return error.UnitValueInvalid;
+        result = result * 10 + (c - '0');
+    }
+    assert(result < std.math.maxInt(u64) / std.time.ns_per_s);
+    assert(text.len > 1 or result < 10);
+    return result;
+}
+
+test "main: the app's unit lets the stop's whole bound pass before Podman, then systemd, kill it" {
+    const bound_ns = stopBoundNs(.{});
+    const stop_timeout = try unitSeconds(app_unit, "[Container]", "StopTimeout");
+    const timeout_stop_sec = try unitSeconds(app_unit, "[Service]", "TimeoutStopSec");
+    // Podman kills the server StopTimeout seconds after its SIGTERM. Ten digits at most, so
+    // the product fits.
+    try testing.expect(stop_timeout * std.time.ns_per_s > bound_ns);
+    // systemd kills the stop Podman is still waiting on after TimeoutStopSec.
+    try testing.expect(timeout_stop_sec > stop_timeout);
+    // The unit's comment names the bound, in whole seconds rounded up.
+    const bound_s = try std.math.divCeil(u64, bound_ns, std.time.ns_per_s);
+    var said: [48]u8 = undefined;
+    const text = try std.fmt.bufPrint(&said, "takes up to {d} s ", .{bound_s});
+    try testing.expect(std.mem.find(u8, app_unit, text) != null);
+}
+
+test "main: unitSeconds reads one plain key in its section and names what it refuses" {
+    const unit = "[Container]\nStopTimeout=200\n[Service]\nTimeoutStopSec=230\n";
+    try testing.expectEqual(@as(u64, 200), try unitSeconds(unit, "[Container]", "StopTimeout"));
+    try testing.expectEqual(@as(u64, 230), try unitSeconds(unit, "[Service]", "TimeoutStopSec"));
+    // In the wrong section, systemd ignores it.
+    try testing.expectError(error.UnitKeyMissing, unitSeconds(unit, "[Service]", "StopTimeout"));
+    try testing.expectError(error.UnitKeyMissing, unitSeconds("[S]\n# StopTimeout=200\n", "[S]", "StopTimeout"));
+    try testing.expectError(error.UnitKeyMissing, unitSeconds("[S]\nStopTimeoutSec=200\n", "[S]", "StopTimeout"));
+    try testing.expectError(error.UnitKeyRepeated, unitSeconds("[S]\nStopTimeout=1\nStopTimeout=2\n", "[S]", "StopTimeout"));
+    const invalid = [_][]const u8{ "200s", "+200", "2_00", "", "12345678901" };
+    for (invalid) |value| {
+        var buffer: [64]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "[S]\nStopTimeout={s}\n", .{value});
+        try testing.expectError(error.UnitValueInvalid, unitSeconds(text, "[S]", "StopTimeout"));
+    }
+    // The bound counts lines: 256 pass, one more is too long.
+    // n newlines split into n + 1 lines: 255 of them make exactly the bound's lines.
+    const long: [unit_lines_max + 1]u8 = @splat('\n');
+    try testing.expectError(error.UnitKeyMissing, unitSeconds(long[0 .. unit_lines_max - 1], "[S]", "StopTimeout"));
+    try testing.expectError(error.UnitTooLong, unitSeconds(long[0..unit_lines_max], "[S]", "StopTimeout"));
 }

@@ -114,6 +114,9 @@ fn addServer(
             .{ .name = "build_options", .module = options.createModule() },
         },
     });
+    // The app's Quadlet unit, for the test that checks its stop timeouts cover the server's
+    // stop.
+    module.addAnonymousImport("app_unit", .{ .root_source_file = b.path("deploy/coalition-connection.container") });
     const exe = b.addExecutable(.{ .name = "coalition-connection", .root_module = module });
     b.installArtifact(exe);
 
