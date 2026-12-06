@@ -15,6 +15,7 @@ units need Podman 5.1 or later.
 | `coalition-connection-ranges@.service` | Root system unit: refreshes Cloudflare's ranges for nginx and firewalld | `/etc/systemd/system/` | `coalition-connection-ranges@<user>.service` |
 | `coalition-connection-ranges@.timer` | Starts the refresh once a day | `/etc/systemd/system/` | `coalition-connection-ranges@<user>.timer` |
 | `ranges-install.sh` | The refresh's root step: installs the checked files and reloads | `/usr/local/libexec/coalition-connection/ranges-install` | - |
+| `check-host.sh` | Checks the host is ready before the units go in; changes nothing | - (run from this folder) | - |
 | `ci/` | Fixtures for CI only: never installed | - | - |
 
 The units and nginx's config are under the service user's home; the refresh's three files are the
@@ -35,6 +36,29 @@ The two range files must list the same ranges, so neither is written by hand:
 [The Cloudflare ranges](#the-cloudflare-ranges)). The origin certificate and its key are
 Podman secrets, `coalition-connection-origin-cert` and `coalition-connection-origin-key`,
 mounted readable by nginx's user alone.
+
+## Checking the host
+
+Before installing the units, run the host check as root from this folder, naming the
+service user:
+
+```sh
+sh check-host.sh <user>
+```
+
+It changes none of the host's setup, and checks that SELinux is enforcing now and at the
+next boot (the config file, and no kernel booting with `selinux=0` or `enforcing=0`),
+Podman is 5.1 or later, pasta is installed (Podman's package requires the passt its
+release works with), firewalld is running, the service user exists and
+lingers with at least 10001 subordinate user and group ids, and every Podman secret the
+units' `Secret=` lines name exists for that user. Each failure prints what is wrong and the
+command that fixes it; none of them turns SELinux off. It exits 1 if any check failed, 2 on a usage error and 0
+when all passed. It asks Podman for the secrets as the service user, which may start that
+user's rootless pause process, as any Podman command does. A second argument names another folder holding the units, such as the
+user's `~/.config/containers/systemd`. CI's SELinux smoke test runs it in the VM before
+the units start, for a user short of subordinate ids and without linger (it must fail on
+those), for the service user before its secrets exist (it must fail on exactly those) and
+once they exist (it must pass).
 
 ## Users
 

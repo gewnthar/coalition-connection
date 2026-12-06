@@ -448,7 +448,7 @@ jobs:
       - name: SELinux smoke test in the VM
         run: |
           set -euo pipefail
-          shellcheck deploy/ci/selinux-smoke.sh
+          shellcheck deploy/ci/selinux-smoke.sh deploy/check-host.sh
           # The runner's KVM device, opened to the job's user.
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
             sudo tee /etc/udev/rules.d/99-kvm.rules > /dev/null
@@ -462,7 +462,7 @@ jobs:
             exit 1
           fi
           smoke="$RUNNER_TEMP/smoke"
-          cp deploy/ci/selinux-smoke.sh "$smoke/"
+          cp deploy/ci/selinux-smoke.sh deploy/check-host.sh "$smoke/"
           cp deploy/coalition-connection.container deploy/nginx.container \
             deploy/coalition-connection-run.volume deploy/ci/smoke/coalition-connection.pod "$smoke/units/"
           cp deploy/nginx/nginx.conf deploy/ci/site-hosts.map deploy/ci/real-ip.conf deploy/ci/ranges.geo "$smoke/nginx/"

@@ -13,9 +13,15 @@
 #   4. proves the denial check can fail: a container reads a file in the user's home
 #      without a :Z label, which SELinux must refuse, and the check must then report it.
 #
-# $1 is a directory holding: app-image.tar (the app's image, `docker save`d), units/ (the
-# Quadlet units and deploy/ci/smoke/coalition-connection.pod) and nginx/ (nginx.conf,
-# site-hosts.map, real-ip.conf and ranges.geo from deploy/ and deploy/ci/).
+# Before the units start it runs deploy/check-host.sh three times: for a user made short of
+# subordinate ids and without linger, which must fail on those; for the service user before
+# its secrets exist, which must fail on each of them and nothing else; and once they exist,
+# which must pass.
+#
+# $1 is a directory holding: check-host.sh (from deploy/), app-image.tar (the app's image,
+# `docker save`d), units/ (the Quadlet units and deploy/ci/smoke/coalition-connection.pod)
+# and nginx/ (nginx.conf, site-hosts.map, real-ip.conf and ranges.geo from deploy/ and
+# deploy/ci/).
 # Documentation addresses stand in for Cloudflare's and the client's: 192.0.2.10 is inside
 # deploy/ci/ips-v4's ranges, 198.18.0.10 and 198.18.1.1 are outside them.
 set -eu
@@ -67,11 +73,13 @@ check_no_denials() {
 [ "$(getenforce)" = Enforcing ] || fail "SELinux is $(getenforce), not Enforcing"
 
 say "installing podman"
-if ! installed=$(dnf -y install podman openssl audit iproute 2>&1); then
+if ! installed=$(dnf -y install podman passt firewalld grubby openssl audit iproute 2>&1); then
     printf '%s\n' "$installed" | tail -n 40
     fail "dnf couldn't install podman and its tools"
 fi
 systemctl is-active -q auditd || fail "auditd isn't running, so denials can't be seen"
+# The host check wants firewalld running, as on a server; the cloud image doesn't start it.
+systemctl enable -q --now firewalld || fail "firewalld didn't start"
 [ -f "$audit_log" ] || fail "no audit log at $audit_log"
 mark=$(wc -l < "$audit_log")
 
@@ -88,6 +96,7 @@ until [ -S "/run/user/$uid/bus" ]; do
 done
 
 say "setting up the config, secrets and units"
+units="$home/.config/containers/systemd"
 work=$(mktemp -d)
 chmod 0755 "$work"
 config="$home/.config/coalition-connection"
@@ -123,10 +132,37 @@ restorecon -R "$home"
 
 as_user podman load -q -i "$work/app-image.tar" > /dev/null
 as_user podman pull -q "$(sed -n 's/^Image=//p' "$home/.config/containers/systemd/nginx.container")" > /dev/null
+# The host check for a user with too few subordinate user ids, none for groups, and no
+# linger: it must fail on each.
+useradd --no-create-home -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 short
+usermod --add-subuids 900000-900099 short
+status=0
+checked=$(sh "$files/check-host.sh" short "$units") || status=$?
+echo "$checked"
+[ "$status" -eq 1 ] || fail "the host check exited $status for a user short of ids, not 1"
+for line in "short doesn't linger" "short has 100 ids in /etc/subuid" "short has 0 ids in /etc/subgid"; do
+    echo "$checked" | grep -q "^check-host: FAIL: $line" || fail "the host check didn't report: $line"
+done
+userdel short
+
+# The host check, before the secrets exist: it must fail, naming each secret the units
+# name, and nothing else.
+status=0
+checked=$(sh "$files/check-host.sh" "$user" "$units") || status=$?
+echo "$checked"
+[ "$status" -eq 1 ] || fail "the host check exited $status with the secrets missing, not 1"
+missing=$(echo "$checked" | grep '^check-host: FAIL: ' | sort)
+expected=$(for name in coalition-connection-eve-client-secret coalition-connection-origin-cert \
+    coalition-connection-origin-key coalition-connection-valkey-password; do
+    echo "check-host: FAIL: $user has no Podman secret named $name"
+done | sort)
+[ "$missing" = "$expected" ] || fail "the host check didn't fail on exactly the four missing secrets"
+
 as_user podman secret create coalition-connection-origin-cert "$work/origin.crt" > /dev/null
 as_user podman secret create coalition-connection-origin-key "$work/origin.key" > /dev/null
 as_user podman secret create coalition-connection-valkey-password "$work/valkey-password" > /dev/null
 as_user podman secret create coalition-connection-eve-client-secret "$work/eve-client-secret" > /dev/null
+sh "$files/check-host.sh" "$user" "$units" || fail "the host check failed with every secret made"
 
 say "starting the units"
 as_user systemctl --user daemon-reload
@@ -160,9 +196,7 @@ ip route add "$inside/32" dev smoke0
 ip route add "$outside/32" dev smoke0
 # firewalld's ranges are the ranges refresh's to load; here the test interface is trusted,
 # so nginx's own check is the one that must refuse the outside source.
-if systemctl is-active -q firewalld; then
-    firewall-cmd -q --zone=trusted --add-interface=smoke0
-fi
+firewall-cmd -q --zone=trusted --add-interface=smoke0
 
 # $1 the source address; prints the body, and returns curl's exit status.
 request() {
