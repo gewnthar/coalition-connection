@@ -22,6 +22,10 @@ subid_count_min=10001
 # Where useradd starts subordinate ids by default; a suggested range starts no lower.
 subid_start_min=100000
 subid_range_size=65536
+# Cloudflare reaches the site on the public web port, which firewalld forwards to the port
+# the pod publishes, from Cloudflare's ranges alone.
+web_port=443
+pod_port=8443
 
 failures=0
 
@@ -134,6 +138,53 @@ check_firewalld() {
     fi
 }
 
+# The rich rule that forwards the web port to the pod's port from Cloudflare's IPv4 ipset.
+# The origin is IPv4 only: nginx listens on IPv4, and the site has no AAAA record.
+forward_rule="rule family=\"ipv4\" source ipset=\"cloudflare-ipv4\" forward-port port=\"$web_port\" protocol=\"tcp\" to-port=\"$pod_port\""
+
+# $1 the zone, $2 empty for the running config or --permanent for the one a reload or
+# reboot reads. Prints yes, no, or firewall-cmd's exit status when it fails otherwise.
+forward_query() {
+    status=0
+    # shellcheck disable=SC2086 # $2 is one option or none
+    firewall-cmd -q $2 --zone="$1" --query-rich-rule="$forward_rule" > /dev/null 2>&1 || status=$?
+    case "$status" in
+        0) echo yes ;;
+        1) echo no ;;
+        *) echo "$status" ;;
+    esac
+}
+
+# The forward, in the zone of the interface the default route leaves by (where Cloudflare's
+# traffic arrives), now and in the permanent config. Without firewalld running there is
+# nothing to ask, and check_firewalld has already reported that.
+check_forward() {
+    systemctl is-active -q firewalld 2> /dev/null || return 0
+    device=$(ip -4 -o route show default 2> /dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
+    if [ -z "$device" ]; then
+        fail "the host has no IPv4 default route, so Cloudflare can't reach it" "set up the network, then run this again"
+        return 0
+    fi
+    # An interface in no zone of its own is in the default zone.
+    if ! zones=$(firewall-cmd --get-zone-of-interface="$device" 2> /dev/null) &&
+        ! zones=$(firewall-cmd --get-default-zone 2> /dev/null); then
+        fail "firewall-cmd can't name the zone of $device" "systemctl status firewalld, and fix what it reports"
+        return 0
+    fi
+    for zone in $zones; do
+        now=$(forward_query "$zone" "")
+        kept=$(forward_query "$zone" --permanent)
+        case "$now:$kept" in
+            yes:yes) say "firewalld's $zone zone forwards port $web_port from the cloudflare-ipv4 ipset to port $pod_port" ;;
+            yes:no | no:yes | no:no)
+                fail "firewalld's $zone zone doesn't forward port $web_port from the cloudflare-ipv4 ipset to port $pod_port (now: $now, permanent: $kept)" \
+                    "once the ranges refresh has loaded the ipset: firewall-cmd --permanent --zone=$zone --add-rich-rule='$forward_rule' && firewall-cmd --reload" ;;
+            *) fail "firewall-cmd --query-rich-rule failed in the $zone zone (now: $now, permanent: $kept)" \
+                "systemctl status firewalld, and fix what it reports" ;;
+        esac
+    done
+}
+
 # $1 the file, /etc/subuid or /etc/subgid; $2 the user's uid. Prints how many subordinate
 # ids the user's lines give, by name or by uid.
 subid_count() {
@@ -244,6 +295,7 @@ check_selinux
 check_podman
 check_pasta
 check_firewalld
+check_forward
 check_user
 
 if [ "$failures" -ne 0 ]; then

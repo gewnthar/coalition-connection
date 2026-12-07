@@ -2,26 +2,32 @@
 # The SELinux smoke test. CI boots a throwaway AlmaLinux 10 VM and runs this inside it as
 # root, over SSH through sudo (.github/workflows/ci.yml, job selinux-smoke); it is never run
 # anywhere else. It
-# starts the pod's units as an unprivileged service user with SELinux enforcing, then:
+# starts the pod's units as an unprivileged service user with SELinux enforcing, with
+# firewalld forwarding port 443 to the pod's 8443 from the Cloudflare IPv4 ipset as
+# deploy/README.md sets it up, then:
 #
-#   1. sends a request from a source inside the Cloudflare ranges, which must come back
-#      with the app's page, logged by nginx under the CF-Connecting-IP address it carried
-#      (so nginx saw the real, in-range peer);
-#   2. sends one from a source outside the ranges, carrying the same header, which nginx
-#      must close unanswered, logged under that real source address;
-#   3. fails on any SELinux denial in the audit log since the test began;
-#   4. proves the denial check can fail: a container reads a file in the user's home
+#   1. sends a request to port 443 from a source inside the Cloudflare ranges, which must
+#      come back with the app's page, logged by nginx under the CF-Connecting-IP address it
+#      carried (so the forward kept the real, in-range peer);
+#   2. sends one to port 443 from a source outside the ranges, and one straight to 8443
+#      from inside them, which firewalld must both refuse: the pod is reachable only through
+#      the forward, and only from the ranges;
+#   3. opens 8443 to the outside source alone and sends it again, carrying the same header,
+#      which nginx must close unanswered, logged under that real source address;
+#   4. fails on any SELinux denial in the audit log since the test began;
+#   5. proves the denial check can fail: a container reads a file in the user's home
 #      without a :Z label, which SELinux must refuse, and the check must then report it.
 #
 # Before the units start it runs deploy/check-host.sh three times: for a user made short of
 # subordinate ids and without linger, which must fail on those; for the service user before
-# its secrets exist, which must fail on each of them and nothing else; and once they exist,
-# which must pass.
+# its secrets and the forward exist, which must fail on each of them and nothing else; with
+# the forward in the running config alone, which must still fail on it; and once they all
+# exist, which must pass.
 #
 # $1 is a directory holding: check-host.sh (from deploy/), app-image.tar (the app's image,
-# `docker save`d), units/ (the Quadlet units and deploy/ci/smoke/coalition-connection.pod)
-# and nginx/ (nginx.conf, site-hosts.map, real-ip.conf and ranges.geo from deploy/ and
-# deploy/ci/).
+# `docker save`d), units/ (the Quadlet units from deploy/, the pod's among them), nginx/
+# (nginx.conf, site-hosts.map, real-ip.conf and ranges.geo from deploy/ and deploy/ci/) and
+# firewalld/ (cloudflare-ipv4.xml and cloudflare-ipv6.xml from deploy/ci/).
 # Documentation addresses stand in for Cloudflare's and the client's: 192.0.2.10 is inside
 # deploy/ci/ips-v4's ranges, 198.18.0.10 and 198.18.1.1 are outside them.
 set -eu
@@ -32,6 +38,10 @@ inside=192.0.2.10
 outside=198.18.0.10
 client=198.18.1.1
 gateway=10.231.0.1
+web_port=443
+pod_port=8443
+forward_rule="rule family=\"ipv4\" source ipset=\"cloudflare-ipv4\" forward-port port=\"$web_port\" protocol=\"tcp\" to-port=\"$pod_port\""
+forward_missing="firewalld's public zone doesn't forward port $web_port from the cloudflare-ipv4 ipset to port $pod_port"
 audit_log=/var/log/audit/audit.log
 
 say() { echo "selinux-smoke: $*"; }
@@ -130,6 +140,13 @@ chown -R "$user:$user" "$home/.config" "$work"
 chmod -R u=rwX,go=rX "$config"
 restorecon -R "$home"
 
+# On a server the ranges refresh loads the ipsets; here the ones coalition-connection-ranges
+# writes from deploy/ci's documentation ranges stand in for them. Both are loaded, as the
+# refresh loads both, though the origin forwards IPv4 alone.
+cp "$files/firewalld/cloudflare-ipv4.xml" "$files/firewalld/cloudflare-ipv6.xml" /etc/firewalld/ipsets/
+restorecon /etc/firewalld/ipsets/cloudflare-ipv4.xml /etc/firewalld/ipsets/cloudflare-ipv6.xml
+firewall-cmd -q --reload || fail "firewalld didn't load the ipsets"
+
 as_user podman load -q -i "$work/app-image.tar" > /dev/null
 as_user podman pull -q "$(sed -n 's/^Image=//p' "$home/.config/containers/systemd/nginx.container")" > /dev/null
 # The host check for a user with too few subordinate user ids, none for groups, and no
@@ -145,24 +162,43 @@ for line in "short doesn't linger" "short has 100 ids in /etc/subuid" "short has
 done
 userdel short
 
-# The host check, before the secrets exist: it must fail, naming each secret the units
-# name, and nothing else.
+# The host check, before the secrets and the forward exist: it must fail, naming each
+# secret the units name and the forward, and nothing else.
 status=0
 checked=$(sh "$files/check-host.sh" "$user" "$units") || status=$?
 echo "$checked"
-[ "$status" -eq 1 ] || fail "the host check exited $status with the secrets missing, not 1"
+[ "$status" -eq 1 ] || fail "the host check exited $status with the secrets and forward missing, not 1"
 missing=$(echo "$checked" | grep '^check-host: FAIL: ' | sort)
-expected=$(for name in coalition-connection-eve-client-secret coalition-connection-origin-cert \
-    coalition-connection-origin-key coalition-connection-valkey-password; do
-    echo "check-host: FAIL: $user has no Podman secret named $name"
-done | sort)
-[ "$missing" = "$expected" ] || fail "the host check didn't fail on exactly the four missing secrets"
+expected=$({
+    for name in coalition-connection-eve-client-secret coalition-connection-origin-cert \
+        coalition-connection-origin-key coalition-connection-valkey-password; do
+        echo "check-host: FAIL: $user has no Podman secret named $name"
+    done
+    echo "check-host: FAIL: $forward_missing (now: no, permanent: no)"
+} | sort)
+[ "$missing" = "$expected" ] ||
+    fail "the host check didn't fail on exactly the four missing secrets and the missing forward"
+
+# The forward in the running config alone, which a reload or reboot would drop: the host
+# check must still fail on it.
+firewall-cmd -q --zone=public --add-rich-rule="$forward_rule" || fail "firewalld refused the forward"
+status=0
+checked=$(sh "$files/check-host.sh" "$user" "$units") || status=$?
+echo "$checked"
+[ "$status" -eq 1 ] || fail "the host check exited $status with the forward in the running config alone, not 1"
+echo "$checked" | grep -qxF "check-host: FAIL: $forward_missing (now: yes, permanent: no)" ||
+    fail "the host check didn't report the forward missing from the permanent config"
+
+# The forward as deploy/README.md sets it up, in the public zone, where the VM's default
+# route leaves and the test's client arrives.
+firewall-cmd -q --permanent --zone=public --add-rich-rule="$forward_rule" || fail "firewalld refused the forward"
+firewall-cmd -q --reload || fail "firewalld didn't load the forward"
 
 as_user podman secret create coalition-connection-origin-cert "$work/origin.crt" > /dev/null
 as_user podman secret create coalition-connection-origin-key "$work/origin.key" > /dev/null
 as_user podman secret create coalition-connection-valkey-password "$work/valkey-password" > /dev/null
 as_user podman secret create coalition-connection-eve-client-secret "$work/eve-client-secret" > /dev/null
-sh "$files/check-host.sh" "$user" "$units" || fail "the host check failed with every secret made"
+sh "$files/check-host.sh" "$user" "$units" || fail "the host check failed with every secret and the forward made"
 
 say "starting the units"
 as_user systemctl --user daemon-reload
@@ -180,7 +216,7 @@ until [ -S "$socket" ]; do
 done
 
 # A client namespace behind a veth pair, holding one address inside the ranges and one
-# outside them, so each request reaches the published port from a real, routed source.
+# outside them, so each request reaches the host from a real, routed source.
 ip netns add smoke
 ip link add smoke0 type veth peer name smoke1
 ip link set smoke1 netns smoke
@@ -194,31 +230,50 @@ ip -n smoke link set lo up
 ip -n smoke route add default via "$gateway"
 ip route add "$inside/32" dev smoke0
 ip route add "$outside/32" dev smoke0
-# firewalld's ranges are the ranges refresh's to load; here the test interface is trusted,
-# so nginx's own check is the one that must refuse the outside source.
-firewall-cmd -q --zone=trusted --add-interface=smoke0
+# The public zone, as a server's internet-facing interface is: only the forward lets
+# anything reach the pod.
+firewall-cmd -q --zone=public --add-interface=smoke0
 
-# $1 the source address; prints the body, and returns curl's exit status.
+# $1 the source address, $2 the port; prints the body, and returns curl's exit status.
 request() {
     ip netns exec smoke curl -sS --max-time 20 --interface "$1" \
-        --resolve "$host:8443:$gateway" --cacert "$work/origin.crt" \
+        --resolve "$host:$2:$gateway" --cacert "$work/origin.crt" \
         --cert "$work/client.crt" --key "$work/client.key" \
-        -H "CF-Connecting-IP: $client" "https://$host:8443/"
+        -H "CF-Connecting-IP: $client" "https://$host:$2/"
 }
 
-say "a request from inside the ranges"
-page=$(request "$inside") || fail "the request from inside the ranges failed"
+say "a request to port $web_port from inside the ranges"
+page=$(request "$inside" "$web_port") || fail "the request from inside the ranges failed"
 case "$page" in
     *'<title>Coalition Connection</title>'*) ;;
     *) fail "the request from inside the ranges didn't get the page: $page" ;;
 esac
 
-say "a request from outside the ranges"
+# $1 the source address, $2 the port. firewalld must reject the request, so curl can't
+# connect (7). A closed port's reset is 7 too, so nothing may listen on the host's port 443
+# (the pod's 8443 does listen): then 7 there means firewalld refused it.
+refused_by_firewalld() {
+    status=0
+    request "$1" "$2" > /dev/null 2>&1 || status=$?
+    [ "$status" -eq 7 ] || fail "firewalld didn't refuse the request from $1 to port $2 (curl $status)"
+}
+
+# No forward for a source outside the ranges, and no open port for anyone at the pod's own.
+say "a request to port $web_port from outside the ranges, and one to port $pod_port from inside"
+[ -z "$(ss -Hltn "sport = :$web_port")" ] || fail "something listens on port $web_port, so a refused connection proves nothing"
+refused_by_firewalld "$outside" "$web_port"
+refused_by_firewalld "$inside" "$pod_port"
+
+# As if firewalld and nginx ever disagreed on the ranges: with the pod's port opened to the
+# outside source alone, nginx's own check is the one that must refuse it.
+say "a request to port $pod_port from outside the ranges, past firewalld"
+firewall-cmd -q --zone=public --add-rich-rule="rule family=\"ipv4\" source address=\"$outside\" port port=\"$pod_port\" protocol=\"tcp\" accept" ||
+    fail "firewalld refused to open port $pod_port to $outside"
 refused=0
 code=$(ip netns exec smoke curl -sS -o /dev/null -w '%{http_code}' --max-time 20 \
-    --interface "$outside" --resolve "$host:8443:$gateway" --cacert "$work/origin.crt" \
+    --interface "$outside" --resolve "$host:$pod_port:$gateway" --cacert "$work/origin.crt" \
     --cert "$work/client.crt" --key "$work/client.key" \
-    -H "CF-Connecting-IP: $client" "https://$host:8443/" 2> /dev/null) || refused=$?
+    -H "CF-Connecting-IP: $client" "https://$host:$pod_port/" 2> /dev/null) || refused=$?
 # nginx's 444 closes the connection unanswered, with or without TLS's close_notify: curl
 # sees an empty reply (52) or an unexpected end of the stream (56), and no status.
 case "$refused:$code" in

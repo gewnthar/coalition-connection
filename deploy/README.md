@@ -2,11 +2,11 @@
 
 Coalition Connection runs as rootless Podman Quadlet units in one pod, on AlmaLinux 10 with
 SELinux enforcing, behind Cloudflare ([docs/architecture.md](../docs/architecture.md#deployment)).
-This folder holds the units as they are written; the pod unit comes in a later slice. The
-units need Podman 5.1 or later.
+This folder holds the units as they are written. The units need Podman 5.1 or later.
 
 | File | What it is | Installed at | systemd unit |
 | --- | --- | --- | --- |
+| `coalition-connection.pod` | The pod: the network its containers share, on pasta, publishing nginx's port 8443 alone | `~/.config/containers/systemd/` | `coalition-connection-pod.service` |
 | `coalition-connection.container` | The server: serves web requests on its local socket only | `~/.config/containers/systemd/` | `coalition-connection.service` |
 | `Containerfile` | The server's image: the ReleaseSafe binary on an empty base | - | - |
 | `nginx.container` | nginx: ends TLS from Cloudflare, applies the Cloudflare rules, proxies to the app's local socket | `~/.config/containers/systemd/` | `nginx.service` |
@@ -50,7 +50,8 @@ It changes none of the host's setup, and checks that SELinux is enforcing now an
 next boot (the config file, and no kernel booting with `selinux=0` or `enforcing=0`),
 Podman is 5.1 or later, pasta is installed (Podman's package requires the passt its
 release works with), firewalld is running, the service user exists and
-lingers with at least 10001 subordinate user and group ids, and every Podman secret the
+lingers with at least 10001 subordinate user and group ids, firewalld forwards port 443 from
+Cloudflare's IPv4 ipset to port 8443 ([The web port](#the-web-port)), and every Podman secret the
 units' `Secret=` lines name exists for that user. Each failure prints what is wrong and the
 command that fixes it; none of them turns SELinux off. It exits 1 if any check failed, 2 on a usage error and 0
 when all passed. It asks Podman for the secrets as the service user, which may start that
@@ -58,7 +59,7 @@ user's rootless pause process, as any Podman command does. A second argument nam
 user's `~/.config/containers/systemd`. CI's SELinux smoke test runs it in the VM before
 the units start, for a user short of subordinate ids and without linger (it must fail on
 those), for the service user before its secrets exist (it must fail on exactly those) and
-once they exist (it must pass).
+once they and the forward exist (it must pass).
 
 ## Users
 
@@ -112,9 +113,11 @@ group, and stop with 0. It also runs Quadlet's dry run on the unit.
 
 CI's `selinux-smoke` job boots a throwaway AlmaLinux 10 VM under KVM, from the cloud image
 the workflow pins by SHA-256, and runs `ci/selinux-smoke.sh` in it as root. The script
-makes a service user, starts the app's and nginx's units as that user with SELinux
-enforcing (with `ci/smoke/coalition-connection.pod` standing in for the pod unit), and
-sends one request from an address inside the ranges and one from outside them. It fails on
+makes a service user, loads ipsets of documentation ranges, sets up the forward as
+[The web port](#the-web-port) does, and starts the pod's units as that user with SELinux
+enforcing. A request to port 443 from an address inside the ranges must get the app's page;
+one to port 443 from outside them, and one straight to 8443, firewalld must refuse; and one
+from outside, with 8443 opened to it alone, nginx must close unanswered. It fails on
 any SELinux denial, and then proves that check can fail with a container reading a file
 that has no `:Z` label ([docs/architecture.md](../docs/architecture.md#how-deployment-is-tested)).
 To move to a newer AlmaLinux image, put its URL and the SHA-256 from that folder's
@@ -201,3 +204,25 @@ systemctl enable --now coalition-connection-ranges@<user>.timer
 
 `systemctl start coalition-connection-ranges@<user>.service` runs a refresh at once, and
 `journalctl -u coalition-connection-ranges@<user>.service` shows what it did.
+
+## The web port
+
+Rootless Podman can't publish a port below 1024 without a system-wide setting, so the pod
+publishes nginx's port 8443 and firewalld forwards the public port 443 to it, only from
+Cloudflare's ranges. The forward is a local redirect, so nginx still sees Cloudflare's
+address as its peer, and no system-wide setting changes. The origin is IPv4 only: nginx
+listens on IPv4 and the site has no AAAA record, so Cloudflare reaches it over IPv4 and
+only the IPv4 ipset is forwarded. 8443 itself stays closed in the zone Cloudflare's
+traffic arrives in; from loopback, or an interface in another zone that lets it through,
+nginx's own range check is the only guard.
+
+The forward names the IPv4 ipset, so set it up once the first refresh has loaded it, as
+root, in the zone of the interface the default route leaves by (`public` here):
+
+```sh
+firewall-cmd --permanent --zone=public --add-rich-rule='rule family="ipv4" source ipset="cloudflare-ipv4" forward-port port="443" protocol="tcp" to-port="8443"'
+firewall-cmd --reload
+```
+
+Each refresh then changes only the ipset's entries, and the forward follows them. The host
+check fails until the rule is in that zone, both now and in the permanent config.

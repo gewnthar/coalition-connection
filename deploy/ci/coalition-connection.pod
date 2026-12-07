@@ -1,5 +1,0 @@
-# CI fixture only: a stand-in for the pod unit, so Quadlet's dry run can resolve
-# nginx.container's Pod= line. The real pod unit, on pasta networking and publishing only
-# nginx's port, is its own slice; this file is never installed and publishes nothing.
-[Pod]
-PodName=coalition-connection
