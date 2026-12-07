@@ -113,13 +113,13 @@ fn mutate(random: std.Random, text: *Text) void {
         0 => text.bytes[random.uintLessThan(u32, text.len)] = random_alphabet[random.uintLessThan(u32, random_alphabet.len)],
         1 => if (text.len < text_max) {
             const at = random.uintAtMost(u32, text.len);
-            std.mem.copyBackwards(u8, text.bytes[at + 1 .. text.len + 1], text.bytes[at..text.len]);
+            @memmove(text.bytes[at + 1 .. text.len + 1], text.bytes[at..text.len]);
             text.bytes[at] = random_alphabet[random.uintLessThan(u32, random_alphabet.len)];
             text.len += 1;
         },
         2 => {
             const at = random.uintLessThan(u32, text.len);
-            std.mem.copyForwards(u8, text.bytes[at .. text.len - 1], text.bytes[at + 1 .. text.len]);
+            @memmove(text.bytes[at .. text.len - 1], text.bytes[at + 1 .. text.len]);
             text.len -= 1;
         },
         else => switch (random.uintLessThan(u8, 3)) {
