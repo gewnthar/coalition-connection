@@ -51,6 +51,9 @@
 //!                  words, cut short, checked against a model with its own type table;
 //!                  frontend messages written field by field and read back whole, cut or
 //!                  with a byte too many; and random bytes (see fuzz/pg_wire.zig).
+//!   html           text and attribute values of escaped characters, multi-byte and broken
+//!                  UTF-8, written after a prefix into buffers of the exact size, one short
+//!                  or drawn, checked against a model and decoded back (see fuzz/html.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -67,6 +70,7 @@ const cloudflare_ranges_fuzz = @import("cloudflare_ranges.zig");
 const router_fuzz = @import("router.zig");
 const resp3_fuzz = @import("resp3.zig");
 const pg_wire_fuzz = @import("pg_wire.zig");
+const html_fuzz = @import("html.zig");
 
 const capacity: u32 = 16;
 const Queue = cc.BoundedQueue(u32, capacity);
@@ -1103,6 +1107,7 @@ pub fn main() FuzzError!void {
     try router_fuzz.run(seed);
     try resp3_fuzz.run(seed);
     try pg_wire_fuzz.run(seed);
+    try html_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };
