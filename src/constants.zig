@@ -23,6 +23,31 @@ pub const characters_per_user_max: u32 = 64;
 /// per-user maximum, because most pilots register a handful. Provisional.
 pub const characters_max: u32 = 262_144;
 
+// ---- EVE SSO --------------------------------------------------------------------------
+
+/// Longest SSO client ID the config may set. Reason: EVE's developer site issues 32-character
+/// hex IDs; twice that leaves room without a long URL.
+pub const sso_client_id_size_max: u32 = 64;
+
+/// Longest SSO callback URL the config may set. Reason: an https URL on the install's own
+/// host and a short path is well under 100 bytes; 512 bounds the encoded URL.
+pub const sso_callback_url_size_max: u32 = 512;
+
+/// Scopes one login may ask for. Reason: EVE SSO offers about 60 ESI scopes; 64 covers a
+/// login that asks for all of them.
+pub const sso_scopes_max: u32 = 64;
+
+/// Longest single scope name. Reason: the longest ESI scope name is under 50 bytes.
+pub const sso_scope_size_max: u32 = 64;
+
+/// Bytes the caller's buffer for one authorization URL must hold. Reason: the worst case
+/// with every value percent-encoded (three bytes for each input byte): 256 for the fixed
+/// text (endpoint, parameter names, state and challenge), then the callback, the client ID,
+/// and every scope with the encoded space between them. `sso.authorize` checks the fixed
+/// text against the 256 at compile time.
+pub const sso_authorize_url_size_max: u32 = 256 + 3 * sso_callback_url_size_max +
+    3 * sso_client_id_size_max + sso_scopes_max * (3 * sso_scope_size_max + 3);
+
 // ---- States, groups and permissions ------------------------------------------------
 
 /// Access states (member, blue, guest and so on). Reason: Alliance Auth installs use a
