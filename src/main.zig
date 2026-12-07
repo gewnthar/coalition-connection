@@ -226,7 +226,7 @@ pub const FileLimitError = error{
 /// a config the server refuses, an open-file limit that can't cover every connection, stop
 /// signals, a table, listener, ring or loop it can't set up, a listener or version line
 /// that fails before serving, or a stop that doesn't end every connection.
-pub const RunError = FileLimitError || cc.overflow_user.CheckError || cc.overflow_user.ProxyCheckError ||
+pub const RunError = cc.tokens.DumpError || FileLimitError || cc.overflow_user.CheckError || cc.overflow_user.ProxyCheckError ||
     cc.config.LoadError || MainError || StopError || ServeError;
 
 /// What startup does about the open-file limit, decided by `fileLimitAction`.
@@ -303,6 +303,9 @@ fn configPath(argument: [*:0]const u8) UsageError![:0]const u8 {
 fn run(config_path: [:0]const u8, overflow_uid_path: [:0]const u8, io: IoChoice) RunError!void {
     assert(config_path.len > 0);
     assert(overflow_uid_path.len > 0);
+    // First of all, before any component starts or any key is read: no core dumps, and no
+    // ptrace attach by another unprivileged process. It logs its own errors.
+    try cc.tokens.forbidCoreDumps();
     var startup: cc.StartupAllocator = .init(std.heap.page_allocator, cc.constants.memory_budget_bytes);
     assert(startup.allocationAllowed());
     const config = try prepare(&startup, config_path, overflow_uid_path);

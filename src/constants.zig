@@ -48,6 +48,17 @@ pub const sso_scope_size_max: u32 = 64;
 pub const sso_authorize_url_size_max: u32 = 256 + 3 * sso_callback_url_size_max +
     3 * sso_client_id_size_max + sso_scopes_max * (3 * sso_scope_size_max + 3);
 
+// ---- Tokens at rest ------------------------------------------------------------------
+
+/// Longest token the token module encrypts, in bytes, and the size of its fixed buffers.
+/// Reason: EVE's refresh tokens are short opaque strings, well under 100 bytes; 512 leaves
+/// room for a longer format without making a buffer that matters on the stack.
+pub const token_size_max: u32 = 512;
+
+/// Keys the token key file may hold. Reason: the current key and the previous one, kept
+/// until the re-encrypt sweep has moved every token row off it.
+pub const token_keys_max: u8 = 2;
+
 // ---- States, groups and permissions ------------------------------------------------
 
 /// Access states (member, blue, guest and so on). Reason: Alliance Auth installs use a
@@ -652,6 +663,10 @@ comptime {
     assert(std.math.isPowerOfTwo(io_operations_in_flight_max));
     assert(io_operations_in_flight_max <= 32_768);
     assert(io_random_bytes_max >= 32);
+    // A token's length is kept in a u16, and the key file holds the current key and at
+    // most one previous one.
+    assert(token_size_max > 0 and token_size_max <= std.math.maxInt(u16));
+    assert(token_keys_max >= 1 and token_keys_max <= 2);
     assert(io_random_attempts_max >= 2);
     assert(accepts_in_flight_max > 0 and accepts_in_flight_max <= io_operations_in_flight_max);
     // Keeping slots for accepts and cancels leaves at least one for every other operation.
