@@ -156,8 +156,9 @@ nothing_left() {
 # Fails unless a request from the address inside list B gets HTTP status $1 (000: closed
 # unanswered) within 10 s; nginx reloads a moment after the signal.
 answers() {
-    # The test interface stays trusted, as the smoke test set it, whatever a reload did,
-    # so nginx's own check is the one that answers or refuses.
+    # Put the test interface in the trusted zone, whatever a reload did, so nginx's own
+    # check is the one that answers or refuses. The smoke test left it in the public zone,
+    # where firewalld refuses 8443; the forward's own checks ran before this test.
     firewall-cmd -q --zone=trusted --change-interface=smoke0
     polls=0
     while :; do
