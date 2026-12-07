@@ -53,11 +53,8 @@ whose choice is written down, with the date it was made.
 
 Releases 0.1 to 0.6; the release plan above says which slices go in each.
 
-Built so far: core 2, core 4, core 5, core 6, core 8 and core 51, the sends, accepts,
-receives and cancels of core 3, the server loop that joins them (`src/live/server.zig`),
-tested in simulation and over a real Unix socket, and the server program that runs it on
-its local socket and stops in order on SIGTERM (`src/main.zig`). Next for 0.1: the
-deployment slices.
+Built so far: every slice of 0.1 (core 1 to 6, core 8, core 47 to 54), released as 0.1.0
+([release notes](releases/0.1.0.md)). Next: 0.2's slices, starting with EVE login.
 
 ### Foundations
 

@@ -5,10 +5,11 @@ Alliance Auth one day. It's a hobby project, vibe coded for fun and testing.
 
 ## Status
 
-Not usable yet. The project is before 1.0, and nothing has been released. Between releases,
-`main` is the next version with `-dev`, so today it is `0.1.0-dev`. The first release, 0.1,
-is a page served through Cloudflare and nginx under SELinux; [docs/roadmap.md](docs/roadmap.md)
-has the full release plan.
+Not usable yet for a coalition. The project is before 1.0. The first release, 0.1.0, serves
+a page through Cloudflare and nginx under SELinux and nothing more; its
+[release notes](docs/releases/0.1.0.md) say what it does and its known limits. Between
+releases, `main` is the next version with `-dev`; [docs/roadmap.md](docs/roadmap.md) has
+the full release plan.
 
 ## Building and testing
 
