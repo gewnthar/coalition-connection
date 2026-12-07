@@ -15,6 +15,15 @@
 //! reported as such; the next successful run puts them back in step. A run holds an
 //! exclusive lock on the output directory, so two runs never share temporary files.
 //!
+//!   coalition-connection-ranges --check <generated directory> <checked directory>
+//!
+//! The check mode is for the root step that installs the files a sandboxed run wrote. It
+//! reads the four files from the generated directory, refusing a link or anything but a
+//! regular file, takes the ranges from the two ipset files, parses them as lists, renders
+//! all four files again and requires each to match byte for byte. Only then does it write
+//! them into the checked directory, as a run writes its output, so the installer installs
+//! the copies it checked rather than files another user can still change.
+//!
 //! Exit status: 0 when all four files are in place; 1 when a list is refused or a file
 //! can't be read or written, with the reason (and a refused list's line) on stderr; 2 for
 //! a bad command line. The lists' text is never printed: it came from the network.
@@ -43,6 +52,14 @@ pub const GenerateError = error{
     ListUnavailable,
     /// A list's file failed partway through reading.
     ListReadFailed,
+    /// A generated file, or its directory, is missing, a link, or not a regular file.
+    GeneratedUnavailable,
+    /// A run of the generator still holds the generated directory's lock.
+    GeneratedBusy,
+    /// A generated file failed partway through reading.
+    GeneratedReadFailed,
+    /// A generated file isn't what the ranges in the ipset files render to.
+    GeneratedMismatch,
     /// The output directory can't be opened.
     OutputDirUnavailable,
     /// A new file couldn't be written whole and flushed.
@@ -80,6 +97,9 @@ pub const Work = struct {
     ip6: ranges.List = .{ .family = .ip6 },
     outputs: [output_count][ranges.output_size_max]u8 = undefined,
     lens: [output_count]u32 = @splat(0),
+    /// The check mode's copies of the four generated files, one byte longer than any may be.
+    generated: [output_count][ranges.output_size_max + 1]u8 = undefined,
+    generated_lens: [output_count]u32 = @splat(0),
     /// What a failed run was doing, for its log line.
     failure: Failure = .{},
 
@@ -87,6 +107,12 @@ pub const Work = struct {
         assert(index < output_count);
         assert(work.lens[index] > 0 and work.lens[index] <= ranges.output_size_max);
         return work.outputs[index][0..work.lens[index]];
+    }
+
+    fn generatedFile(work: *const Work, index: u32) []const u8 {
+        assert(index < output_count);
+        assert(work.generated_lens[index] > 0 and work.generated_lens[index] <= ranges.output_size_max);
+        return work.generated[index][0..work.generated_lens[index]];
     }
 };
 
@@ -110,8 +136,11 @@ pub const Failure = struct {
 
 var work_static: Work = .{};
 
+const usage_check = "usage: coalition-connection-ranges --check <generated directory> <checked directory>";
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     const vector = init.args.vector;
+    if (vector.len >= 2 and isCheckFlag(vector[1])) return mainCheck(vector[2..]);
     if (vector.len != 4) {
         std.log.err("usage: coalition-connection-ranges <IPv4 list> <IPv6 list> <output directory> ({t})", .{
             error.ArgumentCount,
@@ -132,6 +161,43 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return exit_failure;
     };
     return exit_success;
+}
+
+/// The check mode: `arguments` are what follows "--check".
+fn mainCheck(arguments: []const [*:0]const u8) u8 {
+    if (arguments.len != 2) {
+        std.log.err(usage_check ++ " ({t})", .{error.ArgumentCount});
+        return exit_usage;
+    }
+    var paths: [2][:0]const u8 = undefined;
+    for (&paths, arguments) |*path, argument| {
+        path.* = pathArgument(argument) catch |err| {
+            std.log.err(usage_check ++ " ({t})", .{err});
+            return exit_usage;
+        };
+    }
+    assert(paths[0].len > 0 and paths[1].len > 0);
+    assert(paths[0].ptr != paths[1].ptr);
+    check(&work_static, paths[0], paths[1]) catch |err| {
+        logFailure(err, &work_static.failure);
+        return exit_failure;
+    };
+    return exit_success;
+}
+
+/// Whether `argument` is exactly "--check". The comparison stops at the first byte that
+/// differs, so it never reads past the argument's NUL.
+fn isCheckFlag(argument: [*:0]const u8) bool {
+    const flag = "--check";
+    var matched: u32 = 0;
+    for (flag) |byte| {
+        if (argument[matched] != byte) break;
+        matched += 1;
+    }
+    // The scan stopped at the first difference, never past a NUL.
+    assert(matched <= flag.len);
+    assert(matched == flag.len or argument[matched] != flag[matched]);
+    return matched == flag.len and argument[flag.len] == 0;
 }
 
 /// One line on stderr saying what failed, where and why.
@@ -390,6 +456,139 @@ fn writeFile(dir: linux.fd_t, name: [:0]const u8, bytes: []const u8) linux.E {
     }
     assert(written == bytes.len);
     return linux.errno(linux.fsync(fd));
+}
+
+/// The check mode: reads the four files `generate` wrote into `generated_dir`, requires
+/// each to be exactly what the ranges in the two ipset files render to, and only then
+/// writes them into `checked_dir` as `generate` would. A file that is a link or not a
+/// regular file is refused before it is read; on any refusal `checked_dir` is untouched.
+pub fn check(work: *Work, generated_dir: [:0]const u8, checked_dir: [:0]const u8) GenerateError!void {
+    assert(generated_dir.len > 0 and checked_dir.len > 0);
+    work.ip4 = .{ .family = .ip4 };
+    work.ip6 = .{ .family = .ip6 };
+    work.failure = .{};
+    work.generated_lens = @splat(0);
+    try readGenerated(work, generated_dir);
+    try loadEntries(work, generated_dir, 2, &work.text_ip4, &work.ip4);
+    try loadEntries(work, generated_dir, 3, &work.text_ip6, &work.ip6);
+    try render(work, generated_dir);
+    for (output_names, 0..) |name, index| {
+        if (!std.mem.eql(u8, work.output(@intCast(index)), work.generatedFile(@intCast(index)))) {
+            work.failure.set(generated_dir, name, .SUCCESS);
+            return error.GeneratedMismatch;
+        }
+    }
+    // What is written next is byte for byte what was read.
+    assert(std.mem.eql(u32, &work.lens, &work.generated_lens));
+    const dir_rc = linux.open(checked_dir, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(dir_rc) != .SUCCESS) {
+        work.failure.set(checked_dir, "", linux.errno(dir_rc));
+        return error.OutputDirUnavailable;
+    }
+    const dir: linux.fd_t = @intCast(dir_rc);
+    defer _ = linux.close(dir);
+    try writeOutputs(work, dir, checked_dir, &work.failure);
+    assert(work.failure.path.len == 0);
+}
+
+/// Reads the four generated files from `dir_path` into `work.generated`, holding a shared
+/// lock on the directory, so a generator still writing there (it holds the exclusive lock)
+/// is refused rather than read halfway.
+fn readGenerated(work: *Work, dir_path: [:0]const u8) GenerateError!void {
+    assert(dir_path.len > 0);
+    assert(work.failure.path.len == 0);
+    const dir_rc = linux.open(dir_path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(dir_rc) != .SUCCESS) {
+        work.failure.set(dir_path, "", linux.errno(dir_rc));
+        return error.GeneratedUnavailable;
+    }
+    const dir: linux.fd_t = @intCast(dir_rc);
+    defer _ = linux.close(dir);
+    const lock_rc = linux.flock(dir, std.posix.LOCK.SH | std.posix.LOCK.NB);
+    if (linux.errno(lock_rc) != .SUCCESS) {
+        work.failure.set(dir_path, "", linux.errno(lock_rc));
+        return error.GeneratedBusy;
+    }
+    // Closing the directory releases the lock.
+    for (output_names, &work.generated, &work.generated_lens) |name, *buffer, *len| {
+        len.* = try readGeneratedFile(dir, dir_path, name, buffer, &work.failure);
+    }
+    for (work.generated_lens) |len| assert(len > 0 and len <= ranges.output_size_max);
+}
+
+/// Reads the generated file `name` in `dir` into `buffer` and returns its length. The open
+/// refuses a symbolic link (ELOOP) and the check after it anything but a regular file; an
+/// empty file, or one longer than any the generator writes, doesn't match.
+fn readGeneratedFile(
+    dir: linux.fd_t,
+    dir_path: [:0]const u8,
+    name: [:0]const u8,
+    buffer: *[ranges.output_size_max + 1]u8,
+    failure: *Failure,
+) GenerateError!u32 {
+    assert(dir >= 0);
+    assert(failure.path.len == 0);
+    const flags: linux.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOCTTY = true, .NONBLOCK = true, .NOFOLLOW = true };
+    const rc = linux.openat(dir, name, flags, 0);
+    if (linux.errno(rc) != .SUCCESS) {
+        failure.set(dir_path, name, linux.errno(rc));
+        return error.GeneratedUnavailable;
+    }
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    var status: linux.Statx = undefined;
+    const stat_rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &status);
+    if (linux.errno(stat_rc) != .SUCCESS or !status.mask.TYPE or !linux.S.ISREG(status.mode)) {
+        failure.set(dir_path, name, linux.errno(stat_rc));
+        return error.GeneratedUnavailable;
+    }
+    var read_errno: linux.E = .SUCCESS;
+    const len = readAll(fd, buffer, &read_errno) catch {
+        failure.set(dir_path, name, read_errno);
+        return error.GeneratedReadFailed;
+    };
+    if (len == 0 or len == buffer.len) {
+        failure.set(dir_path, name, .SUCCESS);
+        return error.GeneratedMismatch;
+    }
+    return len;
+}
+
+/// Collects the ranges of the generated ipset file `index`, one from each `  <entry>`
+/// line, into `text` as a list, and parses it into `list`. Other lines are skipped here:
+/// the comparison with the rendered files refuses any line that doesn't belong.
+fn loadEntries(work: *Work, dir_path: [:0]const u8, index: u32, text: []u8, list: *ranges.List) GenerateError!void {
+    assert(work.generated_lens[index] > 0);
+    assert(list.len == 0 and work.failure.path.len == 0);
+    const open_tag = "  <entry>";
+    const close_tag = "</entry>";
+    const xml = work.generatedFile(index);
+    var len: u32 = 0;
+    var at: u32 = 0;
+    var lines: u32 = 0;
+    // Each pass moves `at` past one line's newline, so there are at most `xml.len` passes.
+    while (at < xml.len) : (lines += 1) {
+        assert(lines < xml.len);
+        const end: u32 = @intCast(std.mem.findScalarPos(u8, xml, at, '\n') orelse xml.len);
+        const line = xml[at..end];
+        at = end + 1;
+        if (line.len < open_tag.len + close_tag.len) continue;
+        if (!std.mem.startsWith(u8, line, open_tag) or !std.mem.endsWith(u8, line, close_tag)) continue;
+        const range = line[open_tag.len .. line.len - close_tag.len];
+        if (range.len >= text.len - len) {
+            work.failure.set(dir_path, output_names[index], .SUCCESS);
+            return error.GeneratedMismatch;
+        }
+        @memcpy(text[len..][0..range.len], range);
+        text[len + range.len] = '\n';
+        len += @intCast(range.len + 1);
+    }
+    var report: ranges.Report = .{};
+    ranges.parseList(text[0..len], list.family, list, &report) catch {
+        work.failure.set(dir_path, output_names[index], .SUCCESS);
+        return error.GeneratedMismatch;
+    };
+    assert(list.len >= 1 and len <= ranges.list_size_max);
 }
 
 const testing = std.testing;
@@ -692,6 +891,129 @@ test "ranges: deploy/ci's range files are exactly what its two lists generate" {
     try testing.expectEqualStrings(@embedFile("ci_ranges_geo"), try ranges.renderGeo(&ip4, &ip6, &buffer));
     try testing.expectEqualStrings(@embedFile("ci_ipset_ipv4"), try ranges.renderIpset(&ip4, &buffer));
     try testing.expectEqualStrings(@embedFile("ci_ipset_ipv6"), try ranges.renderIpset(&ip6, &buffer));
+}
+
+/// Generates into `from` and checks it into `to`, which must then hold the same files.
+fn generateAndCheck(from: *TestDir, to: *const TestDir) !void {
+    try from.put("ips-v4", list_ip4);
+    try from.put("ips-v6", list_ip6);
+    try generateIn(from);
+    try check(&test_work, from.path(), to.path());
+    try expectOutputs(to);
+}
+
+/// Asserts that checking `from` into `to` fails with `err`, naming `name` in `from`, and
+/// leaves `to` without any of the four files.
+fn expectCheckRefused(from: *const TestDir, to: *const TestDir, err: GenerateError, name: []const u8) !void {
+    try testing.expectError(err, check(&test_work, from.path(), to.path()));
+    try testing.expectEqualStrings(from.path(), test_work.failure.path);
+    try testing.expectEqualStrings(name, test_work.failure.name);
+    var got: [64]u8 = undefined;
+    for (output_names ++ temporary_names) |output| try testing.expectEqual(null, try to.get(output, &got));
+}
+
+test "ranges: check passes the generator's files and writes them into the checked directory" {
+    var from: TestDir = try .init();
+    defer from.deinit();
+    var to: TestDir = try .init();
+    defer to.deinit();
+    try generateAndCheck(&from, &to);
+    // Checking again replaces the copies with the same bytes.
+    try check(&test_work, from.path(), to.path());
+    try expectOutputs(&to);
+    try expectOutputs(&from);
+}
+
+test "ranges: check refuses a generated file edited after generation, and writes nothing" {
+    var from: TestDir = try .init();
+    defer from.deinit();
+    var to: TestDir = try .init();
+    defer to.deinit();
+    try generateAndCheck(&from, &to);
+    for (output_names) |name| _ = linux.unlinkat(to.fd, name, 0);
+    var original: [output_count][ranges.output_size_max]u8 = undefined;
+    var original_lens: [output_count]usize = undefined;
+    for (output_names, &original, &original_lens) |name, *buffer, *len| {
+        len.* = (try from.get(name, buffer)).?.len;
+    }
+    // A catch-all nginx would accept; a reserved range; a Cloudflare range that is valid
+    // but listed only in the ipset, so another file disagrees; a truncated file.
+    const edits = [_]struct { index: u32, extra: []const u8, err_name: []const u8 }{
+        .{ .index = 0, .extra = "set_real_ip_from 0.0.0.0/0;\n", .err_name = output_names[0] },
+        .{ .index = 1, .extra = "0.0.0.0/0 1;\n", .err_name = output_names[1] },
+        .{ .index = 2, .extra = "  <entry>10.0.0.0/8</entry>\n", .err_name = output_names[2] },
+        .{ .index = 3, .extra = "  <entry>2c0f:f248::/32</entry>\n", .err_name = output_names[0] },
+    };
+    var edited: [ranges.output_size_max]u8 = undefined;
+    for (edits) |edit| {
+        const before = original[edit.index][0..original_lens[edit.index]];
+        const text = try std.fmt.bufPrint(&edited, "{s}{s}", .{ before, edit.extra });
+        try from.put(output_names[edit.index], text);
+        try expectCheckRefused(&from, &to, error.GeneratedMismatch, edit.err_name);
+        try from.put(output_names[edit.index], before[0 .. before.len - 1]);
+        try expectCheckRefused(&from, &to, error.GeneratedMismatch, output_names[edit.index]);
+        try from.put(output_names[edit.index], "");
+        try expectCheckRefused(&from, &to, error.GeneratedMismatch, output_names[edit.index]);
+        try from.put(output_names[edit.index], before);
+    }
+    try check(&test_work, from.path(), to.path());
+    try expectOutputs(&to);
+}
+
+test "ranges: check refuses a generated file swapped for a link, missing or not a regular file" {
+    var from: TestDir = try .init();
+    defer from.deinit();
+    var to: TestDir = try .init();
+    defer to.deinit();
+    try generateAndCheck(&from, &to);
+    for (output_names) |name| _ = linux.unlinkat(to.fd, name, 0);
+    // A link to a file with the very bytes the generator wrote: refused for being a link.
+    var bytes: [ranges.output_size_max]u8 = undefined;
+    try from.put("elsewhere", (try from.get(output_names[1], &bytes)).?);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.unlinkat(from.fd, output_names[1], 0)));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlinkat("elsewhere", from.fd, output_names[1])));
+    try expectCheckRefused(&from, &to, error.GeneratedUnavailable, output_names[1]);
+    try testing.expectEqual(@backingInt(linux.E.LOOP), test_work.failure.errno);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.unlinkat(from.fd, output_names[1], 0)));
+    try expectCheckRefused(&from, &to, error.GeneratedUnavailable, output_names[1]);
+    try testing.expectEqual(@backingInt(linux.E.NOENT), test_work.failure.errno);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(from.fd, output_names[1], 0o700)));
+    defer _ = linux.unlinkat(from.fd, output_names[1], linux.AT.REMOVEDIR);
+    try expectCheckRefused(&from, &to, error.GeneratedUnavailable, output_names[1]);
+}
+
+test "ranges: check refuses a missing generated or checked directory" {
+    var from: TestDir = try .init();
+    defer from.deinit();
+    var to: TestDir = try .init();
+    defer to.deinit();
+    try generateAndCheck(&from, &to);
+    try testing.expectError(error.GeneratedUnavailable, check(&test_work, "/nonexistent/generated", to.path()));
+    try testing.expectEqualStrings("/nonexistent/generated", test_work.failure.path);
+    try testing.expectEqual(@backingInt(linux.E.NOENT), test_work.failure.errno);
+    try testing.expectError(error.OutputDirUnavailable, check(&test_work, from.path(), "/nonexistent/checked"));
+    try testing.expectEqualStrings("/nonexistent/checked", test_work.failure.path);
+}
+
+test "ranges: check refuses a directory a generator still holds locked" {
+    var from: TestDir = try .init();
+    defer from.deinit();
+    var to: TestDir = try .init();
+    defer to.deinit();
+    try generateAndCheck(&from, &to);
+    for (output_names) |name| _ = linux.unlinkat(to.fd, name, 0);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.flock(from.fd, std.posix.LOCK.EX)));
+    try expectCheckRefused(&from, &to, error.GeneratedBusy, "");
+    try testing.expectEqual(@backingInt(linux.E.AGAIN), test_work.failure.errno);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.flock(from.fd, std.posix.LOCK.UN)));
+    try check(&test_work, from.path(), to.path());
+    try expectOutputs(&to);
+}
+
+test "ranges: isCheckFlag matches only --check" {
+    try testing.expect(isCheckFlag("--check"));
+    const others = [_][*:0]const u8{ "", "-", "--chec", "--checks", "--check=", "check", "/tmp/x" };
+    for (others) |argument| try testing.expect(!isCheckFlag(argument));
 }
 
 /// A Unix SEQPACKET socketpair: each read returns one packet, at most, so a test can make

@@ -4,6 +4,12 @@
 # Run as root by coalition-connection-ranges@.service, only after the download and the
 # check succeeded. Installed as /usr/local/libexec/coalition-connection/ranges-install.
 #
+# Root trusts nothing the sandboxed step left: it first makes sure no process of that step
+# (the owner of <directory>) is still running, then has coalition-connection-ranges --check
+# read the four files without following links, require them to be exactly what their
+# ranges generate, and copy them into a directory of root's own. Only those copies are
+# installed.
+#
 # Root never opens a path in the service user's home: the nginx files are handed over in a
 # directory of root's own under /run, and everything in the home (staging, moving, the
 # nginx test and reload) runs as the service user, through this same script's user steps
@@ -19,6 +25,7 @@ set -eu
 nginx_files="real-ip.conf ranges.geo"
 ipset_files="cloudflare-ipv4.xml cloudflare-ipv6.xml"
 nginx_container=coalition-connection-nginx
+generator=/usr/local/bin/coalition-connection-ranges
 
 fail() {
 	echo "ranges-install: $*" >&2
@@ -83,18 +90,28 @@ esac
 [ "${uid}" -ne 0 ] || fail "the service user can't be root"
 ipset_dir=/etc/firewalld/ipsets
 [ -d "${ipset_dir}" ] || fail "no firewalld ipset directory ${ipset_dir}"
-for name in ${nginx_files} ${ipset_files}; do
-	if [ ! -f "${source_dir}/${name}" ] || [ -L "${source_dir}/${name}" ]; then
-		fail "no generated file ${name} in ${source_dir}"
-	fi
-done
+
+# Whether a process runs as user ID $1, by its real or its effective ID.
+still_running() {
+	for flag in -U -u; do
+		found=0
+		pgrep "${flag}" "$1" >/dev/null || found=$?
+		case ${found} in
+		0) return 0 ;;
+		1) ;;
+		*) fail "can't list the running processes" ;;
+		esac
+	done
+	return 1
+}
 
 as_user() {
 	setpriv --reuid="${uid}" --regid="${gid}" --init-groups --reset-env -- \
 		env XDG_RUNTIME_DIR="/run/user/${uid}" "$0" --user "$@"
 }
 
-# The nginx files, handed to the user in a directory only root writes.
+# The nginx files, handed to the user in a directory only root writes; the checked files,
+# in a directory inside it that only root reads.
 handoff=$(mktemp -d /run/coalition-connection-ranges.XXXXXX) || fail "can't make a handoff directory"
 ipsets_swapped=no
 ipsets_kept=""
@@ -121,15 +138,40 @@ finish() {
 }
 trap finish EXIT
 chmod 0755 "${handoff}"
+checked=${handoff}/checked
+mkdir -m 0700 -- "${checked}" || fail "can't make a directory for the checked files"
+
+# The sandboxed step's dynamic user owns the directory; once none of its processes is left,
+# nothing but root can change the files there.
+owner=$(stat -L -c %u -- "${source_dir}") || fail "can't read who owns ${source_dir}"
+case ${owner} in
+'' | *[!0-9]*) fail "can't read who owns ${source_dir}" ;;
+*) ;;
+esac
+# A dynamic user's state directory lives under /var/lib/private, so its owner is that
+# unit's user alone, never one other processes share.
+real_source=$(readlink -e -- "${source_dir}") || fail "can't resolve ${source_dir}"
+case ${real_source} in
+/var/lib/private/?*) ;;
+*) fail "${source_dir} isn't a dynamic user's state directory" ;;
+esac
+if [ "${owner}" -eq 0 ] || [ "${owner}" -eq "${uid}" ]; then
+	fail "${source_dir} isn't the sandboxed step's"
+fi
+if still_running "${owner}"; then
+	fail "a process of the sandboxed step is still running"
+fi
+"${generator}" --check "${real_source}" "${checked}" || fail "the generated files failed their check"
+
 for name in ${nginx_files}; do
-	cat <"${source_dir}/${name}" >"${handoff}/${name}" || fail "can't hand over ${name}"
+	cat <"${checked}/${name}" >"${handoff}/${name}" || fail "can't hand over ${name}"
 	chmod 0644 "${handoff}/${name}"
 done
 
 changed=no
 as_user same "${handoff}" || changed=yes
 for name in ${ipset_files}; do
-	cmp -s "${source_dir}/${name}" "${ipset_dir}/${name}" 2>/dev/null || changed=yes
+	cmp -s "${checked}/${name}" "${ipset_dir}/${name}" 2>/dev/null || changed=yes
 done
 if [ "${changed}" = no ]; then
 	echo "ranges-install: Cloudflare's ranges are unchanged"
@@ -138,7 +180,7 @@ fi
 
 as_user stage "${handoff}"
 for name in ${ipset_files}; do
-	cat <"${source_dir}/${name}" >"${ipset_dir}/.${name}.new" || fail "can't stage ${name}"
+	cat <"${checked}/${name}" >"${ipset_dir}/.${name}.new" || fail "can't stage ${name}"
 	chmod 0644 "${ipset_dir}/.${name}.new"
 	if command -v restorecon >/dev/null 2>&1; then restorecon -- "${ipset_dir}/.${name}.new"; fi
 done

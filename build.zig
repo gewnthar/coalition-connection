@@ -38,10 +38,10 @@ pub fn build(b: *std.Build) void {
     addRunners(b, root, target, optimize, seed);
     addStartupTrip(b, target, test_step);
     // The unit tests, the server's tests and its two starts (one per I/O type), one run per
-    // refused server command line, the range generator's tests and its two runs, one per
+    // refused server command line, the range generator's tests and its three runs, one per
     // trip case and one per bad argument list.
     assert(test_step.dependencies.items.len ==
-        4 + server_refusals.len + 3 + trip.cases.len + trip.bad_arguments.len);
+        4 + server_refusals.len + 4 + trip.cases.len + trip.bad_arguments.len);
 }
 
 /// A command line the server must refuse, what it must log and the status it must exit with.
@@ -156,8 +156,9 @@ const ranges_fixtures = [_]struct { name: []const u8, path: []const u8 }{
 };
 
 /// The range generator (src/ranges_main.zig), installed beside the server. `zig build test`
-/// runs its tests, then runs it on deploy/ci's lists, which must succeed silently, and with
-/// no arguments, which must be refused as a bad command line.
+/// runs its tests, then runs it on deploy/ci's lists and with --check on deploy/ci's files,
+/// both of which must succeed silently, and with no arguments, which must be refused as a
+/// bad command line.
 fn addRanges(
     b: *std.Build,
     root: *std.Build.Module,
@@ -191,6 +192,16 @@ fn addRanges(
     run.step.dependOn(&run_tests.step);
     test_step.dependOn(&run.step);
 
+    const checked = b.addRunArtifact(exe);
+    checked.setName("coalition-connection-ranges --check passes deploy/ci's files");
+    checked.addArg("--check");
+    checked.addDirectoryArg(b.path("deploy/ci"));
+    _ = checked.addOutputDirectoryArg("checked");
+    checked.expectExitCode(0);
+    checked.expectStdErrEqual("");
+    checked.step.dependOn(&run_tests.step);
+    test_step.dependOn(&checked.step);
+
     const refused = b.addRunArtifact(exe);
     refused.setName("coalition-connection-ranges refuses no arguments");
     refused.expectExitCode(2);
@@ -198,7 +209,7 @@ fn addRanges(
         "<output directory> (ArgumentCount)\n");
     refused.step.dependOn(&run_tests.step);
     test_step.dependOn(&refused.step);
-    assert(test_step.dependencies.items.len == dependencies_before + 3);
+    assert(test_step.dependencies.items.len == dependencies_before + 4);
 }
 
 /// The run of tools/serve_check.zig that starts the built server on the example config, on
