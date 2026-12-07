@@ -202,6 +202,10 @@ pub const postgres_connections_max: u32 = 16;
 /// Largest Postgres protocol message. Reason: bounds the receive buffer per connection.
 pub const postgres_message_size_max: u32 = 1024 * 1024;
 
+/// Largest Postgres startup message, its length word included. Reason: the server refuses
+/// a longer one (10000 bytes), and ours carries a user, a database and a few settings.
+pub const postgres_startup_size_max: u32 = 10_000;
+
 /// Valkey connections, including one for pub/sub. Reason: Valkey is single-threaded, so
 /// more connections add no throughput.
 pub const valkey_connections_max: u32 = 8;

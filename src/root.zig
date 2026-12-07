@@ -18,6 +18,7 @@ pub const esi = @import("esi/root.zig");
 pub const access = @import("access/root.zig");
 pub const storage = @import("storage/root.zig");
 pub const valkey = @import("valkey/root.zig");
+pub const pg = @import("pg/root.zig");
 pub const live = @import("live/root.zig");
 pub const importer = @import("importer/root.zig");
 pub const services = @import("services/root.zig");
@@ -38,6 +39,7 @@ test {
     _ = access;
     _ = storage;
     _ = valkey;
+    _ = pg;
     _ = live;
     _ = importer;
     _ = services;

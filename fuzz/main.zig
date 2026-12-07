@@ -47,6 +47,10 @@
 //!                  decoded into tables too small, checked against a model; those mutated,
 //!                  which must be refused or taken in canonical form; and commands encoded
 //!                  and decoded again (see fuzz/resp3.zig).
+//!   pg_wire        Postgres backend messages of every type, with honest and broken length
+//!                  words, cut short, checked against a model with its own type table;
+//!                  frontend messages written field by field and read back whole, cut or
+//!                  with a byte too many; and random bytes (see fuzz/pg_wire.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -62,6 +66,7 @@ const client_ip_fuzz = @import("client_ip.zig");
 const cloudflare_ranges_fuzz = @import("cloudflare_ranges.zig");
 const router_fuzz = @import("router.zig");
 const resp3_fuzz = @import("resp3.zig");
+const pg_wire_fuzz = @import("pg_wire.zig");
 
 const capacity: u32 = 16;
 const Queue = cc.BoundedQueue(u32, capacity);
@@ -1097,6 +1102,7 @@ pub fn main() FuzzError!void {
     try cloudflare_ranges_fuzz.run(seed);
     try router_fuzz.run(seed);
     try resp3_fuzz.run(seed);
+    try pg_wire_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };
