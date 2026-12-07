@@ -1797,7 +1797,7 @@ const fill_writes_max: u32 = 4096;
 const stuck_polls: u32 = 20;
 
 /// Polls `stuck_polls` times, 1 ms apart, and fails the test if anything completes.
-fn expectStuck(real: *Real) !void {
+fn expectStuck(real: anytype) !void {
     assert(real.inFlight() > 0);
     const in_flight = real.inFlight();
     var completions: [1]io.Completion = undefined;
@@ -3730,682 +3730,706 @@ const AcceptSoakHeld = struct {
 /// flight at a time, with every connection held for a while and then released. A filler
 /// connection, a socketpair whose send buffer is full, takes `accept_soak_filler_sends`
 /// stuck sends in each period, so the accepts go in and come back past slots held by sends
-/// that never finish. Set up in place, because `Real` keeps a pointer to the table.
-const AcceptSoak = struct {
-    seed: u64,
-    schedule: std.Random.DefaultPrng,
-    poll_sizes: std.Random.DefaultPrng,
-    startup: StartupAllocator,
-    gpa: std.mem.Allocator,
-    table: connections.Table,
-    real: Real,
-    /// A 0700 directory named for the process and the seed, holding the socket and its lock,
-    /// so runs sharing /tmp never meet and no unseeded random source names it.
-    dir_bytes: [accept_soak_dir_bytes]u8,
-    dir_len: u8,
-    path_bytes: [constants.config_socket_path_max + 1]u8,
-    path_len: u8,
-    lock_bytes: [constants.config_socket_path_max + 8]u8,
-    lock_len: u8,
-    local: listener.Listener,
-    /// The filler's end in the table, its id, and its far end, which nothing reads until a
-    /// period's last round, so sends to the filler stay stuck until then.
-    filler_local: linux.fd_t,
-    filler_remote: linux.fd_t,
-    filler: io.PeerId,
-    /// Sends to the filler in flight.
-    filler_sends: u32,
-    /// Operations submitted so far, accepts and sends; the next one's id is this.
-    submitted: u64,
-    completed: u64,
-    /// The ids submitted and not yet completed, and the ring slot each id took.
-    in_flight_ids: std.bit_set.Static(accept_soak_ids_max),
-    id_slots: [accept_soak_ids_max]u16,
-    /// Clients connected so far; each writes its number, a u32, as its first bytes.
-    clients_connected: u32,
-    held: [accept_soak_table_size]AcceptSoakHeld,
-    held_count: u32,
-    /// Times each ring slot was taken by an accept or a send, and each table entry by an
-    /// accepted connection.
-    slot_uses: [slots_count]u32,
-    entry_uses: [accept_soak_capacity]u32,
-    /// The id each entry was last released under, if any: it must never resolve again, and
-    /// the entry's next id must differ from it.
-    stale: [accept_soak_capacity]?io.PeerId,
-    /// Accepts that completed with TableFull; `Real.refused` must say the same.
-    refused: u64,
+/// that never finish. Runs on either real I/O type; set up in place, because both keep a
+/// pointer to the table.
+fn AcceptSoak(comptime IO: type) type {
+    return struct {
+        const Soak = @This();
+        seed: u64,
+        schedule: std.Random.DefaultPrng,
+        poll_sizes: std.Random.DefaultPrng,
+        startup: StartupAllocator,
+        gpa: std.mem.Allocator,
+        table: connections.Table,
+        subject: IO,
+        /// A 0700 directory named for the process and the seed, holding the socket and its lock,
+        /// so runs sharing /tmp never meet and no unseeded random source names it.
+        dir_bytes: [accept_soak_dir_bytes]u8,
+        dir_len: u8,
+        path_bytes: [constants.config_socket_path_max + 1]u8,
+        path_len: u8,
+        lock_bytes: [constants.config_socket_path_max + 8]u8,
+        lock_len: u8,
+        local: listener.Listener,
+        /// The filler's end in the table, its id, and its far end, which nothing reads until a
+        /// period's last round, so sends to the filler stay stuck until then.
+        filler_local: linux.fd_t,
+        filler_remote: linux.fd_t,
+        filler: io.PeerId,
+        /// Sends to the filler in flight.
+        filler_sends: u32,
+        /// Operations submitted so far, accepts and sends; the next one's id is this.
+        submitted: u64,
+        completed: u64,
+        /// The ids submitted and not yet completed, and the ring slot each id took.
+        in_flight_ids: std.bit_set.Static(accept_soak_ids_max),
+        id_slots: [accept_soak_ids_max]u16,
+        /// Clients connected so far; each writes its number, a u32, as its first bytes.
+        clients_connected: u32,
+        held: [accept_soak_table_size]AcceptSoakHeld,
+        held_count: u32,
+        /// Times each ring slot was taken by an accept or a send, and each table entry by an
+        /// accepted connection.
+        slot_uses: [slots_count]u32,
+        entry_uses: [accept_soak_capacity]u32,
+        /// The id each entry was last released under, if any: it must never resolve again, and
+        /// the entry's next id must differ from it.
+        stale: [accept_soak_capacity]?io.PeerId,
+        /// Accepts that completed with TableFull; the type's `refused` must say the same.
+        refused: u64,
 
-    fn setUp(self: *AcceptSoak, seed: u64) !void {
-        self.seed = seed;
-        self.schedule = .init(seed);
-        self.poll_sizes = .init(seed ^ 0x9e37_79b9_7f4a_7c15);
-        try self.makeDir();
-        const dir = self.dirPath();
-        errdefer _ = linux.rmdir(dir);
-        const socket_path = try std.fmt.bufPrintSentinel(&self.path_bytes, "{s}" ++ accept_soak_socket_name, .{dir}, 0);
-        self.path_len = @intCast(socket_path.len);
-        const lock_path = try std.fmt.bufPrintSentinel(&self.lock_bytes, "{s}.lock", .{socket_path}, 0);
-        self.lock_len = @intCast(lock_path.len);
-        errdefer _ = linux.unlink(lock_path);
-        self.local = try listener.open(socket_path);
-        errdefer self.local.close();
-        self.startup = .init(testing.allocator, accept_soak_capacity * connections.entry_bytes);
-        self.gpa = self.startup.allocator();
-        self.table = try connections.Table.init(self.gpa, accept_soak_capacity);
-        errdefer self.table.deinit(self.gpa);
-        try self.setUpFiller();
-        errdefer self.closeFiller();
-        self.real = try Real.init(&self.startup, &self.table, linux.geteuid());
-        self.startup.finishStartup();
-        self.filler_sends = 0;
-        self.submitted = 0;
-        self.completed = 0;
-        self.in_flight_ids = .empty;
-        self.id_slots = undefined;
-        self.clients_connected = 0;
-        self.held = undefined;
-        self.held_count = 0;
-        self.slot_uses = @splat(0);
-        self.entry_uses = @splat(0);
-        self.stale = @splat(null);
-        self.refused = 0;
-        assert(self.real.inFlight() == 0);
-        assert(self.table.count() == 1);
-    }
-
-    /// Opens the filler's socketpair and puts its end in the table, at
-    /// `accept_soak_filler_index`; each period's fill round fills its send buffer.
-    fn setUpFiller(self: *AcceptSoak) !void {
-        assert(self.table.count() == 0);
-        var fds: [2]linux.fd_t = .{ -1, -1 };
-        const flags = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
-        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, flags, 0, &fds)));
-        self.filler_local = fds[0];
-        self.filler_remote = fds[1];
-        errdefer self.closeFiller();
-        self.filler = try self.table.acquire(self.filler_local);
-        const parts: connections.IdParts = @bitCast(self.filler);
-        try testing.expectEqual(accept_soak_filler_index, parts.index);
-        assert(self.table.count() == 1);
-    }
-
-    /// Closes both ends of the filler's socketpair; its entry, if still held, is released
-    /// first by the caller.
-    fn closeFiller(self: *AcceptSoak) void {
-        assert(self.filler_local >= 0);
-        assert(self.filler_remote >= 0);
-        _ = linux.close(self.filler_remote);
-        _ = linux.close(self.filler_local);
-        self.filler_remote = -1;
-        self.filler_local = -1;
-    }
-
-    /// Connections the table holds for accepts: all but the filler.
-    fn acceptedCount(self: *const AcceptSoak) u32 {
-        const count = self.table.count();
-        assert(count >= 1); // The filler is held for the whole run.
-        assert(count <= accept_soak_capacity);
-        return count - 1;
-    }
-
-    /// Makes a fresh 0700 directory, skipping any name already taken.
-    fn makeDir(self: *AcceptSoak) !void {
-        const pid: u32 = @bitCast(linux.getpid());
-        var attempt: u32 = 0;
-        while (attempt < accept_soak_dir_attempts_max) : (attempt += 1) {
-            const dir = try std.fmt.bufPrintSentinel(
-                &self.dir_bytes,
-                accept_soak_dir_prefix ++ "-{d}-{x}-{d}",
-                .{ pid, self.seed, attempt },
-                0,
-            );
-            const made = linux.errno(linux.mkdir(dir, 0o700));
-            if (made == .EXIST) continue;
-            try testing.expectEqual(linux.E.SUCCESS, made);
-            self.dir_len = @intCast(dir.len);
-            break;
-        } else return error.TestNoFreshDirectory;
-        assert(attempt < accept_soak_dir_attempts_max);
-        assert(self.dir_len > accept_soak_dir_prefix.len);
-    }
-
-    fn dirPath(self: *const AcceptSoak) [:0]const u8 {
-        assert(self.dir_len > accept_soak_dir_prefix.len);
-        assert(self.dir_len < accept_soak_dir_bytes);
-        return self.dir_bytes[0..self.dir_len :0];
-    }
-
-    fn lockPath(self: *const AcceptSoak) [:0]const u8 {
-        assert(self.lock_len > self.path_len);
-        assert(self.lock_len < self.lock_bytes.len);
-        return self.lock_bytes[0..self.lock_len :0];
-    }
-
-    /// Settles what a failed check left behind, then frees everything. Accepts still in
-    /// flight complete only when a client connects, so at most one non-blocking client is
-    /// connected for each, then the ring is polled a bounded number of times. Every entry
-    /// still in use is released and its socket closed, held or not. The listener and its
-    /// directory go before the ring, so a later assertion can't leave them behind. If some
-    /// accepts never complete, the ring and the table are left open and false is returned,
-    /// so the caller leaks this rather than free memory the kernel may still use.
-    fn tearDown(self: *AcceptSoak) bool {
-        assert(self.startup.phase == .running);
-        assert(self.held_count <= accept_soak_table_size);
-        for (self.held[0..self.held_count]) |connection| {
-            if (connection.client >= 0) _ = linux.close(connection.client);
+        fn setUp(self: *Soak, seed: u64) !void {
+            self.seed = seed;
+            self.schedule = .init(seed);
+            self.poll_sizes = .init(seed ^ 0x9e37_79b9_7f4a_7c15);
+            try self.makeDir();
+            const dir = self.dirPath();
+            errdefer _ = linux.rmdir(dir);
+            const socket_path = try std.fmt.bufPrintSentinel(&self.path_bytes, "{s}" ++ accept_soak_socket_name, .{dir}, 0);
+            self.path_len = @intCast(socket_path.len);
+            const lock_path = try std.fmt.bufPrintSentinel(&self.lock_bytes, "{s}.lock", .{socket_path}, 0);
+            self.lock_len = @intCast(lock_path.len);
+            errdefer _ = linux.unlink(lock_path);
+            self.local = try listener.open(socket_path);
+            errdefer self.local.close();
+            self.startup = .init(testing.allocator, accept_soak_capacity * connections.entry_bytes);
+            self.gpa = self.startup.allocator();
+            self.table = try connections.Table.init(self.gpa, accept_soak_capacity);
+            errdefer self.table.deinit(self.gpa);
+            try self.setUpFiller();
+            errdefer self.closeFiller();
+            if (IO == Real) {
+                self.subject = try Real.init(&self.startup, &self.table, linux.geteuid());
+            } else {
+                try self.subject.init(&self.startup, &self.table, linux.geteuid());
+            }
+            self.startup.finishStartup();
+            self.filler_sends = 0;
+            self.submitted = 0;
+            self.completed = 0;
+            self.in_flight_ids = .empty;
+            self.id_slots = undefined;
+            self.clients_connected = 0;
+            self.held = undefined;
+            self.held_count = 0;
+            self.slot_uses = @splat(0);
+            self.entry_uses = @splat(0);
+            self.stale = @splat(null);
+            self.refused = 0;
+            assert(self.subject.inFlight() == 0);
+            assert(self.table.count() == 1);
         }
-        self.held_count = 0;
-        // Closing the filler's far end fails every send still stuck on it.
-        _ = linux.close(self.filler_remote);
-        self.filler_remote = -1;
-        // A client for the accept in flight, if any; the filler's sends need none.
-        const wanted = self.real.share.accepts_in_flight;
-        var connected: u32 = 0;
-        while (connected < wanted) : (connected += 1) {
-            const client = self.connectNonBlocking() orelse break;
-            _ = linux.close(client);
-        }
-        assert(connected <= wanted);
-        var completions: [slots_count]io.Completion = undefined;
-        var polls: u32 = 0;
-        while (self.real.inFlight() > 0 and polls < poll_attempts_max) : (polls += 1) {
-            if (self.real.poll(&completions) > 0) continue;
-            const pause: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
-            _ = linux.nanosleep(&pause, null);
-        }
-        assert(polls <= poll_attempts_max);
-        self.releaseLive();
-        _ = linux.close(self.filler_local);
-        self.filler_local = -1;
-        self.local.close();
-        _ = linux.unlink(self.lockPath());
-        _ = linux.rmdir(self.dirPath());
-        if (self.real.inFlight() > 0) return false;
-        self.real.deinit();
-        self.startup.beginShutdown();
-        self.table.deinit(self.gpa);
-        assert(self.startup.bytes_live == 0);
-        return true;
-    }
 
-    /// Releases every entry in use and closes its socket, during teardown only: a failed
-    /// check may leave entries the soak never recorded. The filler's socket is closed by
-    /// the caller; an entry whose sends never came back is left, as the ring is.
-    fn releaseLive(self: *AcceptSoak) void {
-        assert(self.held_count == 0);
-        var left: u32 = 0;
-        for (self.table.entries, 0..) |entry, index| {
-            if (entry.state == .free) continue;
-            const peer: io.PeerId = @bitCast(connections.IdParts{
-                .index = @intCast(index),
-                .generation = entry.generation,
-            });
-            const socket = closeThenRelease(&self.table, peer) catch |err| switch (err) {
-                error.OperationsInFlight => {
-                    // Only the filler sends; accepted connections never do.
-                    assert(index == accept_soak_filler_index);
-                    left += 1;
+        /// Opens the filler's socketpair and puts its end in the table, at
+        /// `accept_soak_filler_index`; each period's fill round fills its send buffer.
+        fn setUpFiller(self: *Soak) !void {
+            assert(self.table.count() == 0);
+            var fds: [2]linux.fd_t = .{ -1, -1 };
+            const flags = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+            try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, flags, 0, &fds)));
+            self.filler_local = fds[0];
+            self.filler_remote = fds[1];
+            errdefer self.closeFiller();
+            self.filler = try self.table.acquire(self.filler_local);
+            const parts: connections.IdParts = @bitCast(self.filler);
+            try testing.expectEqual(accept_soak_filler_index, parts.index);
+            assert(self.table.count() == 1);
+        }
+
+        /// Closes both ends of the filler's socketpair; its entry, if still held, is released
+        /// first by the caller.
+        fn closeFiller(self: *Soak) void {
+            assert(self.filler_local >= 0);
+            assert(self.filler_remote >= 0);
+            _ = linux.close(self.filler_remote);
+            _ = linux.close(self.filler_local);
+            self.filler_remote = -1;
+            self.filler_local = -1;
+        }
+
+        /// Connections the table holds for accepts: all but the filler.
+        fn acceptedCount(self: *const Soak) u32 {
+            const count = self.table.count();
+            assert(count >= 1); // The filler is held for the whole run.
+            assert(count <= accept_soak_capacity);
+            return count - 1;
+        }
+
+        /// Makes a fresh 0700 directory, skipping any name already taken.
+        fn makeDir(self: *Soak) !void {
+            const pid: u32 = @bitCast(linux.getpid());
+            var attempt: u32 = 0;
+            while (attempt < accept_soak_dir_attempts_max) : (attempt += 1) {
+                const dir = try std.fmt.bufPrintSentinel(
+                    &self.dir_bytes,
+                    accept_soak_dir_prefix ++ "-{d}-{x}-{d}",
+                    .{ pid, self.seed, attempt },
+                    0,
+                );
+                const made = linux.errno(linux.mkdir(dir, 0o700));
+                if (made == .EXIST) continue;
+                try testing.expectEqual(linux.E.SUCCESS, made);
+                self.dir_len = @intCast(dir.len);
+                break;
+            } else return error.TestNoFreshDirectory;
+            assert(attempt < accept_soak_dir_attempts_max);
+            assert(self.dir_len > accept_soak_dir_prefix.len);
+        }
+
+        fn dirPath(self: *const Soak) [:0]const u8 {
+            assert(self.dir_len > accept_soak_dir_prefix.len);
+            assert(self.dir_len < accept_soak_dir_bytes);
+            return self.dir_bytes[0..self.dir_len :0];
+        }
+
+        fn lockPath(self: *const Soak) [:0]const u8 {
+            assert(self.lock_len > self.path_len);
+            assert(self.lock_len < self.lock_bytes.len);
+            return self.lock_bytes[0..self.lock_len :0];
+        }
+
+        /// Settles what a failed check left behind, then frees everything. Accepts still in
+        /// flight complete only when a client connects, so at most one non-blocking client is
+        /// connected for each, then the ring is polled a bounded number of times. Every entry
+        /// still in use is released and its socket closed, held or not. The listener and its
+        /// directory go before the ring, so a later assertion can't leave them behind. If some
+        /// accepts never complete, the ring and the table are left open and false is returned,
+        /// so the caller leaks this rather than free memory the kernel may still use.
+        fn tearDown(self: *Soak) bool {
+            assert(self.startup.phase == .running);
+            assert(self.held_count <= accept_soak_table_size);
+            for (self.held[0..self.held_count]) |connection| {
+                if (connection.client >= 0) _ = linux.close(connection.client);
+            }
+            self.held_count = 0;
+            // Closing the filler's far end fails every send still stuck on it.
+            _ = linux.close(self.filler_remote);
+            self.filler_remote = -1;
+            // A client for the accept in flight, if any; the filler's sends need none.
+            const wanted = self.subject.share.accepts_in_flight;
+            var connected: u32 = 0;
+            while (connected < wanted) : (connected += 1) {
+                const client = self.connectNonBlocking() orelse break;
+                _ = linux.close(client);
+            }
+            assert(connected <= wanted);
+            var completions: [slots_count]io.Completion = undefined;
+            var polls: u32 = 0;
+            while (self.subject.inFlight() > 0 and polls < poll_attempts_max) : (polls += 1) {
+                if (self.subject.poll(&completions) > 0) continue;
+                const pause: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = linux.nanosleep(&pause, null);
+            }
+            assert(polls <= poll_attempts_max);
+            self.releaseLive();
+            _ = linux.close(self.filler_local);
+            self.filler_local = -1;
+            self.local.close();
+            _ = linux.unlink(self.lockPath());
+            _ = linux.rmdir(self.dirPath());
+            if (self.subject.inFlight() > 0) return false;
+            self.subject.deinit();
+            self.startup.beginShutdown();
+            self.table.deinit(self.gpa);
+            assert(self.startup.bytes_live == 0);
+            return true;
+        }
+
+        /// Releases every entry in use and closes its socket, during teardown only: a failed
+        /// check may leave entries the soak never recorded. The filler's socket is closed by
+        /// the caller; an entry whose sends never came back is left, as the ring is.
+        fn releaseLive(self: *Soak) void {
+            assert(self.held_count == 0);
+            var left: u32 = 0;
+            for (self.table.entries, 0..) |entry, index| {
+                if (entry.state == .free) continue;
+                const peer: io.PeerId = @bitCast(connections.IdParts{
+                    .index = @intCast(index),
+                    .generation = entry.generation,
+                });
+                const socket = closeThenRelease(&self.table, peer) catch |err| switch (err) {
+                    error.OperationsInFlight => {
+                        // Only the filler sends; accepted connections never do.
+                        assert(index == accept_soak_filler_index);
+                        left += 1;
+                        continue;
+                    },
+                };
+                if (index != accept_soak_filler_index) _ = linux.close(socket);
+            }
+            // Only the filler sends.
+            assert(left <= 1);
+            assert(self.table.count() == left);
+        }
+
+        /// The listener's address and its length, for connect.
+        fn addressLen(self: *const Soak) linux.socklen_t {
+            assert(self.path_len > 0);
+            assert(self.local.address.path[self.path_len] == 0);
+            return @intCast(@offsetOf(linux.sockaddr.un, "path") + self.path_len + 1);
+        }
+
+        /// Opens a client and connects it to the listener's path. The connection waits in the
+        /// listener's backlog until an accept in flight takes it; a batch never connects more
+        /// clients than the backlog holds, so this never waits.
+        fn connectClient(self: *Soak) !linux.fd_t {
+            assert(self.subject.inFlight() > 0);
+            const client = try socketOpen(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC);
+            errdefer _ = linux.close(client);
+            try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(client, &self.local.address, self.addressLen())));
+            assert(client >= 0);
+            return client;
+        }
+
+        /// As `connectClient`, but never waits and never fails the test: null when the socket
+        /// can't be opened or the backlog is full. For teardown.
+        fn connectNonBlocking(self: *Soak) ?linux.fd_t {
+            assert(self.local.socket >= 0);
+            const flags = linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK;
+            const rc = linux.socket(linux.AF.UNIX, flags, 0);
+            if (linux.errno(rc) != .SUCCESS) return null;
+            const client: linux.fd_t = @intCast(rc);
+            assert(client >= 0);
+            if (linux.errno(linux.connect(client, &self.local.address, self.addressLen())) != .SUCCESS) {
+                _ = linux.close(client);
+                return null;
+            }
+            return client;
+        }
+
+        /// Submits one accept on the listener and records the slot it took.
+        fn submitAccept(self: *Soak) !void {
+            assert(self.subject.share.accepts_in_flight == 0);
+            try self.submitOne(.{ .accept = .{ .listener = self.local.socket } });
+            assert(self.subject.share.accepts_in_flight == 1);
+        }
+
+        /// Submits one one-byte send to the filler, which sticks, and records the slot it took.
+        fn submitFillerSend(self: *Soak) !void {
+            const in_flight_before = self.filler_sends;
+            try self.submitOne(.{ .send = .{ .peer = self.filler, .bytes = "x" } });
+            self.filler_sends += 1;
+            assert(self.filler_sends > in_flight_before);
+            assert(self.subject.share.others_in_flight == self.filler_sends); // Only the filler sends.
+            assert(self.table.get(self.filler).sends_in_flight == self.filler_sends);
+        }
+
+        /// Submits one operation under the next id and records the slot it took.
+        fn submitOne(self: *Soak, operation: io.Operation) !void {
+            assert(self.subject.inFlight() < slots_count);
+            assert(self.submitted < accept_soak_ids_max);
+            const id = self.submitted;
+            try self.subject.submit(.{ .id = id, .operation = operation });
+            self.submitted += 1;
+            // Exactly one slot in use holds the new id; found by search, so the test doesn't
+            // depend on how the free list orders slots.
+            var found: ?u16 = null;
+            for (self.subject.slots, 0..) |slot, index| {
+                if (!slotInUse(slot) or slot.id != id) continue;
+                try testing.expect(found == null);
+                try testing.expectEqual(@as(io.Kind, operation), slotKind(slot));
+                found = @intCast(index);
+            }
+            const index = found orelse return error.TestExpectedSlot;
+            self.slot_uses[index] += 1;
+            self.in_flight_ids.set(@intCast(id));
+            self.id_slots[@intCast(id)] = index;
+            try testing.expectEqual(self.submitted - self.completed, @as(u64, self.subject.inFlight()));
+            assert(self.in_flight_ids.count() == self.subject.inFlight());
+        }
+
+        /// Reads from `socket` without waiting, retrying 1 ms apart, until it has something to
+        /// say: bytes, end of stream or an error. Returns the read's result; fails the test if
+        /// the socket stays silent past the bound.
+        fn readSoon(socket: linux.fd_t, buffer: []u8) !usize {
+            assert(socket >= 0);
+            assert(buffer.len > 0);
+            var attempts: u32 = 0;
+            while (attempts < accept_soak_reads_max) : (attempts += 1) {
+                const rc = linux.recvfrom(socket, buffer.ptr, buffer.len, linux.MSG.DONTWAIT, null, null);
+                if (linux.errno(rc) != .AGAIN) return rc;
+                const pause: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = linux.nanosleep(&pause, null);
+            }
+            assert(attempts == accept_soak_reads_max);
+            return error.TestSocketSilent;
+        }
+
+        /// The far end of `client` was closed: the client reads end of stream, or a reset when
+        /// the far end was closed with bytes the client wrote still unread (a refused
+        /// connection's number). A far end still open fails `readSoon` instead.
+        fn expectClosed(client: linux.fd_t) !void {
+            assert(client >= 0);
+            var received: [1]u8 = undefined;
+            const rc = try readSoon(client, &received);
+            const err = linux.errno(rc);
+            if (err == .CONNRESET) return;
+            try testing.expectEqual(linux.E.SUCCESS, err);
+            try testing.expectEqual(@as(usize, 0), rc);
+        }
+
+        /// The far end of `client` is still open and has sent nothing.
+        fn expectOpen(client: linux.fd_t) !void {
+            assert(client >= 0);
+            var received: [1]u8 = undefined;
+            const rc = linux.recvfrom(client, &received, received.len, linux.MSG.DONTWAIT, null, null);
+            try testing.expectEqual(linux.E.AGAIN, linux.errno(rc));
+        }
+
+        /// Connects one client per element of `clients`, each writing its number. Returns the
+        /// first client's number.
+        fn connectBatch(self: *Soak, clients: []linux.fd_t) !u32 {
+            assert(clients.len > 0 and clients.len <= accept_soak_batch_max);
+            assert(self.subject.share.accepts_in_flight == 1); // Something will take each one.
+            const first_number = self.clients_connected;
+            for (clients) |*client| {
+                assert(client.* == -1);
+                client.* = try self.connectClient();
+                const number = self.clients_connected;
+                self.clients_connected += 1;
+                var tag: [4]u8 = undefined;
+                std.mem.writeInt(u32, &tag, number, .little);
+                const written = linux.write(client.*, &tag, tag.len);
+                try testing.expectEqual(linux.E.SUCCESS, linux.errno(written));
+                try testing.expectEqual(tag.len, written);
+            }
+            return first_number;
+        }
+
+        /// Polls until the one accept in flight completes and returns its completion, each poll
+        /// with a buffer of a random size, so a poll has more places than the ring has ready.
+        /// (With one accept in flight, polls shorter than the ready count are left to the send
+        /// soak.) The filler's sends stay stuck meanwhile, so nothing else may complete. Fails
+        /// the test if the kernel stops completing.
+        fn pollAccept(self: *Soak) !io.Completion {
+            assert(self.subject.share.accepts_in_flight == 1);
+            assert(self.subject.inFlight() == self.filler_sends + 1);
+            var completions: [accept_soak_batch_max]io.Completion = undefined;
+            var empty_polls: u32 = 0;
+            while (empty_polls < poll_attempts_max) : (empty_polls += 1) {
+                const size = self.poll_sizes.random().intRangeAtMost(u32, 1, accept_soak_batch_max);
+                const got = self.subject.poll(completions[0..size]);
+                if (got > 0) {
+                    try testing.expectEqual(@as(u32, 1), got);
+                    try testing.expect(completions[0].result == .accept);
+                    return completions[0];
+                }
+                const pause: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = linux.nanosleep(&pause, null);
+            }
+            // Nothing came back: the accept still holds its slot.
+            assert(self.subject.share.accepts_in_flight == 1);
+            return error.TestAcceptNeverCompleted;
+        }
+
+        /// Reads the filler's far end until every send stuck on it has come back with its one
+        /// byte. The accept in flight has no client, so it keeps waiting. Fails the test if
+        /// the sends stop coming back.
+        fn drainFiller(self: *Soak) !void {
+            assert(self.filler_sends > 0);
+            assert(self.subject.share.accepts_in_flight == 1);
+            var completions: [slots_count]io.Completion = undefined;
+            var empty_polls: u32 = 0;
+            var polls: u32 = 0;
+            // Each non-empty poll takes at least one send, so at most a ring of them, each
+            // after at most poll_attempts_max empty ones.
+            const polls_max: u32 = slots_count * (poll_attempts_max + 1);
+            while (self.filler_sends > 0 and empty_polls < poll_attempts_max) : (polls += 1) {
+                assert(polls < polls_max);
+                _ = try readSome(self.filler_remote);
+                const got = self.subject.poll(completions[0..self.filler_sends]);
+                for (completions[0..got]) |completion| {
+                    try testing.expect(completion.result == .send);
+                    try testing.expectEqual(@as(u32, 1), try completion.result.send);
+                    try self.recordCompletion(completion);
+                    self.filler_sends -= 1;
+                }
+                if (got > 0) {
+                    empty_polls = 0;
                     continue;
-                },
+                }
+                empty_polls += 1;
+                const pause: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = linux.nanosleep(&pause, null);
+            }
+            try testing.expectEqual(@as(u32, 0), self.filler_sends);
+            try testing.expectEqual(@as(connections.SendCount, 0), self.table.get(self.filler).sends_in_flight);
+            try testing.expectEqual(@as(u32, 1), self.subject.inFlight());
+        }
+
+        /// Checks one completion's id: one in flight, completed once, whose slot is free again.
+        fn recordCompletion(self: *Soak, completion: io.Completion) !void {
+            assert(self.completed < self.submitted);
+            try testing.expect(completion.id < self.submitted);
+            const id: u32 = @intCast(completion.id);
+            try testing.expect(self.in_flight_ids.isSet(id));
+            self.in_flight_ids.unset(id);
+            self.completed += 1;
+            // Nothing is submitted while a batch is polled, so the slot this id took is free.
+            try testing.expect(!slotInUse(self.subject.slots[self.id_slots[id]]));
+            assert(self.completed <= self.submitted);
+        }
+
+        /// Connects `count` clients, each writing its number, then accepts them one at a time:
+        /// each completion is followed by the next accept, so one stays in flight, unless
+        /// `last` and it was the batch's last client. The table takes exactly as many as it has
+        /// room for; the rest complete with TableFull and their connections are closed. Each
+        /// connection taken is matched to its client by the number it wrote, so the entry's
+        /// socket is shown to be its accepted end.
+        fn batch(self: *Soak, count: u32, last: bool) !void {
+            assert(count > 0 and count <= accept_soak_batch_max);
+            assert(self.held_count == self.acceptedCount());
+            const room = accept_soak_table_size - self.held_count;
+            var clients: [accept_soak_batch_max]linux.fd_t = @splat(-1);
+            defer for (clients) |client| {
+                if (client >= 0) _ = linux.close(client);
             };
-            if (index != accept_soak_filler_index) _ = linux.close(socket);
-        }
-        // Only the filler sends.
-        assert(left <= 1);
-        assert(self.table.count() == left);
-    }
-
-    /// The listener's address and its length, for connect.
-    fn addressLen(self: *const AcceptSoak) linux.socklen_t {
-        assert(self.path_len > 0);
-        assert(self.local.address.path[self.path_len] == 0);
-        return @intCast(@offsetOf(linux.sockaddr.un, "path") + self.path_len + 1);
-    }
-
-    /// Opens a client and connects it to the listener's path. The connection waits in the
-    /// listener's backlog until an accept in flight takes it; a batch never connects more
-    /// clients than the backlog holds, so this never waits.
-    fn connectClient(self: *AcceptSoak) !linux.fd_t {
-        assert(self.real.inFlight() > 0);
-        const client = try socketOpen(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC);
-        errdefer _ = linux.close(client);
-        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(client, &self.local.address, self.addressLen())));
-        assert(client >= 0);
-        return client;
-    }
-
-    /// As `connectClient`, but never waits and never fails the test: null when the socket
-    /// can't be opened or the backlog is full. For teardown.
-    fn connectNonBlocking(self: *AcceptSoak) ?linux.fd_t {
-        assert(self.local.socket >= 0);
-        const flags = linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK;
-        const rc = linux.socket(linux.AF.UNIX, flags, 0);
-        if (linux.errno(rc) != .SUCCESS) return null;
-        const client: linux.fd_t = @intCast(rc);
-        assert(client >= 0);
-        if (linux.errno(linux.connect(client, &self.local.address, self.addressLen())) != .SUCCESS) {
-            _ = linux.close(client);
-            return null;
-        }
-        return client;
-    }
-
-    /// Submits one accept on the listener and records the slot it took.
-    fn submitAccept(self: *AcceptSoak) !void {
-        assert(self.real.share.accepts_in_flight == 0);
-        try self.submitOne(.{ .accept = .{ .listener = self.local.socket } });
-        assert(self.real.share.accepts_in_flight == 1);
-    }
-
-    /// Submits one one-byte send to the filler, which sticks, and records the slot it took.
-    fn submitFillerSend(self: *AcceptSoak) !void {
-        const in_flight_before = self.filler_sends;
-        try self.submitOne(.{ .send = .{ .peer = self.filler, .bytes = "x" } });
-        self.filler_sends += 1;
-        assert(self.filler_sends > in_flight_before);
-        assert(self.real.sends_in_flight == self.filler_sends); // Only the filler sends.
-        assert(self.table.get(self.filler).sends_in_flight == self.filler_sends);
-    }
-
-    /// Submits one operation under the next id and records the slot it took.
-    fn submitOne(self: *AcceptSoak, operation: io.Operation) !void {
-        assert(self.real.inFlight() < slots_count);
-        assert(self.submitted < accept_soak_ids_max);
-        const id = self.submitted;
-        try self.real.submit(.{ .id = id, .operation = operation });
-        self.submitted += 1;
-        // Exactly one slot in use holds the new id; found by search, so the test doesn't
-        // depend on how the free list orders slots.
-        var found: ?u16 = null;
-        for (self.real.slots, 0..) |slot, index| {
-            if (!slot.in_use or slot.id != id) continue;
-            try testing.expect(found == null);
-            try testing.expectEqual(@as(io.Kind, operation), slot.kind);
-            found = @intCast(index);
-        }
-        const index = found orelse return error.TestExpectedSlot;
-        self.slot_uses[index] += 1;
-        self.in_flight_ids.set(@intCast(id));
-        self.id_slots[@intCast(id)] = index;
-        try testing.expectEqual(self.submitted - self.completed, @as(u64, self.real.inFlight()));
-        assert(self.in_flight_ids.count() == self.real.inFlight());
-    }
-
-    /// Reads from `socket` without waiting, retrying 1 ms apart, until it has something to
-    /// say: bytes, end of stream or an error. Returns the read's result; fails the test if
-    /// the socket stays silent past the bound.
-    fn readSoon(socket: linux.fd_t, buffer: []u8) !usize {
-        assert(socket >= 0);
-        assert(buffer.len > 0);
-        var attempts: u32 = 0;
-        while (attempts < accept_soak_reads_max) : (attempts += 1) {
-            const rc = linux.recvfrom(socket, buffer.ptr, buffer.len, linux.MSG.DONTWAIT, null, null);
-            if (linux.errno(rc) != .AGAIN) return rc;
-            const pause: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
-            _ = linux.nanosleep(&pause, null);
-        }
-        assert(attempts == accept_soak_reads_max);
-        return error.TestSocketSilent;
-    }
-
-    /// The far end of `client` was closed: the client reads end of stream, or a reset when
-    /// the far end was closed with bytes the client wrote still unread (a refused
-    /// connection's number). A far end still open fails `readSoon` instead.
-    fn expectClosed(client: linux.fd_t) !void {
-        assert(client >= 0);
-        var received: [1]u8 = undefined;
-        const rc = try readSoon(client, &received);
-        const err = linux.errno(rc);
-        if (err == .CONNRESET) return;
-        try testing.expectEqual(linux.E.SUCCESS, err);
-        try testing.expectEqual(@as(usize, 0), rc);
-    }
-
-    /// The far end of `client` is still open and has sent nothing.
-    fn expectOpen(client: linux.fd_t) !void {
-        assert(client >= 0);
-        var received: [1]u8 = undefined;
-        const rc = linux.recvfrom(client, &received, received.len, linux.MSG.DONTWAIT, null, null);
-        try testing.expectEqual(linux.E.AGAIN, linux.errno(rc));
-    }
-
-    /// Connects one client per element of `clients`, each writing its number. Returns the
-    /// first client's number.
-    fn connectBatch(self: *AcceptSoak, clients: []linux.fd_t) !u32 {
-        assert(clients.len > 0 and clients.len <= accept_soak_batch_max);
-        assert(self.real.share.accepts_in_flight == 1); // Something will take each one.
-        const first_number = self.clients_connected;
-        for (clients) |*client| {
-            assert(client.* == -1);
-            client.* = try self.connectClient();
-            const number = self.clients_connected;
-            self.clients_connected += 1;
-            var tag: [4]u8 = undefined;
-            std.mem.writeInt(u32, &tag, number, .little);
-            const written = linux.write(client.*, &tag, tag.len);
-            try testing.expectEqual(linux.E.SUCCESS, linux.errno(written));
-            try testing.expectEqual(tag.len, written);
-        }
-        return first_number;
-    }
-
-    /// Polls until the one accept in flight completes and returns its completion, each poll
-    /// with a buffer of a random size, so a poll has more places than the ring has ready.
-    /// (With one accept in flight, polls shorter than the ready count are left to the send
-    /// soak.) The filler's sends stay stuck meanwhile, so nothing else may complete. Fails
-    /// the test if the kernel stops completing.
-    fn pollAccept(self: *AcceptSoak) !io.Completion {
-        assert(self.real.share.accepts_in_flight == 1);
-        assert(self.real.inFlight() == self.filler_sends + 1);
-        var completions: [accept_soak_batch_max]io.Completion = undefined;
-        var empty_polls: u32 = 0;
-        while (empty_polls < poll_attempts_max) : (empty_polls += 1) {
-            const size = self.poll_sizes.random().intRangeAtMost(u32, 1, accept_soak_batch_max);
-            const got = self.real.poll(completions[0..size]);
-            if (got > 0) {
-                try testing.expectEqual(@as(u32, 1), got);
-                try testing.expect(completions[0].result == .accept);
-                return completions[0];
-            }
-            const pause: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
-            _ = linux.nanosleep(&pause, null);
-        }
-        // Nothing came back: the accept still holds its slot.
-        assert(self.real.share.accepts_in_flight == 1);
-        return error.TestAcceptNeverCompleted;
-    }
-
-    /// Reads the filler's far end until every send stuck on it has come back with its one
-    /// byte. The accept in flight has no client, so it keeps waiting. Fails the test if
-    /// the sends stop coming back.
-    fn drainFiller(self: *AcceptSoak) !void {
-        assert(self.filler_sends > 0);
-        assert(self.real.share.accepts_in_flight == 1);
-        var completions: [slots_count]io.Completion = undefined;
-        var empty_polls: u32 = 0;
-        var polls: u32 = 0;
-        // Each non-empty poll takes at least one send, so at most a ring of them, each
-        // after at most poll_attempts_max empty ones.
-        const polls_max: u32 = slots_count * (poll_attempts_max + 1);
-        while (self.filler_sends > 0 and empty_polls < poll_attempts_max) : (polls += 1) {
-            assert(polls < polls_max);
-            _ = try readSome(self.filler_remote);
-            const got = self.real.poll(completions[0..self.filler_sends]);
-            for (completions[0..got]) |completion| {
-                try testing.expect(completion.result == .send);
-                try testing.expectEqual(@as(u32, 1), try completion.result.send);
+            const first_number = try self.connectBatch(clients[0..count]);
+            var taken: u32 = 0;
+            var refused_here: u32 = 0;
+            var matched: [accept_soak_batch_max]bool = @splat(false);
+            var index: u32 = 0;
+            while (index < count) : (index += 1) {
+                const completion = try self.pollAccept();
                 try self.recordCompletion(completion);
-                self.filler_sends -= 1;
+                if (!last or index + 1 < count) try self.submitAccept();
+                if (completion.result.accept) |peer| {
+                    // The table had room at this completion, so no TableFull came before it in
+                    // the batch: nothing was released in between.
+                    try testing.expectEqual(@as(u32, 0), refused_here);
+                    taken += 1;
+                    try self.recordTaken(peer, &clients, &matched, first_number);
+                } else |err| switch (err) {
+                    error.TableFull => {
+                        try testing.expectEqual(accept_soak_table_size, self.acceptedCount());
+                        refused_here += 1;
+                    },
+                    // A local listener's connection can't fail on the network, and the soak
+                    // stays far below the descriptor limit. Its clients are the test's own
+                    // user, the proxy's here.
+                    error.PeerDown, error.Backpressure, error.PeerRefused => return error.TestUnexpectedAcceptError,
+                }
             }
-            if (got > 0) {
-                empty_polls = 0;
-                continue;
+            try testing.expectEqual(@min(count, room), taken);
+            try testing.expectEqual(count - taken, refused_here);
+            self.refused += refused_here;
+            try testing.expectEqual(self.refused, self.subject.refused);
+            try testing.expectEqual(self.held_count, self.acceptedCount());
+            try testing.expectEqual(self.filler_sends + @intFromBool(!last), self.subject.inFlight());
+            // Every refused connection was closed before its completion was handed back, so its
+            // client reads end of stream.
+            for (clients[0..count], matched[0..count]) |client, was_taken| {
+                assert(was_taken == (client < 0)); // A taken client is held now.
+                if (!was_taken) try expectClosed(client);
             }
-            empty_polls += 1;
-            const pause: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
-            _ = linux.nanosleep(&pause, null);
+            self.table.assertInvariants();
         }
-        try testing.expectEqual(@as(u32, 0), self.filler_sends);
-        try testing.expectEqual(@as(connections.SendCount, 0), self.table.get(self.filler).sends_in_flight);
-        try testing.expectEqual(@as(u32, 1), self.real.inFlight());
-    }
 
-    /// Checks one completion's id: one in flight, completed once, whose slot is free again.
-    fn recordCompletion(self: *AcceptSoak, completion: io.Completion) !void {
-        assert(self.completed < self.submitted);
-        try testing.expect(completion.id < self.submitted);
-        const id: u32 = @intCast(completion.id);
-        try testing.expect(self.in_flight_ids.isSet(id));
-        self.in_flight_ids.unset(id);
-        self.completed += 1;
-        // Nothing is submitted while a batch is polled, so the slot this id took is free.
-        try testing.expect(!self.real.slots[self.id_slots[id]].in_use);
-        assert(self.completed <= self.submitted);
-    }
+        /// Checks one connection the table took and holds it: its entry is live under a new
+        /// id, and its socket reads the number one of this batch's clients wrote, which no other
+        /// entry read, while that client's end is still open.
+        fn recordTaken(
+            self: *Soak,
+            peer: io.PeerId,
+            clients: *[accept_soak_batch_max]linux.fd_t,
+            matched: *[accept_soak_batch_max]bool,
+            first_number: u32,
+        ) !void {
+            assert(self.held_count < accept_soak_table_size);
+            assert(first_number < self.clients_connected);
+            const entry = self.table.lookup(peer) orelse return error.TestPeerNotLive;
+            try testing.expectEqual(connections.State.idle, entry.state);
+            try testing.expectEqual(@as(connections.SendCount, 0), entry.sends_in_flight);
+            for (self.held[0..self.held_count]) |other| {
+                try testing.expect(other.peer != peer);
+                try testing.expect(other.accepted != entry.socket);
+            }
+            const parts: connections.IdParts = @bitCast(peer);
+            try testing.expect(parts.index < accept_soak_capacity);
+            try testing.expect(parts.index != accept_soak_filler_index);
+            // The entry's last id went stale at its release: the new one differs, and the old
+            // one no longer reaches the entry now that it is in use again.
+            if (self.stale[parts.index]) |stale| {
+                try testing.expect(stale != peer);
+                try testing.expect(self.table.lookup(stale) == null);
+            }
+            var tag: [4]u8 = undefined;
+            const rc = try readSoon(entry.socket, &tag);
+            try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+            try testing.expectEqual(tag.len, rc);
+            const number = std.mem.readInt(u32, &tag, .little);
+            try testing.expect(number >= first_number);
+            const position = number - first_number;
+            try testing.expect(position < accept_soak_batch_max);
+            try testing.expect(clients[position] >= 0);
+            try testing.expect(!matched[position]);
+            matched[position] = true;
+            // Held from here, so teardown closes the client and `batch` doesn't.
+            self.held[self.held_count] = .{ .peer = peer, .client = clients[position], .accepted = entry.socket };
+            self.held_count += 1;
+            clients[position] = -1;
+            self.entry_uses[parts.index] += 1;
+            try expectOpen(self.held[self.held_count - 1].client);
+        }
 
-    /// Connects `count` clients, each writing its number, then accepts them one at a time:
-    /// each completion is followed by the next accept, so one stays in flight, unless
-    /// `last` and it was the batch's last client. The table takes exactly as many as it has
-    /// room for; the rest complete with TableFull and their connections are closed. Each
-    /// connection taken is matched to its client by the number it wrote, so the entry's
-    /// socket is shown to be its accepted end.
-    fn batch(self: *AcceptSoak, count: u32, last: bool) !void {
-        assert(count > 0 and count <= accept_soak_batch_max);
-        assert(self.held_count == self.acceptedCount());
-        const room = accept_soak_table_size - self.held_count;
-        var clients: [accept_soak_batch_max]linux.fd_t = @splat(-1);
-        defer for (clients) |client| {
-            if (client >= 0) _ = linux.close(client);
-        };
-        const first_number = try self.connectBatch(clients[0..count]);
-        var taken: u32 = 0;
-        var refused_here: u32 = 0;
-        var matched: [accept_soak_batch_max]bool = @splat(false);
-        var index: u32 = 0;
-        while (index < count) : (index += 1) {
-            const completion = try self.pollAccept();
-            try self.recordCompletion(completion);
-            if (!last or index + 1 < count) try self.submitAccept();
-            if (completion.result.accept) |peer| {
-                // The table had room at this completion, so no TableFull came before it in
-                // the batch: nothing was released in between.
-                try testing.expectEqual(@as(u32, 0), refused_here);
+        /// Releases the held connection at `position`: the table hands back its accepted end,
+        /// its id goes stale, and once the soak closes that end its client reads end of stream.
+        fn releaseAt(self: *Soak, position: u32) !void {
+            assert(position < self.held_count);
+            assert(self.held_count == self.acceptedCount());
+            const connection = self.held[position];
+            const count_before = self.table.count();
+            const socket = try closeThenRelease(&self.table, connection.peer);
+            const closed = linux.errno(linux.close(socket));
+            // Removed from `held` before any check can fail, so teardown never closes it twice.
+            self.held[position] = self.held[self.held_count - 1];
+            self.held_count -= 1;
+            defer _ = linux.close(connection.client);
+            try testing.expectEqual(connection.accepted, socket);
+            try testing.expectEqual(linux.E.SUCCESS, closed);
+            try testing.expectEqual(count_before - 1, self.table.count());
+            try testing.expect(self.table.lookup(connection.peer) == null);
+            const parts: connections.IdParts = @bitCast(connection.peer);
+            self.stale[parts.index] = connection.peer;
+            try expectClosed(connection.client);
+        }
+
+        /// Releases some held connections, picked by the schedule.
+        fn releaseSome(self: *Soak) !void {
+            assert(self.held_count == self.acceptedCount());
+            const random = self.schedule.random();
+            const releases = random.uintAtMost(u32, self.held_count);
+            var done: u32 = 0;
+            while (done < releases) : (done += 1) {
+                assert(self.held_count > 0);
+                try self.releaseAt(random.uintLessThan(u32, self.held_count));
+            }
+            assert(self.held_count == self.acceptedCount());
+        }
+
+        /// Releases every held connection.
+        fn releaseAll(self: *Soak) !void {
+            const held_before = self.held_count;
+            var releases: u32 = 0;
+            while (self.held_count > 0) : (releases += 1) {
+                assert(releases < held_before);
+                try self.releaseAt(self.held_count - 1);
+            }
+            assert(releases == held_before);
+            assert(self.acceptedCount() == 0);
+        }
+
+        /// The first round of a period: one accept goes in, `accept_soak_filler_sends` stuck
+        /// sends to the filler follow it, and a batch larger than the table runs, so TableFull
+        /// comes up in every period.
+        fn fillRound(self: *Soak) !void {
+            // The previous period ended with nothing in flight, so every slot the fill holds is
+            // taken anew.
+            try testing.expectEqual(@as(u32, 0), self.subject.inFlight());
+            try testing.expectEqual(@as(u32, 0), self.acceptedCount());
+            _ = try fillSendBuffer(self.filler_local);
+            try self.submitAccept();
+            var sends: u32 = 0;
+            while (sends < accept_soak_filler_sends) : (sends += 1) try self.submitFillerSend();
+            assert(sends == accept_soak_filler_sends);
+            try expectStuck(&self.subject);
+            try testing.expectEqual(accept_soak_filler_sends + 1, self.subject.inFlight());
+            try self.batch(accept_soak_batch_max, false);
+            try self.releaseSome();
+        }
+
+        /// One round. The first of a period puts the filler's sends in; the last brings the filler's sends
+        /// back, takes one last batch with no accept after it, and releases everything; the
+        /// others run one batch and release some.
+        fn round(self: *Soak, number: u32) !void {
+            assert(number < accept_soak_rounds_max);
+            const phase = number % accept_soak_period;
+            if (phase == 0) return self.fillRound();
+            // The fill round left one accept in flight, and each batch since put one back.
+            assert(self.subject.share.accepts_in_flight == 1);
+            const random = self.schedule.random();
+            const size = random.intRangeAtMost(u32, 1, accept_soak_batch_max);
+            if (phase == accept_soak_period - 1) {
+                try self.drainFiller();
+                try self.batch(size, true);
+                return self.releaseAll();
+            }
+            try self.batch(size, false);
+            try self.releaseSome();
+        }
+
+        /// Runs every round, then checks the totals.
+        fn run(self: *Soak) !void {
+            assert(self.submitted == 0);
+            assert(self.subject.inFlight() == 0);
+            errdefer std.debug.print("{s}: accept soak failed with seed 0x{x}\n", .{ @typeName(IO), self.seed });
+            var number: u32 = 0;
+            while (number < accept_soak_rounds_max) : (number += 1) try self.round(number);
+            assert(number == accept_soak_rounds_max);
+            try self.checkTotals();
+        }
+
+        /// After the run: every accept completed, nothing is in flight or held, and the counters
+        /// the I/O type keeps agree with the soak's.
+        fn checkTotals(self: *Soak) !void {
+            assert(self.held_count == 0);
+            assert(self.submitted <= accept_soak_ids_max);
+            try testing.expectEqual(@as(u32, 0), self.subject.inFlight());
+            try testing.expectEqual(@as(usize, 0), self.in_flight_ids.count());
+            try testing.expectEqual(self.submitted, self.completed);
+            try testing.expectEqual(self.submitted, self.subject.submitted);
+            try testing.expectEqual(self.subject.submitted, self.subject.completed);
+            try testing.expectEqual(self.refused, self.subject.refused);
+            try testing.expectEqual(@as(u32, 0), self.acceptedCount());
+            try testing.expectEqual(@as(u32, 0), self.filler_sends);
+            try testing.expectEqual(@as(u32, 0), self.subject.share.accepts_in_flight);
+            try testing.expectEqual(@as(u64, 0), self.subject.accept_errno_undocumented_count);
+            // The soak's own coverage, not the code's: these fail if a change to the constants
+            // or the schedule stops it taking every slot a fill holds, and every entry, in every
+            // period. The free stack hands back the slot freed last and a fill never holds more
+            // than its sends and the accept, so the slots below that depth are never taken.
+            const periods = accept_soak_rounds_max / accept_soak_period;
+            var taken: u32 = 0;
+            for (self.slot_uses) |uses| {
+                if (uses == 0) continue;
+                try testing.expect(uses >= periods);
                 taken += 1;
-                try self.recordTaken(peer, &clients, &matched, first_number);
-            } else |err| switch (err) {
-                error.TableFull => {
-                    try testing.expectEqual(accept_soak_table_size, self.acceptedCount());
-                    refused_here += 1;
-                },
-                // A local listener's connection can't fail on the network, and the soak
-                // stays far below the descriptor limit. Its clients are the test's own
-                // user, the proxy's here.
-                error.PeerDown, error.Backpressure, error.PeerRefused => return error.TestUnexpectedAcceptError,
             }
+            try testing.expectEqual(accept_soak_filler_sends + 1, taken);
+            for (self.entry_uses, 0..) |uses, index| {
+                if (index == accept_soak_filler_index) continue;
+                try testing.expect(uses >= periods);
+            }
+            self.table.assertInvariants();
         }
-        try testing.expectEqual(@min(count, room), taken);
-        try testing.expectEqual(count - taken, refused_here);
-        self.refused += refused_here;
-        try testing.expectEqual(self.refused, self.real.refused);
-        try testing.expectEqual(self.held_count, self.acceptedCount());
-        try testing.expectEqual(self.filler_sends + @intFromBool(!last), self.real.inFlight());
-        // Every refused connection was closed before its completion was handed back, so its
-        // client reads end of stream.
-        for (clients[0..count], matched[0..count]) |client, was_taken| {
-            assert(was_taken == (client < 0)); // A taken client is held now.
-            if (!was_taken) try expectClosed(client);
+
+        /// Whether a slot holds an operation: the io_uring type marks it, the epoll type's
+        /// slot is in use in every state but free.
+        fn slotInUse(slot: anytype) bool {
+            if (IO == Real) return slot.in_use;
+            return slot.state != .free;
         }
-        self.table.assertInvariants();
-    }
 
-    /// Checks one connection the table took and holds it: its entry is live under a new
-    /// id, and its socket reads the number one of this batch's clients wrote, which no other
-    /// entry read, while that client's end is still open.
-    fn recordTaken(
-        self: *AcceptSoak,
-        peer: io.PeerId,
-        clients: *[accept_soak_batch_max]linux.fd_t,
-        matched: *[accept_soak_batch_max]bool,
-        first_number: u32,
-    ) !void {
-        assert(self.held_count < accept_soak_table_size);
-        assert(first_number < self.clients_connected);
-        const entry = self.table.lookup(peer) orelse return error.TestPeerNotLive;
-        try testing.expectEqual(connections.State.idle, entry.state);
-        try testing.expectEqual(@as(connections.SendCount, 0), entry.sends_in_flight);
-        for (self.held[0..self.held_count]) |other| {
-            try testing.expect(other.peer != peer);
-            try testing.expect(other.accepted != entry.socket);
+        /// The kind of operation a slot in use holds.
+        fn slotKind(slot: anytype) io.Kind {
+            if (IO == Real) return slot.kind;
+            return slot.operation;
         }
-        const parts: connections.IdParts = @bitCast(peer);
-        try testing.expect(parts.index < accept_soak_capacity);
-        try testing.expect(parts.index != accept_soak_filler_index);
-        // The entry's last id went stale at its release: the new one differs, and the old
-        // one no longer reaches the entry now that it is in use again.
-        if (self.stale[parts.index]) |stale| {
-            try testing.expect(stale != peer);
-            try testing.expect(self.table.lookup(stale) == null);
+    };
+}
+
+test "both types: a seeded accept soak on the local listener reuses every slot a fill holds and every entry, and closes every refusal" {
+    inline for (soak_types) |IO| {
+        const Soak = AcceptSoak(IO);
+        for (accept_soak_seeds) |seed| {
+            const soak = try testing.allocator.create(Soak);
+            soak.setUp(seed) catch |err| {
+                testing.allocator.destroy(soak);
+                return err;
+            };
+            // A soak whose ring never settled is leaked on purpose; see `tearDown`.
+            defer if (soak.tearDown()) testing.allocator.destroy(soak);
+            try soak.run();
         }
-        var tag: [4]u8 = undefined;
-        const rc = try readSoon(entry.socket, &tag);
-        try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
-        try testing.expectEqual(tag.len, rc);
-        const number = std.mem.readInt(u32, &tag, .little);
-        try testing.expect(number >= first_number);
-        const position = number - first_number;
-        try testing.expect(position < accept_soak_batch_max);
-        try testing.expect(clients[position] >= 0);
-        try testing.expect(!matched[position]);
-        matched[position] = true;
-        // Held from here, so teardown closes the client and `batch` doesn't.
-        self.held[self.held_count] = .{ .peer = peer, .client = clients[position], .accepted = entry.socket };
-        self.held_count += 1;
-        clients[position] = -1;
-        self.entry_uses[parts.index] += 1;
-        try expectOpen(self.held[self.held_count - 1].client);
-    }
-
-    /// Releases the held connection at `position`: the table hands back its accepted end,
-    /// its id goes stale, and once the soak closes that end its client reads end of stream.
-    fn releaseAt(self: *AcceptSoak, position: u32) !void {
-        assert(position < self.held_count);
-        assert(self.held_count == self.acceptedCount());
-        const connection = self.held[position];
-        const count_before = self.table.count();
-        const socket = try closeThenRelease(&self.table, connection.peer);
-        const closed = linux.errno(linux.close(socket));
-        // Removed from `held` before any check can fail, so teardown never closes it twice.
-        self.held[position] = self.held[self.held_count - 1];
-        self.held_count -= 1;
-        defer _ = linux.close(connection.client);
-        try testing.expectEqual(connection.accepted, socket);
-        try testing.expectEqual(linux.E.SUCCESS, closed);
-        try testing.expectEqual(count_before - 1, self.table.count());
-        try testing.expect(self.table.lookup(connection.peer) == null);
-        const parts: connections.IdParts = @bitCast(connection.peer);
-        self.stale[parts.index] = connection.peer;
-        try expectClosed(connection.client);
-    }
-
-    /// Releases some held connections, picked by the schedule.
-    fn releaseSome(self: *AcceptSoak) !void {
-        assert(self.held_count == self.acceptedCount());
-        const random = self.schedule.random();
-        const releases = random.uintAtMost(u32, self.held_count);
-        var done: u32 = 0;
-        while (done < releases) : (done += 1) {
-            assert(self.held_count > 0);
-            try self.releaseAt(random.uintLessThan(u32, self.held_count));
-        }
-        assert(self.held_count == self.acceptedCount());
-    }
-
-    /// Releases every held connection.
-    fn releaseAll(self: *AcceptSoak) !void {
-        const held_before = self.held_count;
-        var releases: u32 = 0;
-        while (self.held_count > 0) : (releases += 1) {
-            assert(releases < held_before);
-            try self.releaseAt(self.held_count - 1);
-        }
-        assert(releases == held_before);
-        assert(self.acceptedCount() == 0);
-    }
-
-    /// The first round of a period: one accept goes in, `accept_soak_filler_sends` stuck
-    /// sends to the filler follow it, and a batch larger than the table runs, so TableFull
-    /// comes up in every period.
-    fn fillRound(self: *AcceptSoak) !void {
-        // The previous period ended with nothing in flight, so every slot the fill holds is
-        // taken anew.
-        try testing.expectEqual(@as(u32, 0), self.real.inFlight());
-        try testing.expectEqual(@as(u32, 0), self.acceptedCount());
-        _ = try fillSendBuffer(self.filler_local);
-        try self.submitAccept();
-        var sends: u32 = 0;
-        while (sends < accept_soak_filler_sends) : (sends += 1) try self.submitFillerSend();
-        assert(sends == accept_soak_filler_sends);
-        try expectStuck(&self.real);
-        try testing.expectEqual(accept_soak_filler_sends + 1, self.real.inFlight());
-        try self.batch(accept_soak_batch_max, false);
-        try self.releaseSome();
-    }
-
-    /// One round. The first of a period puts the filler's sends in; the last brings the filler's sends
-    /// back, takes one last batch with no accept after it, and releases everything; the
-    /// others run one batch and release some.
-    fn round(self: *AcceptSoak, number: u32) !void {
-        assert(number < accept_soak_rounds_max);
-        const phase = number % accept_soak_period;
-        if (phase == 0) return self.fillRound();
-        // The fill round left one accept in flight, and each batch since put one back.
-        assert(self.real.share.accepts_in_flight == 1);
-        const random = self.schedule.random();
-        const size = random.intRangeAtMost(u32, 1, accept_soak_batch_max);
-        if (phase == accept_soak_period - 1) {
-            try self.drainFiller();
-            try self.batch(size, true);
-            return self.releaseAll();
-        }
-        try self.batch(size, false);
-        try self.releaseSome();
-    }
-
-    /// Runs every round, then checks the totals.
-    fn run(self: *AcceptSoak) !void {
-        assert(self.submitted == 0);
-        assert(self.real.inFlight() == 0);
-        errdefer std.debug.print("real: accept soak failed with seed 0x{x}\n", .{self.seed});
-        var number: u32 = 0;
-        while (number < accept_soak_rounds_max) : (number += 1) try self.round(number);
-        assert(number == accept_soak_rounds_max);
-        try self.checkTotals();
-    }
-
-    /// After the run: every accept completed, nothing is in flight or held, and the counters
-    /// the real type keeps agree with the soak's.
-    fn checkTotals(self: *AcceptSoak) !void {
-        assert(self.held_count == 0);
-        assert(self.submitted <= accept_soak_ids_max);
-        try testing.expectEqual(@as(u32, 0), self.real.inFlight());
-        try testing.expectEqual(@as(usize, 0), self.in_flight_ids.count());
-        try testing.expectEqual(self.submitted, self.completed);
-        try testing.expectEqual(self.submitted, self.real.submitted);
-        try testing.expectEqual(self.real.submitted, self.real.completed);
-        try testing.expectEqual(self.refused, self.real.refused);
-        try testing.expectEqual(@as(u32, 0), self.acceptedCount());
-        try testing.expectEqual(@as(u32, 0), self.filler_sends);
-        try testing.expectEqual(@as(u32, 0), self.real.share.accepts_in_flight);
-        try testing.expectEqual(@as(u64, 0), self.real.accept_errno_undocumented_count);
-        // The soak's own coverage, not the code's: these fail if a change to the constants
-        // or the schedule stops it taking every slot a fill holds, and every entry, in every
-        // period. The free stack hands back the slot freed last and a fill never holds more
-        // than its sends and the accept, so the slots below that depth are never taken.
-        const periods = accept_soak_rounds_max / accept_soak_period;
-        var taken: u32 = 0;
-        for (self.slot_uses) |uses| {
-            if (uses == 0) continue;
-            try testing.expect(uses >= periods);
-            taken += 1;
-        }
-        try testing.expectEqual(accept_soak_filler_sends + 1, taken);
-        for (self.entry_uses, 0..) |uses, index| {
-            if (index == accept_soak_filler_index) continue;
-            try testing.expect(uses >= periods);
-        }
-        self.table.assertInvariants();
-    }
-};
-
-test "real: a seeded accept soak on the local listener reuses every slot a fill holds and every entry, and closes every refusal" {
-    for (accept_soak_seeds) |seed| {
-        const soak = try testing.allocator.create(AcceptSoak);
-        soak.setUp(seed) catch |err| {
-            testing.allocator.destroy(soak);
-            return err;
-        };
-        // A soak whose ring never settled is leaked on purpose; see `tearDown`.
-        defer if (soak.tearDown()) testing.allocator.destroy(soak);
-        try soak.run();
     }
 }
