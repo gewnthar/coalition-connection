@@ -100,7 +100,7 @@ comptime {
     for ([_][]const u8{ request_get, request_post, request_close }) |request| {
         const stamps = std.mem.count(u8, request, &.{io.sim.client_stamp});
         assert(stamps == io.sim.client_stamp_len);
-        const first = std.mem.indexOfScalar(u8, request, io.sim.client_stamp).?;
+        const first = std.mem.findScalar(u8, request, io.sim.client_stamp).?;
         assert(std.mem.allEqual(u8, request[first..][0..stamps], io.sim.client_stamp));
     }
 }
