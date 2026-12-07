@@ -27,7 +27,7 @@ pub fn build(b: *std.Build) void {
 
     // Test only: the server differential test runs this seed beside its fixed ones.
     const test_options = b.addOptions();
-    test_options.addOption(u64, "seed", seed);
+    test_options.addOption(u64, "differential_seed", seed);
     root.addImport("test_options", test_options.createModule());
 
     // Only Debug and safe exist: the preferred mode turns every --release into safe.

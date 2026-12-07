@@ -28,7 +28,7 @@ const Table = connections.Table;
 const Server = server_module.Server;
 
 /// The seeds the test runs: the fixed cases, seed 1 and one other, then the build's seed.
-const seeds = seeds_fixed ++ [_]u64{@import("test_options").seed};
+const seeds = seeds_fixed ++ [_]u64{@import("test_options").differential_seed};
 const seeds_fixed = [_]u64{ 1, 0x5eed };
 
 /// Sessions in one script: each kind once, in a seeded order, then seeded kinds.
