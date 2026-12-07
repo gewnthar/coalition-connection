@@ -20,6 +20,7 @@ pub const storage = @import("storage/root.zig");
 pub const valkey = @import("valkey/root.zig");
 pub const pg = @import("pg/root.zig");
 pub const html = @import("html/root.zig");
+pub const tokens = @import("tokens/root.zig");
 pub const live = @import("live/root.zig");
 pub const importer = @import("importer/root.zig");
 pub const services = @import("services/root.zig");
@@ -42,6 +43,7 @@ test {
     _ = valkey;
     _ = pg;
     _ = html;
+    _ = tokens;
     _ = live;
     _ = importer;
     _ = services;
