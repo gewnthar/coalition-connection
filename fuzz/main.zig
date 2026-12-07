@@ -43,6 +43,10 @@
 //!                  the parser, the router and the writer, checked byte for byte against a
 //!                  model that knows the answer from what was drawn, in a buffer of exactly
 //!                  the response's length and one byte short (see fuzz/router.zig).
+//!   resp3          Valkey replies of every type taken, nested past the depth limit and
+//!                  decoded into tables too small, checked against a model; those mutated,
+//!                  which must be refused or taken in canonical form; and commands encoded
+//!                  and decoded again (see fuzz/resp3.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -57,6 +61,7 @@ const startup_allocator_fuzz = @import("startup_allocator.zig");
 const client_ip_fuzz = @import("client_ip.zig");
 const cloudflare_ranges_fuzz = @import("cloudflare_ranges.zig");
 const router_fuzz = @import("router.zig");
+const resp3_fuzz = @import("resp3.zig");
 
 const capacity: u32 = 16;
 const Queue = cc.BoundedQueue(u32, capacity);
@@ -1091,6 +1096,7 @@ pub fn main() FuzzError!void {
     try client_ip_fuzz.run(seed);
     try cloudflare_ranges_fuzz.run(seed);
     try router_fuzz.run(seed);
+    try resp3_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };

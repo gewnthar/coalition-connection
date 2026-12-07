@@ -206,8 +206,28 @@ pub const postgres_message_size_max: u32 = 1024 * 1024;
 /// more connections add no throughput.
 pub const valkey_connections_max: u32 = 8;
 
-/// Largest Valkey reply. Reason: sessions and live events are small.
+/// Largest Valkey message, a command sent or a reply read. Reason: sessions and live
+/// events are small.
 pub const valkey_message_size_max: u32 = 512 * 1024;
+
+/// Arguments in one Valkey command, the command's name included. Reason: the widest
+/// command sessions and queues send is SET key value EX seconds (five), or a list push of a
+/// few entries; anything wider is a caller's bug.
+pub const valkey_command_arguments_max: u32 = 16;
+
+/// Values in one decoded Valkey reply, counting every array, map, key and element.
+/// Reason: replies to the commands we send are a few values; a queue read is bounded by
+/// the count the caller asks for. Each value costs 24 bytes in the caller's table.
+pub const valkey_reply_values_max: u32 = 1024;
+
+/// Nesting of arrays and maps in one Valkey reply. Reason: HELLO's reply, the deepest we
+/// read, is a map holding an array of maps (three levels).
+pub const valkey_reply_depth_max: u32 = 4;
+
+/// Longest line in a Valkey reply: a simple string, a simple error or a type's header.
+/// Reason: status replies and error messages are short; a longer line is refused without
+/// waiting for the rest of it.
+pub const valkey_line_size_max: u32 = 4 * 1024;
 
 /// Largest audit-log entry. Reason: an entry records who, what, when and a short reason.
 pub const audit_entry_size_max: u32 = 4 * 1024;
