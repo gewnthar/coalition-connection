@@ -1175,6 +1175,98 @@ test "epoll: a peer that stops reading gets short sends, then a send that waits 
     try testing.expectEqual(sent_total, try readToEnd(fixture.remote));
 }
 
+/// Bytes the paused-reader test sends: many times the smallest send buffer the kernel
+/// allows, so a send can't go out whole while the reader pauses.
+const paused_reader_bytes: u32 = 64 * 1024;
+/// Seeds for when the paused reader reads and how much. A failed check prints its seed.
+const paused_reader_seeds = [_]u64{ 1, 0x5eed, 0xdead_beef };
+/// Polls one run may take. Reason: the reader reads on about one poll in four, at least a
+/// byte each time and on average half a page, so a run needs a few hundred; each poll
+/// pauses at most 1 ms, so this is seconds.
+const paused_reader_polls_max: u32 = 20_000;
+
+/// The byte the paused-reader test sends at `index`: not a repeat of any short period, so
+/// a send resumed from the wrong offset puts the wrong byte in the stream.
+fn patternByte(index: u32) u8 {
+    return @truncate((index *% 31) +% (index >> 8) +% (index >> 16));
+}
+
+test "both types: a response larger than the send buffer, read with pauses, goes out in short sends, each resumed where the last stopped" {
+    var pattern: [paused_reader_bytes]u8 = undefined;
+    for (&pattern, 0..) |*byte, index| byte.* = patternByte(@intCast(index));
+    inline for (both) |IO| {
+        for (paused_reader_seeds) |seed| {
+            errdefer std.debug.print("{s}: paused reader failed with seed 0x{x}\n", .{ @typeName(IO), seed });
+            var prng: std.Random.DefaultPrng = .init(seed);
+            const random = prng.random();
+            const fixture = try Fixture(IO).create();
+            defer fixture.destroy();
+            // The kernel raises a size this small to its least.
+            const size: c_int = 1;
+            const set = linux.setsockopt(fixture.local, linux.SOL.SOCKET, linux.SO.SNDBUF, @ptrCast(&size), @sizeOf(c_int));
+            try testing.expectEqual(linux.E.SUCCESS, linux.errno(set));
+            // Bytes completions report sent; bytes the reader has checked against the pattern.
+            var offset: u32 = 0;
+            var received: u32 = 0;
+            var sends: u32 = 0;
+            var shorts: u32 = 0;
+            var in_flight = false;
+            var completions: [1]io.Completion = undefined;
+            var scratch: [fill_chunk_bytes]u8 = undefined;
+            // A failed check can leave a send in flight, which the fixture refuses to close
+            // over: read the far end until it completes, so the failure is reported, not an
+            // assertion in teardown.
+            errdefer {
+                var settles: u32 = 0;
+                while (fixture.io.inFlight() > 0 and settles < poll_attempts_max) : (settles += 1) {
+                    _ = linux.recvfrom(fixture.remote, &scratch, scratch.len, linux.MSG.DONTWAIT, null, null);
+                    _ = fixture.io.poll(&completions);
+                    pause();
+                }
+            }
+            var polls: u32 = 0;
+            while (received < paused_reader_bytes or in_flight) : (polls += 1) {
+                if (polls == paused_reader_polls_max) return error.TestPausedReaderStalled;
+                if (!in_flight and offset < paused_reader_bytes) {
+                    try fixture.submit(sends, .{ .send = .{ .peer = fixture.peer, .bytes = pattern[offset..] } });
+                    sends += 1;
+                    in_flight = true;
+                }
+                if (in_flight and fixture.io.poll(&completions) == 1) {
+                    try testing.expectEqual(@as(io.OperationId, sends - 1), completions[0].id);
+                    const sent = try completions[0].result.send;
+                    const left = paused_reader_bytes - offset;
+                    try testing.expect(sent > 0 and sent <= left);
+                    if (sent < left) shorts += 1;
+                    offset += sent;
+                    in_flight = false;
+                }
+                // The reader pauses on most polls, then reads a seeded amount.
+                if (random.uintLessThan(u32, 4) != 0) {
+                    pause();
+                    continue;
+                }
+                const want = random.intRangeAtMost(u32, 1, scratch.len);
+                const rc = linux.recvfrom(fixture.remote, &scratch, want, linux.MSG.DONTWAIT, null, null);
+                if (linux.errno(rc) == .AGAIN) continue;
+                try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+                try testing.expect(rc > 0 and rc <= paused_reader_bytes - received);
+                const got: u32 = @intCast(rc);
+                try testing.expectEqualSlices(u8, pattern[received..][0..got], scratch[0..got]);
+                received += got;
+            }
+            assert(polls <= paused_reader_polls_max);
+            try testing.expectEqual(paused_reader_bytes, offset);
+            try testing.expectEqual(paused_reader_bytes, received);
+            // Every send but the last went short, and at least one did.
+            try testing.expect(shorts > 0);
+            try testing.expectEqual(sends, shorts + 1);
+            try testing.expectEqual(@as(u32, 0), fixture.io.inFlight());
+            try testing.expectEqual(@as(connections.SendCount, 0), fixture.table.get(fixture.peer).sends_in_flight);
+        }
+    }
+}
+
 /// A listener on an abstract Unix name, and a client socket for it.
 const Loopback = struct {
     listener: linux.fd_t,
