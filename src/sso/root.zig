@@ -17,15 +17,25 @@
 //!   characters_max
 //!   users_max
 //!
-//! Status: stub. No feature code yet; see docs/roadmap.md (core milestone, SSO slices).
+//! Parts:
+//!   authorize.zig: the authorization redirect, with state and PKCE (roadmap core 17).
+//!
+//! Status: the redirect is built; the callback, token checks and character links are
+//! still to come (docs/roadmap.md, core milestone, SSO slices).
 
 const std = @import("std");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 
+pub const authorize = @import("authorize.zig");
+
 comptime {
     assert(constants.characters_per_user_max <= constants.characters_max);
     assert(constants.users_max <= constants.characters_max);
+}
+
+test {
+    _ = authorize;
 }
 
 test "sso: stub compiles and its limits are set" {
