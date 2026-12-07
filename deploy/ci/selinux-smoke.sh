@@ -14,7 +14,11 @@
 #      the forward, and only from the ranges;
 #   3. opens 8443 to the outside source alone and sends it again, carrying the same header,
 #      which nginx must close unanswered, logged under that real source address;
-#   4. fails on any SELinux denial in the audit log since the test began;
+#   4. runs the Cloudflare ranges refresh as its timer would, six times, through
+#      deploy/ci/ranges-smoke.sh: installed, unchanged, and refused twice with every old
+#      file kept;
+#   5. fails on any SELinux denial in the audit log since the test began, the refresh's
+#      included;
 #   5. proves the denial check can fail: a container reads a file in the user's home
 #      without a :Z label, which SELinux must refuse, and the check must then report it.
 #
@@ -24,10 +28,11 @@
 # the forward in the running config alone, which must still fail on it; and once they all
 # exist, which must pass.
 #
-# $1 is a directory holding: check-host.sh (from deploy/), app-image.tar (the app's image,
-# `docker save`d), units/ (the Quadlet units from deploy/, the pod's among them), nginx/
-# (nginx.conf, site-hosts.map, real-ip.conf and ranges.geo from deploy/ and deploy/ci/) and
-# firewalld/ (cloudflare-ipv4.xml and cloudflare-ipv6.xml from deploy/ci/).
+# $1 is a directory holding: check-host.sh (from deploy/), ranges-smoke.sh (from deploy/ci/),
+# app-image.tar (the app's image, `docker save`d), units/ (the Quadlet units from deploy/,
+# the pod's among them), nginx/ (nginx.conf, site-hosts.map, real-ip.conf and ranges.geo
+# from deploy/ and deploy/ci/), firewalld/ (cloudflare-ipv4.xml and cloudflare-ipv6.xml
+# from deploy/ci/) and ranges/ (what ranges-smoke.sh says).
 # Documentation addresses stand in for Cloudflare's and the client's: 192.0.2.10 is inside
 # deploy/ci/ips-v4's ranges, 198.18.0.10 and 198.18.1.1 are outside them.
 set -eu
@@ -302,6 +307,10 @@ until logged; do
     sleep 0.5
 done
 echo "$access"
+
+say "the Cloudflare ranges refresh"
+sh "$files/ranges-smoke.sh" "$files" "$user" "$work" "$host" "$gateway" "$inside" ||
+    fail "the ranges refresh's checks failed"
 
 say "checking the labels and the audit log"
 [ "$(getenforce)" = Enforcing ] || fail "SELinux left enforcing mode during the test"
