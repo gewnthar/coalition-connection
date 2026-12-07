@@ -1,8 +1,0 @@
-# CI fixture only: the pod as the SELinux smoke test runs it (deploy/ci/selinux-smoke.sh),
-# until the real pod unit has its own slice. It is never installed on a server. Like the
-# real one it uses pasta, Podman 5's default rootless network, whose port forwarding keeps
-# the client's source address, and publishes only nginx's port.
-[Pod]
-PodName=coalition-connection
-Network=pasta
-PublishPort=8443:8443
