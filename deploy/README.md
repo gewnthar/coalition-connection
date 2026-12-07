@@ -181,9 +181,15 @@ is kept to the install:
    `coalition-connection-ranges` (installed at `/usr/local/bin/`) checks them and writes
    the four files into its state directory. A failed download or a refused list stops the
    run there, and the files in use stay as they were.
-2. `ranges-install` runs as root, but never opens a path in the service user's home: it
-   hands the nginx files over in a directory of its own under `/run`, and everything in
-   the home runs as the service user. When the files differ from those in use, each is
+2. `ranges-install` runs as root and trusts nothing the sandboxed step left. It refuses to
+   go on while any process of that step is still running, then runs
+   `coalition-connection-ranges --check`, which reads the four files without following
+   links, requires each to be exactly what the ranges in the ipset files generate, and
+   copies them into a directory of root's own under `/run`; only those copies are
+   installed. The check runs as root on bytes the sandbox wrote, so it reads them only
+   through the same bounded parser, with no allocation, and refuses the directory while a
+   generator still holds its lock. It never opens a path in the service user's home: it hands the nginx files
+   over in that directory, and everything in the home runs as the service user. When the files differ from those in use, each is
    written beside the file it replaces, with that file's mode and SELinux label, so
    nginx's container can still read it. The ipsets go into `/etc/firewalld/ipsets/` and
    must pass `firewall-cmd --check-config`; the nginx files go in and must pass `nginx -t`

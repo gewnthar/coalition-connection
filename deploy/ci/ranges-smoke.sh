@@ -3,7 +3,7 @@
 # as root once the pod serves, before it reads the audit log, so any denial the refresh
 # causes fails that check too. It installs the refresh's two units, its generator and its
 # install script where deploy/README.md puts them, then runs the refresh's service as its
-# timer would, six times:
+# timer would, nine times:
 #
 #   1. as shipped, downloading Cloudflare's real lists: installed, and nginx reloaded (the
 #      documentation address standing in for Cloudflare is outside the real ranges, so
@@ -13,7 +13,11 @@
 #   3. from list A again: reported unchanged, and no installed file touched;
 #   4. from list B with nginx's config broken: refused, every file still A's;
 #   5. from list B with firewalld's config broken: refused, every file still A's;
-#   6. from list B: installed, firewalld's runtime ipsets hold B.
+#   6. from list B: installed, firewalld's runtime ipsets hold B;
+#   7. from list B, with real-ip.conf edited after generation (a catch-all nginx accepts):
+#      refused by the root step's check, every file still B's;
+#   8. from list B, with ranges.geo swapped for a link to a copy of itself: refused;
+#   9. from list B, with a process of the sandboxed step still running: refused.
 #
 # After every run, no staged or kept copy is left behind and the nginx files keep their
 # mode, owner and SELinux label. Then the timer is enabled and must name a next run.
@@ -268,6 +272,43 @@ installed_are "$ranges"
 running_are "$ranges"
 answers 200
 nothing_left
+
+# Each of runs 7 to 9 adds a step after the generator's, inside the sandbox, as its user.
+tamper() {
+    printf '[Service]\nExecStart=/bin/sh -c %s\n' "$1" > "$dropin/tamper.conf"
+    restorecon -R "$dropin"
+    systemctl daemon-reload
+}
+
+# Fails unless the last run was refused with the line $1 and every file is still B's.
+refused_with() {
+    logged "$1"
+    logged "ranges-install: the old files are back in place"
+    installed_are "$ranges"
+    running_are "$ranges"
+    nothing_left
+}
+
+run=7
+say "run $run: list B, with real-ip.conf edited after generation"
+tamper "'echo \"set_real_ip_from 0.0.0.0/0;\" >> \${STATE_DIRECTORY}/real-ip.conf'"
+if refresh; then fail "run $run installed an edited file"; fi
+refused_with "ranges-install: the generated files failed their check"
+
+run=8
+say "run $run: list B, with ranges.geo swapped for a link"
+tamper "'cd \${STATE_DIRECTORY} && cp ranges.geo linked.geo && ln -sf linked.geo ranges.geo'"
+if refresh; then fail "run $run went on through a link"; fi
+refused_with "ranges-install: the generated files failed their check"
+rm -f -- "$state/linked.geo"
+
+run=9
+say "run $run: list B, with a process of the sandboxed step left running"
+tamper "'sleep 60 > /dev/null 2>&1 &'"
+if refresh; then fail "run $run went on while the sandboxed step still ran"; fi
+refused_with "ranges-install: a process of the sandboxed step is still running"
+rm -f -- "$dropin/tamper.conf"
+systemctl daemon-reload
 
 say "the timer"
 systemctl enable -q --now "$timer"

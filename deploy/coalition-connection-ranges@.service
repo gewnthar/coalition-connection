@@ -6,7 +6,8 @@
 # Root is kept to the install. The download and the check run unprivileged, as a dynamic
 # user in a sandbox: curl fetches both lists over HTTPS, and coalition-connection-ranges
 # refuses them whole on any bad line, keeping the files it wrote last time. Only then does
-# ranges-install, with full privileges (the + prefix), put the two ipsets in place for
+# ranges-install, with full privileges (the + prefix), once no process of the sandboxed
+# steps is left, check the files again, copy them out and put the two ipsets in place for
 # firewalld and, as the service user, the two nginx files in its config, and reload both
 # once each has checked its config. A failed step stops the run or puts every old file
 # back, so nothing new stays installed.
