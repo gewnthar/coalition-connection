@@ -1,0 +1,20 @@
+# The pod Coalition Connection's containers share, as a rootless Podman Quadlet unit. It goes
+# in the service user's ~/.config/containers/systemd/ beside the pod's other units, and
+# systemd makes it coalition-connection-pod.service, which each container's unit starts
+# before itself. Needs Podman 5.1 or later.
+#
+# The containers share its network namespace: nginx reaches the app on a local socket and
+# nothing else of the pod is reachable from outside. deploy/README.md says what goes where.
+
+[Unit]
+Description=Coalition Connection pod: the network its containers share
+
+[Pod]
+PodName=coalition-connection
+# pasta, Podman 5's default rootless network, whose port forwarding keeps the client's
+# source address; a bridge network's rootlessport would replace it with its own, and nginx
+# could no longer tell Cloudflare's connections from anyone else's.
+Network=pasta
+# Only nginx's port, on the host's port of the same number. Unprivileged ports only:
+# firewalld forwards the public port 443 to it, from Cloudflare's ranges alone.
+PublishPort=8443:8443

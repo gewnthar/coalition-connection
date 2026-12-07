@@ -305,13 +305,13 @@ jobs:
           run_nginx -t
           run_nginx -T 2>/dev/null | sh deploy/ci/check-nginx.sh
 
-      - name: Quadlet dry run of the app and nginx units and the socket volume
+      - name: Quadlet dry run of the pod, the app and nginx units and the socket volume
         run: |
           set -euo pipefail
           units="$RUNNER_TEMP/units"
           mkdir -p "$units"
           cp deploy/coalition-connection.container deploy/nginx.container \
-            deploy/coalition-connection-run.volume deploy/ci/coalition-connection.pod "$units/"
+            deploy/coalition-connection-run.volume deploy/coalition-connection.pod "$units/"
           # Podman's own image, pinned by digest like the actions: what its v5 tag named on
           # 2026-11-30. The unit says which Podman it needs (5.1 or later).
           docker run --rm -v "$units:/units:ro" -e QUADLET_UNIT_DIRS=/units \
@@ -397,6 +397,38 @@ jobs:
             exit 1
           fi
 
+          # The pod's generated service: pasta, which keeps the client's address, and nginx's
+          # port as the only one published. Only its command lines count, as above.
+          awk '/^---coalition-connection-pod\.service---$/ { on = 1; next } /^---.*---$/ { on = 0 } on' \
+            "$RUNNER_TEMP/quadlet.out" > "$RUNNER_TEMP/pod.service"
+          if ! test -s "$RUNNER_TEMP/pod.service"; then
+            echo "Quadlet generated no coalition-connection-pod.service" >&2
+            exit 1
+          fi
+          grep '^Exec' "$RUNNER_TEMP/pod.service" > "$RUNNER_TEMP/pod.exec" || true
+          if ! test -s "$RUNNER_TEMP/pod.exec"; then
+            echo "coalition-connection-pod.service has no command lines" >&2
+            exit 1
+          fi
+          pod_has() {
+            if ! grep -Eq -- "$1" "$RUNNER_TEMP/pod.exec"; then
+              echo "coalition-connection-pod.service is missing: $2" >&2
+              exit 1
+            fi
+          }
+          pod_has '(^| )--name[= ]coalition-connection( |$)' "the pod's name"
+          pod_has '(^| )--network[= ]pasta( |$)' "pasta networking"
+          pod_has '(^| )--publish[= ]8443:8443( |$)' "nginx's port published"
+          published=$(grep -Eo -- '(^| )(--publish|-p)[= ]' "$RUNNER_TEMP/pod.exec" | wc -l)
+          if [ "$published" -ne 1 ]; then
+            echo "coalition-connection-pod.service publishes $published ports, not nginx's alone" >&2
+            exit 1
+          fi
+          if grep -Eq -- '--privileged|label=disable|--userns' "$RUNNER_TEMP/pod.exec"; then
+            echo "coalition-connection-pod.service runs privileged, unlabeled or sets a user namespace" >&2
+            exit 1
+          fi
+
   # The SELinux smoke test (deploy/ci/selinux-smoke.sh). GitHub's runners are Ubuntu, and a
   # container can't enforce SELinux, so the job boots a throwaway AlmaLinux 10 VM under
   # KVM, from the cloud image pinned below by SHA-256, and runs the test inside it as root.
@@ -429,7 +461,7 @@ jobs:
           set -euo pipefail
           zig build --release=safe
           docker build -q -f deploy/Containerfile -t localhost/coalition-connection:latest zig-out/bin
-          mkdir -p "$RUNNER_TEMP/smoke/units" "$RUNNER_TEMP/smoke/nginx"
+          mkdir -p "$RUNNER_TEMP/smoke/units" "$RUNNER_TEMP/smoke/nginx" "$RUNNER_TEMP/smoke/firewalld"
           docker save -o "$RUNNER_TEMP/smoke/app-image.tar" localhost/coalition-connection:latest
 
       - name: The AlmaLinux 10 cloud image, checked against its pin
@@ -470,8 +502,9 @@ jobs:
             deploy/ci/ips-v4 deploy/ci/ips-v6 deploy/ci/real-ip.conf deploy/ci/ranges.geo \
             deploy/ci/cloudflare-ipv4.xml deploy/ci/cloudflare-ipv6.xml "$smoke/ranges/"
           cp deploy/coalition-connection.container deploy/nginx.container \
-            deploy/coalition-connection-run.volume deploy/ci/smoke/coalition-connection.pod "$smoke/units/"
+            deploy/coalition-connection-run.volume deploy/coalition-connection.pod "$smoke/units/"
           cp deploy/nginx/nginx.conf deploy/ci/site-hosts.map deploy/ci/real-ip.conf deploy/ci/ranges.geo "$smoke/nginx/"
+          cp deploy/ci/cloudflare-ipv4.xml deploy/ci/cloudflare-ipv6.xml "$smoke/firewalld/"
           # A one-time SSH key: cloud-init's NoCloud seed gives its public half to the image's
           # default user, and the test runs over SSH as root through sudo, as an admin's
           # shell would, so it runs in an ordinary login's SELinux context.
