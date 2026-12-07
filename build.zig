@@ -17,13 +17,18 @@ const package = @import("build.zig.zon");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .safe });
-    const seed = b.option(u64, "seed", "Seed for the fuzz and simulation runs") orelse 0x5eed;
+    const seed = b.option(u64, "seed", "Seed for the fuzz and simulation runs, and a further seed for the server differential test") orelse 0x5eed;
 
     const root = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
+
+    // Test only: the server differential test runs this seed beside its fixed ones.
+    const test_options = b.addOptions();
+    test_options.addOption(u64, "differential_seed", seed);
+    root.addImport("test_options", test_options.createModule());
 
     // Only Debug and safe exist: the preferred mode turns every --release into safe.
     assert(optimize == .debug or optimize == .safe);

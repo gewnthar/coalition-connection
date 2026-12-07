@@ -45,8 +45,13 @@ jobs:
       - name: ReleaseSafe build
         run: zig build --release=safe
 
-      - name: Tests (Debug)
-        run: zig build test
+      # A fresh seed each run for the server differential test, beside its fixed seeds,
+      # printed first so a failing seed replays.
+      - name: Tests (Debug, fresh seed)
+        run: |
+          seed="$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')"
+          echo "Seed $seed; replay with: zig build test -Dseed=$seed"
+          zig build test -Dseed="$seed"
 
       - name: Tests (ReleaseSafe)
         run: zig build test --release=safe

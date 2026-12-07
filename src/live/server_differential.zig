@@ -5,7 +5,8 @@
 //! one that resets mid-request, and a reader that stalls until the server's send waits on it.
 //! What each client receives, whether it reads end of stream, and the server's counts must match
 //! on both types. The seed picks the order of the sessions and their cut points, so a failing
-//! seed replays on both types.
+//! seed replays on both types. Seeds 1 and 0x5eed always run; the build's seed (`-Dseed=<n>`,
+//! a fresh one per CI run) runs beside them and is printed when its run fails.
 //!
 //! Sessions run one at a time, each on a connection of its own, against one server per type, so
 //! the counts add up across the whole script.
@@ -26,8 +27,9 @@ const Epoll = io.epoll.Epoll;
 const Table = connections.Table;
 const Server = server_module.Server;
 
-/// The seeds the test runs: seed 1 and one other.
-const seeds = [_]u64{ 1, 0x5eed };
+/// The seeds the test runs: the fixed cases, seed 1 and one other, then the build's seed.
+const seeds = seeds_fixed ++ [_]u64{@import("test_options").differential_seed};
+const seeds_fixed = [_]u64{ 1, 0x5eed };
 
 /// Sessions in one script: each kind once, in a seeded order, then seeded kinds.
 const sessions_count: u32 = 10;
@@ -436,6 +438,7 @@ fn kept(buffer: []u8) ![]const u8 {
 test "server differential: the same seeded client sessions get the same bytes and counts on io_uring and epoll" {
     if (builtin.target.os.tag != .linux) return error.SkipZigTest;
     for (seeds) |seed| {
+        errdefer std.debug.print("server differential: seed {d} failed; replay with zig build test -Dseed={d}\n", .{ seed, seed });
         const plans = script(seed);
         const on_ring = try Run(Real).execute(&plans);
         const on_epoll = try Run(Epoll).execute(&plans);
@@ -467,4 +470,15 @@ test "server differential: the script holds each kind of session, and a seed rep
         for (plans) |plan| seen[@backingInt(plan.kind)] = true;
         for (seen) |kind_seen| try testing.expect(kind_seen);
     }
+}
+
+test "server differential: two seeds give two different scripts" {
+    // If the seed picked nothing, a fresh seed per run would try nothing new.
+    const first = script(seeds_fixed[0]);
+    const second = script(seeds_fixed[1]);
+    var same: u32 = 0;
+    for (first, second) |a, b| {
+        if (std.meta.eql(a, b)) same += 1;
+    }
+    try testing.expect(same < sessions_count);
 }
