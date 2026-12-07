@@ -256,6 +256,43 @@ say "the Cloudflare ranges refresh"
 sh "$files/ranges-smoke.sh" "$files" "$user" "$work" "$host" "$gateway" "$inside" ||
     fail "the ranges refresh's checks failed"
 
+# TEMPORARY: mutation run for the ranges checks, reverted in the next commit.
+missed=0
+n=0
+# shellcheck disable=SC2016
+for expr in \
+    's/as_user restore "${handoff}" ||/true ||/' \
+    's/for name in ${ipsets_kept}; do mv -f/for name in ; do mv -f/' \
+    's/as_user same "${handoff}" || changed=yes/changed=yes/' \
+    's/^firewall-cmd --check-config .*$/true/' \
+    's/chcon --reference="${target}" -- "${dir}\/.${name}.new"/true/' \
+    's/^firewall-cmd --reload >\/dev\/null || fail.*$/true/'; do
+    n=$((n + 1))
+    rm -rf "$files/mut"
+    mkdir -p "$files/mut"
+    cp -r "$files/ranges" "$files/mut/ranges"
+    sed "$expr" "$files/ranges/ranges-install.sh" > "$files/mut/ranges/ranges-install.sh"
+    if cmp -s "$files/ranges/ranges-install.sh" "$files/mut/ranges/ranges-install.sh"; then
+        echo "MUTATION $n: sed changed nothing: $expr"
+        missed=1
+        continue
+    fi
+    rm -f "$home/.config/coalition-connection/nginx/cloudflare"/.*.new "$home/.config/coalition-connection/nginx/cloudflare"/.*.old \
+        /etc/firewalld/ipsets/.*.new /etc/firewalld/ipsets/.*.old
+    if sh "$files/ranges-smoke.sh" "$files/mut" "$user" "$work" "$host" "$gateway" "$inside" > "$work/mut-$n.log" 2>&1; then
+        echo "MUTATION $n: MISSED: $expr"
+        missed=1
+    else
+        echo "MUTATION $n: caught: $expr: $(grep 'FAIL' "$work/mut-$n.log" | head -n 1)"
+    fi
+done
+rm -f "$home/.config/coalition-connection/nginx/cloudflare"/.*.new "$home/.config/coalition-connection/nginx/cloudflare"/.*.old \
+    /etc/firewalld/ipsets/.*.new /etc/firewalld/ipsets/.*.old
+sh "$files/ranges-smoke.sh" "$files" "$user" "$work" "$host" "$gateway" "$inside" > "$work/control.log" 2>&1 ||
+    { cat "$work/control.log"; fail "the control run after the mutations failed"; }
+echo "MUTATION control run passed"
+[ "$missed" -eq 0 ] || fail "a mutation was missed"
+
 say "checking the labels and the audit log"
 [ "$(getenforce)" = Enforcing ] || fail "SELinux left enforcing mode during the test"
 # The kernel keeps 15 characters of a process's name.
