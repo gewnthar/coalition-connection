@@ -236,6 +236,26 @@ pub const postgres_message_size_max: u32 = 1024 * 1024;
 /// a longer one (10000 bytes), and ours carries a user, a database and a few settings.
 pub const postgres_startup_size_max: u32 = 10_000;
 
+/// Longest Postgres user name, database name or password the app logs in with. Reason:
+/// Postgres truncates names at 63 bytes, and a generated password fits easily; bounds the
+/// startup state and the SCRAM messages built from them.
+pub const postgres_credential_size_max: u32 = 256;
+
+/// Most PBKDF2 iterations a server's SCRAM-SHA-256 challenge may ask for. Reason: the
+/// derivation runs on the event loop and stalls it for its whole run (a few milliseconds
+/// per 4096 iterations), once per Postgres login; Postgres asks for 4096 by default, and
+/// RFC 7677 asks for at least that, so four times the default leaves room to raise it.
+pub const postgres_scram_iterations_max: u32 = 16_384;
+
+/// Largest salt, decoded, a SCRAM-SHA-256 challenge may carry. Reason: Postgres sends
+/// 16 bytes; anything far larger is a broken or hostile server.
+pub const postgres_scram_salt_size_max: u32 = 64;
+
+/// Largest SCRAM message either side sends during authentication. Reason: the messages
+/// hold two nonces, a salt and a proof, well under this; bounds the copies kept for the
+/// signature.
+pub const postgres_scram_message_size_max: u32 = 512;
+
 /// Valkey connections, including one for pub/sub. Reason: Valkey is single-threaded, so
 /// more connections add no throughput.
 pub const valkey_connections_max: u32 = 8;
@@ -727,6 +747,9 @@ test "constants: limits are positive and consistent" {
     try std.testing.expect(states_max > 0);
     try std.testing.expect(esi_requests_in_flight_max <= http_connections_max);
     try std.testing.expect(memory_budget_bytes >= esi_response_size_max);
+    try std.testing.expect(postgres_scram_iterations_max >= 4096);
+    // A SASL message plus its type byte, length word and mechanism name fits one message.
+    try std.testing.expect(postgres_scram_message_size_max + 64 < postgres_message_size_max);
 }
 
 test "constants: the memory table fits the budget" {
