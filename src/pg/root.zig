@@ -8,7 +8,11 @@
 //!   postgres_message_size_max, postgres_startup_size_max.
 
 pub const wire = @import("wire.zig");
+pub const scram = @import("scram.zig");
+pub const startup = @import("startup.zig");
 
 test {
     _ = wire;
+    _ = scram;
+    _ = startup;
 }
