@@ -1,4 +1,4 @@
-//! Startup-trip cases for receives and cancels, on the real I/O type and the simulator
+//! Startup-trip cases for receives and cancels, on both real I/O types and the simulator
 //! alike, plus the connection table's counts called straight. sim/startup_trip.zig runs
 //! them with the rest; see that file for how a run's exit code is read. A pass shows that
 //! some assertion fired during the armed call, not which one, so each case is set up so
@@ -34,6 +34,13 @@
 //! buffer the caller writes into while the receive is in flight stops the poll too, on the
 //! operation's byte hash.
 //!
+//! The epoll type runs every real case on the real type's table, through the same helpers.
+//! Its fills are the real type's, since it keeps the same shares. Its operations wait in
+//! its own queue, not the kernel's, so for a Canceled nobody asked for the harness moves
+//! the first operation from the queue to the finished list, ended Canceled, as an epoll
+//! type that ended it without a cancel would; the poll then hands it back, and only
+//! `assertCanceled` can stop it.
+//!
 //! Controls make the sequences the contract allows and check what comes back: a receive
 //! gets the client's bytes (on the simulator, into a buffer that held the poison while in
 //! flight); a second receive after the first completed gets the next ones; a cancel with a
@@ -50,6 +57,7 @@ const harness = @import("startup_trip.zig");
 const connections = harness.connections;
 const Entry = harness.Entry;
 const Real = harness.Real;
+const Epoll = harness.Epoll;
 const Sim = harness.Sim;
 const StopCall = trip.StopCall;
 const CountCall = trip.CountCall;
@@ -268,11 +276,16 @@ fn preOperation(call: StopCall, ids: Ids, buffer: []u8) ?cc.io.Operation {
     };
 }
 
+/// The I/O types the stop cases run on.
+fn assertTarget(comptime T: type) void {
+    assert(T == *Real or T == *Epoll or T == *Sim);
+}
+
 /// How a submission was answered.
 const Refusal = enum { none, queue_full, slots_kept_for_accepts, cancels_full, accept_too_soon };
 
 fn submitOn(target: anytype, id: cc.io.OperationId, operation: cc.io.Operation) Refusal {
-    comptime assert(@TypeOf(target) == *Real or @TypeOf(target) == *Sim);
+    comptime assertTarget(@TypeOf(target));
     const submitted_before = target.submitted;
     target.submit(.{ .id = id, .operation = operation }) catch |err| {
         // A refusal takes nothing.
@@ -289,20 +302,20 @@ fn submitOn(target: anytype, id: cc.io.OperationId, operation: cc.io.Operation) 
 }
 
 fn inFlightOn(target: anytype) u32 {
-    comptime assert(@TypeOf(target) == *Real or @TypeOf(target) == *Sim);
-    const in_flight: u32 = if (@TypeOf(target) == *Real) target.inFlight() else target.in_flight;
+    comptime assertTarget(@TypeOf(target));
+    const in_flight: u32 = if (@TypeOf(target) == *Sim) target.in_flight else target.inFlight();
     assert(in_flight <= harness.slots_max);
     return in_flight;
 }
 
 /// Polls `target` until `completions` is full or the drain gives up; returns how many came.
 fn drainOn(target: anytype, completions: []cc.io.Completion) u32 {
-    comptime assert(@TypeOf(target) == *Real or @TypeOf(target) == *Sim);
+    comptime assertTarget(@TypeOf(target));
     assert(!harness.armed);
-    const count = if (@TypeOf(target) == *Real)
-        harness.drain(target, completions)
+    const count = if (@TypeOf(target) == *Sim)
+        harness.drainSim(target, completions)
     else
-        harness.drainSim(target, completions);
+        harness.drain(target, completions);
     assert(count <= completions.len);
     return count;
 }
@@ -518,8 +531,9 @@ fn control(
 }
 
 fn idsOf(target: anytype) Ids {
-    comptime assert(@TypeOf(target) == *Real or @TypeOf(target) == *Sim);
-    const chosen = if (@TypeOf(target) == *Real) real_ids else sim_ids;
+    comptime assertTarget(@TypeOf(target));
+    // The epoll type runs on the real type's table.
+    const chosen = if (@TypeOf(target) == *Sim) sim_ids else real_ids;
     assert(chosen.peer != chosen.stop);
     return chosen;
 }
@@ -611,13 +625,14 @@ pub fn runReal(startup: *cc.StartupAllocator, call: StopCall, case: trip.Case) n
 
 /// Sets up what a real case's call meets. Returns what a first receive read.
 fn setupReal(
-    real: *Real,
+    real: anytype,
     table: *const connections.Table,
     call: StopCall,
     case: trip.Case,
     pair: [2]linux.fd_t,
     buffer: *[receive_buffer_len]u8,
 ) u32 {
+    comptime assert(@TypeOf(real) == *Real or @TypeOf(real) == *Epoll);
     assert(!harness.armed);
     assert(real.inFlight() == 0);
     // The far end writes what each receive control's receive reads before it goes in.
@@ -635,8 +650,14 @@ fn setupReal(
         _ = harness.fillAccept(real, case);
         if (real.free_count != 0) harness.setupFailed(case, "the fill left a slot free");
     }
-    if (call == .receive_canceled_unasked) cancelInKernel(real, case, .receive);
-    if (call == .send_canceled_unasked) cancelInKernel(real, case, .send);
+    const unasked = call == .receive_canceled_unasked or call == .send_canceled_unasked;
+    if (unasked) {
+        if (@TypeOf(real) == *Real) {
+            cancelInKernel(real, case, if (call == .receive_canceled_unasked) .receive else .send);
+        } else {
+            forgeCanceledEpoll(real, case);
+        }
+    }
     @memset(buffer, buffer_cleared);
     assertSetup(table, call, real_ids);
     return read;
@@ -698,6 +719,71 @@ fn fillSendBuffer(local: linux.fd_t, case: trip.Case) void {
         }
     }
     harness.setupFailed(case, "the local end's buffer never filled");
+}
+
+// The epoll type.
+
+/// The epoll type, set up in place: it is large, so it lives in static memory, as in the
+/// server. Each case runs in its own process, so one is enough.
+var epoll_storage: Epoll = undefined;
+
+/// Builds the real cases' table, sets the epoll type up on it, sets up what the case needs
+/// as `setupReal` does, and makes its call.
+pub fn runEpoll(startup: *cc.StartupAllocator, call: StopCall, case: trip.Case) noreturn {
+    assert(startup.phase == .startup);
+    assert(call != .receive_written_in_flight); // The cases file never names it here.
+    const pair = harness.socketPair(case);
+    var table = harness.realTable(startup, case, pair[0]);
+    const epoll = &epoll_storage;
+    epoll.init(startup, &table, linux.geteuid()) catch |err| {
+        const message = "startup_trip: {s} setup failed: no epoll instance ({t})\n";
+        std.debug.print(message, .{ case.name, err });
+        std.process.exit(harness.exit_setup_failed);
+    };
+    startup.finishStartup();
+    table.assertInvariants();
+    var buffer: [receive_buffer_len]u8 = @splat(buffer_cleared);
+
+    const first_read = setupReal(epoll, &table, call, case, pair, &buffer);
+    const held = before(epoll, &table, real_ids);
+    harness.child_calls_armed = harness.child_calls;
+    harness.armed = true;
+    const refusal = callOn(epoll, call, real_ids, &buffer);
+    harness.armed = false;
+
+    if (case.trips) notTripped(case);
+    assert(first_read == 0 or call == .receive_after_receive);
+    const bytes = if (call == .receive_after_receive) real_second_bytes else real_first_bytes;
+    const expected: Expected = .{ .bytes = bytes, .count_min = bytes.len };
+    control(epoll, &table, &held, call, case, refusal, expected, &buffer);
+    std.process.exit(trip.exit_finished);
+}
+
+/// Moves the first operation, queued and not yet tried, to the epoll type's finished list,
+/// ended Canceled though nobody cancelled its connection.
+fn forgeCanceledEpoll(epoll: *Epoll, case: trip.Case) void {
+    assert(!harness.armed);
+    assert(epoll.inFlight() == 1);
+    if (epoll.retry.count != 1 or epoll.done.count != 0) {
+        harness.setupFailed(case, "the first operation is not alone in the queue");
+    }
+    const index = epoll.retry.items[epoll.retry.head];
+    assert(index < epoll.slots.len);
+    const slot = &epoll.slots[index];
+    if (slot.id != pre_id) harness.setupFailed(case, "found no slot holding the operation");
+    slot.result = switch (slot.operation) {
+        .send => .{ .send = error.Canceled },
+        .receive => .{ .receive = error.Canceled },
+        .execute, .accept, .cancel => {
+            harness.setupFailed(case, "the first operation is no send or receive");
+        },
+    };
+    slot.state = .done;
+    epoll.retry.head = (epoll.retry.head + 1) % @as(u32, @intCast(epoll.slots.len));
+    epoll.retry.count = 0;
+    epoll.done.items[epoll.done.head] = index;
+    epoll.done.count = 1;
+    assert(epoll.inFlight() == 1);
 }
 
 // The simulator.

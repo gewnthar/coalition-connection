@@ -277,8 +277,9 @@ pub const StopCall = enum(u8) {
     cancel_queue_full,
 };
 
-/// Which I/O type a `StopCall` case runs on.
-pub const StopOn = enum(u8) { real, sim };
+/// Which I/O type a `StopCall` case runs on. The epoll type runs the real type's cases on
+/// the real type's table, so both real types stop the same calls.
+pub const StopOn = enum(u8) { real, sim, epoll };
 
 /// A call straight to the connection table's counts for one entry in use, with no I/O type
 /// in between: through an I/O type `assertRoomFor` and the count checks come first, so
@@ -549,10 +550,11 @@ fn onStop(name: []const u8, on: StopOn, call: StopCall, outcome: Outcome) Case {
     const prefix = switch (on) {
         .real => "real_",
         .sim => "sim_",
+        .epoll => "epoll_",
     };
     assert(name.len > prefix.len);
     assert(std.mem.startsWith(u8, name, prefix));
-    // The real type checks no receive buffer.
+    // Neither real type checks a receive buffer.
     assert(on == .sim or call != .receive_written_in_flight);
     return .{
         .name = name,
@@ -815,6 +817,43 @@ pub const cases = cases: {
         onStop("sim_cancel_after_cancel", .sim, .cancel_after_cancel, .finishes),
         onStop("sim_receive_queue_full", .sim, .receive_queue_full, .finishes),
         onStop("sim_cancel_queue_full", .sim, .cancel_queue_full, .finishes),
+        // The real type's cases again on the epoll type: the same table, the same calls.
+        onStop("epoll_receive_second", .epoll, .receive_second, .trips),
+        onStop("epoll_receive_second_queue_full", .epoll, .receive_second_queue_full, .trips),
+        onStop("epoll_send_after_cancel", .epoll, .send_after_cancel, .trips),
+        onStop("epoll_send_after_cancel_queue_full", .epoll, .send_after_cancel_queue_full, .trips),
+        onStop("epoll_receive_after_cancel", .epoll, .receive_after_cancel, .trips),
+        onStop(
+            "epoll_receive_after_cancel_queue_full",
+            .epoll,
+            .receive_after_cancel_queue_full,
+            .trips,
+        ),
+        onStop("epoll_send_after_cancel_done", .epoll, .send_after_cancel_done, .trips),
+        onStop(
+            "epoll_send_after_cancel_done_queue_full",
+            .epoll,
+            .send_after_cancel_done_queue_full,
+            .trips,
+        ),
+        onStop("epoll_receive_after_cancel_done", .epoll, .receive_after_cancel_done, .trips),
+        onStop(
+            "epoll_receive_after_cancel_done_queue_full",
+            .epoll,
+            .receive_after_cancel_done_queue_full,
+            .trips,
+        ),
+        onStop("epoll_cancel_second", .epoll, .cancel_second, .trips),
+        onStop("epoll_cancel_second_queue_full", .epoll, .cancel_second_queue_full, .trips),
+        onStop("epoll_receive_canceled_unasked", .epoll, .receive_canceled_unasked, .trips),
+        onStop("epoll_send_canceled_unasked", .epoll, .send_canceled_unasked, .trips),
+        onStop("epoll_receive_peer", .epoll, .receive_peer, .finishes),
+        onStop("epoll_receive_after_receive", .epoll, .receive_after_receive, .finishes),
+        onStop("epoll_cancel_receive", .epoll, .cancel_receive, .finishes),
+        onStop("epoll_cancel_send", .epoll, .cancel_send, .finishes),
+        onStop("epoll_cancel_after_cancel", .epoll, .cancel_after_cancel, .finishes),
+        onStop("epoll_receive_queue_full", .epoll, .receive_queue_full, .finishes),
+        onStop("epoll_cancel_queue_full", .epoll, .cancel_queue_full, .finishes),
         // The table's counts called straight: each check of its own, with controls.
         onCount("table_receive_submitted_second", .receive_second, .trips),
         onCount("table_send_submitted_after_cancel", .send_after_cancel, .trips),
@@ -1043,7 +1082,7 @@ comptime {
     // Every receive-and-cancel call has exactly one case on each I/O type, but the poisoned
     // buffer, which only the simulator checks.
     for (std.enums.values(StopCall)) |call| {
-        var found: [2]u32 = .{ 0, 0 };
+        var found: [3]u32 = .{ 0, 0, 0 };
         for (cases) |case| switch (case.target) {
             .stop => |stop| found[@backingInt(stop.on)] += @intFromBool(stop.call == call),
             .startup_allocator,
@@ -1057,6 +1096,7 @@ comptime {
             => {},
         };
         assert(found[@backingInt(StopOn.real)] == @intFromBool(call != .receive_written_in_flight));
+        assert(found[@backingInt(StopOn.epoll)] == found[@backingInt(StopOn.real)]);
         assert(found[@backingInt(StopOn.sim)] == 1);
     }
     // Every table-count call has exactly one case.
