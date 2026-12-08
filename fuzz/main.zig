@@ -54,6 +54,11 @@
 //!   html           text and attribute values of escaped characters, multi-byte and broken
 //!                  UTF-8, written after a prefix into buffers of the exact size, one short
 //!                  or drawn, checked against a model and decoded back (see fuzz/html.zig).
+//!   jwt            EVE SSO token claims and headers drawn valid or with each fault, in any
+//!                  order, spacing and escaping, checked against a model; those mutated,
+//!                  which must be refused or give a character that meets the checks' rules;
+//!                  and a signed token changed by one byte, which must be refused (see
+//!                  fuzz/jwt.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -71,6 +76,7 @@ const router_fuzz = @import("router.zig");
 const resp3_fuzz = @import("resp3.zig");
 const pg_wire_fuzz = @import("pg_wire.zig");
 const html_fuzz = @import("html.zig");
+const jwt_fuzz = @import("jwt.zig");
 
 const capacity: u32 = 16;
 const Queue = cc.BoundedQueue(u32, capacity);
@@ -1108,6 +1114,7 @@ pub fn main() FuzzError!void {
     try resp3_fuzz.run(seed);
     try pg_wire_fuzz.run(seed);
     try html_fuzz.run(seed);
+    try jwt_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };
