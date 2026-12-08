@@ -68,7 +68,7 @@ const short_size_max: u32 = 48;
 
 comptime {
     assert(modulus_bytes == 2048 / 8);
-    assert(base64.calcSizeUpperBound(token_size_max) catch unreachable <= decoded_size_max);
+    assert((base64.calcSizeUpperBound(token_size_max) catch unreachable) <= decoded_size_max);
     for (issuers) |issuer| assert(issuer.len <= short_size_max);
     assert(audience_eve.len <= client_id_size_max);
     assert(algorithm.len <= short_size_max);
