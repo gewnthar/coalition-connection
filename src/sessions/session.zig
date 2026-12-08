@@ -1,0 +1,373 @@
+//! Sessions (roadmap core 21): who a request's cookie says is logged in.
+//!
+//! Job:
+//!   Draw a session ID at login, name the Valkey key that holds it, and build the commands
+//!   that make, look up and end a session: SET with the session's lifetime as its expiry,
+//!   GET, and DEL for logout. Read each reply into what it means for the request. Write the
+//!   Set-Cookie value that hands the ID to the browser and the one that clears it, and find
+//!   the ID in a request's Cookie header. Like the Valkey command layer, this does no I/O:
+//!   the caller sends the commands through the pool and hands back their parsed results.
+//!
+//! Inputs:
+//!   A random source with the I/O boundary's `randomBytes` method; a user's ID at login;
+//!   the parsed result of each command; a request's Cookie header value (untrusted).
+//!
+//! Outputs:
+//!   An `Id` and its `Key`; `commands.Command` values that point into the caller's key and
+//!   value buffers; the user a session names, or null for no session; the Set-Cookie
+//!   values. Named errors for a refused command, a stored value that isn't a user ID, two
+//!   session cookies in one request, and a session cookie that isn't an ID.
+//!
+//! The ID is 32 random bytes as unpadded base64url (43 characters), sent in a cookie named
+//! with the __Host- prefix, so a browser takes it only over HTTPS, for the whole site, and
+//! from this host alone; it is HttpOnly and SameSite=Lax. Valkey keys a session by the
+//! SHA-256 of its ID, not the ID itself, so a copy of Valkey's data logs nobody in. A
+//! session ends when its expiry passes or at logout, whichever comes first; it is never
+//! extended.
+//!
+//! Limits (src/constants.zig):
+//!   session_lifetime_seconds, http_request_size_max.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const constants = @import("../constants.zig");
+const io = @import("../io/root.zig");
+const commands = @import("../valkey/commands.zig");
+
+const base64 = std.base64.url_safe_no_pad.Encoder;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+/// Random bytes behind a session ID.
+pub const id_bytes: u32 = 32;
+/// Characters in a session ID.
+pub const id_len: u32 = base64.calcSize(id_bytes);
+pub const Id = [id_len]u8;
+
+pub const key_prefix = "session:";
+/// Characters in a session's key: the prefix and the ID's SHA-256 as unpadded base64url.
+pub const key_len: u32 = key_prefix.len + base64.calcSize(Sha256.digest_length);
+pub const Key = [key_len]u8;
+
+/// A user's ID, as the users table numbers them from 1.
+pub const UserId = u64;
+/// Digits in the largest user ID.
+pub const user_id_digits_max: u32 = 20;
+pub const UserIdText = [user_id_digits_max]u8;
+
+pub const cookie_name = "__Host-session";
+const cookie_attributes = "; Path=/; Secure; HttpOnly; SameSite=Lax";
+const set_cookie_suffix = std.fmt.comptimePrint("; Max-Age={d}", .{constants.session_lifetime_seconds}) ++
+    cookie_attributes;
+/// Characters in the Set-Cookie value that starts a session.
+pub const set_cookie_len: u32 = cookie_name.len + 1 + id_len + set_cookie_suffix.len;
+/// The Set-Cookie value that ends a session in the browser.
+pub const clear_cookie = cookie_name ++ "=; Max-Age=0" ++ cookie_attributes;
+
+comptime {
+    assert(id_len == 43);
+    assert(std.math.maxInt(UserId) < std.math.pow(u128, 10, user_id_digits_max));
+    assert(std.math.maxInt(UserId) >= std.math.pow(u128, 10, user_id_digits_max - 1));
+    assert(constants.session_lifetime_seconds <= constants.valkey_expiry_seconds_max);
+}
+
+pub const StoreError = error{
+    /// Valkey refused the command (an error reply).
+    StoreRefused,
+};
+
+pub const LookupError = StoreError || error{
+    /// The stored value is not a user ID: not 1 to 20 digits, a leading zero, 0, or more
+    /// than a u64 holds.
+    StoredValueInvalid,
+};
+
+pub const CookieError = error{
+    /// The Cookie header holds the session cookie more than once.
+    CookieDuplicate,
+    /// The session cookie's value is not a session ID.
+    SessionIdInvalid,
+};
+
+/// Draws a fresh session ID from `random`.
+pub fn newId(comptime Random: type, random: *Random) io.RandomError!Id {
+    comptime assert(@TypeOf(Random.randomBytes) == fn (*Random, []u8) io.RandomError!void);
+    var bytes: [id_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &bytes);
+    try random.randomBytes(&bytes);
+    var id: Id = undefined;
+    const encoded = base64.encode(&id, &bytes);
+    assert(encoded.ptr == &id and encoded.len == id_len);
+    assert(isBase64Url(&id));
+    return id;
+}
+
+/// The Valkey key that holds the session `id` names.
+pub fn keyFor(id: *const Id) Key {
+    assert(isBase64Url(id));
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(id, &digest, .{});
+    var key: Key = undefined;
+    key[0..key_prefix.len].* = key_prefix.*;
+    const encoded = base64.encode(key[key_prefix.len..], &digest);
+    assert(encoded.len == key_len - key_prefix.len);
+    assert(isBase64Url(key[key_prefix.len..]));
+    return key;
+}
+
+/// SET key user EX session_lifetime_seconds: starts the session for `user`. The command
+/// points into `key` and `text`.
+pub fn create(key: *const Key, user: UserId, text: *UserIdText) commands.Command {
+    assert(user != 0);
+    assert(std.mem.startsWith(u8, key, key_prefix));
+    const value = userIdText(user, text);
+    return .{ .set = .{ .key = key, .value = value, .seconds = constants.session_lifetime_seconds } };
+}
+
+/// GET key: whom the session names, if it still exists.
+pub fn lookup(key: *const Key) commands.Command {
+    assert(std.mem.startsWith(u8, key, key_prefix));
+    assert(isBase64Url(key[key_prefix.len..]));
+    return .{ .get = key };
+}
+
+/// DEL key: logout.
+pub fn logout(key: *const Key) commands.Command {
+    assert(std.mem.startsWith(u8, key, key_prefix));
+    assert(isBase64Url(key[key_prefix.len..]));
+    return .{ .del = key };
+}
+
+/// Reads the reply to `create`: the session exists once this returns.
+pub fn created(result: commands.Result) StoreError!void {
+    assert(result == .ok or result == .refused);
+    if (result == .refused) return error.StoreRefused;
+}
+
+/// Reads the reply to `lookup`: the session's user, or null when there is no session
+/// (never made, expired, or logged out).
+pub fn userOf(result: commands.Result) LookupError!?UserId {
+    assert(result == .value or result == .refused);
+    const text = switch (result) {
+        .value => |value| value orelse return null,
+        .refused => return error.StoreRefused,
+        // A GET's reply parses to a value or a refusal, never these.
+        .ok, .flag, .length => unreachable,
+    };
+    const id = try parseUserId(text);
+    assert(id != 0);
+    return id;
+}
+
+/// Reads the reply to `logout`: whether a session was there to end. Either way none is now.
+pub fn loggedOut(result: commands.Result) StoreError!bool {
+    assert(result == .flag or result == .refused);
+    const existed = switch (result) {
+        .flag => |flag| flag,
+        .refused => return error.StoreRefused,
+        // A DEL's reply parses to a flag or a refusal, never these.
+        .ok, .value, .length => unreachable,
+    };
+    return existed;
+}
+
+/// Writes the Set-Cookie value that hands `id` to the browser into `buffer`.
+pub fn setCookie(id: *const Id, buffer: *[set_cookie_len]u8) []const u8 {
+    assert(isBase64Url(id));
+    const prefix = cookie_name ++ "=";
+    buffer[0..prefix.len].* = prefix.*;
+    buffer[prefix.len..][0..id_len].* = id.*;
+    buffer[prefix.len + id_len ..].* = set_cookie_suffix.*;
+    assert(std.mem.endsWith(u8, buffer, "SameSite=Lax"));
+    assert(std.mem.findScalar(u8, buffer, ';').? == prefix.len + id_len);
+    return buffer;
+}
+
+/// Finds the session ID in a Cookie header's value ("a=1; b=2"): null when no cookie
+/// there is the session's. A caller treats an error as no session, and sends
+/// `clear_cookie` so a garbled cookie doesn't stay in the browser.
+pub fn idFromCookies(header: []const u8) CookieError!?Id {
+    assert(header.len <= constants.http_request_size_max);
+    const value = try cookieValue(header, cookie_name) orelse return null;
+    if (value.len != id_len or !isBase64Url(value)) return error.SessionIdInvalid;
+    const id: Id = value[0..id_len].*;
+    assert(std.mem.eql(u8, &id, value));
+    return id;
+}
+
+/// The value of the cookie called `name` in a Cookie header's value, or null when there
+/// is none. Other cookies are skipped whatever they hold; `name` twice is an error, found
+/// before any value is read.
+pub fn cookieValue(header: []const u8, comptime name: []const u8) error{CookieDuplicate}!?[]const u8 {
+    comptime assert(name.len > 0 and std.mem.startsWith(u8, name, "__Host-"));
+    assert(header.len <= constants.http_request_size_max);
+    var found: ?[]const u8 = null;
+    var rest = header;
+    var pairs: u32 = 0;
+    // Each pass takes at least one byte off `rest`, so there are at most header.len.
+    while (rest.len > 0) : (pairs += 1) {
+        assert(pairs < header.len);
+        const end = std.mem.findScalar(u8, rest, ';') orelse rest.len;
+        const pair = std.mem.trim(u8, rest[0..end], " \t");
+        rest = rest[@min(end + 1, rest.len)..];
+        const equals = std.mem.findScalar(u8, pair, '=') orelse continue;
+        if (!std.mem.eql(u8, pair[0..equals], name)) continue;
+        if (found != null) return error.CookieDuplicate;
+        found = pair[equals + 1 ..];
+    }
+    assert(rest.len == 0);
+    return found;
+}
+
+/// Whether every byte of `text` is an unpadded base64url character, and there is one.
+pub fn isBase64Url(text: []const u8) bool {
+    assert(text.len <= constants.http_request_size_max);
+    if (text.len == 0) return false;
+    for (text) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return false;
+    }
+    return true;
+}
+
+/// Writes `id` in decimal into the end of `text` and returns the digits.
+fn userIdText(id: UserId, text: *UserIdText) []const u8 {
+    assert(id != 0);
+    var rest = id;
+    var start: u32 = user_id_digits_max;
+    while (rest > 0) : (rest /= 10) {
+        assert(start > 0);
+        start -= 1;
+        text[start] = '0' + @as(u8, @intCast(rest % 10));
+    }
+    assert(text[start] != '0');
+    return text[start..];
+}
+
+/// Reads a user ID stored as decimal text: 1 to 20 digits, no leading zero, not 0, and
+/// at most a u64's largest value.
+fn parseUserId(text: []const u8) LookupError!UserId {
+    if (text.len == 0 or text.len > user_id_digits_max) return error.StoredValueInvalid;
+    if (text[0] == '0') return error.StoredValueInvalid;
+    var id: UserId = 0;
+    for (text) |byte| {
+        if (byte < '0' or byte > '9') return error.StoredValueInvalid;
+        const shifted = std.math.mul(UserId, id, 10) catch return error.StoredValueInvalid;
+        id = std.math.add(UserId, shifted, byte - '0') catch return error.StoredValueInvalid;
+    }
+    // No leading zero, so the digits round-trip: the value has exactly text.len digits.
+    assert(id >= std.math.pow(UserId, 10, @intCast(text.len - 1)));
+    assert(text.len == user_id_digits_max or id < std.math.pow(UserId, 10, @intCast(text.len)));
+    return id;
+}
+
+// ---- Tests -------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// `count` copies of `byte`, known at compile time.
+fn repeat(comptime byte: u8, comptime count: u32) *const [count]u8 {
+    return comptime &@as([count]u8, @splat(byte));
+}
+
+/// Hands out one fixed draw, then fails.
+const FixedRandom = struct {
+    draw: [id_bytes]u8,
+    taken: bool = false,
+
+    pub fn randomBytes(self: *FixedRandom, buffer: []u8) io.RandomError!void {
+        assert(buffer.len == id_bytes);
+        assert(self.draw.len == id_bytes);
+        if (self.taken) return error.RandomUnavailable;
+        @memcpy(buffer, &self.draw);
+        self.taken = true;
+    }
+};
+
+test "sessions: an ID is its 32 random bytes as unpadded base64url, and a failed draw is an error" {
+    var random: FixedRandom = .{ .draw = @splat(0xff) };
+    const id = try newId(FixedRandom, &random);
+    try testing.expectEqualStrings("__________________________________________8", &id);
+    try testing.expectError(error.RandomUnavailable, newId(FixedRandom, &random));
+    var zeros: FixedRandom = .{ .draw = @splat(0) };
+    try testing.expectEqualStrings("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", &(try newId(FixedRandom, &zeros)));
+}
+
+test "sessions: the key is the SHA-256 of the ID, never the ID itself" {
+    const id: Id = @splat('A');
+    const key = keyFor(&id);
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(&id, &digest, .{});
+    var expected: [base64.calcSize(Sha256.digest_length)]u8 = undefined;
+    _ = base64.encode(&expected, &digest);
+    try testing.expectEqualStrings(key_prefix, key[0..key_prefix.len]);
+    try testing.expectEqualStrings(&expected, key[key_prefix.len..]);
+    try testing.expect(std.mem.find(u8, &key, &id) == null);
+    var other = id;
+    other[42] = 'B';
+    try testing.expect(!std.mem.eql(u8, &key, &keyFor(&other)));
+}
+
+test "sessions: create, lookup and logout build their commands" {
+    const key = keyFor(&@as(Id, @splat('x')));
+    var text: UserIdText = undefined;
+    const set = create(&key, 18_446_744_073_709_551_615, &text).set;
+    try testing.expectEqualStrings(&key, set.key);
+    try testing.expectEqualStrings("18446744073709551615", set.value);
+    try testing.expectEqual(constants.session_lifetime_seconds, set.seconds);
+    try testing.expectEqualStrings("7", create(&key, 7, &text).set.value);
+    try testing.expectEqualStrings("10", create(&key, 10, &text).set.value);
+    try testing.expectEqualStrings(&key, lookup(&key).get);
+    try testing.expectEqualStrings(&key, logout(&key).del);
+    // Each encodes as a valid command.
+    var buffer: [256]u8 = undefined;
+    _ = try commands.encode(&buffer, create(&key, 1, &text));
+    _ = try commands.encode(&buffer, lookup(&key));
+    _ = try commands.encode(&buffer, logout(&key));
+}
+
+test "sessions: replies read as the session's user, no session, or a named error" {
+    try created(.ok);
+    try testing.expectError(error.StoreRefused, created(.{ .refused = "OOM" }));
+    try testing.expectEqual(@as(?UserId, 42), try userOf(.{ .value = "42" }));
+    try testing.expectEqual(@as(?UserId, std.math.maxInt(u64)), try userOf(.{ .value = "18446744073709551615" }));
+    try testing.expectEqual(@as(?UserId, null), try userOf(.{ .value = null }));
+    try testing.expectError(error.StoreRefused, userOf(.{ .refused = "ERR" }));
+    const invalid = [_][]const u8{ "", "0", "042", "-1", "+1", "1.0", " 1", "1 ", "abc", "18446744073709551616", "99999999999999999999", "123456789012345678901" };
+    for (invalid) |text| try testing.expectError(error.StoredValueInvalid, userOf(.{ .value = text }));
+    try testing.expect(try loggedOut(.{ .flag = true }));
+    try testing.expect(!try loggedOut(.{ .flag = false }));
+    try testing.expectError(error.StoreRefused, loggedOut(.{ .refused = "ERR" }));
+}
+
+test "sessions: the Set-Cookie values start and clear a __Host- cookie" {
+    const id: Id = @splat('Z');
+    var buffer: [set_cookie_len]u8 = undefined;
+    const value = setCookie(&id, &buffer);
+    try testing.expectEqualStrings("__Host-session=" ++ repeat('Z', 43) ++
+        "; Max-Age=604800; Path=/; Secure; HttpOnly; SameSite=Lax", value);
+    try testing.expectEqualStrings("__Host-session=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax", clear_cookie);
+}
+
+test "sessions: the session ID is found among other cookies" {
+    const id = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO-_";
+    try testing.expectEqualStrings(id, &(try idFromCookies("__Host-session=" ++ id)).?);
+    try testing.expectEqualStrings(id, &(try idFromCookies("a=1; __Host-session=" ++ id ++ "; b=2")).?);
+    try testing.expectEqualStrings(id, &(try idFromCookies("a=1;__Host-session=" ++ id ++ " ;;")).?);
+    // Other cookies may hold anything, even a value that looks like a session.
+    try testing.expectEqualStrings(id, &(try idFromCookies("x; session=bad; __Host-session=" ++ id ++ "; y==;")).?);
+}
+
+test "sessions: no session cookie is no session; a duplicate or malformed one is an error" {
+    const id = repeat('A', 43);
+    const absent = [_][]const u8{ "", ";", " ", "a=1", "__Host-session", "__Host-sessionx=" ++ id, "__host-session=" ++ id, "session=" ++ id };
+    for (absent) |header| try testing.expectEqual(@as(?Id, null), try idFromCookies(header));
+    try testing.expectError(error.CookieDuplicate, idFromCookies("__Host-session=" ++ id ++ "; __Host-session=" ++ id));
+    // A duplicate is found before either value is checked, even a malformed first one.
+    try testing.expectError(error.CookieDuplicate, idFromCookies("__Host-session=bad; __Host-session=" ++ id));
+    try testing.expectError(error.CookieDuplicate, idFromCookies("__Host-session=" ++ id ++ "; __Host-session=bad"));
+    const invalid = [_][]const u8{ "", repeat('A', 42), repeat('A', 44), repeat('A', 42) ++ "=", repeat('A', 42) ++ "+", repeat('A', 42) ++ "/", repeat('A', 21) ++ " " ++ repeat('A', 21) };
+    for (invalid) |value| {
+        var header: [64]u8 = undefined;
+        const text = try std.fmt.bufPrint(&header, "__Host-session={s}", .{value});
+        try testing.expectError(error.SessionIdInvalid, idFromCookies(text));
+    }
+}

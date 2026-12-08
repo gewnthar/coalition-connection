@@ -17,7 +17,8 @@
 //! cancels (sim/receives.zig), and a sixth runs Postgres queries through the pool against
 //! a scripted server, with logins and answers that hang past their deadlines
 //! (sim/pg_queries.zig), and a seventh does the same for Valkey's login and commands
-//! (sim/valkey_commands.zig). As
+//! (sim/valkey_commands.zig), and an eighth logs pilots in, serves their requests and logs
+//! them out through sessions and waiting logins in a scripted Valkey (sim/sessions.zig). As
 //! components land, each one joins this loop as a real workload (logins, ESI polling, live
 //! updates). A failing seed replays exactly. On seed 1, the seed CI runs, each workload's
 //! trace and counts must also equal the values pinned below, so a change in what a run
@@ -33,6 +34,7 @@ const drop_workload = @import("drops.zig");
 const receive_workload = @import("receives.zig");
 const pg_query_workload = @import("pg_queries.zig");
 const valkey_command_workload = @import("valkey_commands.zig");
+const session_workload = @import("sessions.zig");
 
 const io = cc.io;
 const constants = cc.constants;
@@ -85,6 +87,8 @@ const pinned = struct {
     const pg_queries: Pin = .{ .trace = 0x0ae31a47222c8cd8, .counts = 0x695631fcb56ce995 };
     /// Added with the Valkey command workload.
     const valkey_commands: Pin = .{ .trace = 0x00e87646b890b27a, .counts = 0x5872e7918dd4ea52 };
+    /// Added with the session workload.
+    const sessions: Pin = .{ .trace = 0x45042216253e7f05, .counts = 0xc37e821005d6fe13 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -305,6 +309,7 @@ pub fn main() SimError!void {
     try runReceives(seed);
     try runPgQueries(seed);
     try runValkeyCommands(seed);
+    try runSessions(seed);
 }
 
 /// Runs the placeholder send workload above on its own table and prints what it did.
@@ -465,4 +470,25 @@ fn runReceives(seed: u64) SimError!void {
     try checkPinned(seed, "receives", "trace", receives.trace, pinned.receives.trace);
     try checkPinned(seed, "receives", "counts", digest(receives), pinned.receives.counts);
     std.debug.print("sim: receives trace={x:0>16} ok\n", .{receives.trace});
+}
+
+/// Runs the session workload (sim/sessions.zig) and prints what it did.
+fn runSessions(seed: u64) SimError!void {
+    const sessions = session_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the session workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: sessions logins={d} callbacks={d} sessions={d} unknown={d} races={d} states_invalid={d} unbound={d}\n", .{ sessions.logins, sessions.callbacks, sessions.sessions, sessions.unknown, sessions.races, sessions.states_invalid, sessions.unbound });
+    std.debug.print("sim: sessions requests={d} found={d} absent={d} forged={d} logouts={d} ended={d}\n", .{ sessions.requests, sessions.found, sessions.absent, sessions.forged, sessions.logouts, sessions.ended });
+    std.debug.print("sim: sessions refused={d} foreign={d}\n", .{ sessions.refused, sessions.foreign });
+    assert(sessions.found + sessions.absent + sessions.forged <= sessions.requests);
+    assert(sessions.sessions <= sessions.callbacks);
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ sessions.sessions, sessions.unknown, sessions.races, sessions.unbound, sessions.found, sessions.absent, sessions.forged, sessions.ended, sessions.refused, sessions.foreign };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "sessions", "trace", sessions.trace, pinned.sessions.trace);
+    try checkPinned(seed, "sessions", "counts", digest(sessions), pinned.sessions.counts);
+    std.debug.print("sim: sessions trace={x:0>16} ok\n", .{sessions.trace});
 }
