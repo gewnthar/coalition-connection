@@ -12,10 +12,10 @@ SRP 8, so a slice label can't be mistaken for a version.
 | Release | What it adds | Slices |
 | --- | --- | --- |
 | 0.1 | A page served through Cloudflare and nginx under SELinux | core 1 to 6, core 8, core 47 to 54 |
-| 0.2 | EVE login and characters | core 7, core 9 to 21, core 31, core 36, core 38 |
-| 0.3 | States, groups, the member and admin spaces, in-game corporation roles, and revocation on leaving | core 22 to 30, core 56 to 58; roles and revocation have no slices yet |
-| 0.4 | Live pages, leave alerts, confirmed emails, account recovery and the record kept after a member leaves | core 32 to 35, core 37; emails, recovery and that record have no slices yet |
-| 0.5 | Mumble on its own voice server, XMPP and Discord | core 43 to 46; the voice server's setup and Discord have no slices yet |
+| 0.2 | EVE login and characters | core 7, core 9 to 14, core 17 to 21, core 31, core 36, core 38 |
+| 0.3 | States, groups, the member and admin spaces, the audit log, in-game corporation roles, revocation on leaving, and each pilot's own characters (skills, location, wallet) | core 16, core 22 to 30, core 56 to 60; roles and revocation have no slices yet |
+| 0.4 | Live pages, leave alerts, confirmed emails, account recovery and the record kept after a member leaves | core 15, core 32 to 35, core 37; emails, recovery and that record have no slices yet |
+| 0.5 | Mumble on its own voice server, XMPP and Discord | core 43 to 46, core 61; the voice server's setup and Discord have no slices yet |
 | 0.6 | The installer and the Alliance Auth import | core 39 to 42, core 55 |
 | 0.7 | Taxes | the taxes milestone |
 | 0.8 | Audits | the audits milestone |
@@ -35,10 +35,28 @@ app; audits come before SRP because SRP's skill checks need the audits' skill hi
 Fleet activity tracking comes before the cutover because coalitions track fleet
 participation. Any release can be split further if it grows.
 
+Each slice ships in the first release that uses it: the audit log (core 16) comes with the
+admin pages that write to it in 0.3, and Valkey pub/sub (core 15) with the live pages in
+0.4. A pilot's own characters (core 59) come in 0.3, right after the ESI client, so the app
+is useful for one's own characters long before the audits in 0.8, which add history to the
+same reads.
+
 Each slice is one pull request small enough to review in about 15 minutes, and ships with
 the tests named beside it. **Decision** marks a slice that waits on a choice from the
 maintainer; it is not started until that choice is written down. **Decided** marks one
 whose choice is written down, with the date it was made.
+
+## Every release
+
+- **Upgrades keep the data.** From 0.3 on, each release upgrades an install of the release
+  before it. Its release notes give the upgrade steps, starting with a backup of the
+  database; its migrations (core 12) run at startup; and the upgrade test (core 60) passes
+  before it is tagged.
+- **Outside hosts are added on purpose.** Outgoing HTTPS reaches only a fixed list of hosts
+  in the code ([architecture.md](architecture.md#boundaries)). A release that adds a
+  service, such as email in 0.4 or Discord in 0.5, adds its host in a slice of its own,
+  with any secret it needs kept as a Podman secret, a fuzzed parser for its replies and a
+  simulation with the service down.
 
 ## Framework (done)
 
@@ -124,6 +142,7 @@ Built so far: every slice of 0.1 (core 1 to 6, core 8, core 47 to 54), released 
 | core 56 | Admin frame for the admin space at `/admin/`: its routes, its menu (links a user can't use are left out), and the per-page permission check the router runs before a page, deny by default; member pages take the user from the session, never from the request ([architecture.md](architecture.md#member-and-admin-spaces)) (needs core 16, core 29) | unit: every admin route names a permission, and a route without one fails the check; a request without the permission is refused before the page runs; the menu leaves out links the user can't use; removing the last person who holds every admin permission from a group, dropping such a permission from that person's last group, or deleting that group is refused |
 | core 57 | First admin pages: users, states, groups, permissions and join requests (needs core 56) | unit: each page requires its permission; each action writes an audit-log entry |
 | core 58 | Member-space groups page: the user's groups and requests, taken from the session (needs core 28, core 36) | unit |
+| core 59 | My characters: a member-space page showing each of the user's own characters' skills and skill queue, location and ship, and wallet balance, read through the ESI client and taken from the session. The pilot grants the scopes these reads need character by character, through a second EVE login that asks for them; no one else's characters are shown. Audits 2 and 5 later add history to these reads (needs core 18, core 22 to 26, core 36, core 38) | unit; simulation with ESI down, a refused token refresh and a character whose scopes no longer cover a read |
 | core 37 | Leave alerts | unit; simulation |
 
 ### Importer
@@ -144,6 +163,7 @@ Built so far: every slice of 0.1 (core 1 to 6, core 8, core 47 to 54), released 
 | core 44 | **Decided (2026-10-23):** the service manages accounts on the coalition's existing XMPP server, Openfire, through its REST API plugin, unless a check of what most coalitions run finds something else. An XMPP server written in Zig follows 1.0 and removes the Java dependency | - |
 | core 45 | Mumble: register as the authenticator over the Ice messages from core 43, then account and role sync. Mumble runs on its own voice server (decided 2026-10-26); Ice travels only inside the WireGuard tunnel across the private network, is reachable only on the tunnel's address, and every call into Mumble carries the Ice secret; the app's callback listener accepts only the voice server's tunnel address, and core 43 confirms whether Mumble's callbacks carry the secret too ([architecture.md](architecture.md#voice-server)) | unit; simulation with Mumble down, a Mumble restart, truncated or malformed Ice messages, an Ice call into Mumble without the right secret refused, and an Ice connection to the app from any address but the voice server's tunnel address refused |
 | core 46 | XMPP account and role sync through Openfire's REST API (core 44) | unit; fuzz the Openfire response parser; simulation with Openfire down and with error or malformed replies |
+| core 61 | Voice server test in CI: the voice server's setup boots in a throwaway VM of its own beside core 53's, with SELinux enforcing and the WireGuard tunnel between them. The app registers as Mumble's authenticator across the tunnel and a role sync goes through; Ice is refused from a public address and from a private address outside the tunnel; any AVC denial fails the job (needs core 45, core 54 and the voice server's setup) | the CI job itself; it also proves it can fail, with Ice published on a public address |
 
 ### Deployment
 
@@ -162,6 +182,7 @@ built before core 36, the first pages, even though it is listed here. The requir
 | core 52 | Rootless Podman Quadlet units in `deploy/`: one pod on `pasta` networking that publishes only nginx's port, unprivileged, read-only root, `:Z` volumes (private to the pod) mounted only where needed, the token key (core 38), the origin certificate's key, the Ice secret and the Openfire API key mounted as Podman secrets readable only by the service user, `LimitCORE=0` and `Ulimit=core=0` in the app's unit, the service's Ice listener published only on the WireGuard tunnel's private address, never on a public one, never privileged or unlabeled (needs a server binary from core 2 and core 3) | CI builds the image and runs Quadlet's dry-run generator on each unit; the app unit's dry-run output contains `LimitCORE=0` and `--ulimit core=0`, publishes no port to a public address except nginx's, and mounts the origin key as a secret |
 | core 53 | **Decided (2026-12-04):** the SELinux test runs in CI, replacing the planned test server: a job on GitHub's hosted Ubuntu runner boots AlmaLinux 10's cloud image, pinned by SHA-256, as a throwaway VM under KVM, and runs core 54's checks inside it as root. The VM holds no secrets and is gone with the runner, so a pull request's code runs there as it already runs in every other CI job ([architecture.md](architecture.md#how-deployment-is-tested)) | the CI job itself; a changed pin or a VM that doesn't power off fails it |
 | core 54 | SELinux enforcing smoke test: start the units on AlmaLinux 10, send a smoke request through Cloudflare's ranges and one from outside them, fail on any AVC denial, if nginx sees a peer other than the real one, or if the request from outside the ranges isn't refused. It runs in core 53's throwaway VM, with self-signed certificates, generated secrets and test addresses inside and outside the ranges (needs core 48, core 49, core 52, core 53) | the script itself (`deploy/ci/selinux-smoke.sh`); it also proves its denial check can fail, with a container reading an unlabeled file |
+| core 60 | Upgrade test: in core 53's VM, install the release before this one from its tag, seed its database, upgrade to the new build, and check that the migrations ran, the seeded rows are intact and the page still answers. From 0.3 on, a release isn't tagged until it passes (needs core 12, core 54) | the CI job itself; it also proves it can fail, with a migration that drops a seeded column |
 
 ### After the core works
 
@@ -189,7 +210,8 @@ Release 0.7.
 
 ## Audits
 
-Release 0.8.
+Release 0.8. Skills and the wallet are first read in core 59 (0.3); audits 2 and 5 add
+their history.
 
 | # | Slice | Tests |
 | --- | --- | --- |
