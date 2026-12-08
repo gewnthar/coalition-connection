@@ -116,6 +116,44 @@ pub const esi_error_limit_floor: u32 = 10;
 /// to the scheduler instead of spinning.
 pub const esi_retries_max: u32 = 3;
 
+// ---- Outgoing HTTPS ------------------------------------------------------------------
+
+/// Worker threads that run outgoing HTTPS. Reason: std's TLS client blocks, so each
+/// exchange in progress holds a thread; logins need one or two calls each and ESI is
+/// rate-limited per route, so four keep logins prompt while ESI work queues behind them,
+/// and each thread costs a stack and four TLS buffers.
+pub const outgoing_workers_max: u32 = 4;
+
+/// Outgoing requests accepted at once, running or waiting for a worker. Reason: matches
+/// `esi_requests_in_flight_max`, whose response buffers the replies land in.
+pub const outgoing_requests_max: u32 = esi_requests_in_flight_max;
+
+/// Time allowed for a TCP connect to one address. Reason: EVE's hosts answer within a
+/// second; a dead address must not hold a worker for the kernel's two minutes.
+pub const outgoing_connect_timeout_ms: u32 = 5_000;
+
+/// Time allowed for each read or write once connected. Reason: a stalled server must not
+/// hold a worker; ten seconds covers a slow ESI page between packets.
+pub const outgoing_step_timeout_ms: u32 = 10_000;
+
+/// Time allowed for a whole exchange; no read or write starts after it. Reason: stops a
+/// server that trickles bytes inside the step timeout. DNS lookups follow resolv.conf's
+/// own timeout, which std caps at 60 seconds.
+pub const outgoing_request_timeout_ms: u32 = 30_000;
+
+/// Room for one DNS lookup's results. Reason: std's lookup puts every address before the
+/// caller takes any, and blocks for ever when the queue is full. Its DNS path reads one
+/// 512-byte reply per query (A and AAAA); after the 12-byte header and the question, an
+/// A record takes at least 16 bytes, so two replies hold under 64 addresses, plus the
+/// canonical name. /etc/hosts is the host's own file and lists EVE's names at most once.
+pub const outgoing_dns_results_max: u32 = 64;
+
+/// Each of a worker's four TLS buffers (socket in and out, TLS in and out), at most.
+/// Reason: std's TLS client needs room for one whole record, 16 KiB of plaintext plus its
+/// overhead. The TLS write buffer is 16 KiB exactly, one record's plaintext, since std
+/// encrypts a flush into a single record.
+pub const outgoing_tls_buffer_size: u32 = std.crypto.tls.max_ciphertext_record_len;
+
 // ---- HTTP and live updates -----------------------------------------------------------
 
 /// Client connections (pages and websockets). Reason: nginx sits in front; this bounds
@@ -559,6 +597,11 @@ pub const memory_table = [_]MemoryRow{
         .size = esi_response_size_max,
     },
     .{
+        .name = "Outgoing TLS buffers, four per worker",
+        .count = outgoing_workers_max * 4,
+        .size = outgoing_tls_buffer_size,
+    },
+    .{
         .name = "Postgres receive buffer, one per connection",
         .count = postgres_connections_max,
         .size = postgres_message_size_max,
@@ -727,6 +770,8 @@ test "constants: limits are positive and consistent" {
     try std.testing.expect(states_max > 0);
     try std.testing.expect(esi_requests_in_flight_max <= http_connections_max);
     try std.testing.expect(memory_budget_bytes >= esi_response_size_max);
+    try std.testing.expect(outgoing_connect_timeout_ms < outgoing_request_timeout_ms);
+    try std.testing.expect(outgoing_step_timeout_ms < outgoing_request_timeout_ms);
 }
 
 test "constants: the memory table fits the budget" {
@@ -895,12 +940,13 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, websocket_connections_max) * websocket_message_size_max +
         live_events_backlog_bytes_max +
         @as(u64, esi_requests_in_flight_max) * esi_response_size_max +
+        @as(u64, outgoing_workers_max) * 4 * outgoing_tls_buffer_size +
         @as(u64, postgres_connections_max) * postgres_message_size_max +
         @as(u64, valkey_connections_max) * valkey_message_size_max +
         io_ring_size_max +
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 14), rows);
+    try std.testing.expectEqual(@as(u32, 15), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }
