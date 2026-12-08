@@ -48,6 +48,25 @@ pub const sso_scope_size_max: u32 = 64;
 pub const sso_authorize_url_size_max: u32 = 256 + 3 * sso_callback_url_size_max +
     3 * sso_client_id_size_max + sso_scopes_max * (3 * sso_scope_size_max + 3);
 
+/// Longest EVE SSO access token (a JWT) the login checks. Reason: EVE's tokens are about
+/// 1 KB, growing with the scopes asked for; 4096 bounds the one decode buffer on the stack.
+pub const sso_jwt_size_max: u32 = 4096;
+
+/// Signing keys the token check is handed at once. Reason: EVE publishes two (one RS256,
+/// one ES256); four leaves room for a key rotation.
+pub const sso_jwt_keys_max: u32 = 4;
+
+/// Longest key ID a signing key or a token header may name. Reason: EVE's are under 32
+/// bytes.
+pub const sso_jwt_key_id_size_max: u32 = 64;
+
+/// Longest character name a token may carry, in bytes. Reason: EVE caps names at 37
+/// characters; 64 leaves room without a buffer that matters.
+pub const sso_character_name_size_max: u32 = 64;
+
+/// Longest owner hash a token may carry. Reason: EVE's is 28 base64 characters.
+pub const sso_owner_hash_size_max: u32 = 64;
+
 // ---- Tokens at rest ------------------------------------------------------------------
 
 /// Longest token the token module encrypts, in bytes, and the size of its fixed buffers.
