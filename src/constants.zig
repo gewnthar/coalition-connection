@@ -339,6 +339,20 @@ pub const valkey_reply_depth_max: u32 = 4;
 /// waiting for the rest of it.
 pub const valkey_line_size_max: u32 = 4 * 1024;
 
+/// How long a Valkey command may wait for its reply before its connection is closed.
+/// Reason: Valkey answers the commands sessions and queues send in well under a
+/// millisecond on the same host, so one still unanswered after this is stuck (a dead
+/// server, a full network buffer); closing the connection frees its slot.
+pub const valkey_command_timeout_ns: u64 = 2 * std.time.ns_per_s;
+
+/// How long a new Valkey connection may take to log in (HELLO with AUTH) before it is
+/// closed. Reason: a login is one round trip on the same host, far under this.
+pub const valkey_login_timeout_ns: u64 = 5 * std.time.ns_per_s;
+
+/// Largest expiry, in seconds, a Valkey key may be given. Reason: the longest-lived keys
+/// are sessions, and no session outlives 30 days; a longer expiry is a caller's bug.
+pub const valkey_expiry_seconds_max: u32 = 30 * 24 * 60 * 60;
+
 /// Largest audit-log entry. Reason: an entry records who, what, when and a short reason.
 pub const audit_entry_size_max: u32 = 4 * 1024;
 
@@ -758,6 +772,13 @@ comptime {
     // than a login.
     assert(postgres_query_timeout_ns % tick_ns == 0 and postgres_login_timeout_ns % tick_ns == 0);
     assert(postgres_query_timeout_ns > 0 and postgres_query_timeout_ns <= postgres_login_timeout_ns);
+    // A Valkey deadline is a whole number of simulated ticks, and a command gets less time
+    // than a login.
+    assert(valkey_command_timeout_ns % tick_ns == 0 and valkey_login_timeout_ns % tick_ns == 0);
+    assert(valkey_command_timeout_ns > 0 and valkey_command_timeout_ns <= valkey_login_timeout_ns);
+    // One connection stays for pub/sub, so commands get at least one of their own.
+    assert(valkey_connections_max >= 2);
+    assert(valkey_expiry_seconds_max > 0);
     // The placeholder check keeps one bit per parameter in a u64, and shifts 1 by the count.
     assert(postgres_parameters_max > 0 and postgres_parameters_max < 64);
     assert(postgres_columns_max > 0);
