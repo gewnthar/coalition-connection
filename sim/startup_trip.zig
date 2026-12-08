@@ -345,6 +345,7 @@ pub fn main(init: std.process.Init.Minimal) void {
         .stop => |on| switch (on.on) {
             .real => stops.runReal(&startup, on.call, case),
             .sim => stops.runSim(&startup, on.call, case),
+            .epoll => stops.runEpoll(&startup, on.call, case),
         },
         .table_count => |call| stops.runCount(&startup, call, case),
         .http_response => |call| runResponseCase(&startup, call, case),
@@ -899,6 +900,8 @@ fn tableAgrees(table: *const connections.Table) bool {
 }
 
 pub const Real = cc.io.real.Real;
+/// The epoll type runs the real type's receive-and-cancel cases (sim/startup_trip_stops.zig).
+pub const Epoll = cc.io.epoll.Epoll;
 /// The real type's ring depth: operations it holds in flight before QueueFull.
 pub const slots_max: u32 = cc.constants.io_operations_in_flight_max;
 /// Sends the real type holds in flight before it refuses the next with SlotsKeptForAccepts; the
@@ -1280,7 +1283,8 @@ fn fillCancels(real: *Real, case: trip.Case) void {
 /// empty ring.
 /// Returns the listener, which is never closed: the case trips while the accept still
 /// waits on it, and the process ends.
-pub fn fillAccept(real: *Real, case: trip.Case) linux.fd_t {
+pub fn fillAccept(real: anytype, case: trip.Case) linux.fd_t {
+    comptime assert(@TypeOf(real) == *Real or @TypeOf(real) == *Epoll);
     assert(!armed);
     const in_flight_before = real.inFlight();
     assert(in_flight_before == send_slots_max + trip.cancels_fill or in_flight_before == 0);
@@ -1592,7 +1596,8 @@ fn kernelClock() cc.io.Instant {
 
 /// Polls until `completions` is full or `poll_attempts_max` polls come back empty, and
 /// returns how many arrived.
-pub fn drain(real: *Real, completions: []cc.io.Completion) u32 {
+pub fn drain(real: anytype, completions: []cc.io.Completion) u32 {
+    comptime assert(@TypeOf(real) == *Real or @TypeOf(real) == *Epoll);
     assert(!armed);
     assert(completions.len > 0 and completions.len <= slots_max);
     var count: u32 = 0;
