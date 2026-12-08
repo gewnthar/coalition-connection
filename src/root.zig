@@ -14,6 +14,7 @@ pub const cloudflare_ranges = @import("deploy/cloudflare_ranges.zig");
 
 // Components, in build order.
 pub const sso = @import("sso/root.zig");
+pub const net = @import("net/root.zig");
 pub const esi = @import("esi/root.zig");
 pub const access = @import("access/root.zig");
 pub const storage = @import("storage/root.zig");
@@ -37,6 +38,7 @@ test {
     _ = overflow_user;
     _ = cloudflare_ranges;
     _ = sso;
+    _ = net;
     _ = esi;
     _ = access;
     _ = storage;
