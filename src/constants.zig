@@ -294,6 +294,24 @@ pub const postgres_scram_salt_size_max: u32 = 64;
 /// signature.
 pub const postgres_scram_message_size_max: u32 = 512;
 
+/// Most parameters one statement binds. Reason: the app's statements bind a handful of
+/// values each; bounds the Bind message and the placeholder check done at compile time.
+pub const postgres_parameters_max: u16 = 32;
+
+/// Most columns one result row may carry. Reason: the app's queries name a few columns
+/// each; a row description wider than this is refused before a row is read.
+pub const postgres_columns_max: u16 = 64;
+
+/// How long a query may wait for its ReadyForQuery before its connection is closed.
+/// Reason: the app's queries are short lookups and writes that finish in milliseconds, so
+/// a query still running after this is stuck (a lock wait, a dead server); closing the
+/// connection frees its slot and Postgres rolls back what the query had done.
+pub const postgres_query_timeout_ns: u64 = 5 * std.time.ns_per_s;
+
+/// How long a new connection may take to log in before it is closed. Reason: a login is
+/// a few round trips plus one SCRAM key derivation, far under this on a local network.
+pub const postgres_login_timeout_ns: u64 = 10 * std.time.ns_per_s;
+
 /// Valkey connections, including one for pub/sub. Reason: Valkey is single-threaded, so
 /// more connections add no throughput.
 pub const valkey_connections_max: u32 = 8;
@@ -736,6 +754,13 @@ comptime {
     // than a connection waiting for its next one.
     assert(http_read_timeout_ns > 0 and http_read_timeout_ns <= http_write_timeout_ns);
     assert(http_write_timeout_ns <= http_idle_timeout_ns);
+    // A Postgres deadline is a whole number of simulated ticks, and a query gets less time
+    // than a login.
+    assert(postgres_query_timeout_ns % tick_ns == 0 and postgres_login_timeout_ns % tick_ns == 0);
+    assert(postgres_query_timeout_ns > 0 and postgres_query_timeout_ns <= postgres_login_timeout_ns);
+    // The placeholder check keeps one bit per parameter in a u64, and shifts 1 by the count.
+    assert(postgres_parameters_max > 0 and postgres_parameters_max < 64);
+    assert(postgres_columns_max > 0);
     assert(server_completions_batch > 0 and server_completions_batch <= io_operations_in_flight_max);
     assert(http_response_buffers_max <= std.math.maxInt(u16));
     // The backlog holds at least one event of the largest size.

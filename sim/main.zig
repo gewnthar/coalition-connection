@@ -14,7 +14,9 @@
 //! (sim/accepts.zig), a fourth sticks sends and drops their connections on a write
 //! deadline, as the server loop will (sim/drops.zig), and a fifth drives byte-at-a-time
 //! clients through the connection state machine with receives, deadlines, drops and
-//! cancels (sim/receives.zig). As
+//! cancels (sim/receives.zig), and a sixth runs Postgres queries through the pool against
+//! a scripted server, with logins and answers that hang past their deadlines
+//! (sim/pg_queries.zig). As
 //! components land, each one joins this loop as a real workload (logins, ESI polling, live
 //! updates). A failing seed replays exactly. On seed 1, the seed CI runs, each workload's
 //! trace and counts must also equal the values pinned below, so a change in what a run
@@ -28,6 +30,7 @@ const connection_workload = @import("connections.zig");
 const accept_workload = @import("accepts.zig");
 const drop_workload = @import("drops.zig");
 const receive_workload = @import("receives.zig");
+const pg_query_workload = @import("pg_queries.zig");
 
 const io = cc.io;
 const constants = cc.constants;
@@ -76,6 +79,8 @@ const pinned = struct {
     const drops: Pin = .{ .trace = 0x498bfd03c452efde, .counts = 0x4f740b1b9d67a17f };
     /// Moved when each client began spelling its connection's id and cancels began to miss.
     const receives: Pin = .{ .trace = 0xb02bb48413142ef7, .counts = 0xad2a1731be61b9d9 };
+    /// Added with the Postgres query workload.
+    const pg_queries: Pin = .{ .trace = 0x0ae31a47222c8cd8, .counts = 0x695631fcb56ce995 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -294,6 +299,7 @@ pub fn main() SimError!void {
     try runAccepts(seed);
     try runDrops(seed);
     try runReceives(seed);
+    try runPgQueries(seed);
 }
 
 /// Runs the placeholder send workload above on its own table and prints what it did.
@@ -400,6 +406,22 @@ fn runDrops(seed: u64) SimError!void {
     try checkPinned(seed, "drops", "trace", drops.trace, pinned.drops.trace);
     try checkPinned(seed, "drops", "counts", digest(drops), pinned.drops.counts);
     std.debug.print("sim: drops trace={x:0>16} ok\n", .{drops.trace});
+}
+
+/// Runs the Postgres query workload (sim/pg_queries.zig) and prints what it did.
+fn runPgQueries(seed: u64) SimError!void {
+    const queries = pg_query_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the Postgres query workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: pg logins={d} login_timeouts={d} queries={d} refused={d} ticks={d}\n", .{ queries.logins, queries.login_timeouts, queries.queries, queries.refused, queries.ticks });
+    std.debug.print("sim: pg completed={d} server_errors={d} timeouts={d} rows={d} bytes={d}\n", .{ queries.completed, queries.server_errors, queries.timeouts, queries.rows, queries.bytes });
+    std.debug.print("sim: pg left_in_transaction={d}\n", .{queries.left_in_transaction});
+    assert(queries.completed + queries.server_errors + queries.timeouts == queries.queries);
+    assert(queries.logins >= 1);
+    try checkPinned(seed, "pg", "trace", queries.trace, pinned.pg_queries.trace);
+    try checkPinned(seed, "pg", "counts", digest(queries), pinned.pg_queries.counts);
+    std.debug.print("sim: pg trace={x:0>16} ok\n", .{queries.trace});
 }
 
 /// Runs the receive workload (sim/receives.zig) and prints what it did.
