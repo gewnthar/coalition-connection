@@ -19,6 +19,7 @@ pub const esi = @import("esi/root.zig");
 pub const access = @import("access/root.zig");
 pub const storage = @import("storage/root.zig");
 pub const valkey = @import("valkey/root.zig");
+pub const sessions = @import("sessions/root.zig");
 pub const pg = @import("pg/root.zig");
 pub const html = @import("html/root.zig");
 pub const tokens = @import("tokens/root.zig");
@@ -43,6 +44,7 @@ test {
     _ = access;
     _ = storage;
     _ = valkey;
+    _ = sessions;
     _ = pg;
     _ = html;
     _ = tokens;

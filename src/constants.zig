@@ -353,6 +353,16 @@ pub const valkey_login_timeout_ns: u64 = 5 * std.time.ns_per_s;
 /// are sessions, and no session outlives 30 days; a longer expiry is a caller's bug.
 pub const valkey_expiry_seconds_max: u32 = 30 * 24 * 60 * 60;
 
+/// How long a session lasts from its login, in seconds. Reason: a week keeps a pilot
+/// logged in across a normal play schedule, while a stolen cookie stops working within
+/// days; logging out ends a session sooner.
+pub const session_lifetime_seconds: u32 = 7 * 24 * 60 * 60;
+
+/// How long a login's state and PKCE verifier wait in Valkey for EVE's callback, in
+/// seconds. Reason: a pilot gets through EVE's login page in a minute or two; ten minutes
+/// covers a slow one, and an abandoned login's verifier is gone soon after.
+pub const login_wait_seconds: u32 = 10 * 60;
+
 /// Largest audit-log entry. Reason: an entry records who, what, when and a short reason.
 pub const audit_entry_size_max: u32 = 4 * 1024;
 
@@ -779,6 +789,10 @@ comptime {
     // One connection stays for pub/sub, so commands get at least one of their own.
     assert(valkey_connections_max >= 2);
     assert(valkey_expiry_seconds_max > 0);
+    // Sessions and waiting logins are Valkey keys, so their expiries are valid ones, and a
+    // login waits far less time than the session it starts lasts.
+    assert(session_lifetime_seconds > 0 and session_lifetime_seconds <= valkey_expiry_seconds_max);
+    assert(login_wait_seconds > 0 and login_wait_seconds < session_lifetime_seconds);
     // The placeholder check keeps one bit per parameter in a u64, and shifts 1 by the count.
     assert(postgres_parameters_max > 0 and postgres_parameters_max < 64);
     assert(postgres_columns_max > 0);
