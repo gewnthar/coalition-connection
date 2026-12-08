@@ -58,6 +58,12 @@ explicit inputs and outputs. The rules that keep it that way:
 - **Only `esi` calls ESI.** Other components queue requests and get back a body or an
   error. The ESI client alone knows the rate-limit state, so no component can starve
   another or trip the error limit.
+- **Outgoing HTTPS reaches a fixed list of hosts.** The list is in `src/net/hosts.zig`:
+  EVE's login and ESI hosts so far. A release that adds a service adds its host there on
+  purpose, in a slice of its own, with any secret it needs as a Podman secret: the
+  sending service for [email](#email) in 0.4, Discord in 0.5, and zKillboard in 0.9 if SRP
+  reads killmail links from it. Openfire runs on each coalition's own server, so its
+  address is the list's one entry that comes from the config file, read once at startup.
 - **`access` decides; it does not act.** It computes each user's state, groups and
   permissions as a pure function of its inputs and emits change events. `services` and
   `live` act on those events.
@@ -438,7 +444,8 @@ SELinux mode.
 | Local-only listener | Unit tests; simulation with a non-local peer refused |
 | Cloudflare-only traffic | The SELinux smoke test sends a request from outside the ranges and expects it refused |
 | Quadlet units | CI builds the image and runs Quadlet's dry-run generator on each unit |
-| Voice link | No slice yet: with the voice server's setup, a check that Ice is refused from a public address and from a private address outside the tunnel |
+| Voice link | Roadmap core 61, with the voice server's setup: the voice server boots in a throwaway VM of its own beside the app's, and the job fails on any AVC denial or if Ice is reached from a public address or from a private address outside the tunnel |
+| Upgrades | Roadmap core 60, from 0.3 on: in the SELinux test's VM, install the previous release from its tag, seed its database, upgrade to the new build, and check the migrations, the seeded rows and the page |
 | SELinux | In CI, in a throwaway AlmaLinux 10 VM with SELinux enforcing: start the units, send a smoke request, and fail on any AVC denial, if nginx sees a peer other than the real one, or if a request from outside the ranges gets through |
 
 GitHub's hosted runners are Ubuntu, and a container can't enforce SELinux: it shares the
