@@ -276,7 +276,7 @@ fn send(w: *Workload, command: commands.Command) Error!commands.Result {
     }
     const reply = resp3.decode(answer, &static.values) catch return error.InvariantBroken;
     if (reply.consumed != answer.len) return error.InvariantBroken;
-    const result = commands.parse(kind, static.values[0..reply.count]) catch return error.InvariantBroken;
+    const result = commands.parse(kind, commands.pushedOf(command), static.values[0..reply.count]) catch return error.InvariantBroken;
     assert((result == .refused) == (w.fault == .refused));
     return result;
 }

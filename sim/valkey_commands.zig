@@ -8,7 +8,9 @@
 //! push or a pop) on keys and values built from its number, and the server checks the
 //! bytes the client wrote against a copy built here apart from the encoder. Then it draws
 //! its answer: the command's reply (a value or a null, a flag, a length), an error, a
-//! reply of a type the command can't get (which closes the connection), an answer that
+//! reply of a type the command can't get (which closes the connection), a push's list
+//! length as long as the values pushed or longer, a shorter one (which the client refuses,
+//! keeping the connection since the reply was whole), an answer that
 //! starts on or after the command's deadline, or no answer at all. A closed connection
 //! logs in again only once the pool's retry time has passed. Answers arrive
 //! after a drawn delay, a drawn number of bytes a tick, so replies split at every byte.
@@ -16,7 +18,7 @@
 //!
 //! Checked as the run goes:
 //!   - each job ends exactly once, the way its answer was drawn: the result the server
-//!     meant, the error it sent, a closed connection, or a timeout; a command whose answer starts in time never
+//!     meant, the error it sent, a short push, a closed connection, or a timeout; a command whose answer starts in time never
 //!     times out, and one whose answer is late or missing always does;
 //!   - a reply is taken only once all of it has arrived, and it takes all the bytes sent;
 //!   - a login or command completes only before its deadline, and the pool closes a
@@ -58,6 +60,10 @@ const late_percent: u32 = 3;
 const error_percent: u32 = 10;
 /// Percent of answers of a type the command can't get, which close the connection.
 const broken_percent: u32 = 3;
+/// Percent of push answers naming a list shorter than the values pushed, and the most a
+/// push's list may hold beyond them (0 extra: exactly as many as pushed).
+const short_percent: u32 = 10;
+const push_extra_max: u32 = 3;
 
 const command_ticks: u64 = constants.valkey_command_timeout_ns / constants.tick_ns;
 const login_ticks: u64 = constants.valkey_login_timeout_ns / constants.tick_ns;
@@ -87,13 +93,19 @@ pub const Counts = struct {
     nulls: u64 = 0,
     server_errors: u64 = 0,
     broken: u64 = 0,
+    /// Pushes refused because their reply named fewer values than they pushed.
+    pushes_short: u64 = 0,
+    /// Pushes whose reply, taken, named exactly the values pushed, and those naming more (a
+    /// list that held values before).
+    pushes_exact: u64 = 0,
+    pushes_long: u64 = 0,
     timeouts: u64 = 0,
     bytes: u64 = 0,
     ticks: u64 = 0,
     trace: u64 = fnv_offset,
 };
 
-const Outcome = enum(u8) { result, server_error, broken, timeout };
+const Outcome = enum(u8) { result, server_error, broken, short, timeout };
 
 /// A connection as the client and the scripted server both see it.
 const Connection = struct {
@@ -108,6 +120,8 @@ const Connection = struct {
     deadline: u64 = 0,
     job: ?u32 = null,
     kind: commands.Kind = .hello,
+    /// Values the job's push sent (`commands.pushedOf`), 0 for any other command.
+    pushed: u32 = 0,
     expected: Outcome = .result,
     /// The result the server meant, when `expected` is `.result`.
     expected_result: commands.Result = .ok,
@@ -164,6 +178,7 @@ fn end(w: *Workload, slot: u32, outcome: Outcome, tick: u64) Error!void {
         .result => w.counts.completed += 1,
         .server_error => w.counts.server_errors += 1,
         .broken => w.counts.broken += 1,
+        .short => w.counts.pushes_short += 1,
         .timeout => w.counts.timeouts += 1,
     }
     fold(w, (tick << 32) | (@as(u64, job) << 8) | @backingInt(outcome));
@@ -201,6 +216,7 @@ fn logins(w: *Workload, tick: u64) Error!void {
         }) catch return error.InvariantBroken;
         try serverRead(connection.request[0..length], &.{ "HELLO", "3", "AUTH", username, password });
         connection.kind = .hello;
+        connection.pushed = 0;
         connection.deadline = w.pool.deadline(slot);
         connection.delivered = 0;
         const answer = if (percent(w, login_refuse_percent)) hello_refused else hello_accepted;
@@ -314,6 +330,7 @@ fn submit(w: *Workload, tick: u64) Error!void {
         try serverRead(connection.request[0..length], drawn.arguments[0..drawn.count]);
         connection.job = job;
         connection.kind = std.meta.activeTag(drawn.command);
+        connection.pushed = commands.pushedOf(drawn.command);
         connection.deadline = w.pool.deadline(slot);
         try script(w, slot, job, tick);
         w.submitted += 1;
@@ -357,11 +374,7 @@ fn script(w: *Workload, slot: u32, job: u32, tick: u64) Error!void {
             connection.expected_result = .{ .flag = flag };
             break :blk if (flag) ":1\r\n" else ":0\r\n";
         },
-        .push => blk: {
-            const list_length: u64 = 1 + job;
-            connection.expected_result = .{ .length = list_length };
-            break :blk std.mem.print(&connection.answer, ":{d}\r\n", .{list_length}) catch return error.InvariantBroken;
-        },
+        .push => try pushAnswer(w, connection),
     };
     // A formatted answer is already in place; a literal one is copied in.
     if (@intFromPtr(answer.ptr) != @intFromPtr(&connection.answer)) @memcpy(connection.answer[0..answer.len], answer);
@@ -375,6 +388,24 @@ fn script(w: *Workload, slot: u32, job: u32, tick: u64) Error!void {
         connection.ready_tick = tick + command_ticks + delay(w) - 1;
     }
     assert(connection.answer_length > 0);
+}
+
+/// Writes a push's answer: a list of as many values as pushed or more, or one shorter
+/// that the client must refuse.
+fn pushAnswer(w: *Workload, connection: *Connection) Error![]const u8 {
+    // submit sets the push's count, and script draws a timeout only after this.
+    assert(connection.pushed >= 1 and connection.pushed <= push_values_max);
+    assert(connection.expected == .result);
+    const random = w.random.random();
+    const list_length: u64 = if (percent(w, short_percent)) blk: {
+        connection.expected = .short;
+        break :blk random.uintLessThan(u32, connection.pushed);
+    } else blk: {
+        const extra = random.uintAtMost(u32, push_extra_max);
+        connection.expected_result = .{ .length = connection.pushed + extra };
+        break :blk connection.pushed + extra;
+    };
+    return std.mem.print(&connection.answer, ":{d}\r\n", .{list_length}) catch error.InvariantBroken;
 }
 
 /// Hands each connection waiting for an answer the bytes due this tick, and takes the
@@ -410,12 +441,19 @@ fn take(w: *Workload, slot: u32, tick: u64) Error!void {
         else => return error.InvariantBroken,
     };
     if (reply.consumed != connection.answer_length) return error.InvariantBroken;
-    const result = commands.parse(connection.kind, connection.values[0..reply.count]) catch |err| switch (err) {
+    const result = commands.parse(connection.kind, connection.pushed, connection.values[0..reply.count]) catch |err| switch (err) {
         // The connection no longer follows the protocol: the loop closes it.
         error.ReplyUnexpected => {
             if (connection.job == null) return error.InvariantBroken;
             try end(w, slot, .broken, tick);
             w.pool.close(slot, now(tick));
+            return;
+        },
+        // The reply was whole, so the connection stays: only the push fails.
+        error.PushLengthShort => {
+            if (connection.job == null or connection.kind != .push) return error.InvariantBroken;
+            try end(w, slot, .short, tick);
+            w.pool.release(slot);
             return;
         },
     };
@@ -426,6 +464,9 @@ fn take(w: *Workload, slot: u32, tick: u64) Error!void {
     } else {
         if (!resultsEqual(result, connection.expected_result)) return error.InvariantBroken;
         if (result == .value and result.value == null) w.counts.nulls += 1;
+        if (result == .length) {
+            if (result.length == connection.pushed) w.counts.pushes_exact += 1 else w.counts.pushes_long += 1;
+        }
         try end(w, slot, .result, tick);
     }
     w.pool.release(slot);
@@ -500,7 +541,7 @@ fn runOnce(seed: u64, w: *Workload) Error!Counts {
     if (tick == constants.sim_ticks_max) return error.InvariantBroken;
     for (w.ended) |ended| if (!ended) return error.InvariantBroken;
     const c = w.counts;
-    if (c.completed + c.server_errors + c.broken + c.timeouts != jobs_total) return error.InvariantBroken;
+    if (c.completed + c.server_errors + c.broken + c.pushes_short + c.timeouts != jobs_total) return error.InvariantBroken;
     if (c.commands != jobs_total) return error.InvariantBroken;
     assert(w.pool.count(.busy) == 0);
     assert(w.submitted == jobs_total);
