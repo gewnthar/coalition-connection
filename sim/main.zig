@@ -16,7 +16,9 @@
 //! clients through the connection state machine with receives, deadlines, drops and
 //! cancels (sim/receives.zig), and a sixth runs Postgres queries through the pool against
 //! a scripted server, with logins and answers that hang past their deadlines
-//! (sim/pg_queries.zig), and a seventh does the same for Valkey's login and commands
+//! (sim/pg_queries.zig), another boots databases through the schema migrations while
+//! steps are refused and connections are lost before and after their commits
+//! (sim/pg_migrations.zig), and a seventh does the same for Valkey's login and commands
 //! (sim/valkey_commands.zig), and an eighth logs pilots in, serves their requests and logs
 //! them out through sessions and waiting logins in a scripted Valkey (sim/sessions.zig). As
 //! components land, each one joins this loop as a real workload (logins, ESI polling, live
@@ -33,6 +35,7 @@ const accept_workload = @import("accepts.zig");
 const drop_workload = @import("drops.zig");
 const receive_workload = @import("receives.zig");
 const pg_query_workload = @import("pg_queries.zig");
+const pg_migration_workload = @import("pg_migrations.zig");
 const valkey_command_workload = @import("valkey_commands.zig");
 const session_workload = @import("sessions.zig");
 
@@ -85,6 +88,8 @@ const pinned = struct {
     const receives: Pin = .{ .trace = 0xb02bb48413142ef7, .counts = 0xad2a1731be61b9d9 };
     /// Added with the Postgres query workload.
     const pg_queries: Pin = .{ .trace = 0x0ae31a47222c8cd8, .counts = 0x695631fcb56ce995 };
+    /// Added with the Postgres migration workload.
+    const pg_migrations: Pin = .{ .trace = 0x1bd2035168200270, .counts = 0x936b55b76967eee5 };
     /// Added with the Valkey command workload; moved when push answers began naming lists
     /// as long as the values pushed, longer or shorter, and short ones got their own count.
     const valkey_commands: Pin = .{ .trace = 0x8563d03db6811040, .counts = 0x9ad6e103077de8ed };
@@ -309,6 +314,7 @@ pub fn main() SimError!void {
     try runDrops(seed);
     try runReceives(seed);
     try runPgQueries(seed);
+    try runPgMigrations(seed);
     try runValkeyCommands(seed);
     try runSessions(seed);
 }
@@ -433,6 +439,26 @@ fn runPgQueries(seed: u64) SimError!void {
     try checkPinned(seed, "pg", "trace", queries.trace, pinned.pg_queries.trace);
     try checkPinned(seed, "pg", "counts", digest(queries), pinned.pg_queries.counts);
     std.debug.print("sim: pg trace={x:0>16} ok\n", .{queries.trace});
+}
+
+/// Runs the Postgres migration workload (sim/pg_migrations.zig) and prints what it did.
+fn runPgMigrations(seed: u64) SimError!void {
+    const m = pg_migration_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the Postgres migration workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: migrations boots={d} older_boots={d} migrated={d} newer_refused={d}\n", .{ m.boots, m.older_boots, m.migrated, m.newer_refused });
+    std.debug.print("sim: migrations steps_sent={d} committed={d} refused={d} lost_before={d} lost_after={d} lost_other={d} denied={d} bytes={d}\n", .{ m.steps_sent, m.committed, m.refused, m.lost_before, m.lost_after, m.lost_other, m.denied, m.bytes });
+    assert(m.committed + m.refused + m.lost_before == m.steps_sent);
+    assert(m.older_boots < m.boots);
+    // The pinned seed must reach every way a boot can end.
+    if (seed == pinned_seed) {
+        const reached = [_]u64{ m.older_boots, m.newer_refused, m.refused, m.lost_before, m.lost_after, m.lost_other, m.denied };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "migrations", "trace", m.trace, pinned.pg_migrations.trace);
+    try checkPinned(seed, "migrations", "counts", digest(m), pinned.pg_migrations.counts);
+    std.debug.print("sim: migrations trace={x:0>16} ok\n", .{m.trace});
 }
 
 /// Runs the Valkey command workload (sim/valkey_commands.zig) and prints what it did.
