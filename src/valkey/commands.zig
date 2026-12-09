@@ -9,7 +9,8 @@
 //!
 //! Inputs:
 //!   `encode`: a `Command` and a buffer of valkey_message_size_max bytes.
-//!   `parse`: the kind of command sent, and the values of its one decoded reply.
+//!   `parse`: the kind of command sent, how many values it pushed (`pushedOf`), and the
+//!   values of its one decoded reply.
 //!
 //! Outputs:
 //!   `encode`: the command's length in the buffer, or a named error for arguments outside
@@ -18,8 +19,10 @@
 //!   `parse`: a `Result`; `.refused` with the server's error line when it refused the
 //!   command (a refused login among them); or `error.ReplyUnexpected` when the reply is not
 //!   one the command can get. Like every error from `resp3.decode`, that means the
-//!   connection no longer follows the protocol: the caller closes it. Strings in a result
-//!   are slices of the reply's input.
+//!   connection no longer follows the protocol: the caller closes it. A push whose reply
+//!   names a list shorter than the values it pushed gets `error.PushLengthShort`: the reply
+//!   was whole, so the connection still follows the protocol, but the push can't be trusted
+//!   to have stored them all. Strings in a result are slices of the reply's input.
 //!
 //! Timeouts: a command has none of its own. The pool (pool.zig) gives each one a deadline
 //! and closes the connection of one that runs past it.
@@ -105,7 +108,24 @@ pub const ParseError = error{
     /// A reply the command can't get: the wrong type, more than one value where one is
     /// due, a count out of range, or a HELLO that didn't settle on RESP3.
     ReplyUnexpected,
+    /// A push's reply names a list shorter than the values the push sent. A longer list is
+    /// fine: the list may have held values before.
+    PushLengthShort,
 };
+
+/// How many values `command` pushes: its value count for a push, 0 for any other command.
+/// `parse` checks a push's reply against it. Only for a command `encode` accepted, so a
+/// push holds from 1 to push_values_max values.
+pub fn pushedOf(command: Command) u32 {
+    const pushed: u32 = switch (command) {
+        // A length past u32 is past push_values_max too: the assertion below names it.
+        .push => |push| std.math.cast(u32, push.values.len) orelse std.math.maxInt(u32),
+        .hello, .get, .set, .del, .expire, .pop => 0,
+    };
+    assert(pushed <= push_values_max);
+    assert((command == .push) == (pushed > 0));
+    return pushed;
+}
 
 /// Writes `command` into `buffer` and returns its length.
 pub fn encode(buffer: []u8, command: Command) EncodeError!u32 {
@@ -183,10 +203,13 @@ fn secondsText(text: *[seconds_digits_max]u8, seconds: u32) EncodeError![]const 
 }
 
 /// Reads the reply to a command of `kind` from its decoded values (`resp3.decode`'s table,
-/// cut to the reply's count).
-pub fn parse(kind: Kind, values: []const resp3.Value) ParseError!Result {
+/// cut to the reply's count). `pushed` is `pushedOf` the command sent: from 1 to
+/// push_values_max for a push, 0 for any other command.
+pub fn parse(kind: Kind, pushed: u32, values: []const resp3.Value) ParseError!Result {
     assert(values.len > 0);
     assert(values.len <= constants.valkey_reply_values_max);
+    assert((kind == .push) == (pushed > 0));
+    assert(pushed <= push_values_max);
     switch (values[0]) {
         .simple_error => |line| {
             // An error is one value: nothing may follow it.
@@ -218,9 +241,15 @@ pub fn parse(kind: Kind, values: []const resp3.Value) ParseError!Result {
                 return error.ReplyUnexpected,
             else => return error.ReplyUnexpected,
         },
-        // A push leaves at least the values it pushed.
+        // A list's length is never negative, and a push leaves at least the values it
+        // pushed.
         .push => switch (value) {
-            .integer => |number| if (number >= 1) .{ .length = @intCast(number) } else return error.ReplyUnexpected,
+            .integer => |number| if (number < 0)
+                return error.ReplyUnexpected
+            else if (number < pushed)
+                return error.PushLengthShort
+            else
+                .{ .length = @intCast(number) },
             else => return error.ReplyUnexpected,
         },
     };
@@ -290,10 +319,17 @@ fn expectEncoded(command: Command, expected: []const u8) !void {
 }
 
 /// Decodes `input` as one whole reply and parses it as the reply to `kind`.
+/// A push is taken to have sent one value.
 fn parseText(kind: Kind, input: []const u8, values: []resp3.Value) !Result {
+    return parsePushed(kind, if (kind == .push) 1 else 0, input, values);
+}
+
+/// Decodes `input` as one whole reply and parses it as the reply to `kind` with `pushed`
+/// values pushed.
+fn parsePushed(kind: Kind, pushed: u32, input: []const u8, values: []resp3.Value) !Result {
     const reply = try resp3.decode(input, values);
     try testing.expectEqual(input.len, reply.consumed);
-    return parse(kind, values[0..reply.count]);
+    return parse(kind, pushed, values[0..reply.count]);
 }
 
 test "commands: each command encodes as its arguments in order" {
@@ -360,13 +396,46 @@ test "commands: a reply of the wrong shape for its command is unexpected" {
         .{ .kind = .del, .input = ":2\r\n" },
         .{ .kind = .del, .input = ":-1\r\n" },
         .{ .kind = .expire, .input = "+OK\r\n" },
-        .{ .kind = .push, .input = ":0\r\n" },
+        .{ .kind = .push, .input = ":-1\r\n" },
         .{ .kind = .push, .input = "_\r\n" },
         .{ .kind = .hello, .input = "+OK\r\n" },
     };
     for (cases) |case| {
         try testing.expectError(error.ReplyUnexpected, parseText(case.kind, case.input, &values));
     }
+}
+
+test "commands: a push's reply must name at least the values it pushed" {
+    var values: [16]resp3.Value = undefined;
+    // As many as pushed, or more when the list held values before.
+    try testing.expectEqual(Result{ .length = 3 }, try parsePushed(.push, 3, ":3\r\n", &values));
+    try testing.expectEqual(Result{ .length = 9 }, try parsePushed(.push, 3, ":9\r\n", &values));
+    const max: i64 = std.math.maxInt(i64);
+    const longest = std.fmt.comptimePrint(":{d}\r\n", .{max});
+    try testing.expectEqual(Result{ .length = max }, try parsePushed(.push, push_values_max, longest, &values));
+    // Fewer than pushed: the server lost some, or never stored them.
+    try testing.expectError(error.PushLengthShort, parsePushed(.push, 3, ":2\r\n", &values));
+    try testing.expectError(error.PushLengthShort, parsePushed(.push, 3, ":0\r\n", &values));
+    try testing.expectError(error.PushLengthShort, parsePushed(.push, 1, ":0\r\n", &values));
+    try testing.expectError(error.PushLengthShort, parsePushed(.push, push_values_max, std.fmt.comptimePrint(":{d}\r\n", .{push_values_max - 1}), &values));
+    // A negative length is no list at all, and a refusal is the server's answer whatever
+    // was pushed.
+    try testing.expectError(error.ReplyUnexpected, parsePushed(.push, 3, ":-1\r\n", &values));
+    const refused = try parsePushed(.push, 3, "-WRONGTYPE Operation against a key\r\n", &values);
+    try testing.expectEqualStrings("WRONGTYPE Operation against a key", refused.refused);
+}
+
+test "commands: pushedOf counts a push's values and nothing else" {
+    const one = [_][]const u8{"a"};
+    const most: [push_values_max][]const u8 = @splat("v");
+    try testing.expectEqual(@as(u32, 1), pushedOf(.{ .push = .{ .side = .left, .key = "q", .values = &one } }));
+    try testing.expectEqual(push_values_max, pushedOf(.{ .push = .{ .side = .right, .key = "q", .values = &most } }));
+    try testing.expectEqual(@as(u32, 0), pushedOf(.{ .get = "q" }));
+    try testing.expectEqual(@as(u32, 0), pushedOf(.{ .pop = .{ .side = .left, .key = "q" } }));
+    try testing.expectEqual(@as(u32, 0), pushedOf(.{ .set = .{ .key = "q", .value = "v", .seconds = 1 } }));
+    try testing.expectEqual(@as(u32, 0), pushedOf(.{ .hello = .{ .username = "u", .password = "p" } }));
+    try testing.expectEqual(@as(u32, 0), pushedOf(.{ .del = "q" }));
+    try testing.expectEqual(@as(u32, 0), pushedOf(.{ .expire = .{ .key = "q", .seconds = 1 } }));
 }
 
 test "commands: HELLO's reply must settle on RESP3, whatever else it carries" {
@@ -393,18 +462,18 @@ test "commands: HELLO's reply must settle on RESP3, whatever else it carries" {
 
 test "commands: an error with values after it, or a table cut short, is unexpected" {
     const error_then_more = [_]resp3.Value{ .{ .simple_error = "ERR" }, .null };
-    try testing.expectError(error.ReplyUnexpected, parse(.get, &error_then_more));
+    try testing.expectError(error.ReplyUnexpected, parse(.get, 0, &error_then_more));
     const value_then_more = [_]resp3.Value{ .{ .bulk_string = "v" }, .null };
-    try testing.expectError(error.ReplyUnexpected, parse(.get, &value_then_more));
+    try testing.expectError(error.ReplyUnexpected, parse(.get, 0, &value_then_more));
     // A map promising a pair the table doesn't hold.
     const cut = [_]resp3.Value{ .{ .map = 1 }, .{ .bulk_string = "proto" } };
-    try testing.expectError(error.ReplyUnexpected, parse(.hello, &cut));
+    try testing.expectError(error.ReplyUnexpected, parse(.hello, 0, &cut));
     const nested_cut = [_]resp3.Value{ .{ .map = 1 }, .{ .array = 2 }, .null };
-    try testing.expectError(error.ReplyUnexpected, parse(.hello, &nested_cut));
+    try testing.expectError(error.ReplyUnexpected, parse(.hello, 0, &nested_cut));
     // A whole HELLO map with a value after it is not one reply.
     const trailing = [_]resp3.Value{ .{ .map = 1 }, .{ .bulk_string = "proto" }, .{ .integer = 3 }, .null };
-    try testing.expectError(error.ReplyUnexpected, parse(.hello, &trailing));
-    try testing.expectEqual(Result.ok, try parse(.hello, trailing[0..3]));
+    try testing.expectError(error.ReplyUnexpected, parse(.hello, 0, &trailing));
+    try testing.expectEqual(Result.ok, try parse(.hello, 0, trailing[0..3]));
 }
 
 test "commands: every encoded command decodes back to its arguments" {
