@@ -278,6 +278,38 @@ jobs:
             exit 1
           fi
 
+      - name: The pinned Postgres and Valkey images, their major releases and users
+        run: |
+          set -euo pipefail
+          # $1 the unit, $2 the repository, $3 the tag its pin follows, $4 the version
+          # command, $5 the version line's pattern, $6 the image's user, which the unit runs
+          # as 999.
+          # For bumping the pins by hand: what each tag names today, printed first so a
+          # failed check below shows both. Informational: a registry hiccup here fails nothing.
+          docker buildx imagetools inspect docker.io/library/postgres:18 | sed -n '1,3p' || true
+          docker buildx imagetools inspect docker.io/valkey/valkey:9 | sed -n '1,3p' || true
+          check_image() {
+            image=$(sed -n 's/^Image=//p' "deploy/$1")
+            case "$image" in
+              "$2"@sha256:????????????????????????????????????????????????????????????????) ;;
+              *) echo "$1 must pin $2 by digest, found: $image" >&2; exit 1 ;;
+            esac
+            docker pull -q "$image"
+            version=$(docker run --rm --entrypoint "$4" "$image" --version)
+            echo "pinned: $image, $version"
+            if ! [[ $version =~ $5 ]]; then
+              echo "$1's image isn't release $3: $version" >&2
+              exit 1
+            fi
+            ids=$(docker run --rm --entrypoint id "$image" -u "$6"):$(docker run --rm --entrypoint id "$image" -g "$6")
+            if [ "$ids" != 999:999 ]; then
+              echo "$1 runs as 999:999, but the image's $6 user is $ids" >&2
+              exit 1
+            fi
+          }
+          check_image postgres.container docker.io/library/postgres 18 postgres '^postgres \(PostgreSQL\) 18\.[0-9]+' postgres
+          check_image valkey.container docker.io/valkey/valkey 9 valkey-server '^Valkey server v=9\.[0-9]+\.[0-9]+ ' valkey
+
       - name: nginx -t and the config's rules
         run: |
           set -euo pipefail
@@ -316,7 +348,9 @@ jobs:
           units="$RUNNER_TEMP/units"
           mkdir -p "$units"
           cp deploy/coalition-connection.container deploy/nginx.container \
-            deploy/coalition-connection-run.volume deploy/coalition-connection.pod "$units/"
+            deploy/postgres.container deploy/valkey.container \
+            deploy/coalition-connection-run.volume deploy/coalition-connection-postgres.volume \
+            deploy/coalition-connection-valkey.volume deploy/coalition-connection.pod "$units/"
           # Podman's own image, pinned by digest like the actions: what its v5 tag named on
           # 2026-11-30. The unit says which Podman it needs (5.1 or later).
           docker run --rm -v "$units:/units:ro" -e QUADLET_UNIT_DIRS=/units \
@@ -379,6 +413,12 @@ jobs:
           app_has ':/run/coalition-connection:Z( |$)' "the socket directory, labeled"
           app_has 'coalition-connection-valkey-password,type=mount,target=/run/secrets/valkey-password,uid=10001,gid=10001,mode=0400' "the Valkey password as the app's secret"
           app_has 'coalition-connection-eve-client-secret,type=mount,target=/run/secrets/eve-client-secret,uid=10001,gid=10001,mode=0400' "the EVE client secret as the app's secret"
+          app_has 'coalition-connection-postgres-password,type=mount,target=/run/secrets/postgres-password,uid=10001,gid=10001,mode=0400' "the Postgres password as the app's secret"
+          # Postgres and Valkey healthy first, and still up while it drains.
+          app_has '^Requires=.*postgres\.service' "a start that requires Postgres"
+          app_has '^Requires=.*valkey\.service' "a start that requires Valkey"
+          app_has '^After=.*postgres\.service' "a start after Postgres"
+          app_has '^After=.*valkey\.service' "a start after Valkey"
           app_has '(^| )--stop-timeout[= ]200( |$)' "Podman's 200 s wait for a graceful stop"
           app_has ' /etc/coalition-connection/app/config\.zon$' "the config file as its argument"
           # A graceful stop takes up to 191 s with the default timeouts; Podman waits 200 s
@@ -434,6 +474,51 @@ jobs:
             exit 1
           fi
 
+          # Postgres's and Valkey's generated services: unprivileged, read-only, in the pod,
+          # their data on a labeled volume, their password a secret their user alone reads,
+          # and started only once healthy. Only the command line counts, as above.
+          # $1 the service, $2 the data directory, $3 the secret's name and target.
+          store_checks() {
+            awk -v head="---$1---" '$0 == head { on = 1; next } /^---.*---$/ { on = 0 } on' \
+              "$RUNNER_TEMP/quadlet.out" > "$RUNNER_TEMP/store.service"
+            if ! test -s "$RUNNER_TEMP/store.service"; then
+              echo "Quadlet generated no $1" >&2
+              exit 1
+            fi
+            grep '^ExecStart=' "$RUNNER_TEMP/store.service" > "$RUNNER_TEMP/store.exec" || true
+            lines=$(wc -l < "$RUNNER_TEMP/store.exec")
+            if [ "$lines" -ne 1 ]; then
+              echo "$1 has $lines ExecStart lines, not one" >&2
+              exit 1
+            fi
+            store_has() {
+              if ! grep -Eq -- "$1" "$RUNNER_TEMP/store.exec"; then
+                echo "$service is missing: $2" >&2
+                exit 1
+              fi
+            }
+            service=$1
+            store_has '(^| )--read-only(=true)?( |$)' "a read-only root"
+            store_has '(^| )--read-only-tmpfs[= ]false( |$)' "no tmpfs on the read-only root"
+            store_has '(^| )--user[= ]999:999( |$)' "the image's unprivileged user and group"
+            store_has '(^| )--cap-drop[= ]all( |$)' "no capabilities"
+            store_has 'no-new-privileges' "no new privileges"
+            store_has '(^| )--pod[= ]coalition-connection( |$)' "the pod"
+            store_has '(^| )--ulimit[= ]core=0( |$)' "no core dumps"
+            store_has "(^| )(-v|--volume)[= ][^ ]+:$2:Z( |\$)" "the data volume, labeled"
+            store_has "$3,uid=999,gid=999,mode=0400" "the password as its user's secret"
+            store_has '(^| )--sdnotify[= ]healthy( |$)' "a start that waits until healthy"
+            store_has '(^| )--health-cmd[= ]' "a health check"
+            if grep -Eq -- '--privileged|label=disable|--publish|--read-only=false' "$RUNNER_TEMP/store.exec"; then
+              echo "$1 runs privileged, unlabeled, publishes a port or has a writable root" >&2
+              exit 1
+            fi
+          }
+          store_checks postgres.service /var/lib/postgresql \
+            coalition-connection-postgres-password,type=mount,target=/run/secrets/postgres-password
+          store_checks valkey.service /data \
+            coalition-connection-valkey-password,type=mount,target=/run/secrets/valkey-password
+
   # The SELinux smoke test (deploy/ci/selinux-smoke.sh). GitHub's runners are Ubuntu, and a
   # container can't enforce SELinux, so the job boots a throwaway AlmaLinux 10 VM under
   # KVM, from the cloud image pinned below by SHA-256, and runs the test inside it as root.
@@ -485,7 +570,8 @@ jobs:
       - name: SELinux smoke test in the VM
         run: |
           set -euo pipefail
-          shellcheck deploy/ci/selinux-smoke.sh deploy/ci/ranges-smoke.sh deploy/check-host.sh
+          shellcheck deploy/ci/selinux-smoke.sh deploy/ci/ranges-smoke.sh deploy/check-host.sh \
+            deploy/valkey/start.sh deploy/valkey/health.sh
           # The runner's KVM device, opened to the job's user.
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
             sudo tee /etc/udev/rules.d/99-kvm.rules > /dev/null
@@ -507,7 +593,11 @@ jobs:
             deploy/ci/ips-v4 deploy/ci/ips-v6 deploy/ci/real-ip.conf deploy/ci/ranges.geo \
             deploy/ci/cloudflare-ipv4.xml deploy/ci/cloudflare-ipv6.xml "$smoke/ranges/"
           cp deploy/coalition-connection.container deploy/nginx.container \
-            deploy/coalition-connection-run.volume deploy/coalition-connection.pod "$smoke/units/"
+            deploy/postgres.container deploy/valkey.container \
+            deploy/coalition-connection-run.volume deploy/coalition-connection-postgres.volume \
+            deploy/coalition-connection-valkey.volume deploy/coalition-connection.pod "$smoke/units/"
+          mkdir -p "$smoke/valkey"
+          cp deploy/valkey/valkey.conf deploy/valkey/start.sh deploy/valkey/health.sh "$smoke/valkey/"
           cp deploy/nginx/nginx.conf deploy/ci/site-hosts.map deploy/ci/real-ip.conf deploy/ci/ranges.geo "$smoke/nginx/"
           cp deploy/ci/cloudflare-ipv4.xml deploy/ci/cloudflare-ipv6.xml "$smoke/firewalld/"
           # A one-time SSH key: cloud-init's NoCloud seed gives its public half to the image's
