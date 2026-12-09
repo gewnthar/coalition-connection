@@ -14,12 +14,15 @@
 #      the forward, and only from the ranges;
 #   3. opens 8443 to the outside source alone and sends it again, carrying the same header,
 #      which nginx must close unanswered, logged under that real source address;
-#   4. runs the Cloudflare ranges refresh as its timer would, six times, through
+#   4. checks Postgres and Valkey: healthy before the app started, reachable on 127.0.0.1
+#      inside the pod with the password and refused without it, and not reachable from
+#      the host at all;
+#   5. runs the Cloudflare ranges refresh as its timer would, six times, through
 #      deploy/ci/ranges-smoke.sh: installed, unchanged, and refused twice with every old
 #      file kept;
-#   5. fails on any SELinux denial in the audit log since the test began, the refresh's
-#      included;
-#   5. proves the denial check can fail: a container reads a file in the user's home
+#   6. fails on any SELinux denial in the audit log since the test began, the refresh's
+#      and the databases' included;
+#   7. proves the denial check can fail: a container reads a file in the user's home
 #      without a :Z label, which SELinux must refuse, and the check must then report it.
 #
 # Before the units start it runs deploy/check-host.sh three times: for a user made short of
@@ -30,7 +33,8 @@
 #
 # $1 is a directory holding: check-host.sh (from deploy/), ranges-smoke.sh (from deploy/ci/),
 # app-image.tar (the app's image, `docker save`d), units/ (the Quadlet units from deploy/,
-# the pod's among them), nginx/ (nginx.conf, site-hosts.map, real-ip.conf and ranges.geo
+# the pod's among them), valkey/ (valkey.conf, start.sh and health.sh from deploy/valkey/),
+# nginx/ (nginx.conf, site-hosts.map, real-ip.conf and ranges.geo
 # from deploy/ and deploy/ci/), firewalld/ (cloudflare-ipv4.xml and cloudflare-ipv6.xml
 # from deploy/ci/) and ranges/ (what ranges-smoke.sh says).
 # Documentation addresses stand in for Cloudflare's and the client's: 192.0.2.10 is inside
@@ -84,6 +88,81 @@ check_no_denials() {
     return 0
 }
 
+# $1 the unit's name. Prints when systemd counted it active, in microseconds since boot.
+active_since() {
+    as_user systemctl --user show -P ActiveEnterTimestampMonotonic "$1.service"
+}
+
+# $1 a shell assignment run in the container first (the password's source); $2 psql's
+# host options. Runs `select 1` inside the pod, never prompting, and prints psql's output
+# and errors. The real password is read from the secret inside the container, so it is
+# never on a command line here.
+postgres_query() {
+    as_user podman exec coalition-connection-postgres sh -c \
+        "$1; exec psql -w -X -tA $2 -U coalition -d coalition -c 'select 1'" 2>&1
+}
+
+# $1 the commands, one per line, the last with no newline. Prints valkey-cli's replies from 127.0.0.1 inside the pod.
+valkey_send() {
+    printf '%s\n' "$1" | as_user podman exec -i coalition-connection-valkey valkey-cli -h 127.0.0.1 -p 6379
+}
+
+# $1 the port. Fails unless nothing on the host answers on it, so it is the pod's alone.
+closed_on_host() {
+    [ -z "$(ss -Hltn "sport = :$1")" ] || fail "something on the host listens on port $1"
+    # bash's /dev/tcp: 1 is a refused connect, 0 an accepted one and 124 a timeout.
+    status=0
+    timeout 5 bash -c "exec 3<> /dev/tcp/127.0.0.1/$1" 2> /dev/null || status=$?
+    [ "$status" -eq 1 ] || fail "port $1 on the host's 127.0.0.1 didn't refuse the connection (status $status)"
+}
+
+# Postgres and Valkey were healthy before the app started, take the password on 127.0.0.1
+# inside the pod, refuse anyone without it, and can't be reached from the host.
+check_stores() {
+    # The host's address on its default route, which pasta gives the pod too.
+    pod_address=$(ip -4 -o route get 192.0.2.1 | sed -n 's/.* src \([^ ]*\).*/\1/p')
+    [ -n "$pod_address" ] || fail "can't read the host's address on its default route"
+    app_started=$(active_since coalition-connection)
+    for unit in postgres valkey; do
+        health=$(as_user podman inspect --format '{{.State.Health.Status}}' "coalition-connection-$unit")
+        [ "$health" = healthy ] || fail "coalition-connection-$unit is $health, not healthy"
+        # A notify unit is active only once Podman saw it healthy.
+        ready=$(active_since "$unit")
+        [ "$ready" -gt 0 ] && [ "$ready" -le "$app_started" ] ||
+            fail "$unit.service became active at $ready, not before the app at $app_started"
+    done
+
+    # shellcheck disable=SC2016 # expanded inside the container, not here
+    reply=$(postgres_query 'export PGPASSWORD=$(cat /run/secrets/postgres-password)' '-h 127.0.0.1') ||
+        true
+    [ "$reply" = 1 ] || fail "Postgres didn't answer the app's user with its password: $reply"
+    reply=$(postgres_query 'export PGPASSWORD=wrong-password' '-h 127.0.0.1') || true
+    echo "$reply" | grep -q 'password authentication failed' ||
+        fail "Postgres didn't refuse a wrong password: $reply"
+    # Its local socket asks for the password too.
+    reply=$(postgres_query 'unset PGPASSWORD' '') || true
+    echo "$reply" | grep -q 'no password supplied' ||
+        fail "Postgres didn't ask for a password on its socket: $reply"
+    # Only 127.0.0.1: the pod's own address, which pasta gives the host's, is refused.
+    reply=$(postgres_query 'unset PGPASSWORD' "-h $pod_address") || true
+    echo "$reply" | grep -q 'Connection refused' ||
+        fail "Postgres didn't refuse a connection to $pod_address: $reply"
+
+    password=$(cat "$work/valkey-password")
+    reply=$(valkey_send "$(printf 'AUTH coalition %s\nSET smoke 1\nGET smoke' "$password")")
+    [ "$(echo "$reply" | tail -n 1)" = 1 ] || fail "Valkey didn't serve the app's user: $reply"
+    valkey_send PING | grep -q NOAUTH || fail "Valkey answered a client that never signed in"
+    reply=$(valkey_send "$(printf 'AUTH coalition %s\nFLUSHALL' "$password")")
+    echo "$reply" | grep -q NOPERM || fail "Valkey let the app's user run FLUSHALL: $reply"
+    reply=$(printf 'PING\n' | as_user podman exec -i coalition-connection-valkey \
+        valkey-cli -h "$pod_address" -p 6379 2>&1) || true
+    echo "$reply" | grep -q 'Connection refused' ||
+        fail "Valkey didn't refuse a connection to $pod_address: $reply"
+
+    closed_on_host 5432
+    closed_on_host 6379
+}
+
 [ "$(id -u)" -eq 0 ] || fail "run as root"
 [ "$(getenforce)" = Enforcing ] || fail "SELinux is $(getenforce), not Enforcing"
 
@@ -115,7 +194,7 @@ units="$home/.config/containers/systemd"
 work=$(mktemp -d)
 chmod 0755 "$work"
 config="$home/.config/coalition-connection"
-mkdir -p "$config/app" "$config/nginx/cloudflare" "$home/.config/containers/systemd"
+mkdir -p "$config/app" "$config/nginx/cloudflare" "$config/valkey" "$home/.config/containers/systemd"
 cat > "$config/app/config.zon" <<'ZON'
 .{
     .socket_path = "/run/coalition-connection/app.sock",
@@ -126,6 +205,7 @@ ZON
 cp "$files/nginx/nginx.conf" "$files/nginx/site-hosts.map" "$config/nginx/"
 cp "$files/nginx/real-ip.conf" "$files/nginx/ranges.geo" "$config/nginx/cloudflare/"
 cp "$files"/units/* "$home/.config/containers/systemd/"
+cp "$files"/valkey/* "$config/valkey/"
 # Throwaway certificates: the origin certificate for the site's name, and a CA standing in
 # for the zone's origin-pull CA with a client certificate it signed.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$host" \
@@ -137,6 +217,7 @@ openssl req -newkey rsa:2048 -nodes -subj /CN=cloudflare-stand-in \
 openssl x509 -req -days 1 -in "$work/client.csr" -CA "$config/nginx/cloudflare/origin-pull-ca.pem" \
     -CAkey "$work/ca.key" -CAcreateserial -out "$work/client.crt" 2> /dev/null
 openssl rand -hex 32 > "$work/valkey-password"
+openssl rand -hex 32 > "$work/postgres-password"
 openssl rand -hex 32 > "$work/eve-client-secret"
 cp "$files/app-image.tar" "$work/"
 chown -R "$user:$user" "$home/.config" "$work"
@@ -153,7 +234,9 @@ restorecon /etc/firewalld/ipsets/cloudflare-ipv4.xml /etc/firewalld/ipsets/cloud
 firewall-cmd -q --reload || fail "firewalld didn't load the ipsets"
 
 as_user podman load -q -i "$work/app-image.tar" > /dev/null
-as_user podman pull -q "$(sed -n 's/^Image=//p' "$home/.config/containers/systemd/nginx.container")" > /dev/null
+for unit in nginx postgres valkey; do
+    as_user podman pull -q "$(sed -n 's/^Image=//p' "$home/.config/containers/systemd/$unit.container")" > /dev/null
+done
 # The host check for a user with too few subordinate user ids, none for groups, and no
 # linger: it must fail on each.
 useradd --no-create-home -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 short
@@ -176,13 +259,14 @@ echo "$checked"
 missing=$(echo "$checked" | grep '^check-host: FAIL: ' | sort)
 expected=$({
     for name in coalition-connection-eve-client-secret coalition-connection-origin-cert \
-        coalition-connection-origin-key coalition-connection-valkey-password; do
+        coalition-connection-origin-key coalition-connection-postgres-password \
+        coalition-connection-valkey-password; do
         echo "check-host: FAIL: $user has no Podman secret named $name"
     done
     echo "check-host: FAIL: $forward_missing (now: no, permanent: no)"
 } | sort)
 [ "$missing" = "$expected" ] ||
-    fail "the host check didn't fail on exactly the four missing secrets and the missing forward"
+    fail "the host check didn't fail on exactly the five missing secrets and the missing forward"
 
 # The forward in the running config alone, which a reload or reboot would drop: the host
 # check must still fail on it.
@@ -202,13 +286,15 @@ firewall-cmd -q --reload || fail "firewalld didn't load the forward"
 as_user podman secret create coalition-connection-origin-cert "$work/origin.crt" > /dev/null
 as_user podman secret create coalition-connection-origin-key "$work/origin.key" > /dev/null
 as_user podman secret create coalition-connection-valkey-password "$work/valkey-password" > /dev/null
+as_user podman secret create coalition-connection-postgres-password "$work/postgres-password" > /dev/null
 as_user podman secret create coalition-connection-eve-client-secret "$work/eve-client-secret" > /dev/null
 sh "$files/check-host.sh" "$user" "$units" || fail "the host check failed with every secret and the forward made"
 
 say "starting the units"
 as_user systemctl --user daemon-reload
 if ! as_user systemctl --user start coalition-connection.service nginx.service; then
-    as_user systemctl --user status coalition-connection.service nginx.service >&2 || true
+    as_user systemctl --user status coalition-connection.service nginx.service \
+        postgres.service valkey.service >&2 || true
     journalctl -q --no-pager -n 100 _UID="$uid" >&2 || true
     fail "the units didn't start"
 fi
@@ -307,6 +393,9 @@ until logged; do
     sleep 0.5
 done
 echo "$access"
+
+say "Postgres and Valkey"
+check_stores
 
 say "the Cloudflare ranges refresh"
 sh "$files/ranges-smoke.sh" "$files" "$user" "$work" "$host" "$gateway" "$inside" ||

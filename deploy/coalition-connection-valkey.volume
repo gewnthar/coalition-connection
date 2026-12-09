@@ -1,0 +1,7 @@
+# Valkey's snapshots, as a rootless Podman Quadlet volume, so sessions survive a restart.
+# It belongs to the valkey image's user and group, 999, and only valkey.container mounts
+# it. It isn't backed up: everything in it can be made again.
+[Volume]
+VolumeName=coalition-connection-valkey
+User=999
+Group=999

@@ -1,0 +1,7 @@
+# Postgres's data, as a rootless Podman Quadlet volume. It belongs to the postgres image's
+# user and group, 999, and only postgres.container mounts it. It is the one volume the
+# backups must keep.
+[Volume]
+VolumeName=coalition-connection-postgres
+User=999
+Group=999

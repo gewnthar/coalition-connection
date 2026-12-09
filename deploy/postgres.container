@@ -1,0 +1,70 @@
+# Postgres for Coalition Connection, as a rootless Podman Quadlet unit in the app's pod. It
+# goes in the service user's ~/.config/containers/systemd/ beside the pod's other units,
+# and systemd makes it postgres.service. Needs Podman 5.1 or later.
+#
+# It listens on 127.0.0.1 inside the pod alone: the pod publishes nginx's port and nothing
+# else, so only the pod's containers reach it, and it asks every client for the password.
+# The app's unit requires it and starts once it reports healthy. deploy/README.md says
+# what goes where.
+
+[Unit]
+Description=Coalition Connection Postgres, on localhost inside the pod
+
+[Container]
+ContainerName=coalition-connection-postgres
+# The official image's major release 18, pinned by digest so it can't change under the
+# unit, and bumped by hand. deploy/README.md says how.
+Image=docker.io/library/postgres:18
+Pod=coalition-connection.pod
+
+# The image's own unprivileged postgres user and group. Its entrypoint makes the database
+# on the first start, as this user, from the variables below.
+User=999
+Group=999
+Environment=POSTGRES_USER=coalition
+Environment=POSTGRES_DB=coalition
+Environment=POSTGRES_PASSWORD_FILE=/run/secrets/postgres-password
+# A password for every connection, the local socket's too, never trust.
+Environment="POSTGRES_INITDB_ARGS=--auth-local=scram-sha-256 --auth-host=scram-sha-256"
+Exec=postgres -c listen_addresses=127.0.0.1
+
+# Nothing is writable but the data volume and two small tmpfs: its socket and lock
+# directory, which only its own user uses, and /tmp. It keeps no capability.
+ReadOnly=true
+ReadOnlyTmpfs=false
+Tmpfs=/run/postgresql:rw,nosuid,nodev,noexec,mode=1777,size=1m
+Tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m
+DropCapability=all
+NoNewPrivileges=true
+Ulimit=core=0
+
+# The data, on its own named volume. :Z labels it for the pod alone. Postgres 18's image
+# keeps its data in a directory per major release under this mount.
+Volume=coalition-connection-postgres.volume:/var/lib/postgresql:Z
+# The password, readable by the postgres user alone and never in a unit or the image.
+Secret=coalition-connection-postgres-password,type=mount,target=/run/secrets/postgres-password,uid=999,gid=999,mode=0400
+
+# Healthy once the server itself takes connections on 127.0.0.1, which the first start's
+# temporary server never does. systemd counts the unit started only then, so the app
+# starts after it.
+HealthCmd=pg_isready -q -h 127.0.0.1 -p 5432 -U coalition -d coalition
+HealthInterval=5s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=240s
+Notify=healthy
+# SIGINT is Postgres's fast shutdown: it ends the sessions and writes a checkpoint. The
+# app stops first, so by then nothing is connected.
+StopSignal=SIGINT
+StopTimeout=90
+
+[Service]
+Restart=always
+LimitCORE=0
+# The first start makes the database before it is healthy, within the health check's
+# 240 s start period.
+TimeoutStartSec=300
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

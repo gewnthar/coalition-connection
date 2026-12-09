@@ -12,6 +12,11 @@ This folder holds the units as they are written. The units need Podman 5.1 or la
 | `nginx.container` | nginx: ends TLS from Cloudflare, applies the Cloudflare rules, proxies to the app's local socket | `~/.config/containers/systemd/` | `nginx.service` |
 | `coalition-connection-run.volume` | The directory the app makes its socket in, shared with nginx | `~/.config/containers/systemd/` | `coalition-connection-run-volume.service` |
 | `nginx/nginx.conf` | nginx's config | `~/.config/coalition-connection/nginx/` | - |
+| `postgres.container` | Postgres, on 127.0.0.1 inside the pod only | `~/.config/containers/systemd/` | `postgres.service` |
+| `coalition-connection-postgres.volume` | Postgres's data | `~/.config/containers/systemd/` | `coalition-connection-postgres-volume.service` |
+| `valkey.container` | Valkey, on 127.0.0.1 inside the pod only | `~/.config/containers/systemd/` | `valkey.service` |
+| `coalition-connection-valkey.volume` | Valkey's snapshots | `~/.config/containers/systemd/` | `coalition-connection-valkey-volume.service` |
+| `valkey/` | Valkey's config (`valkey.conf`), its start script and its health check | `~/.config/coalition-connection/valkey/` | - |
 | `coalition-connection-ranges@.service` | Root system unit: refreshes Cloudflare's ranges for nginx and firewalld | `/etc/systemd/system/` | `coalition-connection-ranges@<user>.service` |
 | `coalition-connection-ranges@.timer` | Starts the refresh once a day | `/etc/systemd/system/` | `coalition-connection-ranges@<user>.timer` |
 | `ranges-install.sh` | The refresh's root step: installs the checked files and reloads | `/usr/local/libexec/coalition-connection/ranges-install` | - |
@@ -36,6 +41,37 @@ The two range files must list the same ranges, so neither is written by hand:
 [The Cloudflare ranges](#the-cloudflare-ranges)). The origin certificate and its key are
 Podman secrets, `coalition-connection-origin-cert` and `coalition-connection-origin-key`,
 mounted readable by nginx's user alone.
+
+## Postgres and Valkey
+
+Both run the images' own unprivileged users, 999, with read-only roots and no
+capabilities, and listen on 127.0.0.1 inside the pod: the pod publishes nginx's port alone,
+so nothing outside the pod reaches either. Each keeps its data on a named volume of its
+own, labeled `:Z`, and each reads its password from a Podman secret readable by its user
+alone; the app's unit mounts both passwords for the app's user. Make both secrets before
+the first start, from long random passwords of letters and digits only (Valkey refuses any
+other, and one shorter than 32 characters):
+
+```sh
+openssl rand -hex 32 > postgres-password
+openssl rand -hex 32 > valkey-password
+podman secret create coalition-connection-postgres-password postgres-password
+podman secret create coalition-connection-valkey-password valkey-password
+shred -u postgres-password valkey-password
+```
+
+Postgres makes the `coalition` user and database on its first start, and asks for the
+password on every connection, its local socket's too. That user is the database's
+superuser for now; the app gets a role of its own, without superuser rights, when its
+first tables arrive. Valkey's default user is off; the
+app signs in as the ACL user `coalition`, which may run every command but those in
+Valkey's `@dangerous` category (which also holds `INFO`, `CLIENT` and `SORT`). `valkey/start.sh` gives Valkey its config on standard input, so the password is never
+in a file or on a command line.
+
+Both report healthy only once they answer (`pg_isready` on 127.0.0.1, and a signed-in
+`PING`), and systemd counts their units started only then. The app's unit requires both
+and starts after them, so it never starts before they answer, and on a stop systemd stops
+it first, while both are still up for its drain.
 
 ## Checking the host
 
@@ -85,11 +121,11 @@ The image holds the static binary and nothing else, and runs as the app's user a
 10001. Its config goes in `~/.config/coalition-connection/app/config.zon`, owned by the
 service user and naming nginx's user, 101, as `proxy_user`
 ([docs/config.example.zon](../docs/config.example.zon) has every field). The unit mounts
-the Valkey password and the EVE client secret as Podman secrets, readable by the app's user
-alone, so make both before the first start:
+the Postgres and Valkey passwords ([Postgres and Valkey](#postgres-and-valkey) makes them)
+and the EVE client secret as Podman secrets, readable by the app's user alone, so make the
+EVE client secret too before the first start:
 
 ```sh
-podman secret create coalition-connection-valkey-password <file>
 podman secret create coalition-connection-eve-client-secret <file>
 ```
 
@@ -119,7 +155,9 @@ enforcing. A request to port 443 from an address inside the ranges must get the 
 one to port 443 from outside them, and one straight to 8443, firewalld must refuse; and one
 from outside, with 8443 opened to it alone, nginx must close unanswered. It fails on
 any SELinux denial, and then proves that check can fail with a container reading a file
-that has no `:Z` label ([docs/architecture.md](../docs/architecture.md#how-deployment-is-tested)).
+that has no `:Z` label. It also checks that Postgres and Valkey were healthy before the
+app started, take their passwords on 127.0.0.1 inside the pod, refuse a client without
+one, and can't be reached from the host ([docs/architecture.md](../docs/architecture.md#how-deployment-is-tested)).
 To move to a newer AlmaLinux image, put its URL and the SHA-256 from that folder's
 `CHECKSUM` file in the job's `env`.
 
@@ -133,6 +171,16 @@ job pulls the pinned image and checks that it is a stable release (an even minor
 at 1.30.8 or later; runs `nginx -t` in it with the unit's user, groups, capabilities,
 read-only root and file modes; checks the config's rules (`ci/check-nginx.sh`); and runs
 Quadlet's dry run on the units. It also prints the digest the stable tag names that day.
+
+## Bumping Postgres and Valkey
+
+`postgres.container` pins the official Postgres image's major release 18, and
+`valkey.container` the Valkey project's image, major release 9, each by digest. To take a
+newer patch release, put the digest of the new `docker.io/library/postgres:18` or
+`docker.io/valkey/valkey:9` in the unit's `Image=` line and open a pull request. CI's
+`deploy-check` job pulls each pinned image, checks its major release and that its user is
+999, and prints the digest each tag names that day. A new major release of Postgres needs
+its data upgraded first, so it is a change of its own, never a bump.
 
 ## The Cloudflare ranges
 

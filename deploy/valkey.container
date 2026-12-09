@@ -1,0 +1,60 @@
+# Valkey for Coalition Connection, as a rootless Podman Quadlet unit in the app's pod. It
+# goes in the service user's ~/.config/containers/systemd/ beside the pod's other units,
+# and systemd makes it valkey.service. Needs Podman 5.1 or later.
+#
+# It listens on 127.0.0.1 inside the pod alone, with the default user off: the app signs
+# in as its own ACL user with the password. The app's unit requires it and starts once it
+# reports healthy. deploy/valkey/ holds its config and deploy/README.md says what goes
+# where.
+
+[Unit]
+Description=Coalition Connection Valkey, on localhost inside the pod
+
+[Container]
+ContainerName=coalition-connection-valkey
+# The project's official image, major release 9, pinned by digest so it can't change
+# under the unit, and bumped by hand. deploy/README.md says how.
+Image=docker.io/valkey/valkey:9
+Pod=coalition-connection.pod
+
+# The image's own unprivileged valkey user and group.
+User=999
+Group=999
+# start.sh, not the image's entrypoint: it reads the password secret and hands Valkey its
+# config on standard input, so the password is never in a file or a command line.
+Entrypoint=/bin/sh
+Exec=/etc/coalition-connection/valkey/start.sh
+
+# Nothing is writable but the snapshot volume, and it keeps no capability.
+ReadOnly=true
+ReadOnlyTmpfs=false
+DropCapability=all
+NoNewPrivileges=true
+Ulimit=core=0
+
+# Its config and scripts, read-only. :Z labels them for the pod alone.
+Volume=%h/.config/coalition-connection/valkey:/etc/coalition-connection/valkey:ro,Z
+# The snapshots, on its own named volume.
+Volume=coalition-connection-valkey.volume:/data:Z
+# The password, readable by the valkey user alone and never in a unit or the image. The
+# app's unit mounts the same secret for its own user.
+Secret=coalition-connection-valkey-password,type=mount,target=/run/secrets/valkey-password,uid=999,gid=999,mode=0400
+
+# Healthy once the app's user signs in and gets PONG back. systemd counts the unit started
+# only then, so the app starts after it.
+HealthCmd=/bin/sh /etc/coalition-connection/valkey/health.sh
+HealthInterval=5s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=60s
+Notify=healthy
+# On SIGTERM Valkey writes a last snapshot before it exits.
+StopTimeout=60
+
+[Service]
+Restart=always
+LimitCORE=0
+TimeoutStopSec=90
+
+[Install]
+WantedBy=default.target

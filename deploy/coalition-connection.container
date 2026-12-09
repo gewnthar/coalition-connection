@@ -7,6 +7,10 @@
 
 [Unit]
 Description=Coalition Connection server, on its local socket behind nginx
+# Postgres and Valkey report healthy before the app starts, and since it starts after them,
+# systemd stops it first, while both are still up for its drain.
+Requires=postgres.service valkey.service
+After=postgres.service valkey.service
 
 [Container]
 # Not the pod's name: Podman's pods and containers share one set of names.
@@ -37,8 +41,9 @@ Ulimit=core=0
 Volume=%h/.config/coalition-connection/app:/etc/coalition-connection/app:ro,Z
 # The directory it makes its socket in, the one volume it may write.
 Volume=coalition-connection-run.volume:/run/coalition-connection:Z
-# The Valkey password and the EVE client secret, readable by the app's user alone and
-# never in its config, image or unit.
+# The Postgres and Valkey passwords and the EVE client secret, readable by the app's user
+# alone and never in its config, image or unit.
+Secret=coalition-connection-postgres-password,type=mount,target=/run/secrets/postgres-password,uid=10001,gid=10001,mode=0400
 Secret=coalition-connection-valkey-password,type=mount,target=/run/secrets/valkey-password,uid=10001,gid=10001,mode=0400
 Secret=coalition-connection-eve-client-secret,type=mount,target=/run/secrets/eve-client-secret,uid=10001,gid=10001,mode=0400
 
