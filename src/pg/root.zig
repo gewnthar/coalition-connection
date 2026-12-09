@@ -3,7 +3,8 @@
 //! Job:
 //!   Frame frontend and backend messages of protocol 3.0 over fixed buffers, and log in
 //!   with SCRAM-SHA-256; run simple and extended queries with typed parameters over a
-//!   fixed pool of connections, each query under a deadline. Migrations come in a later slice.
+//!   fixed pool of connections, each query under a deadline; bring the schema up to the
+//!   binary's version at startup (migrate.zig).
 //!
 //! Limits (src/constants.zig):
 //!   postgres_message_size_max, postgres_startup_size_max, postgres_credential_size_max,
@@ -16,6 +17,7 @@ pub const scram = @import("scram.zig");
 pub const startup = @import("startup.zig");
 pub const query = @import("query.zig");
 pub const pool = @import("pool.zig");
+pub const migrate = @import("migrate.zig");
 
 test {
     _ = wire;
@@ -23,4 +25,5 @@ test {
     _ = startup;
     _ = query;
     _ = pool;
+    _ = migrate;
 }
