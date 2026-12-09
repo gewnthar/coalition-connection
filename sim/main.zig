@@ -90,8 +90,9 @@ const pinned = struct {
     const pg_queries: Pin = .{ .trace = 0x0ae31a47222c8cd8, .counts = 0x695631fcb56ce995 };
     /// Added with the Postgres migration workload.
     const pg_migrations: Pin = .{ .trace = 0x1bd2035168200270, .counts = 0x936b55b76967eee5 };
-    /// Added with the Valkey command workload.
-    const valkey_commands: Pin = .{ .trace = 0x00e87646b890b27a, .counts = 0x5872e7918dd4ea52 };
+    /// Added with the Valkey command workload; moved when push answers began naming lists
+    /// as long as the values pushed, longer or shorter, and short ones got their own count.
+    const valkey_commands: Pin = .{ .trace = 0x8563d03db6811040, .counts = 0x9ad6e103077de8ed };
     /// Added with the session workload.
     const sessions: Pin = .{ .trace = 0x45042216253e7f05, .counts = 0xc37e821005d6fe13 };
 };
@@ -468,12 +469,12 @@ fn runValkeyCommands(seed: u64) SimError!void {
     };
     std.debug.print("sim: valkey logins={d} login_timeouts={d} login_refused={d} commands={d} refused={d} ticks={d}\n", .{ valkey.logins, valkey.login_timeouts, valkey.login_refused, valkey.commands, valkey.refused, valkey.ticks });
     std.debug.print("sim: valkey completed={d} nulls={d} server_errors={d} timeouts={d} bytes={d}\n", .{ valkey.completed, valkey.nulls, valkey.server_errors, valkey.timeouts, valkey.bytes });
-    std.debug.print("sim: valkey broken={d}\n", .{valkey.broken});
-    assert(valkey.completed + valkey.server_errors + valkey.broken + valkey.timeouts == valkey.commands);
+    std.debug.print("sim: valkey broken={d} pushes_short={d} pushes_exact={d} pushes_long={d}\n", .{ valkey.broken, valkey.pushes_short, valkey.pushes_exact, valkey.pushes_long });
+    assert(valkey.completed + valkey.server_errors + valkey.broken + valkey.pushes_short + valkey.timeouts == valkey.commands);
     assert(valkey.logins >= 1);
     // The pinned seed must reach every path the workload draws.
     if (seed == pinned_seed) {
-        const reached = [_]u64{ valkey.login_timeouts, valkey.login_refused, valkey.nulls, valkey.server_errors, valkey.broken, valkey.timeouts };
+        const reached = [_]u64{ valkey.login_timeouts, valkey.login_refused, valkey.nulls, valkey.server_errors, valkey.broken, valkey.pushes_short, valkey.pushes_exact, valkey.pushes_long, valkey.timeouts };
         for (reached) |count| if (count == 0) return error.InvariantBroken;
     }
     try checkPinned(seed, "valkey", "trace", valkey.trace, pinned.valkey_commands.trace);
