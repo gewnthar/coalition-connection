@@ -14,7 +14,7 @@ Description=Coalition Connection Postgres, on localhost inside the pod
 ContainerName=coalition-connection-postgres
 # The official image's major release 18, pinned by digest so it can't change under the
 # unit, and bumped by hand. deploy/README.md says how.
-Image=docker.io/library/postgres:18
+Image=docker.io/library/postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
 Pod=coalition-connection.pod
 
 # The image's own unprivileged postgres user and group. Its entrypoint makes the database

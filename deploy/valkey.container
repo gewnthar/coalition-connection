@@ -14,7 +14,7 @@ Description=Coalition Connection Valkey, on localhost inside the pod
 ContainerName=coalition-connection-valkey
 # The project's official image, major release 9, pinned by digest so it can't change
 # under the unit, and bumped by hand. deploy/README.md says how.
-Image=docker.io/valkey/valkey:9
+Image=docker.io/valkey/valkey@sha256:1b0f8bddc9e92cfb06880738844dcfab84133c7b6a4825f5379cfcd7b8d53c70
 Pod=coalition-connection.pod
 
 # The image's own unprivileged valkey user and group.
