@@ -535,7 +535,7 @@ fn onCompletion(w: *Workload, completion: io.Completion) Error!void {
             conn.operation = null;
             try onSent(w, index, result);
         },
-        .accept, .execute => return error.InvariantBroken,
+        .accept, .execute, .connect => return error.InvariantBroken,
     }
 }
 
@@ -594,7 +594,7 @@ fn resubmit(w: *Workload, index: u32) Error!void {
         .receive => try submitReceive(w, index),
         .send => try submitSend(w, index),
         .cancel => try submitCancel(w, index),
-        .accept, .execute => return error.InvariantBroken,
+        .accept, .execute, .connect => return error.InvariantBroken,
     }
     assert(conn.retry == null or conn.retry_tick == w.sim.ticks);
 }

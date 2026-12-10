@@ -51,6 +51,7 @@ const connections = @import("../live/connections.zig");
 const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
 const io = @import("root.zig");
 const real = @import("real.zig");
+const connects = @import("connects.zig");
 
 /// Operations in flight.
 const slots_count: u32 = constants.io_operations_in_flight_max;
@@ -64,6 +65,10 @@ const none: u32 = std.math.maxInt(u32);
 /// The epoll data of a listening socket; a connection's is its `PeerId`, whose index bits
 /// are below `indices_count`, so the two can't meet.
 const listener_data: u64 = std.math.maxInt(u64);
+
+/// The low 16 bits of a connecting socket's epoll data; the high bits hold its record in
+/// `Epoll.connects`. Past every table's index and apart from the listener's.
+const connect_tag: u64 = 0xfffe;
 
 /// No connection registered at an index: its index bits are past every table.
 const unregistered: io.PeerId = std.math.maxInt(io.PeerId);
@@ -85,6 +90,8 @@ comptime {
     assert(indices_count - 1 <= peer_index_mask);
     assert((unregistered & peer_index_mask) >= indices_count);
     assert((listener_data & peer_index_mask) >= indices_count);
+    assert(connect_tag >= indices_count and connect_tag != (listener_data & peer_index_mask));
+    assert(connect_tag != (unregistered & peer_index_mask));
     // Slot indices and list ends fit a u32 without meeting `none`.
     assert(slots_count < none);
     // Only one of the two real I/O types runs, so the ring's row covers this one.
@@ -173,6 +180,8 @@ pub const Epoll = struct {
     peer_log_at: ?io.Instant,
     peer_log_refused: u64,
     accept_wait: io.AcceptWait,
+    /// Connects in flight: their sockets, addresses and deadlines, as on the ring.
+    connects: connects.Connects,
     released: u64,
     // The io_uring type's errno counters, under its names, for its shared handlers.
     peer_errno_undocumented_count: u64,
@@ -228,6 +237,7 @@ pub const Epoll = struct {
             .peer_log_at = null,
             .peer_log_refused = 0,
             .accept_wait = .{},
+            .connects = .empty,
             .released = 0,
             .peer_errno_undocumented_count = 0,
             .peer_errno_undocumented_last = .SUCCESS,
@@ -272,6 +282,7 @@ pub const Epoll = struct {
         assert(self.epoll >= 0);
         assert(self.inFlight() == 0);
         assert(self.completed == self.submitted);
+        assert(self.connects.in_use == 0); // Every connect has completed.
         self.closeResult(linux.errno(linux.close(self.epoll)));
         self.* = undefined;
     }
@@ -301,9 +312,9 @@ pub const Epoll = struct {
     pub fn submit(self: *Epoll, submission: io.Submission) io.SubmitError!void {
         comptime assertLinux();
         const in_flight_before = self.inFlight();
-        const socket = self.socketFor(submission.operation);
+        const known = self.socketFor(submission.operation);
         self.assertIdNotInFlight(submission.id);
-        self.share.assertAcceptRoom(submission.operation);
+        self.share.assertDescriptorRoom(submission.operation);
         if (self.free_count == 0) return error.QueueFull;
         try self.share.admit(submission.operation, self.free_count);
         if (submission.operation == .accept and self.accept_wait.resume_at != null) {
@@ -311,6 +322,11 @@ pub const Epoll = struct {
         }
         const index = self.free_slots[self.free_count - 1];
         assert(self.slots[index].state == .free);
+        // A connect's socket is opened now, past every refusal, so none is leaked; one that
+        // couldn't be opened stays -1, and its first try completes it.
+        const socket = known orelse self.connects.records[
+            self.connects.open(index, submission.operation.connect, self.now())
+        ].socket;
         self.free_count -= 1;
         self.slots[index] = .{
             .id = submission.id,
@@ -337,6 +353,7 @@ pub const Epoll = struct {
         const in_flight_before = self.inFlight();
         if (in_flight_before == 0) return 0;
         self.takeEvents();
+        if (self.connects.in_use > 0) self.expireConnects();
         // Each slot is tried at most once a poll: one that must wait is parked, never put
         // back on the queue being drained.
         // A cancel takes its connection's operations off the queue, so the queue may run out
@@ -408,11 +425,14 @@ pub const Epoll = struct {
         assert(self.table.lookup(peer) == null);
     }
 
-    /// The socket an operation acts on, checked as the io_uring type checks it.
-    fn socketFor(self: *const Epoll, operation: io.Operation) io.Socket {
+    /// The socket an operation acts on, checked as the io_uring type checks it; null for a
+    /// connect, whose socket `submit` opens.
+    fn socketFor(self: *const Epoll, operation: io.Operation) ?io.Socket {
         if (operation == .execute) std.debug.panic("io.epoll: execute is a simulator placeholder; " ++
             "the real types have no database traffic until Postgres is framed over sockets", .{});
         real.assertOperationBytes(operation);
+        assert(self.epoll >= 0);
+        if (operation == .connect) return null;
         const socket: io.Socket = if (io.operationPeer(operation)) |peer| peer: {
             self.table.assertRoomFor(peer, operation);
             break :peer self.table.get(peer).socket;
@@ -458,6 +478,8 @@ pub const Epoll = struct {
         for (self.events[0..count]) |event| {
             if (event.data.u64 == listener_data) {
                 self.wakeAccepts();
+            } else if ((event.data.u64 & peer_index_mask) == connect_tag) {
+                self.wakeConnect(event.data.u64 >> 16);
             } else {
                 self.wake(event.data.u64);
             }
@@ -508,6 +530,100 @@ pub const Epoll = struct {
         assert(self.retry.count <= slots_count);
     }
 
+    /// Queues a connect parked on its socket to be tried again. A socket that connected and
+    /// whose registration couldn't be moved to its peer may still send edges under an old
+    /// record; one that names no parked connect wakes nothing, and one that wakes another
+    /// connect only has it ask the kernel again.
+    fn wakeConnect(self: *Epoll, record: u64) void {
+        assert(self.connects.in_use <= connects.records_max);
+        if (record >= connects.records_max) return;
+        const kept = &self.connects.records[@intCast(record)];
+        if (!kept.in_use) return;
+        const slot = &self.slots[kept.slot];
+        assert(slot.operation == .connect);
+        if (slot.state != .waiting) return;
+        // Only a connect parked on its socket waits, and it registered that socket first.
+        assert(kept.registered and !kept.expired);
+        slot.state = .retry;
+        self.retry.push(kept.slot);
+    }
+
+    /// Queues every connect whose deadline has passed to be tried, so its next try ends it
+    /// with `error.TimedOut`; one queued already ends so when its turn comes.
+    fn expireConnects(self: *Epoll) void {
+        assert(self.connects.in_use > 0);
+        assert(self.share.connects_in_flight == self.connects.in_use);
+        var expired: [connects.records_max]u32 = undefined;
+        const count = self.connects.expire(self.now(), &expired);
+        for (expired[0..count]) |record| {
+            const slot = &self.slots[self.connects.records[record].slot];
+            assert(slot.operation == .connect and slot.next == none);
+            if (slot.state != .waiting) continue;
+            slot.state = .retry;
+            self.retry.push(self.connects.records[record].slot);
+        }
+    }
+
+    /// The record of the connect in slot `index`: at most `connects.records_max` to scan.
+    fn recordOf(self: *const Epoll, index: u32) u32 {
+        assert(self.slots[index].operation == .connect);
+        assert(self.connects.in_use > 0);
+        var record: u32 = 0;
+        while (record < connects.records_max) : (record += 1) {
+            const kept = &self.connects.records[record];
+            if (kept.in_use and kept.slot == index) return record;
+        }
+        unreachable; // `submit` opened a record for every connect in flight.
+    }
+
+    /// Tries a connect: asks the kernel whether it has connected, parks it on its socket
+    /// while it hasn't, and ends it once it has, has failed or is past its deadline.
+    fn attemptConnect(self: *Epoll, index: u32) void {
+        const record = self.recordOf(index);
+        const kept = &self.connects.records[record];
+        assert(kept.socket == self.slots[index].socket);
+        assert(self.slots[index].state == .retry);
+        if (kept.early) |err| {
+            self.connects.close(record);
+            return self.finish(index, .{ .connect = err });
+        }
+        var err: linux.E = .SUCCESS;
+        if (!kept.expired) {
+            // A second connect(2) on a socket still connecting says EALREADY, on one that
+            // connected EISCONN, and on one that failed, the failure.
+            err = linux.errno(linux.connect(kept.socket, @ptrCast(&kept.address), kept.address_len));
+            if (err == .INPROGRESS or err == .ALREADY) return self.parkConnect(index, record);
+            if (err == .ISCONN) err = .SUCCESS;
+        }
+        const ended = kept.*;
+        self.connects.close(record);
+        const result = self.connectTake(ended, err);
+        // Edges on the connected socket now belong to its peer, as `park` would register it.
+        if (result) |peer| {
+            if (self.register(ended.socket, peer, connection_events)) self.registered[peerIndex(peer)] = peer;
+        } else |_| {}
+        self.finish(index, .{ .connect = result });
+    }
+
+    /// Parks a connect on its socket until an edge, registering the socket first if it
+    /// hasn't been; a refused registration ends it with Backpressure.
+    fn parkConnect(self: *Epoll, index: u32, record: u32) void {
+        const kept = &self.connects.records[record];
+        assert(self.slots[index].state == .retry);
+        assert(kept.in_use and kept.slot == index and !kept.expired);
+        if (!kept.registered) {
+            const data = (@as(u64, record) << 16) | connect_tag;
+            if (!self.register(kept.socket, data, connection_events)) {
+                const ended = kept.*;
+                self.connects.close(record);
+                self.closeResult(linux.errno(linux.close(ended.socket)));
+                return self.finish(index, .{ .connect = error.Backpressure });
+            }
+            kept.registered = true;
+        }
+        self.slots[index].state = .waiting;
+    }
+
     /// Tries one operation with one non-blocking call.
     fn attempt(self: *Epoll, index: u32) void {
         const slot = &self.slots[index];
@@ -517,6 +633,7 @@ pub const Epoll = struct {
             .send => |send| self.attemptSend(index, send),
             .receive => |receive| self.attemptReceive(index, receive),
             .accept => self.attemptAccept(index),
+            .connect => self.attemptConnect(index),
             .cancel => |cancel| self.finish(index, .{ .cancel = self.cancelWaiting(cancel.peer) }),
             .execute => unreachable, // `socketFor` stopped the process.
         }
@@ -567,7 +684,7 @@ pub const Epoll = struct {
                 const result: io.Result = switch (slot.operation) {
                     .send => .{ .send = error.Canceled },
                     .receive => .{ .receive = error.Canceled },
-                    .accept, .cancel, .execute => unreachable, // Never parked on a peer.
+                    .accept, .cancel, .execute, .connect => unreachable, // Never parked on a peer.
                 };
                 self.finish(cursor, result);
             }
@@ -597,7 +714,7 @@ pub const Epoll = struct {
             const result: io.Result = switch (operation) {
                 .send => .{ .send = error.Canceled },
                 .receive => .{ .receive = error.Canceled },
-                .accept, .cancel, .execute => unreachable, // Kept above.
+                .accept, .cancel, .execute, .connect => unreachable, // Kept above.
             };
             self.finish(index, result);
         }
@@ -681,7 +798,7 @@ pub const Epoll = struct {
                 const result: io.Result = switch (slot.operation) {
                     .send => .{ .send = error.Backpressure },
                     .receive => .{ .receive = error.Backpressure },
-                    .accept, .cancel, .execute => unreachable, // Only these are parked here.
+                    .accept, .cancel, .execute, .connect => unreachable, // Only these are parked here.
                 };
                 return self.finish(index, result);
             }
@@ -749,6 +866,7 @@ pub const Epoll = struct {
     pub const sendResult = real.Real.sendResult;
     pub const receiveResult = real.Real.receiveResult;
     pub const acceptFailed = real.Real.acceptFailed;
+    pub const connectTake = real.Real.connectTake;
     pub const admitPeer = real.Real.admitPeer;
     pub const peerOf = real.Real.peerOf;
     pub const logRefusals = real.Real.logRefusals;
@@ -1749,4 +1867,168 @@ test "both types: release refuses while a send is in flight, then frees the entr
         try testing.expectEqual(@as(usize, 0), linux.read(fds[1], &byte, byte.len));
         try testing.expectEqual(@as(u64, 0), fixture.io.close_errno_undocumented_count);
     }
+}
+
+/// A TCP listener on the loopback address, at a port the kernel picks, for the connect tests.
+const TcpListener = struct {
+    socket: linux.fd_t,
+    port: u16,
+
+    /// Listens with `backlog`; with 0, one connection the listener hasn't accepted fills it,
+    /// and the kernel then drops every SYN, so the next connect waits for an answer.
+    fn open(self: *TcpListener, backlog: u31) !void {
+        const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        self.socket = @intCast(rc);
+        errdefer _ = linux.close(self.socket);
+        var bound: linux.sockaddr.in = .{ .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+        var length: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.bind(self.socket, @ptrCast(&bound), length)));
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.listen(self.socket, backlog)));
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockname(self.socket, @ptrCast(&bound), &length)));
+        self.port = std.mem.bigToNative(u16, bound.port);
+        try testing.expect(self.port > 0);
+    }
+
+    fn address(self: *const TcpListener) io.Address {
+        return io.Address.ipv4(.{ 127, 0, 0, 1 }, self.port);
+    }
+
+    /// Takes the connection a connect made, waiting for it: it has arrived by now.
+    fn take(self: *const TcpListener) !linux.fd_t {
+        const rc = linux.accept4(self.socket, null, null, linux.SOCK.CLOEXEC);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        return @intCast(rc);
+    }
+
+    fn close(self: *TcpListener) void {
+        _ = linux.close(self.socket);
+        self.socket = -1;
+    }
+};
+
+/// A connect of the kind the pools make, to `address`, with `timeout_ns`.
+fn connectTo(address: io.Address, timeout_ns: u64) io.Operation {
+    return .{ .connect = .{ .address = address, .timeout_ns = timeout_ns } };
+}
+
+/// Releases a connection a connect made, as its pool would, and closes its socket.
+fn releaseConnected(table: *connections.Table, peer: io.PeerId) !void {
+    closeFirst(table, peer);
+    const socket = try table.release(peer);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.close(socket)));
+}
+
+test "both types: a connect to a listener takes a table entry for a socket that carries bytes" {
+    inline for (both) |IO| {
+        const fixture = try Fixture(IO).create();
+        defer fixture.destroy();
+        var listener: TcpListener = undefined;
+        try listener.open(4);
+        defer listener.close();
+        try fixture.submit(1, connectTo(listener.address(), std.time.ns_per_s));
+        var completions: [1]io.Completion = undefined;
+        try pollUntil(&fixture.io, &completions, 1);
+        const peer = try completions[0].result.connect;
+        try testing.expectEqual(@as(u32, 2), fixture.table.count());
+        try testing.expectEqual(@as(u32, 0), fixture.io.connects.in_use);
+        const server = try listener.take();
+        defer _ = linux.close(server);
+        // The connected socket is an ordinary peer: a send on it reaches the listener's end.
+        try fixture.submit(2, .{ .send = .{ .peer = peer, .bytes = "PING" } });
+        try pollUntil(&fixture.io, &completions, 1);
+        try testing.expectEqual(@as(u32, 4), try completions[0].result.send);
+        var bytes: [4]u8 = undefined;
+        try testing.expectEqual(@as(usize, 4), linux.read(server, &bytes, bytes.len));
+        try testing.expectEqualStrings("PING", &bytes);
+        // A receive with nothing to read waits; the listener's answer then reaches it, so
+        // the socket's edges now go to its peer, not to the finished connect.
+        var answer: [4]u8 = undefined;
+        try fixture.submit(3, .{ .receive = .{ .peer = peer, .buffer = &answer } });
+        try expectStuck(&fixture.io);
+        try testing.expectEqual(@as(usize, 4), linux.write(server, "PONG", 4));
+        try pollUntil(&fixture.io, &completions, 1);
+        try testing.expectEqual(@as(u32, 4), try completions[0].result.receive);
+        try testing.expectEqualStrings("PONG", &answer);
+        try releaseConnected(&fixture.table, peer);
+    }
+}
+
+test "both types: a connect to a port nobody listens on is refused, and its socket closed" {
+    inline for (both) |IO| {
+        const fixture = try Fixture(IO).create();
+        defer fixture.destroy();
+        var listener: TcpListener = undefined;
+        try listener.open(4);
+        const address = listener.address();
+        // Nothing listens on the port any more, so the kernel answers the SYN with a reset.
+        listener.close();
+        try fixture.submit(1, connectTo(address, std.time.ns_per_s));
+        var completions: [1]io.Completion = undefined;
+        try pollUntil(&fixture.io, &completions, 1);
+        try testing.expectError(error.Refused, completions[0].result.connect);
+        try testing.expectEqual(@as(u32, 1), fixture.table.count());
+        try testing.expectEqual(@as(u32, 0), fixture.io.connects.in_use);
+        try testing.expectEqual(@as(u64, 0), fixture.io.connects.expired_count);
+    }
+}
+
+test "both types: a connect nobody answers ends at its deadline as TimedOut" {
+    inline for (both) |IO| {
+        const fixture = try Fixture(IO).create();
+        defer fixture.destroy();
+        var listener: TcpListener = undefined;
+        try listener.open(0);
+        defer listener.close();
+        // One connection the listener never accepts fills its queue.
+        const filler = try socketTcp();
+        defer _ = linux.close(filler);
+        const filler_address: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, listener.port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(filler, @ptrCast(&filler_address), @sizeOf(linux.sockaddr.in))));
+        const timeout_ns: u64 = 50 * std.time.ns_per_ms;
+        const submitted_at = fixture.io.now();
+        try fixture.submit(1, connectTo(listener.address(), timeout_ns));
+        try expectStuck(&fixture.io);
+        var completions: [1]io.Completion = undefined;
+        try pollUntil(&fixture.io, &completions, 1);
+        try testing.expectError(error.TimedOut, completions[0].result.connect);
+        try testing.expect(fixture.io.now() - submitted_at >= timeout_ns);
+        try testing.expectEqual(@as(u64, 1), fixture.io.connects.expired_count);
+        try testing.expectEqual(@as(u32, 1), fixture.table.count());
+        try testing.expectEqual(@as(u32, 0), fixture.io.connects.in_use);
+    }
+}
+
+test "both types: a connect into a full table closes its connection with TableFull" {
+    inline for (both) |IO| {
+        const fixture = try Fixture(IO).create();
+        defer fixture.destroy();
+        var fillers: [fixture_table_size - 1]io.PeerId = undefined;
+        for (&fillers) |*filler| filler.* = try fixture.table.acquire(fixture.remote);
+        var listener: TcpListener = undefined;
+        try listener.open(4);
+        defer listener.close();
+        try fixture.submit(1, connectTo(listener.address(), std.time.ns_per_s));
+        var completions: [1]io.Completion = undefined;
+        try pollUntil(&fixture.io, &completions, 1);
+        try testing.expectError(error.TableFull, completions[0].result.connect);
+        try testing.expectEqual(@as(u32, 0), fixture.io.connects.in_use);
+        try testing.expectEqual(@as(u64, 1), fixture.io.connects.table_full_count);
+        // The listener's end sees the connection closed at once.
+        const server = try listener.take();
+        defer _ = linux.close(server);
+        var byte: [1]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), linux.read(server, &byte, 1));
+        for (fillers) |filler| {
+            closeFirst(&fixture.table, filler);
+            _ = try fixture.table.release(filler);
+        }
+    }
+}
+
+/// A blocking TCP socket for a test's own client end.
+fn socketTcp() !linux.fd_t {
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    return @intCast(rc);
 }

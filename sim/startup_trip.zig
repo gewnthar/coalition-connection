@@ -1481,7 +1481,7 @@ fn sendPeerHeld(real: *Real, before: *const RealBefore, result: RealResult, remo
     if (real.table.get(trip.real_peer_id).sends_in_flight != 0) return false;
     const sent = switch (completions[0].result) {
         .send => |sent| sent catch return false,
-        .execute, .accept, .receive, .cancel => return false,
+        .execute, .accept, .receive, .cancel, .connect => return false,
     };
     if (sent != trip.real_send_bytes.len) return false;
     // One byte of room past the message, so a send that wrote extra bytes reads longer.
@@ -1514,7 +1514,7 @@ fn slotsFullHeld(real: *Real, before: *const RealBefore, result: RealResult, rem
         seen[index] = true;
         const sent = switch (completion.result) {
             .send => |sent| sent catch return false,
-            .execute, .accept, .receive, .cancel => return false,
+            .execute, .accept, .receive, .cancel, .connect => return false,
         };
         if (sent != 1) return false;
     }
@@ -2357,7 +2357,7 @@ fn simControlHeld(
             if (completions[0].id != send_peer_id) return false;
             const sent = switch (completions[0].result) {
                 .send => |sent| sent catch return false,
-                .execute, .accept, .receive, .cancel => return false,
+                .execute, .accept, .receive, .cancel, .connect => return false,
             };
             if (sent != sim_send_bytes.len) return false;
         },
@@ -2415,7 +2415,7 @@ fn simQueueFullHeld(sim: *Sim, table: *const connections.Table, before: *const S
                 if (parts.index != trip.sim_free_index) return false;
                 if (table.lookup(peer) == null) return false;
             },
-            .execute, .receive => return false,
+            .execute, .receive, .connect => return false,
         }
     }
     return sim.sends_in_flight == 0 and table.count() == trip.sim_table_size;

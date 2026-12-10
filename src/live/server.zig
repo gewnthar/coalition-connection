@@ -486,7 +486,8 @@ pub fn Server(comptime IO: type) type {
                     conn.operation = null;
                     self.onSent(index, result);
                 },
-                .accept, .execute => unreachable, // Ids of these carry no entry's index.
+                // The server submits no connect, and ids of the others carry no entry's index.
+                .accept, .execute, .connect => unreachable,
             }
         }
 
@@ -792,7 +793,7 @@ pub fn Server(comptime IO: type) type {
                 .receive => self.submitReceive(index),
                 .send => self.submitSend(index),
                 .cancel => self.submitCancel(index),
-                .accept, .execute => unreachable, // `retryLater` takes neither.
+                .accept, .execute, .connect => unreachable, // `retryLater` takes none of these.
             }
             assert(conn.retry == null or conn.retry_tick == self.ticks);
         }

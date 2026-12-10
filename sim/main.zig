@@ -168,7 +168,7 @@ fn submitPair(run: *Run) SimError!void {
         switch (submission.operation) {
             .send => try sendCounted(run, peer),
             .execute => run.executes += 1,
-            .accept, .receive, .cancel => unreachable, // The pair above holds a send and a statement.
+            .accept, .receive, .cancel, .connect => unreachable, // The pair above holds a send and a statement.
         }
     }
     try checkSendsCounted(run);
@@ -241,9 +241,9 @@ fn checkCompletion(run: *Run, completion: io.Completion) SimError!void {
                 error.Unavailable, error.Timeout => {}, // Counted in sim.faults.
             };
         },
-        // This workload submits no accepts, receives or cancels; the kind check above
+        // This workload submits no accepts, receives, cancels or connects; the kind check above
         // already refused one.
-        .accept, .receive, .cancel => return error.InvariantBroken,
+        .accept, .receive, .cancel, .connect => return error.InvariantBroken,
     }
 }
 
