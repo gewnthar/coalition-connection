@@ -12,10 +12,16 @@
 //!     the decoder only takes the canonical form. Refusals must come up under each name:
 //!     a bad type, line, length and integer, and Incomplete.
 //!   - encodes a drawn command and decodes it again: an array of the same bulk strings.
+//!   - now and then, builds a reply with a line or a whole message one byte under, at or
+//!     one byte over its limit (valkey_line_size_max, valkey_message_size_max), whole or
+//!     cut short, and checks the exact answer: the values, Incomplete, LineInvalid or
+//!     MessageTooLarge. An over-long message comes up both ways the decoder sees it: a
+//!     bulk string's length that runs past the limit, and a full buffer with no whole reply.
 //!
 //! The run fails with `error.LimitMissed` unless it reached every value type, both limit
-//! errors, Incomplete, mutated replies both taken and refused, and commands. Every loop
-//! is bounded; a failing seed replays exactly.
+//! errors, Incomplete, mutated replies both taken and refused, commands, and each size
+//! limit both at its edge and one byte over. Every loop is bounded; a failing seed
+//! replays exactly.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -24,6 +30,9 @@ const cc = @import("coalition_connection");
 const resp3 = cc.valkey.resp3;
 const Value = resp3.Value;
 const depth_max = cc.constants.valkey_reply_depth_max;
+const line_size_max = cc.constants.valkey_line_size_max;
+const message_size_max = cc.constants.valkey_message_size_max;
+const values_max = cc.constants.valkey_reply_values_max;
 
 pub const Error = error{ Mismatch, LimitMissed };
 
@@ -50,6 +59,37 @@ comptime {
     // header of 24 bytes, a string and CRLF.
     assert(values_drawn_max * (24 + string_len_max + 2) <= text_size);
 }
+
+/// The message cases' array: `chunks` bulk strings of `chunk_len` bytes, then one last
+/// value that takes up the rest, so the whole reply is one byte under, at or one byte
+/// over the message limit.
+const chunk_len: u32 = 512;
+/// "$512\r\n", the body and CRLF.
+const chunk_size: u32 = 6 + chunk_len + 2;
+const chunks: u32 = 1007;
+/// "*1008\r\n".
+const array_header_size: u32 = 7;
+/// What the last value has room for when the reply is one byte under the limit.
+const rest_min: u32 = message_size_max - 1 - array_header_size - chunks * chunk_size;
+
+comptime {
+    // The array and its last value fit the decoder's largest table.
+    assert(chunks + 2 <= values_max);
+    assert(array_header_size == 3 + 4);
+    // The last value is a simple string within the line limit, or a bulk string whose
+    // length has three digits ("$NNN\r\n" is 6 bytes), at every one of the three sizes.
+    assert(rest_min - 3 >= 1);
+    assert(rest_min + 2 - 3 <= line_size_max);
+    assert(rest_min - 8 >= 100 and rest_min + 2 - 8 <= 999);
+    // A lone bulk string's length has six digits ("$NNNNNN\r\n" is 9 bytes).
+    assert(message_size_max - 1 - 11 >= 100_000 and message_size_max + 1 - 11 <= 999_999);
+    assert(line_size_max + 8 <= message_size_max);
+}
+
+/// Replies at the size limits don't fit `Draw`, so the limit cases build them here. One
+/// run is single-threaded and each case writes before it reads.
+var limit_text: [message_size_max + 1]u8 = undefined;
+var limit_table: [values_max]Value = undefined;
 
 const Draw = struct {
     values: [values_drawn_max]Value = undefined,
@@ -88,6 +128,11 @@ const Counts = struct {
     refused_integer: u32 = 0,
     refused_incomplete: u32 = 0,
     commands: u32 = 0,
+    line_at: u32 = 0,
+    line_over: u32 = 0,
+    message_at: u32 = 0,
+    message_over_bulk: u32 = 0,
+    message_over_full: u32 = 0,
 };
 
 /// Draws one value at `depth` that owes no more than `room` elements.
@@ -305,6 +350,134 @@ fn stepCommand(random: std.Random, draw: *Draw, counts: *Counts) Error!void {
     counts.commands += 1;
 }
 
+/// Copies `bytes` into `limit_text` at `at` and returns the position after them.
+fn put(at: u32, bytes: []const u8) u32 {
+    assert(at + bytes.len <= limit_text.len);
+    @memcpy(limit_text[at..][0..bytes.len], bytes);
+    return at + @as(u32, @intCast(bytes.len));
+}
+
+/// Writes a header line (`kind`, `value`, CRLF) at `at` and returns the position after it.
+fn putHeader(at: u32, kind: u8, value: u32) u32 {
+    const written = std.fmt.bufPrint(limit_text[at..], "{c}{d}\r\n", .{ kind, value }) catch unreachable;
+    return at + @as(u32, @intCast(written.len));
+}
+
+/// A simple string or error whose line is one byte under, at or one byte over
+/// valkey_line_size_max, alone or inside an array, whole or cut before its CR.
+fn stepLine(random: std.Random, counts: *Counts) Error!void {
+    const size = line_size_max - 1 + random.uintLessThan(u32, 3);
+    const nested = random.boolean();
+    const kind: u8 = if (random.boolean()) '+' else '-';
+    var length: u32 = 0;
+    if (nested) length = putHeader(length, '*', 1);
+    length = put(length, &.{kind});
+    const text_start = length;
+    for (limit_text[length..][0..size]) |*byte| {
+        byte.* = line_alphabet[random.uintLessThan(u32, @intCast(line_alphabet.len))];
+    }
+    length = put(length + size, "\r\n");
+    const cut = random.boolean();
+    const input_len = if (cut) length - 2 else length;
+    const result = resp3.decode(limit_text[0..input_len], &limit_table);
+    if (size > line_size_max) {
+        // Refused at once, whether or not the CR has come in yet.
+        if (!isError(result, error.LineInvalid)) return error.Mismatch;
+        counts.line_over += 1;
+        return;
+    }
+    if (cut) {
+        if (!isError(result, error.Incomplete)) return error.Mismatch;
+        return;
+    }
+    const reply = result catch return error.Mismatch;
+    const count: u32 = if (nested) 2 else 1;
+    if (reply.consumed != length or reply.count != count) return error.Mismatch;
+    if (nested and !sameValue(.{ .array = 1 }, limit_table[0])) return error.Mismatch;
+    const text = limit_text[text_start..][0..size];
+    const want: Value = if (kind == '+') .{ .simple_string = text } else .{ .simple_error = text };
+    if (!sameValue(want, limit_table[count - 1])) return error.Mismatch;
+    if (size == line_size_max) counts.line_at += 1;
+}
+
+const MessageShape = enum(u8) { lone_bulk, chunks_then_line, chunks_then_bulk };
+
+/// A reply one byte under, at or one byte over valkey_message_size_max: a lone bulk
+/// string, or an array of bulk strings ending in a simple string or a bulk string.
+fn stepMessage(random: std.Random, counts: *Counts) Error!void {
+    const total = message_size_max - 1 + random.uintLessThan(u32, 3);
+    const shape = random.enumValue(MessageShape);
+    const fill = bulk_alphabet[random.uintLessThan(u32, @intCast(bulk_alphabet.len))];
+    const line_fill = line_alphabet[random.uintLessThan(u32, @intCast(line_alphabet.len))];
+    var length: u32 = 0;
+    var count: u32 = 1;
+    if (shape != .lone_bulk) {
+        length = putHeader(length, '*', chunks + 1);
+        assert(length == array_header_size);
+        for (0..chunks) |_| {
+            length = putHeader(length, '$', chunk_len);
+            @memset(limit_text[length..][0..chunk_len], fill);
+            length = put(length + chunk_len, "\r\n");
+        }
+        count = chunks + 2;
+    }
+    const rest = total - length;
+    // Where the last value's text starts, how long it is, and where its header ends.
+    var last_start: u32 = 0;
+    var last_len: u32 = 0;
+    var last_header_end: u32 = 0;
+    switch (shape) {
+        .chunks_then_line => {
+            last_len = rest - 3;
+            last_start = put(length, "+");
+            @memset(limit_text[last_start..][0..last_len], line_fill);
+            last_header_end = last_start;
+            length = put(last_start + last_len, "\r\n");
+        },
+        .lone_bulk, .chunks_then_bulk => {
+            const header_size: u32 = if (shape == .lone_bulk) 9 else 6;
+            last_len = rest - header_size - 2;
+            last_start = putHeader(length, '$', last_len);
+            assert(last_start - length == header_size);
+            @memset(limit_text[last_start..][0..last_len], fill);
+            last_header_end = last_start;
+            length = put(last_start + last_len, "\r\n");
+        },
+    }
+    assert(length == total);
+
+    // The caller's buffer holds at most a message, so a reply ending in a line is read
+    // up to the limit; at the limit it is sometimes cut one byte short. A reply ending in
+    // a bulk string is sometimes cut right after that string's header.
+    var input_len: u32 = total;
+    if (shape == .chunks_then_line) {
+        input_len = @min(total, message_size_max);
+        if (total == message_size_max and random.boolean()) input_len -= 1;
+    } else if (random.boolean()) {
+        input_len = last_header_end;
+    }
+    const result = resp3.decode(limit_text[0..input_len], &limit_table);
+    if (total > message_size_max) {
+        if (!isError(result, error.MessageTooLarge)) return error.Mismatch;
+        if (shape == .chunks_then_line) counts.message_over_full += 1 else counts.message_over_bulk += 1;
+        return;
+    }
+    if (input_len < total) {
+        if (!isError(result, error.Incomplete)) return error.Mismatch;
+        return;
+    }
+    const reply = result catch return error.Mismatch;
+    if (reply.consumed != total or reply.count != count) return error.Mismatch;
+    if (shape != .lone_bulk) {
+        if (!sameValue(.{ .array = chunks + 1 }, limit_table[0])) return error.Mismatch;
+        if (limit_table[1] != .bulk_string or limit_table[1].bulk_string.len != chunk_len) return error.Mismatch;
+    }
+    const text = limit_text[last_start..][0..last_len];
+    const want: Value = if (shape == .chunks_then_line) .{ .simple_string = text } else .{ .bulk_string = text };
+    if (!sameValue(want, limit_table[count - 1])) return error.Mismatch;
+    if (total == message_size_max) counts.message_at += 1;
+}
+
 fn reachedAll(counts: *const Counts) bool {
     assert(counts.iterations == cc.constants.fuzz_iterations_max);
     assert(counts.commands <= counts.iterations);
@@ -314,7 +487,9 @@ fn reachedAll(counts: *const Counts) bool {
     return counts.incomplete > 0 and counts.too_deep > 0 and counts.too_many > 0 and
         counts.mutated_taken > 0 and counts.mutated_refused > 0 and counts.commands > 0 and
         counts.refused_type > 0 and counts.refused_line > 0 and counts.refused_length > 0 and
-        counts.refused_integer > 0 and counts.refused_incomplete > 0;
+        counts.refused_integer > 0 and counts.refused_incomplete > 0 and
+        counts.line_at > 0 and counts.line_over > 0 and counts.message_at > 0 and
+        counts.message_over_bulk > 0 and counts.message_over_full > 0;
 }
 
 pub fn run(seed: u64) Error!void {
@@ -323,9 +498,13 @@ pub fn run(seed: u64) Error!void {
     var counts: Counts = .{};
     var draw: Draw = .{};
     while (counts.iterations < cc.constants.fuzz_iterations_max) : (counts.iterations += 1) {
-        const result = switch (random.uintLessThan(u32, 4)) {
-            0, 1 => stepReply(random, &draw, &counts),
-            2 => stepMutated(random, &draw, &counts),
+        // The size-limit cases write up to a whole message each, so they are drawn
+        // rarely: one iteration in 64 for each.
+        const result = switch (random.uintLessThan(u32, 64)) {
+            0 => stepLine(random, &counts),
+            1 => stepMessage(random, &counts),
+            2...31 => stepReply(random, &draw, &counts),
+            32...47 => stepMutated(random, &draw, &counts),
             else => stepCommand(random, &draw, &counts),
         };
         result catch |err| {
@@ -334,9 +513,10 @@ pub fn run(seed: u64) Error!void {
         };
     }
     assert(counts.iterations == cc.constants.fuzz_iterations_max);
-    std.debug.print("fuzz resp3: seed={d} incomplete={d} too deep={d} too many={d} mutated taken={d} refused={d} commands={d}\n", .{
-        seed,                 counts.incomplete,      counts.too_deep, counts.too_many,
-        counts.mutated_taken, counts.mutated_refused, counts.commands,
+    std.debug.print("fuzz resp3: seed={d} incomplete={d} too deep={d} too many={d} mutated taken={d} refused={d} commands={d} line at={d} over={d} message at={d} over={d}+{d}\n", .{
+        seed,                 counts.incomplete,      counts.too_deep,          counts.too_many,
+        counts.mutated_taken, counts.mutated_refused, counts.commands,          counts.line_at,
+        counts.line_over,     counts.message_at,      counts.message_over_bulk, counts.message_over_full,
     });
     if (!reachedAll(&counts)) return error.LimitMissed;
 }
