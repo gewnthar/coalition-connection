@@ -858,13 +858,13 @@ pub const Sim = struct {
         const connect = slot.submission.operation.connect;
         const deadline_ticks = deadlineTicks(connect.timeout_ns);
         assert(slot.due_tick >= self.ticks);
-        const due_after = slot.drawn.connect.stall_ticks orelse slot.due_tick - self.ticks;
+        const due_after = slot.drawn.connect.stall_ticks orelse (slot.due_tick - self.ticks);
         // Any answer, a refusal too, that would come at or past the deadline comes too late.
         if (due_after >= deadline_ticks) {
             result.drawn.connect = .{ .fault = error.TimedOut, .stall_ticks = deadline_ticks };
         }
         // A stall or a timeout replaces the usual delay.
-        const due_ticks = result.drawn.connect.stall_ticks orelse slot.due_tick - self.ticks;
+        const due_ticks = result.drawn.connect.stall_ticks orelse (slot.due_tick - self.ticks);
         result.due_tick = @intCast(@min(@as(u64, self.ticks) + due_ticks, constants.sim_ticks_max));
         assert(result.due_tick >= self.ticks);
         return result;
