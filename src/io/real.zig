@@ -142,6 +142,7 @@ const constants = @import("../constants.zig");
 const connections = @import("../live/connections.zig");
 const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
 const io = @import("root.zig");
+const connects = @import("connects.zig");
 const listener = @import("listener.zig");
 
 const ns_per_s: u64 = std.time.ns_per_s;
@@ -162,10 +163,10 @@ const Slot = struct {
     /// A send, a receive, an accept or a cancel: `submit` refuses a statement.
     kind: io.Kind,
     /// Bytes a send was given, or a receive's buffer holds; the kernel never reports more.
-    /// 0 for an accept or a cancel.
+    /// A connect's record in `Real.connects`. 0 for an accept or a cancel.
     length: u32,
     /// The connection a send, receive or cancel was counted on, uncounted at its
-    /// completion. 0 for an accept.
+    /// completion. 0 for an accept or a connect.
     peer: io.PeerId,
     in_use: bool,
 };
@@ -266,6 +267,8 @@ pub const Real = struct {
     accept_errno_undocumented_last: linux.E,
     /// The wait after an accept completed with `Backpressure`, and the accepts it refused.
     accept_wait: io.AcceptWait,
+    /// Connects in flight: their sockets, addresses and deadlines.
+    connects: connects.Connects,
     /// Drops whose shutdown failed with an errno shutdown(2) doesn't document. For metrics:
     /// any count above zero means `shutdownErrno` is missing a case, and those connections'
     /// sends may still be pending.
@@ -332,6 +335,7 @@ pub const Real = struct {
             .accept_errno_undocumented_count = 0,
             .accept_errno_undocumented_last = .SUCCESS,
             .accept_wait = .{},
+            .connects = .empty,
             .drop_errno_undocumented_count = 0,
             .drop_errno_undocumented_last = .SUCCESS,
             .receive_errno_undocumented_count = 0,
@@ -366,6 +370,7 @@ pub const Real = struct {
         assert(self.ring.fd >= 0);
         assert(self.inFlight() == 0);
         assert(self.completed == self.submitted);
+        assert(self.connects.in_use == 0); // Every connect has completed.
         self.ring.deinit();
         self.* = undefined;
     }
@@ -424,9 +429,10 @@ pub const Real = struct {
         // has no room for the operation, is a caller's bug.
         const socket = self.socketFor(submission.operation);
         self.assertIdNotInFlight(submission.id);
-        // A second accept past `constants.accepts_in_flight_max` is a caller's bug, checked
-        // before the queue, as above.
-        self.share.assertAcceptRoom(submission.operation);
+        // A second accept past `constants.accepts_in_flight_max`, or a connect past
+        // `constants.io_connects_in_flight_max`, is a caller's bug, checked before the
+        // queue, as above.
+        self.share.assertDescriptorRoom(submission.operation);
         assert(self.sends_in_flight <= shared_slots_max);
         if (self.free_count == 0) return error.QueueFull;
         // The slots past shared_slots_max are kept for accepts and cancels.
@@ -444,7 +450,13 @@ pub const Real = struct {
         const sqe = self.ring.get_sqe() catch unreachable;
         const index = self.free_slots[self.free_count - 1];
         assert(!self.slots[index].in_use);
-        self.slots[index] = prepare(sqe, submission, socket);
+        if (socket) |known| {
+            self.slots[index] = prepare(sqe, submission, known);
+        } else {
+            // A connect: its socket is opened now, past every refusal, so none is leaked.
+            const record = self.connects.open(index, submission.operation.connect, self.now());
+            self.slots[index] = prepareConnect(sqe, submission, record, &self.connects.records[record]);
+        }
         sqe.user_data = index;
         self.free_count -= 1;
         self.submitted += 1;
@@ -477,6 +489,9 @@ pub const Real = struct {
         if (in_flight_before == 0) return 0;
 
         if (self.ring.sq_ready() > 0 and !enter(&self.ring)) self.enters_deferred += 1;
+        // Only once the kernel holds every queued connect: a shutdown before the connect
+        // starts would change nothing, and the deadline would be lost.
+        if (self.connects.in_use > 0 and self.ring.sq_ready() == 0) self.expireConnects();
         var cqes: [slots_count]linux.io_uring_cqe = undefined;
         const count = copyReady(&self.ring, cqes[0..completions.len]);
         assert(count <= in_flight_before);
@@ -486,6 +501,24 @@ pub const Real = struct {
         assert(self.inFlight() == in_flight_before - count);
         assert(self.completed + self.inFlight() == self.submitted);
         return count;
+    }
+
+    /// Shuts down the socket of every connect whose deadline has passed, which aborts one
+    /// still waiting for its answer, so the ring completes it, as `error.TimedOut`. Called
+    /// only with nothing queued, so every connect it shuts down has started.
+    fn expireConnects(self: *Real) void {
+        assert(self.connects.in_use > 0);
+        assert(self.ring.sq_ready() == 0);
+        assert(self.share.connects_in_flight == self.connects.in_use);
+        var expired: [connects.records_max]u32 = undefined;
+        const count = self.connects.expire(self.now(), &expired);
+        for (expired[0..count]) |record| {
+            const socket = self.connects.records[record].socket;
+            assert(socket >= 0); // `expire` skips a connect that opened no socket.
+            // A connect that has already ended makes this fail with ENOTCONN, which changes
+            // nothing; an undocumented errno is counted with the drops'.
+            _ = self.shutdownResult(linux.errno(linux.shutdown(socket, linux.SHUT.RDWR)));
+        }
     }
 
     /// Fills `buffer` from the kernel's CSPRNG, or returns `error.RandomUnavailable` with
@@ -630,17 +663,19 @@ pub const Real = struct {
     /// The socket an operation acts on, checked before anything changes: a send's,
     /// receive's or cancel's peer from the table (`get` asserts it is in use, and
     /// `assertRoomFor` that its entry takes the operation), an accept's listener as given.
-    /// `execute` stops the process: it is a simulator placeholder.
-    fn socketFor(self: *const Real, operation: io.Operation) io.Socket {
+    /// `execute` stops the process: it is a simulator placeholder. A connect has no socket
+    /// yet: null, and `queue` opens one once nothing can refuse the connect.
+    fn socketFor(self: *const Real, operation: io.Operation) ?io.Socket {
         if (operation == .execute) std.debug.panic("io.real: execute is a simulator placeholder; " ++
             "the real type has no database traffic until Postgres is framed over sockets", .{});
         assertOperationBytes(operation);
+        assert(self.free_count <= slots_count);
+        if (operation == .connect) return null;
         const socket: io.Socket = if (io.operationPeer(operation)) |peer| peer: {
             self.table.assertRoomFor(peer, operation);
             break :peer self.table.get(peer).socket;
         } else operation.accept.listener;
         assert(socket >= 0);
-        assert(self.free_count <= slots_count);
         return socket;
     }
 
@@ -660,7 +695,7 @@ pub const Real = struct {
         self.share.released(slot.kind);
         assert(self.free_count <= slots_count);
         assert(slot.kind != .execute); // `prepare` never writes one.
-        if (slot.kind != .accept) self.uncount(slot);
+        if (slot.kind != .accept and slot.kind != .connect) self.uncount(slot);
         const result: io.Result = switch (slot.kind) {
             .send => send: {
                 var sent = self.sendResult(cqe.res, slot.length);
@@ -677,6 +712,7 @@ pub const Real = struct {
             },
             .cancel => .{ .cancel = self.cancelResult(cqe.res) },
             .accept => .{ .accept = self.acceptResult(cqe.res) },
+            .connect => .{ .connect = self.connectResult(slot.length, cqe.res) },
             .execute => unreachable, // Asserted above.
         };
         return .{ .id = slot.id, .result = result };
@@ -780,6 +816,47 @@ pub const Real = struct {
                 return 0;
             },
         }
+    }
+
+    /// A connect's result from its completion: the new connection's entry, or why there is
+    /// none. Frees the connect's record either way.
+    fn connectResult(self: *Real, record: u32, res: i32) io.ConnectError!io.PeerId {
+        const kept = self.connects.records[record];
+        assert(kept.in_use);
+        assert(self.slots[kept.slot].kind == .connect);
+        defer self.connects.close(record);
+        if (kept.early) |err| {
+            assert(res == 0); // The ring's no-op, which stood in for the connect, succeeds.
+            return err;
+        }
+        const err: linux.E = if (res < 0) @fromBackingInt(@intCast(-res)) else .SUCCESS;
+        assert(res <= 0); // A connect completes with 0 or a negated errno.
+        return self.connectTake(kept, err);
+    }
+
+    /// Takes a table entry for a connect's socket once it has connected, or closes the
+    /// socket and says why not: `TimedOut` for any connect past its deadline, even one whose
+    /// answer raced the shutdown, the error its errno means otherwise, and `TableFull` when
+    /// every entry is in use.
+    pub fn connectTake(self: anytype, record: connects.Record, err: linux.E) io.ConnectError!io.PeerId {
+        assert(record.in_use and record.socket >= 0);
+        assert(err != .INPROGRESS and err != .ALREADY);
+        const count_before = self.table.count();
+        if (err != .SUCCESS or record.expired) {
+            self.closeResult(linux.errno(linux.close(record.socket)));
+            if (record.expired) return error.TimedOut;
+            return self.connects.failed(err);
+        }
+        const peer = self.table.acquire(record.socket) catch |full| switch (full) {
+            error.TableFull => {
+                assert(count_before == self.table.capacity());
+                self.closeResult(linux.errno(linux.close(record.socket)));
+                self.connects.table_full_count += 1;
+                return error.TableFull;
+            },
+        };
+        assert(self.table.count() == count_before + 1);
+        return peer;
     }
 
     /// An accept's result from its completion: the new connection's entry, or the error its
@@ -987,12 +1064,27 @@ fn prepare(sqe: *linux.io_uring_sqe, submission: io.Submission, socket: io.Socke
         },
         // No peer address is asked for: the app listens only where nginx reaches it.
         .accept => sqe.prep_accept(socket, null, null, linux.SOCK.CLOEXEC),
-        // `socketFor` stopped the process already.
-        .execute => unreachable,
+        // `socketFor` stopped the process already, and `queue` prepares a connect itself.
+        .execute, .connect => unreachable,
     }
     assert(slot.kind != .execute);
     assert(sqe.fd == socket);
     return slot;
+}
+
+/// Fills a submission entry for a connect whose record `open` has filled: the connect
+/// itself, or a no-op that completes at once when no socket could be opened.
+fn prepareConnect(sqe: *linux.io_uring_sqe, submission: io.Submission, index: u32, record: *const connects.Record) Slot {
+    assert(submission.operation == .connect);
+    assert(record.in_use and index < connects.records_max);
+    if (record.early != null) {
+        sqe.prep_nop();
+    } else {
+        // The address lives in the record until the connect completes, as the kernel may
+        // read it after `submit` returns.
+        sqe.prep_connect(record.socket, @ptrCast(&record.address), record.address_len);
+    }
+    return .{ .id = submission.id, .kind = .connect, .length = index, .peer = 0, .in_use = true };
 }
 
 /// The operation a slot's completion uncounts on its peer, rebuilt from what the slot
@@ -1004,7 +1096,7 @@ fn slotOperation(slot: Slot) io.Operation {
         .send => .{ .send = .{ .peer = slot.peer, .bytes = "" } },
         .receive => .{ .receive = .{ .peer = slot.peer, .buffer = &.{} } },
         .cancel => .{ .cancel = .{ .peer = slot.peer } },
-        .accept, .execute => unreachable, // Asserted above.
+        .accept, .execute, .connect => unreachable, // Asserted above.
     };
     assert(io.operationPeer(operation).? == slot.peer);
     return operation;
@@ -1023,6 +1115,7 @@ pub fn assertOperationBytes(operation: io.Operation) void {
             assert(receive.buffer.len <= constants.http_request_size_max);
         },
         .accept, .cancel, .execute => {},
+        .connect => |connect| connects.assertConnect(connect),
     }
 }
 

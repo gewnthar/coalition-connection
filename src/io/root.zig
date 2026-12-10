@@ -104,6 +104,20 @@
 //! `error.OperationsInFlight` and changes nothing. The simulator and the real type both
 //! release through the same table call (`Table.release`).
 //!
+//! Connects (roadmap core 3): a connect opens a TCP connection to an address and port, for
+//! the Valkey and Postgres pools, and completes with the new connection's `PeerId`: like an
+//! accept, the I/O type takes an entry in the connection table for it, so sends, receives,
+//! cancels, drops and releases work on it unchanged and the caller never holds a raw
+//! socket. Every connect carries a deadline (`Connect.timeout_ns`, at most
+//! `constants.io_connect_timeout_max_ns`): one still unanswered when it passes completes
+//! with `error.TimedOut`: the first `poll` after the deadline ends it (on io_uring, the
+//! first once the kernel holds the connect), and its completion comes at that `poll` or
+//! soon after, so a dead address can't hold the caller for the kernel's minutes of SYN
+//! retries. Each connect holds a
+//! socket from submit until it completes, so at most `constants.io_connects_in_flight_max`
+//! may be in flight; another is a caller's bug and stops the process, checked through
+//! `SlotShare` on every type, like an accept. A connect counts against the shared share.
+//!
 //! Placeholders: `execute` stands in for database traffic until roadmap core 11 frames
 //! Postgres over sockets. Components should not build on `execute`.
 //!
@@ -127,7 +141,7 @@
 //! `epoll.zig`, which meets it with epoll and non-blocking calls where io_uring is
 //! switched off. `listener.zig` opens
 //! the one socket accepts are taken on: a Unix socket at the config's path, never a network
-//! address. The contract grows (connect, timers) slice by slice.
+//! address. The contract grows (timers next) slice by slice.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -137,6 +151,7 @@ const constants = @import("../constants.zig");
 pub const sim = @import("sim.zig");
 pub const real = @import("real.zig");
 pub const epoll = @import("epoll.zig");
+pub const connects = @import("connects.zig");
 pub const listener = @import("listener.zig");
 
 /// Nanoseconds on a monotonic clock. Never wall-clock time.
@@ -194,6 +209,15 @@ pub const ReleaseError = error{OperationsInFlight};
 /// arrived from a user other than the proxy's, or one whose user couldn't be read
 /// (`PeerCheck`), so it was closed without taking an entry.
 pub const AcceptError = error{ TableFull, PeerDown, Backpressure, PeerRefused };
+
+/// Why a connect handed back no connection; its socket is closed each way. `Refused`:
+/// nothing listens at the address (a reset answered the SYN). `TimedOut`: no answer before
+/// the connect's deadline, or the kernel gave up first. `Unreachable`: no route to the
+/// address, or the address family is switched off. `Backpressure`: the process or the
+/// system is short of descriptors, memory or local ports, or the call was interrupted;
+/// connect again later. `TableFull`: it connected, but every entry of the connection table
+/// is in use, so it was closed.
+pub const ConnectError = error{ Refused, TimedOut, Unreachable, Backpressure, TableFull };
 
 /// The user ID of a peer whose credentials couldn't be read: the kernel's "no user" value
 /// (-1 as a uid_t), which no process runs as and the config refuses as the proxy's user,
@@ -282,12 +306,15 @@ pub const AcceptWait = struct {
 /// completes holding a new socket, a descriptor the open-file check at startup counts in
 /// `constants.descriptors_besides_connections`, so a caller that keeps more in flight could
 /// run the process out of descriptors the check promised were there. A caller's bug, so
-/// `assertAcceptRoom` stops the process on it, before the I/O type checks anything that
+/// `assertDescriptorRoom` stops the process on it, before the I/O type checks anything that
 /// can refuse a submission.
 pub const SlotShare = struct {
     /// Operations in flight that are neither accepts nor cancels: never more than
     /// `others_max`.
     others_in_flight: u32 = 0,
+    /// Connects in flight, counted in `others_in_flight` too: never more than
+    /// `connects_max`.
+    connects_in_flight: u32 = 0,
     /// Cancels in flight: never more than `cancels_max`.
     cancels_in_flight: u32 = 0,
     /// Accepts in flight: never more than `accepts_max`.
@@ -296,8 +323,11 @@ pub const SlotShare = struct {
     pub const others_max: u32 = constants.io_shared_in_flight_max;
     pub const cancels_max: u32 = constants.io_cancels_in_flight_max;
     pub const accepts_max: u32 = constants.accepts_in_flight_max;
+    pub const connects_max: u32 = constants.io_connects_in_flight_max;
 
     comptime {
+        // Connects are counted inside the shared share, which has room for all of them.
+        assert(connects_max > 0 and connects_max < others_max);
         // The three shares are the whole queue, so a full queue has every share full.
         assert(others_max + cancels_max + accepts_max == constants.io_operations_in_flight_max);
     }
@@ -305,19 +335,24 @@ pub const SlotShare = struct {
     /// Operations counted here, of every kind.
     pub fn total(self: *const SlotShare) u32 {
         assert(self.others_in_flight <= others_max);
+        assert(self.connects_in_flight <= connects_max);
+        assert(self.connects_in_flight <= self.others_in_flight);
         assert(self.cancels_in_flight <= cancels_max and self.accepts_in_flight <= accepts_max);
         return self.others_in_flight + self.cancels_in_flight + self.accepts_in_flight;
     }
 
     /// Stops the process when `kind` is an accept and `accepts_max` accepts are in flight
-    /// already. Changes nothing. The I/O type calls it before its full-queue check, so a
-    /// caller's bug stops the process however full the queue is.
-    pub fn assertAcceptRoom(self: *const SlotShare, kind: Kind) void {
+    /// already, or a connect and `connects_max` connects are. Changes nothing. The I/O type
+    /// calls it before its full-queue check, so a caller's bug stops the process however
+    /// full the queue is.
+    pub fn assertDescriptorRoom(self: *const SlotShare, kind: Kind) void {
         assert(self.accepts_in_flight <= accepts_max);
         // Every operation counted here holds one of the I/O type's.
         assert(self.total() <= constants.io_operations_in_flight_max);
-        // A caller keeps at most `accepts_max` accepts in flight (src/constants.zig).
+        // A caller keeps at most `accepts_max` accepts and `connects_max` connects in
+        // flight (src/constants.zig): each holds a descriptor the open-file check counts.
         if (kind == .accept) assert(self.accepts_in_flight < accepts_max);
+        if (kind == .connect) assert(self.connects_in_flight < connects_max);
     }
 
     /// Refuses `kind` when its share is held whole: a cancel with `error.CancelsFull`, any
@@ -332,7 +367,7 @@ pub const SlotShare = struct {
         switch (kind) {
             .accept => {},
             .cancel => if (self.cancels_in_flight == cancels_max) return error.CancelsFull,
-            .send, .receive, .execute => if (self.others_in_flight == others_max) {
+            .send, .receive, .execute, .connect => if (self.others_in_flight == others_max) {
                 return error.SlotsKeptForAccepts;
             },
         }
@@ -341,7 +376,7 @@ pub const SlotShare = struct {
     /// Counts an operation of `kind` that `admit` let in and that now holds a slot.
     pub fn taken(self: *SlotShare, kind: Kind) void {
         const total_before = self.total();
-        // `assertAcceptRoom` stopped the process, or `admit` refused it, otherwise.
+        // `assertDescriptorRoom` stopped the process, or `admit` refused it, otherwise.
         switch (kind) {
             .accept => {
                 assert(self.accepts_in_flight < accepts_max);
@@ -351,9 +386,13 @@ pub const SlotShare = struct {
                 assert(self.cancels_in_flight < cancels_max);
                 self.cancels_in_flight += 1;
             },
-            .send, .receive, .execute => {
+            .send, .receive, .execute, .connect => {
                 assert(self.others_in_flight < others_max);
                 self.others_in_flight += 1;
+                if (kind == .connect) {
+                    assert(self.connects_in_flight < connects_max);
+                    self.connects_in_flight += 1;
+                }
             },
         }
         assert(self.total() == total_before + 1);
@@ -372,9 +411,13 @@ pub const SlotShare = struct {
                 assert(self.cancels_in_flight > 0);
                 self.cancels_in_flight -= 1;
             },
-            .send, .receive, .execute => {
+            .send, .receive, .execute, .connect => {
                 assert(self.others_in_flight > 0);
                 self.others_in_flight -= 1;
+                if (kind == .connect) {
+                    assert(self.connects_in_flight > 0);
+                    self.connects_in_flight -= 1;
+                }
             },
         }
         assert(self.total() == total_before - 1);
@@ -385,7 +428,7 @@ pub const SlotShare = struct {
 /// operation that needed them; they never fall back to a weaker source.
 pub const RandomError = error{RandomUnavailable};
 
-pub const Kind = enum(u8) { send, execute, accept, receive, cancel };
+pub const Kind = enum(u8) { send, execute, accept, receive, cancel, connect };
 
 /// One outgoing message to a peer.
 pub const Send = struct {
@@ -415,12 +458,51 @@ pub const Cancel = struct {
     peer: PeerId,
 };
 
+/// An IPv4 or IPv6 address and a TCP port, as the config names Valkey's and Postgres's.
+pub const Address = struct {
+    family: Family,
+    /// The address in network order: the first 4 bytes for IPv4, the rest zero.
+    bytes: [16]u8,
+    port: u16,
+
+    pub const Family = enum(u8) { ipv4, ipv6 };
+
+    pub fn ipv4(bytes: [4]u8, port: u16) Address {
+        var result: Address = .{ .family = .ipv4, .bytes = @splat(0), .port = port };
+        @memcpy(result.bytes[0..4], &bytes);
+        assert(std.mem.eql(u8, result.bytes[0..4], &bytes));
+        result.assertValid();
+        return result;
+    }
+
+    pub fn ipv6(bytes: [16]u8, port: u16) Address {
+        const result: Address = .{ .family = .ipv6, .bytes = bytes, .port = port };
+        assert(result.family == .ipv6);
+        result.assertValid();
+        return result;
+    }
+
+    /// Port 0 names no listener, and an IPv4 address has nothing past its 4 bytes.
+    pub fn assertValid(self: *const Address) void {
+        assert(self.port > 0);
+        if (self.family == .ipv4) assert(std.mem.allEqual(u8, self.bytes[4..], 0));
+    }
+};
+
+/// Open a TCP connection to `address`, giving up `timeout_ns` after the submit.
+pub const Connect = struct {
+    address: Address,
+    /// 1 to `constants.io_connect_timeout_max_ns`.
+    timeout_ns: u64,
+};
+
 pub const Operation = union(Kind) {
     send: Send,
     execute: Execute,
     accept: Accept,
     receive: Receive,
     cancel: Cancel,
+    connect: Connect,
 };
 
 pub const Submission = struct {
@@ -430,13 +512,14 @@ pub const Submission = struct {
 
 /// The outcome of one operation. A send reports the bytes it sent; an accept, the new
 /// connection's entry in the connection table; a receive, the bytes it read (0 for end of
-/// stream); a cancel, the operations it reached.
+/// stream); a cancel, the operations it reached; a connect, the new connection's entry.
 pub const Result = union(Kind) {
     send: SendError!u32,
     execute: DatabaseError!void,
     accept: AcceptError!PeerId,
     receive: ReceiveError!u32,
     cancel: u32,
+    connect: ConnectError!PeerId,
 };
 
 pub const Completion = struct {
@@ -447,13 +530,14 @@ pub const Completion = struct {
 /// The low bits of a `PeerId` that hold its entry's index (`connections.IdParts`).
 const peer_index_mask: PeerId = std.math.maxInt(u16);
 
-/// The peer an operation acts on, or null for an accept or a statement, which name none.
+/// The peer an operation acts on, or null for an accept, a connect or a statement, which
+/// name none.
 pub fn operationPeer(operation: Operation) ?PeerId {
     const peer: ?PeerId = switch (operation) {
         .send => |send| send.peer,
         .receive => |receive| receive.peer,
         .cancel => |cancel| cancel.peer,
-        .accept, .execute => null,
+        .accept, .execute, .connect => null,
     };
     // Exactly the kinds a connection's entry counts name a peer.
     const counted = operation == .send or operation == .receive or operation == .cancel;
@@ -911,6 +995,7 @@ test {
         _ = real;
         _ = epoll;
         _ = listener;
+        _ = connects;
     }
 }
 
@@ -961,27 +1046,27 @@ test "SlotShare: accepts are counted to their limit, apart from the share" {
     comptime assert(SlotShare.accepts_max == constants.accepts_in_flight_max);
     var share: SlotShare = .{};
     // Below the limit, an accept has room, and other kinds never touch the accepts' count.
-    share.assertAcceptRoom(.accept);
+    share.assertDescriptorRoom(.accept);
     share.taken(.send);
     share.taken(.execute);
     try testing.expectEqual(@as(u32, 0), share.accepts_in_flight);
     var taken: u32 = 0;
     while (taken < SlotShare.accepts_max) : (taken += 1) {
-        share.assertAcceptRoom(.accept);
+        share.assertDescriptorRoom(.accept);
         share.taken(.accept);
     }
     try testing.expectEqual(SlotShare.accepts_max, share.accepts_in_flight);
     try testing.expectEqual(@as(u32, 2), share.others_in_flight);
     // At the limit, other kinds still pass the check; another accept would stop the
     // process (the startup-trip harness covers that).
-    share.assertAcceptRoom(.send);
-    share.assertAcceptRoom(.execute);
+    share.assertDescriptorRoom(.send);
+    share.assertDescriptorRoom(.execute);
     // A finished accept gives its place back, and a finished send leaves accepts alone.
     share.released(.send);
     try testing.expectEqual(SlotShare.accepts_max, share.accepts_in_flight);
     share.released(.accept);
     try testing.expectEqual(SlotShare.accepts_max - 1, share.accepts_in_flight);
-    share.assertAcceptRoom(.accept);
+    share.assertDescriptorRoom(.accept);
 }
 
 test "SlotShare: anything but an accept is refused once the share is held, and an accept never is" {
@@ -1045,4 +1130,46 @@ test "io: operationPeer names the peer of exactly the kinds a connection counts"
     try testing.expectEqual(@as(?PeerId, 9), operationPeer(.{ .cancel = .{ .peer = 9 } }));
     try testing.expectEqual(@as(?PeerId, null), operationPeer(.{ .accept = .{ .listener = 3 } }));
     try testing.expectEqual(@as(?PeerId, null), operationPeer(.{ .execute = .{ .statement = "select 1" } }));
+}
+
+test "SlotShare: connects count against the shared share and their own bound, and are given back" {
+    var share: SlotShare = .{};
+    var taken: u32 = 0;
+    while (taken < SlotShare.connects_max) : (taken += 1) {
+        share.assertDescriptorRoom(.connect);
+        try share.admit(.connect, constants.io_operations_in_flight_max - share.total());
+        share.taken(.connect);
+    }
+    try testing.expectEqual(SlotShare.connects_max, share.connects_in_flight);
+    try testing.expectEqual(SlotShare.connects_max, share.others_in_flight);
+    // A send still fits the shared share; it isn't a connect.
+    share.taken(.send);
+    try testing.expectEqual(SlotShare.connects_max, share.connects_in_flight);
+    share.released(.send);
+    share.released(.connect);
+    try testing.expectEqual(SlotShare.connects_max - 1, share.connects_in_flight);
+    try testing.expectEqual(SlotShare.connects_max - 1, share.others_in_flight);
+    share.assertDescriptorRoom(.connect);
+}
+
+test "SlotShare: a full shared share refuses a connect like any other kind" {
+    var share: SlotShare = .{ .others_in_flight = SlotShare.others_max };
+    const free = constants.io_operations_in_flight_max - share.total();
+    try testing.expectError(error.SlotsKeptForAccepts, share.admit(.connect, free));
+    try share.admit(.accept, free);
+}
+
+test "io: an address keeps its family, bytes and port, and a connect names no peer" {
+    const v4 = Address.ipv4(.{ 10, 0, 0, 2 }, 5432);
+    try testing.expectEqual(Address.Family.ipv4, v4.family);
+    try testing.expectEqualSlices(u8, &.{ 10, 0, 0, 2 }, v4.bytes[0..4]);
+    try testing.expect(std.mem.allEqual(u8, v4.bytes[4..], 0));
+    try testing.expectEqual(@as(u16, 5432), v4.port);
+    var loopback: [16]u8 = @splat(0);
+    loopback[15] = 1;
+    const v6 = Address.ipv6(loopback, 6379);
+    try testing.expectEqual(Address.Family.ipv6, v6.family);
+    try testing.expectEqualSlices(u8, &loopback, &v6.bytes);
+    const operation: Operation = .{ .connect = .{ .address = v4, .timeout_ns = 1 } };
+    try testing.expectEqual(@as(?PeerId, null), operationPeer(operation));
 }

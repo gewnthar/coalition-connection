@@ -552,6 +552,20 @@ pub const listener_socket_mode: u32 = 0o660;
 /// loop confirms it under load.
 pub const accepts_in_flight_max: u32 = 1;
 
+/// Outgoing TCP connects the I/O types keep in flight at once. Reason: only the Valkey and
+/// Postgres pools connect, each at most once per slot at a time, so their two sizes cover
+/// every connect. Each connect holds a socket of its own from submit until it completes,
+/// counted in `descriptors_besides_connections`; once connected, the socket takes an entry
+/// in the connection table like an accepted one. The real I/O types and the simulator stop
+/// the process on a connect submitted past it, as for accepts.
+pub const io_connects_in_flight_max: u32 = valkey_connections_max + postgres_connections_max;
+
+/// Longest deadline a connect may carry, in nanoseconds. Reason: Valkey and Postgres sit in
+/// the same pod, where a connect answers in well under a millisecond; ten seconds covers a
+/// host under load, and a dead address costs at most this, not the kernel's two minutes of
+/// SYN retries.
+pub const io_connect_timeout_max_ns: u64 = 10 * std.time.ns_per_s;
+
 /// Operations in flight that may be anything but accepts and cancels (sends, receives and
 /// statements): the I/O operations less the slots kept for accepts and for cancels.
 /// Reason: a client that stops reading leaves its send pending until the connection is
@@ -577,12 +591,15 @@ pub const io_shared_in_flight_max: u32 = io_operations_in_flight_max - accepts_i
 ///      only for that one connect;
 ///   `accepts_in_flight_max`  the new socket each accept in flight completes with, which a
 ///      full connection table closes at once.
+///   `io_connects_in_flight_max`  the socket each outgoing connect in flight holds until it
+///      completes; a connected one then takes a table entry, and a failed one is closed.
 /// A released connection's socket is closed before the next accept is submitted, so it
 /// needs no line of its own. Reason: the server refuses to start unless the open-file
 /// limit covers every connection the config allows plus these, so an accept never fails
 /// for want of a descriptor while the table has room. A component that holds descriptors
 /// of its own (Postgres, Valkey, ESI) adds its line here in the change that opens them.
-pub const descriptors_besides_connections: u32 = 3 + 1 + 1 + 1 + 1 + 1 + 1 + accepts_in_flight_max;
+pub const descriptors_besides_connections: u32 = 3 + 1 + 1 + 1 + 1 + 1 + 1 + accepts_in_flight_max +
+    io_connects_in_flight_max;
 
 /// The open-file limit the largest config needs: one descriptor for each of
 /// `http_connections_max` connections, plus `descriptors_besides_connections`. Startup

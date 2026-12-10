@@ -364,7 +364,7 @@ fn putPre(target: anytype, case: trip.Case, call: StopCall, ids: Ids, buffer: []
         .cancel => |reached| if (reached != 0) {
             harness.setupFailed(case, "the first cancel reached an operation");
         },
-        .send, .execute, .accept => {
+        .send, .execute, .accept, .connect => {
             harness.setupFailed(case, "the first operation came back as another kind");
         },
     }
@@ -585,7 +585,7 @@ fn cancelHeld(completions: []const cc.io.Completion) bool {
             if (completion.id != call_id) return false;
             reached_one = reached == 1;
         },
-        .execute, .accept => return false,
+        .execute, .accept, .connect => return false,
     };
     return ended_canceled and reached_one;
 }
@@ -774,7 +774,7 @@ fn forgeCanceledEpoll(epoll: *Epoll, case: trip.Case) void {
     slot.result = switch (slot.operation) {
         .send => .{ .send = error.Canceled },
         .receive => .{ .receive = error.Canceled },
-        .execute, .accept, .cancel => {
+        .execute, .accept, .cancel, .connect => {
             harness.setupFailed(case, "the first operation is no send or receive");
         },
     };
@@ -860,7 +860,7 @@ fn forgeCanceled(sim: *Sim, case: trip.Case) void {
             slot.drawn = switch (slot.submission.operation) {
                 .send => .{ .send = error.Canceled },
                 .receive => .{ .receive = error.Canceled },
-                .execute, .accept, .cancel => {
+                .execute, .accept, .cancel, .connect => {
                     harness.setupFailed(case, "the first operation is no send or receive");
                 },
             };

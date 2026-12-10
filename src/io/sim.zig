@@ -35,7 +35,7 @@
 //! draws nothing and changes nothing but the wait's refusal count (`io.AcceptWait`, the
 //! type the real one keeps too), so the loop is tested against it. As on the real type, at
 //! most `constants.accepts_in_flight_max` accepts may be in flight; another crashes, before
-//! the queue is checked (`io.SlotShare.assertAcceptRoom`).
+//! the queue is checked (`io.SlotShare.assertDescriptorRoom`).
 //!
 //! Sends, receives and cancels go through the attached table with the same calls the real
 //! type makes. The peer is looked up at submit, before the queue is checked, so a free,
@@ -82,6 +82,16 @@
 //! count. A connection the table has since released and handed out again is a new one: its
 //! id carries the entry's next generation, so the drop of the old one doesn't reach it.
 //!
+//! Connects: a connect draws at submit, like every other outcome, whether it is refused,
+//! finds no route or finds the system short (faults, at the fault rate), and, after
+//! `setConnectStalls`, whether its answer is slow (a delay of up to twice its deadline) or
+//! never comes (a dropped SYN). One whose answer would come at or past its deadline
+//! completes at the deadline with `error.TimedOut`, as the real types end it there; every
+//! other completes after its drawn delay and takes an entry in the attached table under a
+//! fresh fake socket, or `error.TableFull`, as the real types do. At most
+//! `constants.io_connects_in_flight_max` may be in flight; another crashes, through the
+//! same `io.SlotShare` call as on the real types.
+//!
 //! Inputs: a seed, a fault rate in percent (at most `constants.sim_fault_percent_max`), for
 //! sends, receives, cancels and accepts a connection table, and for receives the bytes each
 //! client sends.
@@ -100,6 +110,7 @@ const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const connections = @import("../live/connections.zig");
 const io = @import("root.zig");
+const connects = @import("connects.zig");
 
 const slots_count = constants.io_operations_in_flight_max;
 /// Operations in flight that may be anything but accepts and cancels; the rest are kept for
@@ -203,6 +214,30 @@ pub const Faults = struct {
 /// when the connection arrives.
 const ArrivalError = error{ PeerDown, Backpressure };
 
+/// Connect faults injected so far, kept apart from `Faults`, whose fields the sim workloads
+/// digest and pin.
+pub const ConnectFaults = struct {
+    /// Connects refused, that found no route, or that found the system short.
+    refused: u32 = 0,
+    unreachable_: u32 = 0,
+    backpressure: u32 = 0,
+
+    pub fn total(self: ConnectFaults) u64 {
+        return @as(u64, self.refused) + self.unreachable_ + self.backpressure;
+    }
+};
+
+/// A connect's outcome, drawn at submit. A full table is not drawn: it depends on the table
+/// when the answer comes.
+const ConnectFault = error{ Refused, TimedOut, Unreachable, Backpressure };
+
+/// What `submit` draws for a connect: its fault, if any, and, for a slow or a silent one,
+/// the ticks until it completes, which replace the usual delay.
+const DrawnConnect = struct {
+    fault: ConnectFault!void,
+    stall_ticks: ?u32,
+};
+
 /// What `submit` draws for an operation. A send's and a statement's result is final; an
 /// accept draws only whether its connection fails, and takes its table entry on completion;
 /// a receive draws how many bytes it reads, copied at completion; a cancel counts what it
@@ -213,6 +248,7 @@ const Drawn = union(io.Kind) {
     accept: ArrivalError!void,
     receive: io.ReceiveError!u32,
     cancel: u32,
+    connect: DrawnConnect,
 };
 
 const Slot = struct {
@@ -312,6 +348,18 @@ pub const Sim = struct {
     accept_wait: io.AcceptWait,
     /// Connections `release` has freed.
     released: u64,
+    /// Chances, in percent, that a connect's answer is slow or never comes. Set through
+    /// `setConnectStalls`.
+    connect_slow_percent: u8,
+    connect_silent_percent: u8,
+    /// Connects that took a table entry, that a full table refused, and that ran past their
+    /// deadline.
+    connected: u64,
+    connects_refused: u64,
+    connects_timed_out: u64,
+    connect_faults: ConnectFaults,
+    /// Fake sockets handed out, to arrivals and connects alike, so no two share a number.
+    fake_sockets: u64,
 
     pub fn init(seed: u64, fault_percent: u8) Sim {
         comptime assertSimulationAllowed();
@@ -364,6 +412,13 @@ pub const Sim = struct {
             .refused = 0,
             .accept_wait = .{},
             .released = 0,
+            .connect_slow_percent = 0,
+            .connect_silent_percent = 0,
+            .connected = 0,
+            .connects_refused = 0,
+            .connects_timed_out = 0,
+            .connect_faults = .{},
+            .fake_sockets = 0,
         };
         assert(result.ticks == 0);
         assert(result.in_flight == 0);
@@ -436,6 +491,16 @@ pub const Sim = struct {
         self.cancel_miss_percent = miss_percent;
     }
 
+    /// From now on, each connect's answer is slow, drawn up to twice its deadline, with
+    /// `slow_percent` chance, and never comes with `silent_percent`: a server too busy to
+    /// answer, or a SYN lost on the way. Either may end at the deadline as `TimedOut`.
+    pub fn setConnectStalls(self: *Sim, slow_percent: u8, silent_percent: u8) void {
+        assert(@as(u32, slow_percent) + silent_percent <= 100);
+        assert(self.connect_slow_percent == 0 and self.connect_silent_percent == 0);
+        self.connect_slow_percent = slow_percent;
+        self.connect_silent_percent = silent_percent;
+    }
+
     /// Advances simulated time by one tick.
     pub fn tick(self: *Sim) void {
         assert(self.ticks < constants.sim_ticks_max);
@@ -481,7 +546,7 @@ pub const Sim = struct {
         self.assertIdNotInFlight(submission.id);
         // A second accept past `constants.accepts_in_flight_max` is a caller's bug, checked
         // before the queue through the same call as on the real type.
-        self.share.assertAcceptRoom(submission.operation);
+        self.share.assertDescriptorRoom(submission.operation);
         assert(self.sends_in_flight <= shared_slots_max);
         if (self.in_flight == slots_count) return error.QueueFull;
         // The operations past shared_slots_max are kept for accepts and cancels.
@@ -769,6 +834,7 @@ pub const Sim = struct {
                 return result;
             },
             .execute, .accept => return result,
+            .connect => return self.fatedConnect(slot),
         };
         const stuck_before = self.sends_stuck;
         const rolled = self.stickRoll();
@@ -781,6 +847,26 @@ pub const Sim = struct {
         }
         assert(result.by_drop == self.isDropped(send.peer));
         assert(self.sends_stuck == stuck_before + @intFromBool(result.stuck));
+        return result;
+    }
+
+    /// A new connect's slot: due after its stall instead of the usual delay when it drew one,
+    /// and ending at its deadline, timed out, when its answer, whatever it is, would come at
+    /// or past it.
+    fn fatedConnect(self: *Sim, slot: Slot) Slot {
+        var result = slot;
+        const connect = slot.submission.operation.connect;
+        const deadline_ticks = deadlineTicks(connect.timeout_ns);
+        assert(slot.due_tick >= self.ticks);
+        const due_after = slot.drawn.connect.stall_ticks orelse slot.due_tick - self.ticks;
+        // Any answer, a refusal too, that would come at or past the deadline comes too late.
+        if (due_after >= deadline_ticks) {
+            result.drawn.connect = .{ .fault = error.TimedOut, .stall_ticks = deadline_ticks };
+        }
+        // A stall or a timeout replaces the usual delay.
+        const due_ticks = result.drawn.connect.stall_ticks orelse slot.due_tick - self.ticks;
+        result.due_tick = @intCast(@min(@as(u64, self.ticks) + due_ticks, constants.sim_ticks_max));
+        assert(result.due_tick >= self.ticks);
         return result;
     }
 
@@ -913,6 +999,7 @@ pub const Sim = struct {
             .send => |send| .{ .send = self.drawSend(send) },
             .execute => .{ .execute = self.drawExecute() },
             .accept => .{ .accept = self.drawArrival() },
+            .connect => |connect| .{ .connect = self.drawConnect(connect) },
             .receive => |receive| .{ .receive = self.drawReceive(receive) },
             // What a cancel reaches depends on what is in flight, not on a draw (`fated`).
             .cancel => .{ .cancel = 0 },
@@ -984,6 +1071,34 @@ pub const Sim = struct {
         }
     }
 
+    /// A connect is refused, finds no route, or finds the system short, as a fault; or its
+    /// answer is slow or never comes, as `setConnectStalls` set. Every connect makes the same
+    /// draws, so the stall chances never shift a later operation's draws.
+    fn drawConnect(self: *Sim, connect: io.Connect) DrawnConnect {
+        assert(self.table != null);
+        const deadline_ticks = deadlineTicks(connect.timeout_ns);
+        const faulted = self.fault();
+        const which = self.outcomes.random().uintLessThan(u8, 3);
+        const stall = self.outcomes.random().uintLessThan(u8, 100);
+        const slow = self.outcomes.random().uintAtMost(u32, 2 * deadline_ticks);
+        if (faulted) {
+            const fault_drawn: ConnectFault = switch (which) {
+                0 => error.Refused,
+                1 => error.Unreachable,
+                else => error.Backpressure,
+            };
+            return .{ .fault = fault_drawn, .stall_ticks = null };
+        }
+        if (stall < self.connect_silent_percent) {
+            return .{ .fault = error.TimedOut, .stall_ticks = deadline_ticks };
+        }
+        if (stall - self.connect_silent_percent < self.connect_slow_percent) {
+            assert(slow <= 2 * deadline_ticks);
+            return .{ .fault = {}, .stall_ticks = slow };
+        }
+        return .{ .fault = {}, .stall_ticks = null };
+    }
+
     fn fault(self: *Sim) bool {
         assert(self.fault_percent <= constants.sim_fault_percent_max);
         const roll = self.outcomes.random().uintLessThan(u8, 100);
@@ -1014,6 +1129,7 @@ pub const Sim = struct {
                 break :executed .{ .execute = executed };
             },
             .accept => |arrival| .{ .accept = self.arrive(arrival) },
+            .connect => |drawn| .{ .connect = self.connectTake(drawn.fault) },
             .receive => |received| .{ .receive = self.land(slot, received) },
             .cancel => |reached| cancel: {
                 self.cancels += 1;
@@ -1106,8 +1222,9 @@ pub const Sim = struct {
         // as one when the table is full too. Its fake socket was never handed out.
         try self.peer_check.admit(self.arrivalUser());
         const arrivals = self.accepted + self.refused;
-        assert(arrivals < arrivals_max);
-        const socket: io.Socket = socket_first + @as(io.Socket, @intCast(arrivals));
+        assert(self.fake_sockets < arrivals_max);
+        const socket: io.Socket = socket_first + @as(io.Socket, @intCast(self.fake_sockets));
+        self.fake_sockets += 1;
         const peer = table.acquire(socket) catch |err| switch (err) {
             error.TableFull => {
                 self.refused += 1;
@@ -1118,6 +1235,39 @@ pub const Sim = struct {
         self.accepted += 1;
         assert(table.get(peer).socket == socket);
         assert(self.faults.total() == faults_before);
+        return peer;
+    }
+
+    /// A connect's result: its drawn fault, counted, or a table entry under a fresh fake
+    /// socket, or `TableFull` when every entry is in use, as on the real types.
+    fn connectTake(self: *Sim, drawn: ConnectFault!void) io.ConnectError!io.PeerId {
+        const table = self.table.?; // `submit` checked it for every connect.
+        const faults_before = self.connect_faults.total();
+        const count_before = table.count();
+        drawn catch |err| {
+            switch (err) {
+                error.Refused => self.connect_faults.refused += 1,
+                error.Unreachable => self.connect_faults.unreachable_ += 1,
+                error.Backpressure => self.connect_faults.backpressure += 1,
+                error.TimedOut => self.connects_timed_out += 1,
+            }
+            assert(self.connect_faults.total() == faults_before + @intFromBool(err != error.TimedOut));
+            return err;
+        };
+        assert(self.fake_sockets < arrivals_max);
+        const socket: io.Socket = socket_first + @as(io.Socket, @intCast(self.fake_sockets));
+        self.fake_sockets += 1;
+        const peer = table.acquire(socket) catch |err| switch (err) {
+            error.TableFull => {
+                // The check the real types make.
+                assert(count_before == table.capacity());
+                self.connects_refused += 1;
+                return error.TableFull;
+            },
+        };
+        self.connected += 1;
+        assert(table.get(peer).socket == socket);
+        assert(self.connect_faults.total() == faults_before);
         return peer;
     }
 
@@ -1177,6 +1327,7 @@ fn assertOperation(operation: io.Operation) void {
             const peer: connections.IdParts = @bitCast(cancel.peer);
             assert(peer.index < constants.http_connections_max);
         },
+        .connect => |connect| connects.assertConnect(connect),
     }
 }
 
@@ -1189,6 +1340,8 @@ fn hashOperation(operation: io.Operation) u64 {
         .accept => |*accept| std.mem.asBytes(&accept.listener),
         .receive => |receive| receive.buffer,
         .cancel => |*cancel| std.mem.asBytes(&cancel.peer),
+        // Only the address's bytes: the struct's padding is undefined.
+        .connect => |*connect| &connect.address.bytes,
     };
     assert(bytes.len > 0);
     assert(bytes.len <= @max(constants.http_response_size_max, constants.postgres_message_size_max));
@@ -1198,6 +1351,14 @@ fn hashOperation(operation: io.Operation) u64 {
 /// Stops the build when a program that isn't a test or a declared simulation uses a `Sim`,
 /// because its seeded random bytes would make every nonce predictable. A function body is
 /// analyzed only when something calls it, so the check sits in each entry point.
+/// Ticks until a connect's deadline: its timeout rounded up to whole ticks, at least one.
+fn deadlineTicks(timeout_ns: u64) u32 {
+    assert(timeout_ns > 0);
+    assert(timeout_ns <= constants.io_connect_timeout_max_ns);
+    const ticks = std.math.divCeil(u64, timeout_ns, constants.tick_ns) catch unreachable;
+    return @intCast(ticks);
+}
+
 fn assertSimulationAllowed() void {
     comptime {
         assert(@TypeOf(builtin.is_test) == bool);
@@ -1420,7 +1581,7 @@ test "sim: a zero fault rate never fails and never sends short" {
         .send => |sent| try testing.expectEqual(@as(u32, 5), try sent),
         .execute => |executed| try executed,
         // Nothing here submits an accept, a receive or a cancel.
-        .accept, .receive, .cancel => return error.TestUnexpectedResult,
+        .accept, .receive, .cancel, .connect => return error.TestUnexpectedResult,
     };
     try testing.expectEqual(@as(u64, 0), sim.faults.total());
     try testing.expectEqual(@as(u64, 5), sim.bytes_sent);
@@ -2579,7 +2740,7 @@ const DropSoak = struct {
                     soak.counts.accepts += 1;
                     if (share_full) soak.counts.accepts_while_share_full += 1;
                 },
-                .execute, .receive, .cancel => return error.TestUnexpectedResult,
+                .execute, .receive, .cancel, .connect => return error.TestUnexpectedResult,
             }
         }
         var entry: u32 = 0;
@@ -2793,7 +2954,7 @@ test "sim: a cancel ends a stuck receive and stuck sends with Canceled, and coun
             if (completion.id >= send_id) try testing.expectError(error.Canceled, sent);
             if (sent == error.Canceled) canceled += 1;
         },
-        .accept, .execute => return error.TestUnexpectedResult,
+        .accept, .execute, .connect => return error.TestUnexpectedResult,
     };
     try testing.expectEqual(canceled, reached);
     try testing.expectEqual(canceled, sim.canceled);
@@ -2896,7 +3057,7 @@ test "sim: a cancel skips what a drop settled or what was due, and a later drop 
             }
         },
         .cancel => |reached| reached_by[@intCast(completion.id - 300)] = reached,
-        .accept, .execute, .receive => return error.TestUnexpectedResult,
+        .accept, .execute, .receive, .connect => return error.TestUnexpectedResult,
     };
     // Peer 1's sends were all settled by its drop; peer 2's pending ones were reached.
     try testing.expectEqual(@as(u32, 0), reached_by[0]);
@@ -2921,7 +3082,7 @@ test "sim: a cancel leaves an operation that was due already with its own result
     for (completions) |completion| switch (completion.result) {
         .send => |sent| try testing.expectEqual(@as(u32, 3), try sent),
         .cancel => |reached| try testing.expectEqual(@as(u32, 0), reached),
-        .accept, .execute, .receive => return error.TestUnexpectedResult,
+        .accept, .execute, .receive, .connect => return error.TestUnexpectedResult,
     };
     try testing.expectEqual(@as(u32, 0), sim.canceled);
 }
@@ -3011,7 +3172,7 @@ test "sim: a missed cancel reaches nothing, and the send it missed stays stuck u
             try testing.expect(completion.id < stuck_id);
             try testing.expect(sent != error.Canceled);
         },
-        .accept, .execute, .receive => return error.TestUnexpectedResult,
+        .accept, .execute, .receive, .connect => return error.TestUnexpectedResult,
     };
     try testing.expectEqual(@as(u32, 1), cancels);
     try testing.expectEqual(@as(u32, 0), sim.canceled);
@@ -3044,4 +3205,159 @@ test "sim: with misses off a cancel reaches what is stuck and the miss stream is
     try testing.expect(sim.canceled >= 1);
     try testing.expect(stuck_id < 32);
     try testing.expectEqualSlices(u64, &untouched, &sim.miss_source.s);
+}
+
+/// Connects one run submits: as many as may be in flight at once.
+const connect_runs: u32 = constants.io_connects_in_flight_max;
+
+/// Where every simulated connect goes: Valkey's port on the loopback address.
+const connect_address = io.Address.ipv4(.{ 127, 0, 0, 1 }, 6379);
+
+/// How one connect ended, and on which tick: its error, or null once it connected.
+const ConnectOutcome = struct {
+    tick: u32,
+    failure: ?io.ConnectError,
+};
+
+/// Submits `connect_runs` connects on tick 0, each with `timeout_ns`, and records how each
+/// ended and when, by id. Releases each connection made at once, so the table ends empty.
+fn connectRun(sim: *Sim, table: *connections.Table, timeout_ns: u64, outcomes: *[connect_runs]ConnectOutcome) !void {
+    assert(table.count() == 0);
+    assert(sim.ticks == 0);
+    var id: u32 = 0;
+    while (id < connect_runs) : (id += 1) {
+        try sim.submit(.{ .id = id, .operation = .{ .connect = .{ .address = connect_address, .timeout_ns = timeout_ns } } });
+    }
+    var completions: [connect_runs]io.Completion = undefined;
+    var done: u32 = 0;
+    var ticks: u32 = 0;
+    // A slow answer comes at most two deadlines in.
+    const ticks_max = 2 * deadlineTicks(timeout_ns) + constants.sim_completion_delay_ticks_max + 1;
+    while (done < connect_runs and ticks <= ticks_max) : (ticks += 1) {
+        const count = sim.poll(&completions);
+        for (completions[0..count]) |completion| {
+            const failure: ?io.ConnectError = if (completion.result.connect) |peer| connected: {
+                _ = try closeThenRelease(table, peer);
+                break :connected null;
+            } else |err| err;
+            outcomes[@intCast(completion.id)] = .{ .tick = sim.ticks, .failure = failure };
+        }
+        done += count;
+        sim.tick();
+    }
+    try testing.expectEqual(connect_runs, done);
+    try testing.expectEqual(@as(u32, 0), table.count());
+}
+
+test "sim: connects are refused, find no route, find the system short, stall or connect, the same for the same seed" {
+    var fixture: TableFixture = undefined;
+    try fixture.setUp(connect_runs);
+    defer fixture.tearDown();
+    var runs: [3][connect_runs]ConnectOutcome = undefined;
+    const seeds = [_]u64{ 31, 31, 32 };
+    // 100 ms: ten ticks, inside the usual delays' reach, so a refusal can come too late.
+    const timeout_ns: u64 = 100 * std.time.ns_per_ms;
+    var seen: ConnectFaults = .{};
+    var timed_out: u64 = 0;
+    var connected: u64 = 0;
+    for (seeds, &runs) |seed, *outcomes| {
+        var sim = Sim.init(seed, constants.sim_fault_percent_max);
+        sim.attachTable(&fixture.table);
+        sim.setConnectStalls(30, 20);
+        try connectRun(&sim, &fixture.table, timeout_ns, outcomes);
+        const faults = sim.connect_faults.total();
+        try testing.expectEqual(@as(u64, connect_runs), faults + sim.connects_timed_out + sim.connected);
+        try testing.expectEqual(@as(u64, 0), sim.faults.total());
+        seen.refused += sim.connect_faults.refused;
+        seen.unreachable_ += sim.connect_faults.unreachable_;
+        seen.backpressure += sim.connect_faults.backpressure;
+        timed_out += sim.connects_timed_out;
+        connected += sim.connected;
+        try testing.expectEqual(@as(u64, 0), sim.connects_refused);
+        for (outcomes) |outcome| {
+            // Nothing completes past its deadline, and a timeout comes exactly at it.
+            try testing.expect(outcome.tick <= deadlineTicks(timeout_ns));
+            const late = if (outcome.failure) |err| err == error.TimedOut else false;
+            if (late) try testing.expectEqual(deadlineTicks(timeout_ns), outcome.tick);
+        }
+    }
+    try testing.expectEqualDeep(runs[0], runs[1]);
+    try testing.expect(!std.meta.eql(runs[0], runs[2]));
+    // At half the connects faulting, every way a connect can end shows up.
+    try testing.expect(seen.refused > 0 and seen.unreachable_ > 0 and seen.backpressure > 0);
+    try testing.expect(timed_out > 0 and connected > 0);
+}
+
+test "sim: a connect whose answer never comes ends at its deadline as TimedOut, never before" {
+    var fixture: TableFixture = undefined;
+    try fixture.setUp(connect_runs);
+    defer fixture.tearDown();
+    var sim = Sim.init(33, 0);
+    sim.attachTable(&fixture.table);
+    sim.setConnectStalls(0, 100);
+    var outcomes: [connect_runs]ConnectOutcome = undefined;
+    const timeout_ns: u64 = 250 * std.time.ns_per_ms;
+    try connectRun(&sim, &fixture.table, timeout_ns, &outcomes);
+    for (outcomes) |outcome| {
+        try testing.expectEqual(error.TimedOut, outcome.failure.?);
+        try testing.expectEqual(@as(u32, 25), outcome.tick);
+    }
+    try testing.expectEqual(@as(u64, connect_runs), sim.connects_timed_out);
+    try testing.expectEqual(@as(u64, 0), sim.connect_faults.total());
+}
+
+test "sim: a slow connect connects before its deadline or times out at it" {
+    var fixture: TableFixture = undefined;
+    try fixture.setUp(connect_runs);
+    defer fixture.tearDown();
+    var sim = Sim.init(34, 0);
+    sim.attachTable(&fixture.table);
+    sim.setConnectStalls(100, 0);
+    var outcomes: [connect_runs]ConnectOutcome = undefined;
+    const timeout_ns: u64 = 200 * std.time.ns_per_ms;
+    try connectRun(&sim, &fixture.table, timeout_ns, &outcomes);
+    var connected: u32 = 0;
+    for (outcomes) |outcome| {
+        if (outcome.failure) |err| {
+            try testing.expectEqual(error.TimedOut, err);
+            try testing.expectEqual(@as(u32, 20), outcome.tick);
+        } else {
+            try testing.expect(outcome.tick < 20);
+            connected += 1;
+        }
+    }
+    // Drawn up to twice the deadline, so about half go each way.
+    try testing.expect(connected > 0 and connected < connect_runs);
+    try testing.expectEqual(@as(u64, connected), sim.connected);
+}
+
+test "sim: a connect takes a fresh fake socket, and a full table refuses it with TableFull" {
+    var fixture: TableFixture = undefined;
+    try fixture.setUp(1);
+    defer fixture.tearDown();
+    var sim = Sim.init(35, 0);
+    sim.attachTable(&fixture.table);
+    const connect: io.Operation = .{ .connect = .{ .address = connect_address, .timeout_ns = std.time.ns_per_s } };
+    try sim.submit(.{ .id = 1, .operation = connect });
+    try sim.submit(.{ .id = 2, .operation = acceptSubmission(3).operation });
+    try sim.submit(.{ .id = 4, .operation = connect });
+    var completions: [3]io.Completion = undefined;
+    try testing.expectEqual(@as(u32, 3), drainAll(&sim, &completions));
+    var peer: ?io.PeerId = null;
+    var full: u32 = 0;
+    for (completions) |completion| {
+        const taken: anyerror!io.PeerId = switch (completion.result) {
+            .connect => |result| result,
+            .accept => |result| result,
+            else => return error.TestUnexpectedResult,
+        };
+        if (taken) |got| peer = got else |err| {
+            try testing.expectEqual(error.TableFull, err);
+            full += 1;
+        }
+    }
+    // One of the three took the only entry; its socket is the first fake one.
+    try testing.expectEqual(@as(u32, 2), full);
+    try testing.expectEqual(socket_first, try closeThenRelease(&fixture.table, peer.?));
+    try testing.expectEqual(@as(u64, 3), sim.fake_sockets);
 }

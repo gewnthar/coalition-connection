@@ -428,12 +428,12 @@ pub const Table = struct {
     pub fn assertRoomFor(self: *const Table, id: PeerId, kind: io.Kind) void {
         const entry = &self.entries[self.liveIndex(id)];
         assert(entry.socket >= 0);
-        assert(kind != .accept and kind != .execute); // Neither names a connection.
+        assert(kind != .accept and kind != .execute and kind != .connect); // None names a connection.
         switch (kind) {
             .send => assert(!entry.canceled),
             .receive => assert(!entry.canceled and !entry.receiving),
             .cancel => assert(!entry.cancel_in_flight),
-            .accept, .execute => unreachable, // Asserted above.
+            .accept, .execute, .connect => unreachable, // Asserted above.
         }
     }
 
@@ -446,7 +446,7 @@ pub const Table = struct {
             .send => |send| self.sendSubmitted(send.peer),
             .receive => |receive| self.receiveSubmitted(receive.peer),
             .cancel => |cancel| self.cancelSubmitted(cancel.peer),
-            .accept, .execute => {},
+            .accept, .execute, .connect => {},
         }
         const added: u32 = @intFromBool(io.operationPeer(operation) != null);
         assert(self.operationCount(operation) == count_before + added);
@@ -464,7 +464,7 @@ pub const Table = struct {
             .send => self.sendCompleted(peer),
             .receive => self.receiveCompleted(peer),
             .cancel => self.cancelCompleted(peer),
-            .accept, .execute => unreachable, // Asserted above: they name no peer.
+            .accept, .execute, .connect => unreachable, // Asserted above: they name no peer.
         }
         assert(self.operationCount(operation) == count_before - 1);
     }
@@ -476,7 +476,7 @@ pub const Table = struct {
             .send => |send| self.get(send.peer).sends_in_flight,
             .receive => |receive| @intFromBool(self.get(receive.peer).receiving),
             .cancel => |cancel| @intFromBool(self.get(cancel.peer).cancel_in_flight),
-            .accept, .execute => 0,
+            .accept, .execute, .connect => 0,
         };
         assert(io.operationPeer(operation) != null or counted == 0);
         assert(counted <= constants.io_operations_in_flight_max);

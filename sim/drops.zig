@@ -465,7 +465,7 @@ fn drain(w: *Workload) Error!void {
                 if (completion[0].id < accept_id_first or ended != 0) return error.InvariantBroken;
                 try checkAccept(w, completion[0]);
             },
-            .execute, .receive, .cancel => return error.InvariantBroken, // None submitted.
+            .execute, .receive, .cancel, .connect => return error.InvariantBroken, // None submitted.
         }
     }
     // Each poll before the empty one took an operation in flight.
