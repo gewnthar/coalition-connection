@@ -45,8 +45,9 @@
 //!                  the response's length and one byte short (see fuzz/router.zig).
 //!   resp3          Valkey replies of every type taken, nested past the depth limit and
 //!                  decoded into tables too small, checked against a model; those mutated,
-//!                  which must be refused or taken in canonical form; and commands encoded
-//!                  and decoded again (see fuzz/resp3.zig).
+//!                  which must be refused or taken in canonical form; commands encoded
+//!                  and decoded again; and replies one byte under, at and over the line
+//!                  and message size limits (see fuzz/resp3.zig).
 //!   pg_wire        Postgres backend messages of every type, with honest and broken length
 //!                  words, cut short, checked against a model with its own type table;
 //!                  frontend messages written field by field and read back whole, cut or
