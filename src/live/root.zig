@@ -43,6 +43,7 @@ pub const connection_state = @import("connection_state.zig");
 pub const connections = @import("connections.zig");
 pub const http_request = @import("http_request.zig");
 pub const http_response = @import("http_response.zig");
+pub const outgoing = @import("outgoing.zig");
 pub const router = @import("router.zig");
 pub const server = @import("server.zig");
 
@@ -69,6 +70,7 @@ test {
     _ = connections;
     _ = http_request;
     _ = http_response;
+    _ = outgoing;
     _ = router;
     _ = server;
     _ = @import("server_differential.zig");

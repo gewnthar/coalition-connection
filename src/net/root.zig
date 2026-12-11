@@ -26,10 +26,12 @@ pub const hosts = @import("hosts.zig");
 pub const socket = @import("socket.zig");
 pub const tls = @import("tls.zig");
 pub const pool = @import("pool.zig");
+pub const reply = @import("reply.zig");
 
 test {
     _ = hosts;
     _ = socket;
     _ = tls;
     _ = pool;
+    _ = reply;
 }
