@@ -21,7 +21,7 @@
 //!   Submissions to the I/O type: accepts, receives, sends, cancels; drops and releases.
 //!
 //! Limits (src/constants.zig):
-//!   A connection table of up to `http_connections_max` entries, each with one request
+//!   A connection table of up to `connection_table_size_max` entries, each with one request
 //!   buffer of `http_request_size_max` bytes; a pool of `http_response_buffers_max`
 //!   response buffers of `http_response_size_max` bytes; `server_connection_state_size_max`
 //!   bytes of loop state per connection; `http_requests_per_connection_max` requests per
@@ -93,7 +93,7 @@ const serial_max: u64 = std.math.maxInt(u48);
 pub const polls_per_tick_max: u32 = constants.io_operations_in_flight_max / batch + 1;
 
 comptime {
-    assert(constants.http_connections_max <= accept_index);
+    assert(constants.connection_table_size_max <= accept_index);
     assert(constants.http_response_buffers_max <= std.math.maxInt(u16));
     assert(batch <= constants.io_operations_in_flight_max);
     assert(@sizeOf(?Conn) <= constants.server_connection_state_size_max);
@@ -287,7 +287,7 @@ pub fn Server(comptime IO: type) type {
             settings: Settings,
         ) InitError!Self {
             assert(startup.allocationAllowed());
-            assert(table.capacity() > 0 and table.capacity() <= constants.http_connections_max);
+            assert(table.capacity() > 0 and table.capacity() <= constants.connection_table_size_max);
             assert(buffers_count > 0 and buffers_count <= constants.http_response_buffers_max);
             assert(listener >= 0 and table.count() == 0);
             assert(settings.longest() < std.math.maxInt(io.Instant) / 2);
@@ -1127,7 +1127,7 @@ const SimRun = struct {
     const listener: io.Socket = 3;
 
     fn budget(capacity: u32, buffers: u32) u64 {
-        assert(capacity > 0 and capacity <= constants.http_connections_max);
+        assert(capacity > 0 and capacity <= constants.connection_table_size_max);
         assert(buffers > 0 and buffers <= constants.http_response_buffers_max);
         const per_connection: u64 = connections.entry_bytes + @sizeOf(?Conn) + request_size + @sizeOf(u16);
         return per_connection * capacity + @as(u64, buffers) * (response_size + @sizeOf(u16));

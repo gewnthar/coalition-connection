@@ -847,7 +847,7 @@ pub const Real = struct {
             if (record.expired) return error.TimedOut;
             return self.connects.failed(err);
         }
-        const peer = self.table.acquire(record.socket) catch |full| switch (full) {
+        const peer = self.table.acquireConnected(record.socket) catch |full| switch (full) {
             error.TableFull => {
                 assert(count_before == self.table.capacity());
                 self.closeResult(linux.errno(linux.close(record.socket)));
@@ -881,7 +881,8 @@ pub const Real = struct {
         try self.admitPeer(socket);
         const peer = self.table.acquire(socket) catch |err| switch (err) {
             error.TableFull => {
-                assert(count_before == self.table.capacity());
+                // Accepts hold all theirs, or every entry is in use.
+                assert(self.table.accepted == self.table.capacity() - self.table.reserved or count_before == self.table.capacity());
                 // The same rule as a released connection's close (`closeErrno`): never
                 // retried, since a retry could close a descriptor handed out since.
                 self.closeResult(linux.errno(linux.close(socket)));

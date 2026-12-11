@@ -83,6 +83,29 @@ pub const Pool = struct {
         return slot;
     }
 
+    /// Logs in on `slot`, as `connect` does, when it is closed and its retry time has come;
+    /// otherwise returns `error.PoolExhausted` and changes nothing. For a caller that picks
+    /// its own slots, such as one still finishing a closed slot's socket.
+    pub fn connectSlot(self: *Pool, slot: Slot, now: u64) Error!void {
+        assert(slot < self.size);
+        assert(now <= std.math.maxInt(u64) - self.timeouts.login_ns);
+        if (self.states[slot] != .closed or self.retry_at[slot] > now) return error.PoolExhausted;
+        self.states[slot] = .connecting;
+        self.deadlines[slot] = now + self.timeouts.login_ns;
+        assert(self.deadlines[slot] > now);
+    }
+
+    /// Takes `slot` for one command, as `acquire` does, when it is idle; otherwise returns
+    /// `error.PoolExhausted` and changes nothing.
+    pub fn acquireSlot(self: *Pool, slot: Slot, now: u64) Error!void {
+        assert(slot < self.size);
+        assert(now <= std.math.maxInt(u64) - self.timeouts.command_ns);
+        if (self.states[slot] != .idle) return error.PoolExhausted;
+        self.states[slot] = .busy;
+        self.deadlines[slot] = now + self.timeouts.command_ns;
+        assert(self.deadlines[slot] > now);
+    }
+
     /// The slot's login was accepted: it is free for commands.
     pub fn connected(self: *Pool, slot: Slot) void {
         assert(slot < self.size);
@@ -266,4 +289,25 @@ test "valkey pool: idle and closed slots never expire, and expired slots come ou
     try testing.expectEqual(@as(Slot, 2), slot);
     pool.release(slot);
     try testing.expectEqual(@as(u32, 0), pool.expire(3_000_000, &expired));
+}
+
+test "valkey pool: a chosen slot logs in or takes a command only in the right state and time" {
+    var pool: Pool = .init(3, timeouts_test);
+    // Slot 2 first: the caller picks, not the pool.
+    try pool.connectSlot(2, 0);
+    try testing.expectEqual(SlotState.connecting, pool.states[2]);
+    try testing.expectEqual(@as(u64, 100), pool.deadline(2));
+    try testing.expectError(error.PoolExhausted, pool.connectSlot(2, 0));
+    try testing.expectError(error.PoolExhausted, pool.acquireSlot(2, 0)); // Still logging in.
+    pool.connected(2);
+    try testing.expectError(error.PoolExhausted, pool.acquireSlot(1, 0)); // Closed.
+    try pool.acquireSlot(2, 7);
+    try testing.expectEqual(@as(u64, 17), pool.deadline(2));
+    try testing.expectError(error.PoolExhausted, pool.acquireSlot(2, 7)); // Busy.
+    pool.close(2, 10);
+    // Closed at 10: it may log in again at 110, not a nanosecond before.
+    try testing.expectError(error.PoolExhausted, pool.connectSlot(2, 109));
+    try testing.expectEqual(SlotState.closed, pool.states[2]);
+    try pool.connectSlot(2, 110);
+    try testing.expectEqual(@as(u32, 1), pool.count(.connecting));
 }

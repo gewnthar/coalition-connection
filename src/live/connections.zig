@@ -16,13 +16,20 @@
 //!   parser, and each socket back again on release, for the caller to close.
 //!
 //! Limits (src/constants.zig):
-//!   http_connections_max: the largest table; callers may pass a smaller size to `init`.
+//!   connection_table_size_max: the largest table; callers may pass a smaller size to `init`.
 //!   http_connection_entry_size_max: bytes of table state per connection, counted in the
 //!   memory table.
 //!
 //! Free entries' indices sit on a stack, so `acquire` and `release` take constant time and
 //! the entry released last is handed out first, under a new id. A full table refuses the
 //! connection with `error.TableFull` and leaves every entry as it was.
+//!
+//! Reserved entries: a table made with `initReserved` keeps some entries for the
+//! connections the server opens itself (the Valkey and Postgres pools). An accepted
+//! connection (`acquire`) is refused with `error.TableFull` once only that many entries are
+//! free, while a connection the server opened (`acquireConnected`) may take any free entry,
+//! so client load can never lock the pools out. Entries aren't tied to one use: any free
+//! entry serves either kind, and only the count of free ones decides.
 //!
 //! Each entry carries the connection's `HeadScan`, so the parser resumes its search for the
 //! end of a request head between reads. `acquire` hands out an entry with an empty scan and
@@ -157,6 +164,8 @@ pub const Entry = struct {
     /// A cancel has been submitted on this connection, so no send or receive may be any
     /// more. False whenever `state` is `free`: `release` clears it.
     canceled: bool = false,
+    /// Taken by a connect the server made (`acquireConnected`), not an accept.
+    connected: bool = false,
 
     /// Whether any operation in flight still names this entry's socket.
     pub fn busy(self: *const Entry) bool {
@@ -175,7 +184,7 @@ comptime {
     assert(entry_bytes <= constants.http_connection_entry_size_max);
     assert(constants.http_connections_max > 0);
     // Every entry's index fits the low 16 bits of a PeerId.
-    assert(constants.http_connections_max - 1 <= std.math.maxInt(Index));
+    assert(constants.connection_table_size_max - 1 <= std.math.maxInt(Index));
     // The layout the docs promise: index in the low 16 bits, generation in the high 48.
     assert(@as(PeerId, @bitCast(IdParts{ .index = 1, .generation = 2 })) == 0x0002_0001);
     const generation_only: PeerId = @bitCast(IdParts{
@@ -201,11 +210,29 @@ pub const Table = struct {
     /// Free entries, a stack of indices: `free_indices[0..free_count]` are not in use.
     free_indices: []Index,
     free_count: u32,
+    /// Entries accepts may never hold between them: kept for connections the server opens
+    /// itself.
+    reserved: u32,
+    /// Entries accepts hold now: never more than `capacity() - reserved`.
+    accepted: u32,
 
-    /// Allocates a table of `size` entries, all free. Call it during startup only.
+    /// Allocates a table of `size` entries, all free, with none reserved. Call it during
+    /// startup only.
     pub fn init(allocator: std.mem.Allocator, size: u32) InitError!Table {
         assert(size > 0);
-        assert(size <= constants.http_connections_max);
+        assert(size <= constants.connection_table_size_max);
+        const table = try initReserved(allocator, size, 0);
+        assert(!table.acceptFull());
+        return table;
+    }
+
+    /// Allocates a table of `size` entries, all free, of which accepts may take all but
+    /// `reserved` (see the file comment). Call it during startup only.
+    pub fn initReserved(allocator: std.mem.Allocator, size: u32, reserved: u32) InitError!Table {
+        assert(size > 0);
+        assert(size <= constants.connection_table_size_max);
+        // Accepts keep at least one entry, and the pools need no more than they can hold.
+        assert(reserved < size and reserved <= constants.connection_table_reserved);
         const entries = try allocator.alloc(Entry, size);
         errdefer allocator.free(entries);
         const free_indices = try allocator.alloc(Index, size);
@@ -221,6 +248,8 @@ pub const Table = struct {
             .entries = entries,
             .free_indices = free_indices,
             .free_count = size,
+            .reserved = reserved,
+            .accepted = 0,
         };
         table.assertInvariants();
         return table;
@@ -237,7 +266,7 @@ pub const Table = struct {
 
     pub fn capacity(self: *const Table) u32 {
         assert(self.entries.len == self.free_indices.len);
-        assert(self.entries.len <= constants.http_connections_max);
+        assert(self.entries.len <= constants.connection_table_size_max);
         return @intCast(self.entries.len);
     }
 
@@ -249,16 +278,47 @@ pub const Table = struct {
         return table_capacity - self.free_count;
     }
 
-    /// Takes a free entry for `socket` and returns its id, which carries the entry's
-    /// current generation. The entry starts in `idle`, with an empty head scan. When
-    /// every entry is in use, returns `error.TableFull` and changes nothing.
+    /// Takes a free entry for an accepted connection's `socket` and returns its id, which
+    /// carries the entry's current generation. The entry starts in `idle`, with an empty
+    /// head scan. When accepts already hold every entry but the reserved ones, or no entry
+    /// is free, returns `error.TableFull` and changes nothing.
     pub fn acquire(self: *Table, socket: Socket) AcquireError!PeerId {
         assert(socket >= 0);
+        assert(self.reserved < self.capacity());
+        if (self.acceptFull()) return error.TableFull;
+        const id = self.take(socket);
+        self.accepted += 1;
+        assert(self.accepted <= self.capacity() - self.reserved);
+        return id;
+    }
+
+    /// Takes any free entry, reserved ones included, for the `socket` of a connection the
+    /// server opened itself, as `acquire` does. When every entry is in use, returns
+    /// `error.TableFull` and changes nothing.
+    pub fn acquireConnected(self: *Table, socket: Socket) AcquireError!PeerId {
+        assert(socket >= 0);
+        assert(self.free_count <= self.capacity());
+        if (self.free_count == 0) return error.TableFull;
+        const id = self.take(socket);
+        const entry = &self.entries[@as(IdParts, @bitCast(id)).index];
+        assert(!entry.connected); // release clears it.
+        entry.connected = true;
+        return id;
+    }
+
+    /// Whether an accept would be refused: accepts hold every entry but the reserved ones,
+    /// or no entry is free. Connects never count against accepts, so clients keep all of
+    /// theirs while the pools are connected.
+    pub fn acceptFull(self: *const Table) bool {
+        assert(self.reserved < self.capacity());
+        assert(self.accepted <= self.count());
+        return self.accepted == self.capacity() - self.reserved or self.free_count == 0;
+    }
+
+    fn take(self: *Table, socket: Socket) PeerId {
+        assert(socket >= 0);
+        assert(self.free_count > 0);
         const count_before = self.count();
-        if (self.free_count == 0) {
-            assert(count_before == self.capacity());
-            return error.TableFull;
-        }
         self.free_count -= 1;
         const index = self.free_indices[self.free_count];
         assert(index < self.capacity());
@@ -293,6 +353,10 @@ pub const Table = struct {
         assert(entry.state == .closing);
         if (entry.busy()) return error.OperationsInFlight;
         const generation_next = entry.generation +% 1;
+        if (!entry.connected) {
+            assert(self.accepted > 0); // Every entry not connected was taken by an accept.
+            self.accepted -= 1;
+        }
         entry.* = .{ .socket = -1, .state = .free, .generation = generation_next };
         assert(self.free_count < self.capacity()); // An entry in use has no slot on the stack.
         self.free_indices[self.free_count] = index;
@@ -533,7 +597,7 @@ pub const Table = struct {
     pub fn assertInvariants(self: *const Table) void {
         const table_capacity = self.capacity();
         assert(self.free_count <= table_capacity);
-        var stacked: std.bit_set.Static(constants.http_connections_max) = .empty;
+        var stacked: std.bit_set.Static(constants.connection_table_size_max) = .empty;
         for (self.free_indices[0..self.free_count]) |index| {
             assert(index < table_capacity);
             assert(self.entries[index].state == .free);
@@ -545,16 +609,20 @@ pub const Table = struct {
             assert(!stacked.isSet(index)); // An index on the free stack twice.
             stacked.set(index);
         }
+        var accepted: u32 = 0;
         for (self.entries, 0..) |entry, index| {
             assert((entry.state == .free) == stacked.isSet(index));
+            assert(entry.state != .free or !entry.connected); // release clears it.
+            accepted += @intFromBool(entry.state != .free and !entry.connected);
         }
+        assert(accepted == self.accepted);
     }
 };
 
 const testing = std.testing;
 const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
 
-const connection_row_name = "Connection table entry and free-index slot, one per connection";
+const connection_row_name = "Connection table entry and free-index slot, one per entry";
 
 /// The table's row in the memory table.
 fn memoryRow() constants.MemoryRow {
@@ -1242,4 +1310,61 @@ test "connections: the entry still fits its budget with the receive and cancel f
     try testing.expect(entry_bytes <= constants.http_connection_entry_size_max);
     // The same bytes as before the flags: they fill padding, so the memory table's row holds.
     try testing.expectEqual(@as(u32, 26), entry_bytes);
+}
+
+test "connections: accepts leave the reserved entries free, and a connect may take any entry" {
+    var startup = StartupAllocator.init(testing.allocator, 5 * entry_bytes);
+    const gpa = startup.allocator();
+    var table = try Table.initReserved(gpa, 5, 2);
+    startup.finishStartup();
+    defer {
+        startup.beginShutdown();
+        table.deinit(gpa);
+    }
+    // Three accepts fill what accepts may take; the fourth is refused with two entries free.
+    var accepted: [3]PeerId = undefined;
+    for (&accepted, 0..) |*peer, index| peer.* = try table.acquire(@intCast(10 + index));
+    try testing.expect(table.acceptFull());
+    try testing.expectError(error.TableFull, table.acquire(13));
+    try testing.expectEqual(@as(u32, 3), table.count());
+    // Connects take the two kept entries, then the table is full for them too.
+    const first = try table.acquireConnected(20);
+    const second = try table.acquireConnected(21);
+    try testing.expectError(error.TableFull, table.acquireConnected(22));
+    try testing.expectEqual(@as(u32, 5), table.count());
+    // A client leaving frees its entry for the next client, though the pool holds both
+    // kept ones: clients keep all of theirs.
+    _ = try closeThenRelease(&table, accepted[0]);
+    try testing.expect(!table.acceptFull());
+    accepted[0] = try table.acquire(14);
+    try testing.expectError(error.TableFull, table.acquire(15));
+    // The pool letting go frees no entry for accepts past theirs.
+    _ = try closeThenRelease(&table, first);
+    _ = try closeThenRelease(&table, second);
+    try testing.expectError(error.TableFull, table.acquire(16));
+    try testing.expectEqual(@as(u32, 3), table.accepted);
+    // Connects first, then clients: clients still get all three of theirs.
+    _ = try table.acquireConnected(22);
+    _ = try closeThenRelease(&table, accepted[1]);
+    _ = try table.acquire(17);
+    try testing.expect(table.acceptFull());
+    table.assertInvariants();
+}
+
+test "connections: a table made with init keeps no entries, so accepts fill it whole" {
+    var startup = StartupAllocator.init(testing.allocator, 2 * entry_bytes);
+    const gpa = startup.allocator();
+    var table = try Table.init(gpa, 2);
+    startup.finishStartup();
+    defer {
+        startup.beginShutdown();
+        table.deinit(gpa);
+    }
+    try testing.expectEqual(@as(u32, 0), table.reserved);
+    _ = try table.acquire(1);
+    try testing.expect(!table.acceptFull());
+    _ = try table.acquire(2);
+    try testing.expect(table.acceptFull());
+    try testing.expectError(error.TableFull, table.acquire(3));
+    try testing.expectError(error.TableFull, table.acquireConnected(3));
 }

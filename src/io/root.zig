@@ -544,7 +544,7 @@ pub fn operationPeer(operation: Operation) ?PeerId {
     assert((peer != null) == counted);
     // A peer's index, its id's low 16 bits (`connections.IdParts`), names an entry of the
     // largest table.
-    assert(peer == null or (peer.? & peer_index_mask) < constants.http_connections_max);
+    assert(peer == null or (peer.? & peer_index_mask) < constants.connection_table_size_max);
     return peer;
 }
 
