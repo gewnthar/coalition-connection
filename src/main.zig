@@ -27,7 +27,8 @@
 //! as well when it can't read which user that is.
 //!
 //! Open files: every connection holds a socket, so the soft open-file limit (RLIMIT_NOFILE)
-//! must cover the config's `connections_max` plus `descriptors_besides_connections`
+//! must cover the config's `connections_max`, the table entries kept for the pools'
+//! connections (`connection_table_reserved`) and `descriptors_besides_connections`
 //! (src/constants.zig), or accepts would fail for want of a descriptor while the
 //! connection table still had room. At the common soft limit of 1,024 that would happen
 //! after about 1,020 connections. The limit caps descriptor numbers, not how many are open,
@@ -528,8 +529,10 @@ fn Serving(comptime IO: type) type {
             assert(config.connections_max > 0 and config.connections_max <= cc.constants.http_connections_max);
             const gpa = startup.allocator();
             self.gpa = gpa;
-            self.table = Table.init(gpa, config.connections_max) catch |err| {
-                std.log.err("connection table of {d}: {t}", .{ config.connections_max, err });
+            // The config's connections, plus the entries kept for the pools' connects.
+            const reserved = cc.constants.connection_table_reserved;
+            self.table = Table.initReserved(gpa, config.connections_max + reserved, reserved) catch |err| {
+                std.log.err("connection table of {d}: {t}", .{ config.connections_max + reserved, err });
                 return err;
             };
             errdefer self.table.deinit(gpa);
@@ -551,7 +554,7 @@ fn Serving(comptime IO: type) type {
                 return err;
             };
             assert(self.server.accepting and self.server.finished());
-            assert(self.table.capacity() == config.connections_max);
+            assert(self.table.capacity() == config.connections_max + self.table.reserved);
         }
 
         /// Sets up the I/O type in place: the ring's `init` returns it, epoll's fills it.
@@ -740,11 +743,12 @@ fn refuseOverflowProxy(overflow_uid: linux.uid_t, proxy_uid: linux.uid_t) cc.ove
     };
 }
 
-/// The open-file limit a config allowing `connections_max` connections needs.
+/// The open-file limit a config allowing `connections_max` connections needs: those, the
+/// table entries kept for the pools' connections, and the descriptors besides them.
 fn descriptorsNeeded(connections_max: u32) u64 {
     assert(connections_max > 0);
     assert(connections_max <= cc.constants.http_connections_max);
-    const need = @as(u64, connections_max) + descriptors_besides_connections;
+    const need = @as(u64, connections_max) + cc.constants.connection_table_reserved + descriptors_besides_connections;
     assert(need <= descriptors_needed_max);
     return need;
 }
@@ -957,9 +961,10 @@ test "main: the version line names the program and ends in a newline" {
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, version_line, "\n"));
 }
 
-test "main: descriptorsNeeded is the config's connections plus the descriptors besides them" {
-    try testing.expectEqual(@as(u64, 1) + descriptors_besides_connections, descriptorsNeeded(1));
-    try testing.expectEqual(@as(u64, 1024) + descriptors_besides_connections, descriptorsNeeded(1024));
+test "main: descriptorsNeeded is the config's connections, the pools' entries and the descriptors besides them" {
+    const reserved: u64 = cc.constants.connection_table_reserved;
+    try testing.expectEqual(1 + reserved + descriptors_besides_connections, descriptorsNeeded(1));
+    try testing.expectEqual(1024 + reserved + descriptors_besides_connections, descriptorsNeeded(1024));
     try testing.expectEqual(descriptors_needed_max, descriptorsNeeded(cc.constants.http_connections_max));
 }
 

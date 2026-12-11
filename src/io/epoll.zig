@@ -57,7 +57,7 @@ const connects = @import("connects.zig");
 const slots_count: u32 = constants.io_operations_in_flight_max;
 
 /// Connection table indices: a `PeerId`'s low 16 bits name one below this.
-const indices_count: u32 = constants.http_connections_max;
+const indices_count: u32 = constants.connection_table_size_max;
 
 /// The end of a slot list, and no slot.
 const none: u32 = std.math.maxInt(u32);
@@ -763,7 +763,8 @@ pub const Epoll = struct {
         try self.admitPeer(socket);
         const peer = self.table.acquire(socket) catch |err| switch (err) {
             error.TableFull => {
-                assert(count_before == self.table.capacity());
+                // Accepts hold all theirs, or every entry is in use.
+                assert(self.table.accepted == self.table.capacity() - self.table.reserved or count_before == self.table.capacity());
                 self.closeResult(linux.errno(linux.close(socket)));
                 self.refused += 1;
                 return error.TableFull;

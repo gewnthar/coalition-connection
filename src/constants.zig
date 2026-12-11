@@ -359,6 +359,18 @@ pub const valkey_command_timeout_ns: u64 = 2 * std.time.ns_per_s;
 /// closed. Reason: a login is one round trip on the same host, far under this.
 pub const valkey_login_timeout_ns: u64 = 5 * std.time.ns_per_s;
 
+/// How long a Valkey command may wait for a logged-in connection to come free before it
+/// ends with `error.ConnectionUnavailable`. Reason: a command holds a connection for well
+/// under a millisecond, so one that finds none free for a second finds Valkey down or
+/// restarting; the page waiting on it answers with an error instead of hanging.
+pub const valkey_connection_wait_ns: u64 = 1 * std.time.ns_per_s;
+
+/// Valkey commands the loop holds at once: waiting for a connection, on one, or answered
+/// and not yet taken. Reason: each login or session lookup sends one command at a time, and
+/// a command takes well under a millisecond, so 256 covers bursts of hundreds of requests a
+/// second; one past it is refused at once with `error.QueueFull`, never queued unbounded.
+pub const valkey_commands_max: u32 = 256;
+
 /// Largest expiry, in seconds, a Valkey key may be given. Reason: the longest-lived keys
 /// are sessions, and no session outlives 30 days; a longer expiry is a caller's bug.
 pub const valkey_expiry_seconds_max: u32 = 30 * 24 * 60 * 60;
@@ -455,11 +467,12 @@ pub const doctrine_skills_max: u32 = 512;
 /// in-flight table, as an io_uring queue depth does, so a submission past it fails with
 /// `error.QueueFull` instead of growing anything. It is also the real ring's submission
 /// queue depth, so it must be a power of two of at most 32,768. Sized against the connection
-/// table: a connection is half-duplex, with one receive or one send in flight at a time, so
-/// `http_connections_max` operations cover every connection, and the cancels
-/// (`io_cancels_in_flight_max`) and accepts (`accepts_in_flight_max`) kept in flight come on
-/// top, checked at compile time (`ringCovers`). 4,096 + 64 + 1 needs the next power of two,
-/// 8,192; the rest is room for statements.
+/// table: a client connection is half-duplex, with one receive or one send in flight at a
+/// time, and a pool connection keeps a receive armed beside its send, so
+/// `connection_table_size_max` operations plus one more per reserved entry cover every
+/// entry, and the cancels (`io_cancels_in_flight_max`) and accepts (`accepts_in_flight_max`)
+/// kept in flight come on top, checked at compile time (`ringCovers`). 4,096 + 2 × 24 + 64 +
+/// 1 needs the next power of two, 8,192; the rest is room for statements.
 pub const io_operations_in_flight_max: u32 = 8192;
 
 /// Bytes the real I/O type's io_uring ring and in-flight table may take: the ring mapping
@@ -570,6 +583,18 @@ pub const accepts_in_flight_max: u32 = 1;
 /// the process on a connect submitted past it, as for accepts.
 pub const io_connects_in_flight_max: u32 = valkey_connections_max + postgres_connections_max;
 
+/// Connection table entries kept for the Valkey and Postgres pools' connections: an accept
+/// is refused with `error.TableFull` once only these are free, while a connect may take any
+/// free entry. Reason: client load can then never lock the pools out of the table, and
+/// clients keep their whole `connections_max`. One per pool connection, so every pool
+/// connection always finds an entry.
+pub const connection_table_reserved: u32 = io_connects_in_flight_max;
+
+/// The largest connection table: the most client connections plus the entries kept for the
+/// pools. Every table-sized buffer (the entries, the server loop's state and request
+/// buffers) is sized from this.
+pub const connection_table_size_max: u32 = http_connections_max + connection_table_reserved;
+
 /// Longest deadline a connect may carry, in nanoseconds. Reason: Valkey and Postgres sit in
 /// the same pod, where a connect answers in well under a millisecond; ten seconds covers a
 /// host under load, and a dead address costs at most this, not the kernel's two minutes of
@@ -612,9 +637,10 @@ pub const descriptors_besides_connections: u32 = 3 + 1 + 1 + 1 + 1 + 1 + 1 + acc
     io_connects_in_flight_max;
 
 /// The open-file limit the largest config needs: one descriptor for each of
-/// `http_connections_max` connections, plus `descriptors_besides_connections`. Startup
-/// works out the need from the config's own connection limit, which is at most this.
-pub const descriptors_needed_max: u64 = @as(u64, http_connections_max) + descriptors_besides_connections;
+/// `http_connections_max` connections and the `connection_table_reserved` entries kept for
+/// the pools, plus `descriptors_besides_connections`. Startup works out the need from the
+/// config's own connection limit, which is at most this.
+pub const descriptors_needed_max: u64 = @as(u64, connection_table_size_max) + descriptors_besides_connections;
 
 // ---- Memory --------------------------------------------------------------------------
 
@@ -641,13 +667,13 @@ pub const memory_table_rows_max: u32 = 64;
 /// for the real I/O type, with its in-flight slots), not stacks or the program itself.
 pub const memory_table = [_]MemoryRow{
     .{
-        .name = "Connection table entry and free-index slot, one per connection",
-        .count = http_connections_max,
+        .name = "Connection table entry and free-index slot, one per entry",
+        .count = connection_table_size_max,
         .size = http_connection_entry_size_max,
     },
     .{
-        .name = "HTTP request buffer, one per connection",
-        .count = http_connections_max,
+        .name = "HTTP request buffer, one per table entry",
+        .count = connection_table_size_max,
         .size = http_request_size_max,
     },
     .{
@@ -656,8 +682,8 @@ pub const memory_table = [_]MemoryRow{
         .size = http_response_size_max,
     },
     .{
-        .name = "Server loop state, one per connection",
-        .count = http_connections_max,
+        .name = "Server loop state, one per table entry",
+        .count = connection_table_size_max,
         .size = server_connection_state_size_max,
     },
     .{
@@ -666,8 +692,8 @@ pub const memory_table = [_]MemoryRow{
         .size = @sizeOf(u16),
     },
     .{
-        .name = "Server loop queue of connections waiting for a response buffer, one slot per connection",
-        .count = http_connections_max,
+        .name = "Server loop queue of connections waiting for a response buffer, one slot per table entry",
+        .count = connection_table_size_max,
         .size = @sizeOf(u16),
     },
     .{
@@ -702,6 +728,11 @@ pub const memory_table = [_]MemoryRow{
     },
     .{
         .name = "Valkey reply buffer, one per connection",
+        .count = valkey_connections_max,
+        .size = valkey_message_size_max,
+    },
+    .{
+        .name = "Valkey command buffer, one per connection",
         .count = valkey_connections_max,
         .size = valkey_message_size_max,
     },
@@ -818,6 +849,11 @@ comptime {
     // than a login.
     assert(valkey_command_timeout_ns % tick_ns == 0 and valkey_login_timeout_ns % tick_ns == 0);
     assert(valkey_command_timeout_ns > 0 and valkey_command_timeout_ns <= valkey_login_timeout_ns);
+    // A wait for a connection is whole ticks too, and a login gets at most a connect's
+    // longest deadline, so the connect under it never outlives the login.
+    assert(valkey_connection_wait_ns > 0 and valkey_connection_wait_ns % tick_ns == 0);
+    assert(valkey_login_timeout_ns <= io_connect_timeout_max_ns);
+    assert(valkey_commands_max > 0);
     // One connection stays for pub/sub, so commands get at least one of their own.
     assert(valkey_connections_max >= 2);
     assert(valkey_expiry_seconds_max > 0);
@@ -846,8 +882,9 @@ comptime {
     // Keeping slots for accepts and cancels leaves at least one for every other operation.
     assert(io_shared_in_flight_max > 0);
     assert(io_cancels_in_flight_max > 0);
-    // The share still holds a receive or a send for every connection.
-    assert(io_shared_in_flight_max >= http_connections_max);
+    // The share still holds a receive or a send for every entry of the largest table, and
+    // a second operation for each pool connection.
+    assert(io_shared_in_flight_max >= connection_table_size_max + connection_table_reserved);
     // fs.nr_open defaults to 1,048,576, and no hard open-file limit can pass it unless an
     // administrator raises that sysctl, so the largest config must fit below it.
     assert(descriptors_needed_max <= 1024 * 1024);
@@ -864,7 +901,7 @@ comptime {
 // The ring holds an operation for every connection, the cancels and the accepts at once,
 // so no connection waits for a slot another kind of work holds.
 comptime {
-    if (!ringCovers(io_operations_in_flight_max, http_connections_max, io_cancels_in_flight_max, accepts_in_flight_max)) {
+    if (!ringCovers(io_operations_in_flight_max, connection_table_size_max + connection_table_reserved, io_cancels_in_flight_max, accepts_in_flight_max)) {
         @compileError("io_operations_in_flight_max: the ring can't hold an operation per connection plus the cancels and accepts");
     }
 }
@@ -922,7 +959,7 @@ test "constants: memoryTableBytes reports overflow instead of wrapping" {
 }
 
 test "constants: ringCovers takes exactly enough slots and refuses one short" {
-    const connections: u32 = http_connections_max;
+    const connections: u32 = connection_table_size_max;
     const cancels: u32 = io_cancels_in_flight_max;
     const accepts: u32 = accepts_in_flight_max;
     const needed: u32 = connections + cancels + accepts;
@@ -1045,7 +1082,7 @@ test "constants: the real memory table counts every planned buffer" {
     // size names a limit of a different value, fails here. Limits that share a value (several
     // are 1 MiB) can't be told apart by the total. A slice that adds a startup buffer adds its
     // row to the table and its term to this sum in the same change.
-    const connections: u64 = http_connections_max;
+    const connections: u64 = connection_table_size_max;
     const expected: u64 = connections * http_connection_entry_size_max +
         connections * http_request_size_max +
         @as(u64, http_response_buffers_max) * http_response_size_max +
@@ -1059,10 +1096,11 @@ test "constants: the real memory table counts every planned buffer" {
         sso_keys_reply_size_max +
         @as(u64, postgres_connections_max) * postgres_message_size_max +
         @as(u64, valkey_connections_max) * valkey_message_size_max +
+        @as(u64, valkey_connections_max) * valkey_message_size_max +
         io_ring_size_max +
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 16), rows);
+    try std.testing.expectEqual(@as(u32, 17), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

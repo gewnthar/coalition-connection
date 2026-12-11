@@ -180,7 +180,7 @@ pub fn clientByte(stream: []const u8, peer: io.PeerId, at: u32) u8 {
 comptime {
     // The sentinel's index is past every entry the table may have.
     const parts: connections.IdParts = @bitCast(no_drop);
-    assert(parts.index >= constants.http_connections_max);
+    assert(parts.index >= constants.connection_table_size_max);
 }
 
 /// Faults injected so far, one counter per error the contract names.
@@ -296,7 +296,7 @@ pub const Sim = struct {
     drop_fail_percent: u8,
     /// By entry index, the id of the connection whose drop last worked, or `no_drop`. Only
     /// an equal id counts as dropped, so a reused entry starts undropped.
-    dropped_ids: [constants.http_connections_max]io.PeerId,
+    dropped_ids: [constants.connection_table_size_max]io.PeerId,
     /// Sends that stuck, sends a drop ended with PeerDown, drops tried (failed or not, as
     /// the real type counts its shutdowns) and drops that failed.
     sends_stuck: u32,
@@ -328,9 +328,9 @@ pub const Sim = struct {
     receive_chunk_max: u32,
     /// By entry index, the connection whose client stream `stream_read` counts, or
     /// `no_drop` before its first receive; a new id on the entry starts the stream again.
-    stream_ids: [constants.http_connections_max]io.PeerId,
+    stream_ids: [constants.connection_table_size_max]io.PeerId,
     /// By entry index, how much of the client stream receives have taken so far.
-    stream_read: [constants.http_connections_max]u32,
+    stream_read: [constants.connection_table_size_max]u32,
     /// Bytes receives handed back, receives that read end of stream, receives a drop ended,
     /// operations a cancel reached, and cancels completed.
     bytes_received: u64,
@@ -766,7 +766,7 @@ pub const Sim = struct {
     /// Whether `peer`'s connection has been dropped, a drop of it having worked.
     fn isDropped(self: *const Sim, peer: io.PeerId) bool {
         const parts: connections.IdParts = @bitCast(peer);
-        assert(parts.index < constants.http_connections_max);
+        assert(parts.index < constants.connection_table_size_max);
         const dropped_id = self.dropped_ids[parts.index];
         // Only a working drop records an id, and only its entry's own index.
         assert(dropped_id == no_drop or @as(connections.IdParts, @bitCast(dropped_id)).index == parts.index);
@@ -905,7 +905,7 @@ pub const Sim = struct {
     fn streamRead(self: *const Sim, peer: io.PeerId) u32 {
         const stream = self.client_stream.?; // `submit` checked it for every receive.
         const parts: connections.IdParts = @bitCast(peer);
-        assert(parts.index < constants.http_connections_max);
+        assert(parts.index < constants.connection_table_size_max);
         if (self.stream_ids[parts.index] != peer) return 0;
         const read = self.stream_read[parts.index];
         assert(read <= stream.len);
@@ -1227,6 +1227,8 @@ pub const Sim = struct {
         self.fake_sockets += 1;
         const peer = table.acquire(socket) catch |err| switch (err) {
             error.TableFull => {
+                // As on the real types: accepts hold all theirs, or every entry is in use.
+                assert(table.accepted == table.capacity() - table.reserved or table.count() == table.capacity());
                 self.refused += 1;
                 assert(self.accepted + self.refused == arrivals + 1);
                 return error.TableFull;
@@ -1257,7 +1259,7 @@ pub const Sim = struct {
         assert(self.fake_sockets < arrivals_max);
         const socket: io.Socket = socket_first + @as(io.Socket, @intCast(self.fake_sockets));
         self.fake_sockets += 1;
-        const peer = table.acquire(socket) catch |err| switch (err) {
+        const peer = table.acquireConnected(socket) catch |err| switch (err) {
             error.TableFull => {
                 // The check the real types make.
                 assert(count_before == table.capacity());
@@ -1308,7 +1310,7 @@ fn assertOperation(operation: io.Operation) void {
     switch (operation) {
         .send => |send| {
             const peer: connections.IdParts = @bitCast(send.peer);
-            assert(peer.index < constants.http_connections_max);
+            assert(peer.index < constants.connection_table_size_max);
             assert(send.bytes.len > 0);
             assert(send.bytes.len <= constants.http_response_size_max);
         },
@@ -1319,13 +1321,13 @@ fn assertOperation(operation: io.Operation) void {
         .accept => |accept| assert(accept.listener >= 0),
         .receive => |receive| {
             const peer: connections.IdParts = @bitCast(receive.peer);
-            assert(peer.index < constants.http_connections_max);
+            assert(peer.index < constants.connection_table_size_max);
             assert(receive.buffer.len > 0);
             assert(receive.buffer.len <= constants.http_request_size_max);
         },
         .cancel => |cancel| {
             const peer: connections.IdParts = @bitCast(cancel.peer);
-            assert(peer.index < constants.http_connections_max);
+            assert(peer.index < constants.connection_table_size_max);
         },
         .connect => |connect| connects.assertConnect(connect),
     }
