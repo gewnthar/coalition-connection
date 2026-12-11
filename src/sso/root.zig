@@ -23,8 +23,9 @@
 //!   json.zig: the bounded JSON reader jwt.zig reads the token's header and claims with.
 //!   keys.zig: EVE's signing keys, cached, and when to fetch them again (roadmap core 19).
 //!
-//! Status: the redirect and the token checks are built; the callback and character links
-//! are still to come (docs/roadmap.md, core milestone, SSO slices).
+//! Status: the redirect and the token checks are built, and the login routes that use them
+//! (/login, the callback and its token exchange) are in src/live/login.zig; storing tokens
+//! and character links are still to come (docs/roadmap.md, core milestone, SSO slices).
 
 const std = @import("std");
 const assert = std.debug.assert;

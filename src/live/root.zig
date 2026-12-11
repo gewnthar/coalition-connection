@@ -31,7 +31,8 @@
 //! request parser (roadmap core 5) in `http_request.zig`, and the response writer and the
 //! router (roadmap core 6) in `http_response.zig` and `router.zig`, the client address
 //! from X-Real-IP (roadmap core 50) in `client_ip.zig`, and the server loop that joins
-//! them (roadmap core 3 and core 6) in `server.zig`; the rest is a stub.
+//! them (roadmap core 3 and core 6) in `server.zig`, with the login routes (roadmap core
+//! 18, part 1) in `login.zig`; the rest is a stub.
 //! See docs/roadmap.md (core milestone, live-update slices).
 
 const std = @import("std");
@@ -43,6 +44,9 @@ pub const connection_state = @import("connection_state.zig");
 pub const connections = @import("connections.zig");
 pub const http_request = @import("http_request.zig");
 pub const http_response = @import("http_response.zig");
+pub const login = @import("login.zig");
+/// The scripted Valkey and SSO the login's tests and simulation run against.
+pub const login_world = @import("login_world.zig");
 pub const outgoing = @import("outgoing.zig");
 pub const router = @import("router.zig");
 pub const server = @import("server.zig");
@@ -70,6 +74,7 @@ test {
     _ = connections;
     _ = http_request;
     _ = http_response;
+    _ = login;
     _ = outgoing;
     _ = router;
     _ = server;

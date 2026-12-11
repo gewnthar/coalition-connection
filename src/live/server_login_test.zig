@@ -1,0 +1,179 @@
+//! The server loop with the login routes (`LoginServer`), over the scripted world in
+//! login_world.zig: clients reach /login and the callback through the loop, the Valkey
+//! driver's completions come back through it, and a stop ends the driver too.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const testing = std.testing;
+const constants = @import("../constants.zig");
+const io = @import("../io/root.zig");
+const connections = @import("connections.zig");
+const server_type = @import("server.zig");
+const login_type = @import("login.zig");
+const world_type = @import("login_world.zig");
+const keys = @import("../sso/keys.zig");
+const vectors = @import("../sso/jwt_vectors.zig");
+const login_wait = @import("../sessions/login_wait.zig");
+const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
+
+const World = world_type.World;
+const Server = server_type.LoginServer(World, world_type.Pool);
+const Login = Server.Login;
+const clients: u32 = 4;
+const slots: u32 = 2;
+const ticks_max: u32 = 400;
+
+const Run = struct {
+    startup: StartupAllocator,
+    gpa: std.mem.Allocator,
+    table: connections.Table,
+    world: World,
+    pool: world_type.Pool,
+    cache: keys.Cache,
+    outgoing: Login.Outgoing,
+    driver: Login.Driver,
+    login: Login,
+    server: Server,
+
+    fn setUp(run: *Run) !void {
+        run.startup = .init(testing.allocator, 32 * 1024 * 1024);
+        run.gpa = run.startup.allocator();
+        run.table = try connections.Table.initReserved(run.gpa, clients + slots, slots);
+        run.world = .init(&run.table, 11);
+        run.pool = .{ .world = &run.world };
+        run.cache = .{};
+        run.outgoing = .{ .pool = &run.pool, .cache = &run.cache };
+        run.driver = try Login.Driver.init(&run.startup, &run.world, &run.table, .{
+            .address = io.Address.ipv4(.{ 127, 0, 0, 1 }, 6379),
+            .username = "app",
+            .password = "pw",
+            .size = slots,
+        });
+        const settings = try login_type.Settings.init(vectors.client_id, "s", "https://a.example/sso/callback", vectors.now, 0);
+        run.login = try Login.init(&run.startup, &run.world, &run.driver, &run.outgoing, &run.cache, clients + slots, settings);
+        run.server = try .init(&run.startup, &run.world, &run.table, 3, 2, .{ .login_ns = settings.timeout_ns });
+        run.server.attachLogin(&run.login);
+        run.startup.finishStartup();
+    }
+
+    fn tearDown(run: *Run) void {
+        run.startup.beginShutdown();
+        run.server.deinit(run.gpa);
+        run.login.deinit(run.gpa);
+        run.driver.deinit(run.gpa);
+        run.table.deinit(run.gpa);
+    }
+
+    fn step(run: *Run) void {
+        run.world.tick += 1;
+        _ = run.server.tick();
+        run.server.checkInvariants();
+    }
+
+    /// Ticks until the client that arrived `nth` among those open has been sent a whole
+    /// response, or, with `closes`, until its connection is released, then returns what
+    /// it was sent.
+    fn response(run: *Run, nth: u32, closes: bool) ![]const u8 {
+        const closed_before = run.server.counts.releases;
+        var tick: u32 = 0;
+        while (tick < ticks_max) : (tick += 1) {
+            run.step();
+            if (closes) {
+                if (run.server.counts.releases > closed_before) return run.world.closed_sent[0..run.world.closed_sent_len];
+                continue;
+            }
+            const peer = run.world.clientPeer(nth) orelse continue;
+            const sent = run.world.sentTo(peer);
+            // Every login answer carries no body; the page carries one.
+            const head_end = std.mem.find(u8, sent, "\r\n\r\n") orelse continue;
+            if (std.mem.find(u8, sent, "Content-Length: 0\r\n") != null or sent.len > head_end + 4) return sent;
+        }
+        return error.NeverAnswered;
+    }
+};
+
+fn header(text: []const u8, prefix: []const u8) ?[]const u8 {
+    const start = std.mem.find(u8, text, prefix) orelse return null;
+    const end = std.mem.findPos(u8, text, start, "\r\n").?;
+    return text[start + prefix.len .. end];
+}
+
+test "server with login: a client logs in through the loop, and a stop ends the driver" {
+    var run: Run = undefined;
+    try run.setUp();
+    defer run.tearDown();
+    run.world.arrive("GET /login HTTP/1.1\r\nHost: a\r\n\r\n", false);
+    const redirect = try run.response(0, false);
+    try testing.expect(std.mem.startsWith(u8, redirect, "HTTP/1.1 302 Found\r\n"));
+    const state = header(redirect, "Set-Cookie: __Host-login=").?[0..login_wait.token_len].*;
+    var buffer: [512]u8 = undefined;
+    const callback = try std.fmt.bufPrint(&buffer, "GET /sso/callback?code=c&state={s} HTTP/1.1\r\nHost: a\r\n" ++
+        "Cookie: __Host-login={s}\r\nConnection: close\r\n\r\n", .{ &state, &state });
+    run.world.arrive(callback, false);
+    const home = try run.response(1, true);
+    try testing.expect(std.mem.startsWith(u8, home, "HTTP/1.1 302 Found\r\n"));
+    try testing.expectEqualStrings("/", header(home, "Location: ").?);
+    try testing.expect(header(home, "Set-Cookie: __Host-session=") != null);
+    try testing.expectEqualStrings("close", header(home, "Connection: ").?);
+    // Other paths still get the page, beside the login's routes.
+    run.world.arrive("GET / HTTP/1.1\r\nHost: a\r\n\r\n", false);
+    try testing.expect(std.mem.startsWith(u8, try run.response(1, false), "HTTP/1.1 200 OK\r\n"));
+    try testing.expectEqual(@as(u64, 2), run.server.counts.login_waits);
+    try testing.expectEqual(@as(u64, 1), run.login.counts.sessions);
+    // The stop closes the idle clients, then stops the driver once no wait is left; the
+    // last client ends the accept in flight.
+    run.server.stop();
+    run.world.arrive("", true);
+    var tick: u32 = 0;
+    while (!run.server.finished()) : (tick += 1) {
+        try testing.expect(tick < ticks_max);
+        run.step();
+    }
+    try testing.expect(run.driver.finished());
+    try testing.expectEqual(@as(u32, 0), run.table.count());
+}
+
+test "server with login: a stop waits for a stalled callback's 503 at the timeout, then for its exchange" {
+    var run: Run = undefined;
+    try run.setUp();
+    defer run.tearDown();
+    run.pool.stalled = true;
+    run.world.arrive("GET /login HTTP/1.1\r\nHost: a\r\n\r\n", false);
+    _ = try run.response(0, false);
+    const state = header(run.world.sentTo(run.world.clientPeer(0).?), "Set-Cookie: __Host-login=").?[0..login_wait.token_len].*;
+    var buffer: [512]u8 = undefined;
+    const callback = try std.fmt.bufPrint(&buffer, "GET /sso/callback?code=c&state={s} HTTP/1.1\r\nHost: a\r\n" ++
+        "Cookie: __Host-login={s}\r\n\r\n", .{ &state, &state });
+    run.world.arrive(callback, false);
+    // The callback reaches the exchange, which stalls.
+    var tick: u32 = 0;
+    while (run.login.activeCount() == 0 or run.pool.exchanges == 0) : (tick += 1) {
+        try testing.expect(tick < ticks_max);
+        run.step();
+    }
+    try testing.expectEqual(@as(u32, 1), run.login.activeCount());
+    // The stop closes the idle client but not the waiting one, which is answered 503 at
+    // the login's timeout; the driver stops only then, and the server finishes only once
+    // the exchange comes back.
+    run.server.stop();
+    run.world.arrive("", true);
+    const timeout_ticks: u32 = @intCast(constants.login_request_timeout_ns / constants.tick_ns);
+    tick = 0;
+    while (run.login.activeCount() > 0) : (tick += 1) {
+        try testing.expect(tick <= timeout_ticks + ticks_max);
+        run.step();
+    }
+    try testing.expectEqual(@as(u64, 1), run.login.counts.timed_out);
+    // Answered 503, and written into a response.
+    try testing.expectEqual(@as(u64, 1), run.login.counts.unavailable);
+    try testing.expect(!run.login.finished());
+    run.pool.stalled = false;
+    tick = 0;
+    while (!run.server.finished()) : (tick += 1) {
+        try testing.expect(tick < ticks_max);
+        run.step();
+    }
+    try testing.expectEqual(@as(u64, 1), run.login.counts.stale);
+    // The redirect and the 503 both went out whole before the end.
+    try testing.expectEqual(@as(u64, 2), run.server.counts.responses);
+}

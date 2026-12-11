@@ -1,9 +1,5 @@
 //! The loop's side of the Valkey pool (roadmap core 14).
 //!
-//! Not yet: the server loop hands completions over and calls `tick` once the routes need
-//! Valkey; until then this runs under the simulator. Shutdown waits on a stop that closes
-//! every slot, which comes with that wiring.
-//!
 //! Job:
 //!   Drive the pool's command connections (pool.zig) over the I/O boundary: connect each
 //!   slot to Valkey's address, log in with HELLO 3 and AUTH, send each command and read its
@@ -26,6 +22,10 @@
 //! and its entry released once they are back, so no completion outlives its connection.
 //! Bytes nothing asked for (after a whole reply, or while idle) break the protocol: the
 //! connection is closed.
+//!
+//! Stopping: `stop` ends every command still waiting for a connection, closes every slot
+//! (a command on one ends with `error.ConnectionLost`) and connects none again; `finished`
+//! says when every operation is back, every entry released and every result taken.
 //!
 //! Inputs:
 //!   Settings at startup; commands with the caller's tags; completions; the monotonic time.
@@ -194,6 +194,8 @@ pub fn Driver(comptime IO: type) type {
         open: u32 = 0,
         values: [values_max]resp3.Value = undefined,
         serial: u64 = 0,
+        /// `stop` ran: no slot connects again, and nothing new is submitted.
+        stopping: bool = false,
         counts: Counts = .{},
 
         /// Takes each slot's command and reply buffers, during startup.
@@ -243,6 +245,7 @@ pub fn Driver(comptime IO: type) type {
         /// `commands_max` are open.
         pub fn submit(self: *Self, tag: u64, command: commands.Command, now: u64) SubmitError!void {
             assert(command != .hello);
+            assert(!self.stopping); // The caller stops submitting before it stops the driver.
             assert(now <= std.math.maxInt(u64) - self.settings.wait_ns);
             self.assertOpen();
             if (self.open == commands_max) return error.QueueFull;
@@ -296,7 +299,8 @@ pub fn Driver(comptime IO: type) type {
             index = 0;
             while (index < self.settings.size) : (index += 1) {
                 const slot = &self.slots[index];
-                // A result just taken frees the buffer: read again.
+                // A result just taken frees the buffer: read again. A stopped driver has no
+                // slot ready: `stop` closed them all.
                 if (slot.phase == .ready and !slot.held and slot.inbound == null) self.arm(index, now);
             }
             self.dispatch(now);
@@ -304,7 +308,7 @@ pub fn Driver(comptime IO: type) type {
             index = 0;
             while (index < self.settings.size) : (index += 1) {
                 const slot = &self.slots[index];
-                if (slot.phase == .closed and !slot.held) self.connectSlot(index, now);
+                if (slot.phase == .closed and !slot.held and !self.stopping) self.connectSlot(index, now);
             }
             // Every result queued is still open until it is taken.
             assert(self.ready_count <= self.open);
@@ -335,6 +339,43 @@ pub fn Driver(comptime IO: type) type {
                 .send => |result| self.onSent(index, result, now),
                 .receive, .cancel, .accept, .execute => unreachable, // Taken above, or never sent.
             }
+        }
+
+        /// Stops the driver (see the file comment). Results it queues are still taken from
+        /// `nextDone`, and `tick` and completions still run until `finished`.
+        pub fn stop(self: *Self, now: u64) void {
+            assert(!self.stopping);
+            self.assertOpen();
+            self.stopping = true;
+            var ended: u32 = 0;
+            while (self.waiting_count > 0) : (ended += 1) {
+                assert(ended < commands_max);
+                const waiting = self.waiting[self.waiting_head];
+                self.waiting_head = (self.waiting_head + 1) % commands_max;
+                self.waiting_count -= 1;
+                self.counts.unavailable += 1;
+                self.finish(null, waiting.tag, error.ConnectionUnavailable);
+            }
+            var index: u32 = 0;
+            while (index < self.settings.size) : (index += 1) {
+                const slot_phase = self.slots[index].phase;
+                if (slot_phase != .closed and slot_phase != .draining) self.closeSlot(index, now, error.ConnectionLost);
+            }
+            assert(self.waiting_count == 0);
+            self.assertOpen();
+        }
+
+        /// Whether the driver has stopped and nothing of it is left: every slot closed with
+        /// nothing in flight, and every result taken.
+        pub fn finished(self: *const Self) bool {
+            self.assertOpen();
+            assert(self.settings.size <= slots_max);
+            if (!self.stopping or self.open > 0) return false;
+            for (self.slots[0..self.settings.size]) |slot| {
+                if (slot.phase != .closed or slot.held) return false;
+            }
+            assert(self.waiting_count == 0 and self.ready_count == 0);
+            return true;
         }
 
         pub fn phase(self: *const Self, index: u32) Phase {

@@ -380,7 +380,7 @@ fn refusal(status: http_response.Status) bool {
         .not_implemented,
         .http_version_not_supported,
         => true,
-        .ok, .not_found, .method_not_allowed => false,
+        .ok, .found, .not_found, .method_not_allowed, .service_unavailable => false,
     };
     // A refusal is never a success.
     assert(!result or code >= 400);

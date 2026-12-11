@@ -413,3 +413,50 @@ test "valkey driver: a long reply is read in chunks the I/O types take" {
     f.complete(f.hand.take(.receive), .{ .receive = error.PeerDown }, 3);
     try testing.expectEqual(driver_type.Phase.closed, f.driver.phase(0));
 }
+
+test "valkey driver: stop ends waiting and running commands, closes every slot and connects none again" {
+    var f: Fixture = undefined;
+    try f.setUp(2);
+    defer f.tearDown();
+    try f.logIn(0);
+    // Slot 1 is still connecting when the stop comes.
+    const connecting = f.hand.take(.connect);
+    try f.driver.submit(1, .{ .get = "a" }, 1);
+    f.driver.tick(1);
+    try f.driver.submit(2, .{ .get = "b" }, 1);
+    try testing.expect(!f.driver.finished());
+    f.driver.stop(2);
+    // The command waiting for a connection ends first, then the one on slot 0.
+    try testing.expectError(error.ConnectionUnavailable, f.driver.nextDone().?.result);
+    try testing.expectError(error.ConnectionLost, f.driver.nextDone().?.result);
+    try testing.expectEqual(driver_type.Phase.draining, f.driver.phase(0));
+    try testing.expectEqual(driver_type.Phase.draining, f.driver.phase(1));
+    try testing.expect(!f.driver.finished());
+    // The send and receive on slot 0 come back, and the connect lands while draining.
+    f.complete(f.hand.take(.send), .{ .send = error.Canceled }, 3);
+    f.complete(f.hand.take(.receive), .{ .receive = error.Canceled }, 3);
+    f.complete(connecting, .{ .connect = f.hand.connected() }, 3);
+    try testing.expect(f.driver.finished());
+    try testing.expectEqual(@as(u32, 0), f.table.count());
+    // No slot connects again, however long the driver ticks.
+    f.driver.tick(1_000);
+    try testing.expectEqual(@as(u32, 0), f.hand.pending_count);
+    try testing.expect(f.driver.finished());
+}
+
+test "valkey driver: a stopped driver isn't finished while a result is still to be taken" {
+    var f: Fixture = undefined;
+    try f.setUp(1);
+    defer f.tearDown();
+    try f.logIn(0);
+    try f.driver.submit(3, .{ .get = "k" }, 1);
+    f.driver.tick(1);
+    _ = f.answer("$1\r\nv\r\n", 2);
+    // The result holds slot 0's buffer, so no receive is armed: the stop releases its
+    // entry at once, but the driver isn't finished until the result is taken.
+    f.driver.stop(3);
+    try testing.expectEqual(@as(u32, 0), f.table.count());
+    try testing.expect(!f.driver.finished());
+    try testing.expectEqualStrings("v", (try f.driver.nextDone().?.result).value.?);
+    try testing.expect(f.driver.finished());
+}
