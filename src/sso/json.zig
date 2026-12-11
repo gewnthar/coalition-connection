@@ -124,6 +124,14 @@ pub const Reader = struct {
         return true;
     }
 
+    /// Whether the next value is a string (without taking anything but space).
+    pub fn atString(reader: *Reader) bool {
+        assert(reader.at > 0);
+        reader.skipSpace();
+        assert(reader.at <= reader.text.len);
+        return reader.peek() == '"';
+    }
+
     /// Whether the next value is an array (without taking anything but space).
     pub fn atArray(reader: *Reader) bool {
         assert(reader.at > 0);

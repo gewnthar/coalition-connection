@@ -20,7 +20,9 @@
 //! steps are refused and connections are lost before and after their commits
 //! (sim/pg_migrations.zig), and a seventh does the same for Valkey's login and commands
 //! (sim/valkey_commands.zig), and an eighth logs pilots in, serves their requests and logs
-//! them out through sessions and waiting logins in a scripted Valkey (sim/sessions.zig). As
+//! them out through sessions and waiting logins in a scripted Valkey (sim/sessions.zig), and
+//! a ninth loads EVE's signing keys through the outgoing pool while SSO goes down and
+//! rotates its key and tokens name made-up keys (sim/sso_keys.zig). As
 //! components land, each one joins this loop as a real workload (logins, ESI polling, live
 //! updates). A failing seed replays exactly. On seed 1, the seed CI runs, each workload's
 //! trace and counts must also equal the values pinned below, so a change in what a run
@@ -38,6 +40,7 @@ const pg_query_workload = @import("pg_queries.zig");
 const pg_migration_workload = @import("pg_migrations.zig");
 const valkey_command_workload = @import("valkey_commands.zig");
 const session_workload = @import("sessions.zig");
+const sso_key_workload = @import("sso_keys.zig");
 
 const io = cc.io;
 const constants = cc.constants;
@@ -95,6 +98,7 @@ const pinned = struct {
     const valkey_commands: Pin = .{ .trace = 0x8563d03db6811040, .counts = 0x9ad6e103077de8ed };
     /// Added with the session workload.
     const sessions: Pin = .{ .trace = 0x45042216253e7f05, .counts = 0xc37e821005d6fe13 };
+    const sso_keys: Pin = .{ .trace = 0x2e13576d44676af6, .counts = 0xac6a668711c4752c };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -317,6 +321,7 @@ pub fn main() SimError!void {
     try runPgMigrations(seed);
     try runValkeyCommands(seed);
     try runSessions(seed);
+    try runSsoKeys(seed);
 }
 
 /// Runs the placeholder send workload above on its own table and prints what it did.
@@ -518,4 +523,25 @@ fn runSessions(seed: u64) SimError!void {
     try checkPinned(seed, "sessions", "trace", sessions.trace, pinned.sessions.trace);
     try checkPinned(seed, "sessions", "counts", digest(sessions), pinned.sessions.counts);
     std.debug.print("sim: sessions trace={x:0>16} ok\n", .{sessions.trace});
+}
+
+/// Runs the signing key workload (sim/sso_keys.zig) and prints what it did.
+fn runSsoKeys(seed: u64) SimError!void {
+    const k = sso_key_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the signing key workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: keys fetches={d} loads={d} fetch_failed={d} refused={d} chunked={d} outages={d} rotated_both={d}\n", .{ k.fetches, k.loads, k.fetch_failed, k.refused, k.chunked, k.outages, k.rotated_both });
+    std.debug.print("sim: keys checks={d} verified={d} unavailable={d} unknown={d} requests={d} pool_full={d} done={d}\n", .{ k.checks, k.verified, k.unavailable, k.unknown, k.requests, k.pool_full, k.done });
+    assert(k.loads + k.fetch_failed + k.refused <= k.fetches);
+    assert(k.done <= k.requests);
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ k.fetch_failed, k.refused, k.chunked, k.outages, k.unavailable, k.unknown, k.pool_full, k.done };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+        if (k.loads < 2) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "keys", "trace", k.trace, pinned.sso_keys.trace);
+    try checkPinned(seed, "keys", "counts", digest(k), pinned.sso_keys.counts);
+    std.debug.print("sim: keys trace={x:0>16} ok\n", .{k.trace});
 }

@@ -67,6 +67,16 @@ pub const sso_character_name_size_max: u32 = 64;
 /// Longest owner hash a token may carry. Reason: EVE's is 28 base64 characters.
 pub const sso_owner_hash_size_max: u32 = 64;
 
+/// Bytes of EVE's signing key set reply, headers and all. Reason: the set is about 1.5 KB
+/// (one RSA key, one EC key) behind a few hundred bytes of headers; 16 KiB leaves room for
+/// a rotation's extra keys and a proxy's longer headers, and bounds the one reply buffer.
+pub const sso_keys_reply_size_max: u32 = 16 * 1024;
+
+/// Least time between two fetches of EVE's signing keys. Reason: a token naming an unknown
+/// key asks for a fetch, so anyone can ask; this caps those at two a minute, while a key
+/// rotation, or a startup with SSO down, still loads keys within half a minute.
+pub const sso_keys_fetch_interval_ns: u64 = 30 * std.time.ns_per_s;
+
 // ---- Tokens at rest ------------------------------------------------------------------
 
 /// Longest token the token module encrypts, in bytes, and the size of its fixed buffers.
@@ -681,6 +691,11 @@ pub const memory_table = [_]MemoryRow{
         .size = outgoing_tls_buffer_size,
     },
     .{
+        .name = "EVE signing key set reply buffer",
+        .count = 1,
+        .size = sso_keys_reply_size_max,
+    },
+    .{
         .name = "Postgres receive buffer, one per connection",
         .count = postgres_connections_max,
         .size = postgres_message_size_max,
@@ -1041,12 +1056,13 @@ test "constants: the real memory table counts every planned buffer" {
         live_events_backlog_bytes_max +
         @as(u64, esi_requests_in_flight_max) * esi_response_size_max +
         @as(u64, outgoing_workers_max) * 4 * outgoing_tls_buffer_size +
+        sso_keys_reply_size_max +
         @as(u64, postgres_connections_max) * postgres_message_size_max +
         @as(u64, valkey_connections_max) * valkey_message_size_max +
         io_ring_size_max +
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 15), rows);
+    try std.testing.expectEqual(@as(u32, 16), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

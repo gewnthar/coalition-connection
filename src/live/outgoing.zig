@@ -1,0 +1,305 @@
+//! The loop's side of outgoing HTTPS (roadmap core 7 and core 19).
+//!
+//! Job:
+//!   Each tick, take every completion the outgoing pool (src/net/pool.zig) has ready,
+//!   without waiting, and hand each to whoever is waiting for it: the signing key cache's
+//!   fetch goes back to the cache; any other request's result goes to the ready queue,
+//!   under the tag its submitter gave, for the submitter to take. Then, if the key cache
+//!   says a fetch is due, submit it.
+//!
+//! Generic over the pool (`comptime Pool: type`, with `submit(tls.Request) !u32` and
+//! `poll() ?pool.Completion`), so the simulator drives this code with a scripted pool and
+//! the server with the real one.
+//!
+//! One pool slot is kept for the key fetch: other requests are refused with
+//! `error.PoolFull` once `requests_max - 1` of them are open (submitted and not yet taken
+//! from the ready queue), so a flood of logins can't keep the keys from loading, and the
+//! ready queue, which holds every open request, can never overflow.
+//!
+//! Inputs:
+//!   The monotonic time; requests with their tags; the pool's completions.
+//!
+//! Outputs:
+//!   Submissions to the pool; results in the ready queue; the key cache's state. The loop
+//!   takes every ready result each tick and hands it to the waiter its tag names, dropping
+//!   a result whose waiter has gone (a closed connection), so no result stays open.
+//!
+//! Limits (src/constants.zig):
+//!   outgoing_requests_max.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const constants = @import("../constants.zig");
+const pool_type = @import("../net/pool.zig");
+const tls = @import("../net/tls.zig");
+const keys = @import("../sso/keys.zig");
+
+pub const requests_max = constants.outgoing_requests_max;
+
+comptime {
+    // One slot for the key fetch and at least one for everything else.
+    assert(requests_max >= 2);
+    // The ready queue holds every request the pool can run but the kept slot.
+    assert(requests_max == pool_type.requests_max);
+}
+
+pub const SubmitError = pool_type.SubmitError;
+
+/// A result for the request submitted with `tag`.
+pub const Done = struct {
+    tag: u64,
+    result: tls.FetchError!u32,
+};
+
+/// Who waits for a pool slot's completion.
+const Owner = union(enum) {
+    free,
+    keys,
+    request: u64,
+};
+
+pub fn Outgoing(comptime Pool: type) type {
+    return struct {
+        const Self = @This();
+
+        pool: *Pool,
+        cache: *keys.Cache,
+        owners: [requests_max]Owner = @splat(.free),
+        /// Requests submitted and not yet taken by `nextDone`.
+        open: u32 = 0,
+        /// Results waiting to be taken, oldest first.
+        ready: [requests_max]Done = undefined,
+        ready_head: u32 = 0,
+        ready_count: u32 = 0,
+        counts: struct {
+            polled: u64 = 0,
+            /// Key fetches the pool refused; the next tick tries again.
+            key_refused: u64 = 0,
+        } = .{},
+
+        /// Hands a request to the pool; its result comes back from `nextDone` under `tag`.
+        /// `request.bytes` and `request.response` must stay valid until then.
+        pub fn submit(self: *Self, tag: u64, request: tls.Request) SubmitError!void {
+            assert(self.open < requests_max);
+            assert(self.ready_count <= self.open);
+            if (self.open == requests_max - 1) return error.PoolFull;
+            const slot = try self.pool.submit(request);
+            assert(slot < requests_max);
+            assert(self.owners[slot] == .free);
+            self.owners[slot] = .{ .request = tag };
+            self.open += 1;
+        }
+
+        /// Takes the oldest result waiting, or null when none is.
+        pub fn nextDone(self: *Self) ?Done {
+            assert(self.ready_count <= self.open);
+            if (self.ready_count == 0) return null;
+            const done = self.ready[self.ready_head];
+            self.ready_head = (self.ready_head + 1) % requests_max;
+            self.ready_count -= 1;
+            self.open -= 1;
+            assert(self.ready_count <= self.open);
+            return done;
+        }
+
+        /// One tick: take every completion ready, then submit the key fetch if it is due.
+        pub fn tick(self: *Self, now: u64) void {
+            assert(self.ready_count <= self.open);
+            assert(self.open < requests_max);
+            // Each slot completes at most once between submissions, so a tick takes at
+            // most one completion per slot.
+            var polls: u32 = 0;
+            while (polls < requests_max) : (polls += 1) {
+                const completion = self.pool.poll() orelse break;
+                self.handOver(completion);
+            }
+            if (self.cache.fetchDue(now)) self.fetchKeys(now);
+            assert(self.ready_count <= self.open);
+        }
+
+        fn handOver(self: *Self, completion: pool_type.Completion) void {
+            assert(completion.slot < requests_max);
+            const owner = self.owners[completion.slot];
+            assert(owner != .free);
+            self.owners[completion.slot] = .free;
+            self.counts.polled += 1;
+            switch (owner) {
+                .free => unreachable,
+                .keys => self.cache.fetchEnded(completion.result),
+                .request => |tag| {
+                    assert(self.ready_count < self.open);
+                    const at = (self.ready_head + self.ready_count) % requests_max;
+                    self.ready[at] = .{ .tag = tag, .result = completion.result };
+                    self.ready_count += 1;
+                },
+            }
+        }
+
+        fn fetchKeys(self: *Self, now: u64) void {
+            assert(!self.cache.fetching);
+            assert(self.cache.fetchDue(now));
+            const request: tls.Request = .{ .host = .login, .bytes = keys.request, .response = &self.cache.reply };
+            const slot = self.pool.submit(request) catch |err| switch (err) {
+                error.PoolFull => {
+                    // The kept slot makes this unreachable with this pool; counted anyway.
+                    self.counts.key_refused += 1;
+                    return;
+                },
+            };
+            assert(slot < requests_max);
+            assert(self.owners[slot] == .free);
+            self.owners[slot] = .keys;
+            self.cache.fetchStarted(now);
+        }
+
+        /// Checks the owners against the counts. Tests and the simulator call it.
+        pub fn checkInvariants(self: *const Self) void {
+            var requests: u32 = 0;
+            var fetches: u32 = 0;
+            for (self.owners) |owner| switch (owner) {
+                .free => {},
+                .keys => fetches += 1,
+                .request => requests += 1,
+            };
+            assert(fetches == @intFromBool(self.cache.fetching));
+            assert(requests + self.ready_count == self.open);
+            assert(self.open < requests_max);
+        }
+    };
+}
+
+// ---- Tests -------------------------------------------------------------------------------
+
+const testing = std.testing;
+const vectors = @import("../sso/jwt_vectors.zig");
+const linux = std.os.linux;
+
+/// Answers the key request with EVE's key set, and anything else with its own bytes.
+const KeyServer = struct {
+    pub fn fetch(self: *KeyServer, request: tls.Request) tls.FetchError!u32 {
+        _ = self;
+        assert(request.bytes.len > 0);
+        assert(request.response.len >= request.bytes.len);
+        if (std.mem.eql(u8, request.bytes, keys.request)) {
+            const body = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"" ++ vectors.key_id ++ "\",\"e\":\"AQAB\",\"n\":\"" ++ vectors.modulus ++ "\"}]}";
+            const text = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n", .{body.len}) ++ body;
+            @memcpy(request.response[0..text.len], text);
+            return @intCast(text.len);
+        }
+        if (std.mem.eql(u8, request.bytes, "fail")) return error.Timeout;
+        @memcpy(request.response[0..request.bytes.len], request.bytes);
+        return @intCast(request.bytes.len);
+    }
+};
+
+/// Ticks until `done` says so, polling the pool's pipe between ticks.
+fn tickUntil(outgoing: anytype, pool: anytype, comptime done: fn (@TypeOf(outgoing)) bool) !void {
+    assert(outgoing.open < requests_max);
+    assert(pool.readyFd() >= 0);
+    for (0..500) |_| {
+        outgoing.tick(0);
+        outgoing.checkInvariants();
+        if (done(outgoing)) return;
+        var fds = [_]linux.pollfd{.{ .fd = pool.readyFd(), .events = linux.POLL.IN, .revents = 0 }};
+        _ = linux.poll(&fds, 1, 10);
+    }
+    return error.TestTimedOut;
+}
+
+test "outgoing: the real pool's completions reach the key cache and the waiters" {
+    var transports: [pool_type.workers_max]KeyServer = @splat(.{});
+    var pool: pool_type.Pool(KeyServer) = .{ .transports = &transports };
+    try pool.start();
+    defer pool.stopWorkers();
+    var cache: keys.Cache = .{};
+    var outgoing: Outgoing(pool_type.Pool(KeyServer)) = .{ .pool = &pool, .cache = &cache };
+    var responses: [2][8]u8 = undefined;
+    try outgoing.submit(7, .{ .host = .esi, .bytes = "abc", .response = &responses[0] });
+    try outgoing.submit(9, .{ .host = .esi, .bytes = "fail", .response = &responses[1] });
+    const Check = struct {
+        fn done(o: *Outgoing(pool_type.Pool(KeyServer))) bool {
+            return o.cache.count > 0 and o.ready_count == 2;
+        }
+    };
+    try tickUntil(&outgoing, &pool, Check.done);
+    try testing.expectEqual(@as(u64, 1), cache.counts.fetches);
+    try testing.expect(cache.find(vectors.key_id) != null);
+    var seen: [2]bool = @splat(false);
+    for (0..2) |_| {
+        const done = outgoing.nextDone().?;
+        if (done.tag == 7) {
+            try testing.expectEqual(@as(u32, 3), try done.result);
+            try testing.expectEqualStrings("abc", responses[0][0..3]);
+            seen[0] = true;
+        } else {
+            try testing.expectEqual(@as(u64, 9), done.tag);
+            try testing.expectError(error.Timeout, done.result);
+            seen[1] = true;
+        }
+    }
+    try testing.expect(seen[0] and seen[1]);
+    try testing.expectEqual(@as(?Done, null), outgoing.nextDone());
+    try testing.expectEqual(@as(u32, 0), outgoing.open);
+}
+
+/// A pool that holds every request until told, completing them in submission order.
+const HeldPool = struct {
+    slots: [requests_max]bool = @splat(false),
+    held: [requests_max]u32 = undefined,
+    held_count: u32 = 0,
+    released: u32 = 0,
+    results: [requests_max]tls.FetchError!u32 = undefined,
+
+    pub fn submit(self: *HeldPool, request: tls.Request) pool_type.SubmitError!u32 {
+        assert(request.bytes.len > 0);
+        const slot = std.mem.findScalar(bool, &self.slots, false) orelse return error.PoolFull;
+        self.slots[slot] = true;
+        self.held[self.held_count] = @intCast(slot);
+        self.results[slot] = if (std.mem.eql(u8, request.bytes, keys.request)) error.ConnectFailed else 1;
+        self.held_count += 1;
+        return @intCast(slot);
+    }
+
+    pub fn poll(self: *HeldPool) ?pool_type.Completion {
+        if (self.released == 0) return null;
+        assert(self.held_count > 0);
+        assert(self.released <= self.held_count);
+        const slot = self.held[0];
+        @memmove(self.held[0 .. self.held_count - 1], self.held[1..self.held_count]);
+        self.held_count -= 1;
+        self.released -= 1;
+        self.slots[slot] = false;
+        return .{ .slot = slot, .result = self.results[slot] };
+    }
+};
+
+test "outgoing: one slot is kept for the key fetch, so requests can't crowd it out" {
+    var pool: HeldPool = .{};
+    var cache: keys.Cache = .{};
+    var outgoing: Outgoing(HeldPool) = .{ .pool = &pool, .cache = &cache };
+    var response: [1]u8 = undefined;
+    for (0..requests_max - 1) |tag| try outgoing.submit(tag, .{ .host = .esi, .bytes = "x", .response = &response });
+    try testing.expectError(error.PoolFull, outgoing.submit(99, .{ .host = .esi, .bytes = "x", .response = &response }));
+    // The key fetch still finds its slot.
+    outgoing.tick(0);
+    outgoing.checkInvariants();
+    try testing.expect(cache.fetching);
+    try testing.expectEqual(@as(u64, 0), outgoing.counts.key_refused);
+    // Results not yet taken still count as open: completing them frees no room.
+    pool.released = requests_max;
+    outgoing.tick(1);
+    outgoing.checkInvariants();
+    try testing.expect(!cache.fetching);
+    try testing.expectEqual(@as(u64, 1), cache.counts.fetch_failed);
+    try testing.expectEqual(requests_max - 1, outgoing.ready_count);
+    try testing.expectError(error.PoolFull, outgoing.submit(99, .{ .host = .esi, .bytes = "x", .response = &response }));
+    // Taken in submission order, each under its own tag.
+    for (0..requests_max - 1) |tag| try testing.expectEqual(@as(u64, tag), outgoing.nextDone().?.tag);
+    try outgoing.submit(99, .{ .host = .esi, .bytes = "x", .response = &response });
+    // SSO was down: the next fetch waits out the interval.
+    outgoing.tick(keys.fetch_interval_ns - 1);
+    try testing.expect(!cache.fetching);
+    outgoing.tick(keys.fetch_interval_ns + 1);
+    try testing.expect(cache.fetching);
+    outgoing.checkInvariants();
+}
