@@ -1,0 +1,903 @@
+//! Login routes (roadmap core 18, part 1): a pilot clicks, signs in at EVE and comes back
+//! logged in.
+//!
+//! Job:
+//!   Answer `/login` and EVE's callback. `/login` draws a state and a PKCE verifier, keeps
+//!   the verifier in Valkey under the state (sessions/login_wait.zig) and redirects the
+//!   browser to EVE, with a cookie that binds the login to it. The callback checks the state
+//!   EVE sent back against that cookie, takes the verifier out of Valkey once (GET, then
+//!   DEL), exchanges the code and the verifier for tokens at EVE's token endpoint over the
+//!   outgoing pool, checks the access token against EVE's signing keys (sso/keys.zig),
+//!   starts a session in Valkey (sessions/session.zig) and redirects home with the session's
+//!   cookie. The tokens aren't kept yet: storing them comes with the token refresh.
+//!
+//! Each waiting request is a small step machine in a fixed table: one wait per connection
+//! table entry, by the entry's index, so the server never runs out of them. A step sends one
+//! Valkey command or one exchange and waits for its result under a tag that names the wait
+//! and its turn, so a result for a wait that has since ended is told apart and dropped. The
+//! command goes out from a copy the login holds until its result, and an exchange from
+//! buffers held the same way, so a wait may end at any time. A step that fails answers at
+//! once: 400 for a callback that can't be this browser's login
+//! (no or another state, a code that can't be EVE's, a login unknown, claimed or refused by
+//! EVE), 503 for anything that may work on a retry (Valkey or SSO down or slow, the signing
+//! keys not loaded, every exchange in use). A wait still running `Settings.timeout_ns` after
+//! its request is answered 503; every step ends by itself well before (constants.zig), so
+//! this only catches a step that never ends. Every answer says Cache-Control: no-store, and
+//! every callback answer clears the login cookie but a 503 before the login was claimed,
+//! which the same callback may retry.
+//!
+//! Until users exist (roadmap core 20), a session names the character that logged in: the
+//! session's user ID is the character's ID.
+//!
+//! Generic over the I/O type (`comptime IO: type`, for the Valkey driver and random bytes)
+//! and the outgoing pool (`comptime Pool: type`, see live/outgoing.zig), so the simulator
+//! and the tests drive this code with scripted ones. It owns no poll: the server loop hands
+//! the driver its completions, calls `tick` once a tick, and takes each answered wait from
+//! `nextAnswered`, then writes its response from `response` and gives it back (`release`).
+//!
+//! Time: a token's expiry is checked against Unix time, which the I/O contract doesn't read.
+//! The caller reads it once at startup beside a reading of the I/O type's clock
+//! (`Settings.unix_start`, `Settings.clock_start_ns`), and the login adds the clock's time
+//! since. The monotonic clock may drift from the wall clock by parts per million; a token's
+//! lifetime is minutes.
+//!
+//! Stopping: once the server stops and no wait is left, `stopDriver` stops the Valkey
+//! driver; a login or callback that arrives after that is answered 503 at once. `finished`
+//! says when the driver is done and no exchange is still out in the pool.
+//!
+//! Inputs:
+//!   Requests the router sends here; the driver's and the pool's results; the clock.
+//! Outputs:
+//!   Valkey commands; token exchanges; each wait's response, written by the server.
+//!
+//! Limits (src/constants.zig):
+//!   sso_code_size_max, sso_client_secret_size_max, sso_exchange_request_size_max,
+//!   sso_token_reply_size_max, sso_exchanges_max, login_request_timeout_ns,
+//!   login_wait_size_max.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const constants = @import("../constants.zig");
+const io = @import("../io/root.zig");
+const http_request = @import("http_request.zig");
+const http_response = @import("http_response.zig");
+const outgoing_type = @import("outgoing.zig");
+const authorize = @import("../sso/authorize.zig");
+const keys = @import("../sso/keys.zig");
+const jwt = @import("../sso/jwt.zig");
+const json = @import("../sso/json.zig");
+const reply = @import("../net/reply.zig");
+const tls = @import("../net/tls.zig");
+const driver_type = @import("../valkey/driver.zig");
+const commands = @import("../valkey/commands.zig");
+const login_wait = @import("../sessions/login_wait.zig");
+const session = @import("../sessions/session.zig");
+const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
+
+const Header = http_response.Header;
+const Token = login_wait.Token;
+const code_size_max = constants.sso_code_size_max;
+const secret_size_max = constants.sso_client_secret_size_max;
+const request_size = constants.sso_exchange_request_size_max;
+const reply_size = constants.sso_token_reply_size_max;
+pub const exchanges_max = constants.sso_exchanges_max;
+
+/// The route that starts a login.
+pub const login_path = "/login";
+/// Where a wait's tag keeps its turn: above the 16 bits of its index.
+const index_bits = 16;
+const index_mask: u64 = std.math.maxInt(u16);
+const serial_max: u64 = std.math.maxInt(u48);
+
+/// Bytes of the Basic authorization's value: "Basic " and base64 of "id:secret".
+const basic_size_max = "Basic ".len +
+    std.base64.standard.Encoder.calcSize(constants.sso_client_id_size_max + 1 + secret_size_max);
+
+/// The exchange's request up to its Authorization value, and from there up to the length.
+const exchange_head = "POST /v2/oauth/token HTTP/1.1\r\n" ++
+    "Host: login.eveonline.com\r\n" ++
+    "Authorization: ";
+const exchange_fields = "\r\nContent-Type: application/x-www-form-urlencoded\r\n" ++
+    "Accept: application/json\r\n" ++
+    "User-Agent: coalition-connection\r\n" ++
+    "Connection: close\r\n" ++
+    "Content-Length: ";
+const form_code = "grant_type=authorization_code&code=";
+const form_verifier = "&code_verifier=";
+/// The longest request: every value at its longest, and five digits of length.
+const exchange_size_max = exchange_head.len + basic_size_max + exchange_fields.len + 5 + 4 +
+    form_code.len + code_size_max + form_verifier.len + login_wait.token_len;
+
+comptime {
+    assert(exchange_size_max <= request_size);
+    assert(@sizeOf(Wait) <= constants.login_wait_size_max);
+    assert(@sizeOf(Sent) <= constants.login_command_size_max);
+    assert(constants.connection_table_size_max <= index_mask);
+    assert(exchanges_max <= std.math.maxInt(u8));
+    // The token reply is read into a buffer the pool fills, and its access token into one
+    // on the stack.
+    assert(reply_size > jwt.token_size_max);
+    assert(constants.login_request_timeout_ns > 0);
+}
+
+pub const Route = enum(u8) { login, callback };
+
+pub const SettingsError = authorize.SettingsError || error{
+    ClientSecretEmpty,
+    ClientSecretTooLong,
+    /// The secret holds a character other than a letter, a digit, `-`, `.`, `_` or `~`.
+    ClientSecretInvalid,
+    /// The callback URL's path is "/", "/login", or holds a character other than a letter,
+    /// a digit, `/`, `-`, `.`, `_` or `~`, or a "." segment: no request could reach it.
+    CallbackPathInvalid,
+};
+
+pub const Settings = struct {
+    sso: authorize.Settings,
+    client_secret: []const u8,
+    /// The callback URL's path: where EVE sends the browser back.
+    callback_path: []const u8,
+    /// Scopes every login asks for; none yet, as the login only names the character.
+    scopes: []const []const u8 = &.{},
+    /// Unix seconds when the I/O type's clock read `clock_start_ns`.
+    unix_start: i64,
+    clock_start_ns: u64,
+    timeout_ns: u64 = constants.login_request_timeout_ns,
+
+    /// Checks every value, so a bad one stops the server before it serves a login.
+    pub fn init(
+        client_id: []const u8,
+        client_secret: []const u8,
+        callback_url: []const u8,
+        unix_start: i64,
+        clock_start_ns: u64,
+    ) SettingsError!Settings {
+        const sso = try authorize.Settings.init(client_id, callback_url);
+        if (client_secret.len == 0) return error.ClientSecretEmpty;
+        if (client_secret.len > secret_size_max) return error.ClientSecretTooLong;
+        for (client_secret) |byte| if (!isUnreserved(byte)) return error.ClientSecretInvalid;
+        const path = try callbackPath(callback_url);
+        const settings: Settings = .{
+            .sso = sso,
+            .client_secret = client_secret,
+            .callback_path = path,
+            .unix_start = unix_start,
+            .clock_start_ns = clock_start_ns,
+        };
+        assert(settings.callback_path.len > 1 and settings.callback_path[0] == '/');
+        assert(path.len < callback_url.len);
+        return settings;
+    }
+};
+
+/// The path of a callback URL `authorize.Settings.init` took, if a request can match it.
+fn callbackPath(url: []const u8) SettingsError![]const u8 {
+    assert(std.mem.startsWith(u8, url, "https://"));
+    assert(url.len <= constants.sso_callback_url_size_max);
+    const rest = url["https://".len..];
+    const start = std.mem.findScalar(u8, rest, '/') orelse return error.CallbackPathInvalid;
+    const end = std.mem.findScalar(u8, rest, '?') orelse rest.len;
+    if (end < start) return error.CallbackPathInvalid; // A query before any path.
+    const path = rest[start..end];
+    if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, login_path)) return error.CallbackPathInvalid;
+    for (path, 0..) |byte, index| {
+        if (byte != '/' and !isUnreserved(byte)) return error.CallbackPathInvalid;
+        // A "." segment, or "//", which nginx would rewrite before it reached us.
+        if (byte == '/' and index + 1 < path.len and (path[index + 1] == '.' or path[index + 1] == '/')) {
+            return error.CallbackPathInvalid;
+        }
+    }
+    assert(path.len > 1 and path[0] == '/');
+    return path;
+}
+
+/// RFC 3986's unreserved characters.
+fn isUnreserved(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '.' or byte == '_' or byte == '~';
+}
+
+pub const Step = enum(u8) {
+    free,
+    /// `/login`: the verifier going into Valkey.
+    storing,
+    /// The callback: the verifier coming out of Valkey, then the key deleted.
+    fetching,
+    claiming,
+    /// The callback: the token exchange in the outgoing pool.
+    exchanging,
+    /// The callback: the session going into Valkey.
+    creating,
+    /// The answer is set; the server writes it, then releases the wait.
+    answered,
+};
+
+pub const Answer = enum(u8) {
+    /// 302 to EVE's authorization URL, binding the login to the browser.
+    redirect_eve,
+    /// 302 home, with the session's cookie.
+    redirect_home,
+    /// 400: the callback can't be this browser's login.
+    refused,
+    /// 405: only GET reaches the login routes.
+    not_allowed,
+    /// 503: something that may work on a retry failed.
+    unavailable,
+};
+
+const Wait = struct {
+    step: Step = .free,
+    answer: Answer = .unavailable,
+    route: Route = .login,
+    /// The exchange slot held, while exchanging.
+    exchange: ?u8 = null,
+    /// The callback claimed its login.
+    spent: bool = false,
+    code_len: u16 = 0,
+    /// The current step's tag; 0 when no step waits for a result.
+    tag: u64 = 0,
+    deadline: u64 = 0,
+    state: Token = undefined,
+    verifier: Token = undefined,
+    /// The login's key while the callback reads and claims it, then the session's.
+    key: [@max(login_wait.key_len, session.key_len)]u8 = undefined,
+    session_id: session.Id = undefined,
+    user_text: session.UserIdText = undefined,
+    code: [code_size_max]u8 = undefined,
+};
+
+/// A copy of one Valkey command's key and value, held from its submission until the
+/// driver hands its result back, even when its wait has ended since.
+const Sent = struct {
+    tag: ?u64 = null,
+    key: [@max(login_wait.key_len, session.key_len)]u8 = undefined,
+    value: [@max(login_wait.token_len, session.user_id_digits_max)]u8 = undefined,
+
+    /// Copies `command`'s key and value, and returns the same command over the copies.
+    fn hold(held: *Sent, command: commands.Command) commands.Command {
+        assert(held.tag == null);
+        const result: commands.Command = switch (command) {
+            .set => |set| set: {
+                @memcpy(held.key[0..set.key.len], set.key);
+                @memcpy(held.value[0..set.value.len], set.value);
+                break :set .{ .set = .{ .key = held.key[0..set.key.len], .value = held.value[0..set.value.len], .seconds = set.seconds } };
+            },
+            .get => |key| get: {
+                @memcpy(held.key[0..key.len], key);
+                break :get .{ .get = held.key[0..key.len] };
+            },
+            .del => |key| del: {
+                @memcpy(held.key[0..key.len], key);
+                break :del .{ .del = held.key[0..key.len] };
+            },
+            .hello, .expire, .push, .pop => unreachable, // The login sends none of these.
+        };
+        assert(std.meta.activeTag(result) == std.meta.activeTag(command));
+        return result;
+    }
+};
+
+/// One token exchange's buffers, held from its submission until the pool hands its result
+/// back, even when its wait has ended since.
+const Exchange = struct {
+    tag: ?u64 = null,
+    request: [request_size]u8 = undefined,
+    reply: [reply_size]u8 = undefined,
+};
+
+pub const Counts = struct {
+    logins: u64 = 0,
+    callbacks: u64 = 0,
+    sessions: u64 = 0,
+    refused: u64 = 0,
+    unavailable: u64 = 0,
+    timed_out: u64 = 0,
+    /// Results whose wait had ended or moved on: dropped.
+    stale: u64 = 0,
+    abandoned: u64 = 0,
+};
+
+pub fn Login(comptime IO: type, comptime Pool: type) type {
+    return struct {
+        const Self = @This();
+        pub const Driver = driver_type.Driver(IO);
+        pub const Outgoing = outgoing_type.Outgoing(Pool);
+
+        io: *IO,
+        driver: *Driver,
+        outgoing: *Outgoing,
+        cache: *keys.Cache,
+        settings: Settings,
+        basic: [basic_size_max]u8,
+        basic_len: u32,
+        waits: []Wait,
+        exchanges: []Exchange,
+        /// One per command the driver holds at most.
+        sent: []Sent,
+        /// Waits answered during `tick`, by index, for the server to take.
+        answered: []u16,
+        answered_count: u32 = 0,
+        /// Waits not free.
+        active: u32 = 0,
+        serial: u64 = 0,
+        driver_stopped: bool = false,
+        /// What `response` points its headers into: valid until its next call.
+        url_buffer: [constants.sso_authorize_url_size_max]u8 = undefined,
+        cookie_buffer: [@max(login_wait.set_cookie_len, session.set_cookie_len)]u8 = undefined,
+        headers: [4]Header = undefined,
+        counts: Counts = .{},
+
+        /// Takes a wait for each of the table's `capacity` entries and the exchanges'
+        /// buffers, during startup. The driver, the pool's side and the cache are the
+        /// caller's and outlive this.
+        pub fn init(
+            startup: *StartupAllocator,
+            io_type: *IO,
+            driver: *Driver,
+            outgoing: *Outgoing,
+            cache: *keys.Cache,
+            capacity: u32,
+            settings: Settings,
+        ) error{OutOfMemory}!Self {
+            assert(startup.allocationAllowed());
+            assert(capacity > 0 and capacity <= constants.connection_table_size_max);
+            assert(settings.timeout_ns > 0 and settings.callback_path.len > 1);
+            const gpa = startup.allocator();
+            const waits = try gpa.alloc(Wait, capacity);
+            errdefer gpa.free(waits);
+            const exchanges = try gpa.alloc(Exchange, exchanges_max);
+            errdefer gpa.free(exchanges);
+            const sent = try gpa.alloc(Sent, driver_type.commands_max);
+            errdefer gpa.free(sent);
+            const answered = try gpa.alloc(u16, capacity);
+            @memset(waits, .{});
+            @memset(sent, .{});
+            for (exchanges) |*exchange| exchange.tag = null;
+            var result: Self = .{
+                .io = io_type,
+                .driver = driver,
+                .outgoing = outgoing,
+                .cache = cache,
+                .settings = settings,
+                .basic = undefined,
+                .basic_len = 0,
+                .waits = waits,
+                .exchanges = exchanges,
+                .sent = sent,
+                .answered = answered,
+            };
+            result.basic_len = writeBasic(&result.basic, settings.sso.client_id, settings.client_secret);
+            // The scopes are the code's own: `response` writes every redirect with them.
+            const state: Token = @splat('A');
+            const verifier: Token = @splat('B');
+            const checked = authorize.urlFor(&settings.sso, settings.scopes, &state, &verifier, &result.url_buffer);
+            assert(if (checked) |_| true else |_| false);
+            return result;
+        }
+
+        /// Frees what `init` took, during shutdown, once `finished`.
+        pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
+            assert(self.active == 0 and self.answered_count == 0);
+            for (self.exchanges) |exchange| assert(exchange.tag == null);
+            for (self.sent) |held| assert(held.tag == null);
+            gpa.free(self.answered);
+            gpa.free(self.sent);
+            gpa.free(self.exchanges);
+            gpa.free(self.waits);
+            self.* = undefined;
+        }
+
+        /// The login route `target` names, if any: its path, up to a '?', matched exactly.
+        pub fn match(self: *const Self, target: []const u8) ?Route {
+            assert(target.len > 0);
+            assert(self.settings.callback_path.len > 1);
+            const end = std.mem.findScalar(u8, target, '?') orelse target.len;
+            const path = target[0..end];
+            if (std.mem.eql(u8, path, login_path)) return .login;
+            if (std.mem.eql(u8, path, self.settings.callback_path)) return .callback;
+            return null;
+        }
+
+        /// Starts the wait for entry `index`'s request, which `match` routed. Returns true
+        /// when it is answered at once (`response` has it); otherwise its answer comes from
+        /// `nextAnswered` after a later `tick`.
+        pub fn begin(self: *Self, index: u32, route: Route, request: *const http_request.Request, now: u64) bool {
+            assert(index < self.waits.len);
+            assert(self.waits[index].step == .free);
+            self.waits[index] = .{ .route = route, .deadline = now + self.settings.timeout_ns };
+            self.active += 1;
+            const wait = &self.waits[index];
+            if (route == .login) self.counts.logins += 1 else self.counts.callbacks += 1;
+            if (request.method != .get) {
+                self.settle(wait, .not_allowed);
+            } else if (self.driver_stopped) {
+                self.settle(wait, .unavailable);
+            } else switch (route) {
+                .login => self.startLogin(index, now),
+                .callback => self.startCallback(index, request, now),
+            }
+            assert(wait.step != .free);
+            return wait.step == .answered;
+        }
+
+        fn startLogin(self: *Self, index: u32, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.route == .login and wait.step == .free);
+            authorize.drawToken(IO, self.io, &wait.state) catch return self.settle(wait, .unavailable);
+            authorize.drawToken(IO, self.io, &wait.verifier) catch return self.settle(wait, .unavailable);
+            const key = login_wait.keyFor(&wait.state);
+            wait.key[0..key.len].* = key;
+            const command = login_wait.store(wait.key[0..login_wait.key_len], &wait.verifier);
+            self.send(index, .storing, command, now);
+            assert(wait.step == .storing or wait.step == .answered);
+        }
+
+        fn startCallback(self: *Self, index: u32, request: *const http_request.Request, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.route == .callback and wait.step == .free);
+            const end = std.mem.findScalar(u8, request.target, '?') orelse request.target.len;
+            const query = request.target[@min(end + 1, request.target.len)..];
+            const code = queryValue(query, "code") catch return self.settle(wait, .refused);
+            const state = queryValue(query, "state") catch return self.settle(wait, .refused);
+            const code_text = code orelse return self.settle(wait, .refused);
+            if (code_text.len == 0 or code_text.len > code_size_max) return self.settle(wait, .refused);
+            for (code_text) |byte| if (!isUnreserved(byte)) return self.settle(wait, .refused);
+            const key = login_wait.callbackKey(state orelse "", request.header("Cookie") orelse "") catch {
+                return self.settle(wait, .refused);
+            };
+            @memcpy(wait.code[0..code_text.len], code_text);
+            wait.code_len = @intCast(code_text.len);
+            wait.key[0..key.len].* = key;
+            self.send(index, .fetching, login_wait.fetch(wait.key[0..login_wait.key_len]), now);
+            assert(wait.code_len > 0 and wait.code_len <= code_size_max);
+        }
+
+        /// Sends `command` for the wait at `index`, which moves to `step` until its result.
+        fn send(self: *Self, index: u32, step: Step, command: commands.Command, now: u64) void {
+            const wait = &self.waits[index];
+            assert(step == .storing or step == .fetching or step == .claiming or step == .creating);
+            assert(wait.step != .answered and wait.tag == 0);
+            // The driver encodes a command only when a connection takes it, so it goes out
+            // from a copy the login holds until its result: the wait may end before that.
+            const slot = for (self.sent, 0..) |held, at| {
+                if (held.tag == null) break at;
+            } else return self.settle(wait, .unavailable);
+            const held = &self.sent[slot];
+            const copy = held.hold(command);
+            const tag = self.nextTag(index);
+            self.driver.submit(tag, copy, now) catch |err| switch (err) {
+                error.QueueFull => return self.settle(wait, .unavailable),
+            };
+            held.tag = tag;
+            wait.step = step;
+            wait.tag = tag;
+        }
+
+        /// Gives back the copy of the command whose result came under `tag`.
+        fn unhold(self: *Self, tag: u64) void {
+            assert(tag != 0);
+            const slot = for (self.sent, 0..) |held, at| {
+                if (held.tag == tag) break at;
+            } else unreachable; // Every command the login sends is held until its result.
+            self.sent[slot].tag = null;
+            assert(self.sent[slot].tag == null);
+        }
+
+        fn nextTag(self: *Self, index: u32) u64 {
+            assert(index < self.waits.len);
+            assert(self.serial < serial_max); // 2^48 steps: centuries of logins.
+            self.serial += 1;
+            const tag = (self.serial << index_bits) | index;
+            assert((tag & index_mask) == index and tag != 0);
+            return tag;
+        }
+
+        /// Ends the wait's steps with `answer`, for the server to write.
+        fn settle(self: *Self, wait: *Wait, answer: Answer) void {
+            // Free only while `begin` starts it.
+            assert(wait.step != .answered and self.active > 0);
+            assert(wait.exchange == null or wait.step == .exchanging);
+            // An exchange still out stays held until the pool gives it back.
+            wait.exchange = null;
+            wait.tag = 0;
+            wait.step = .answered;
+            wait.answer = answer;
+            switch (answer) {
+                .refused, .not_allowed => self.counts.refused += 1,
+                .unavailable => self.counts.unavailable += 1,
+                .redirect_eve => {},
+                .redirect_home => self.counts.sessions += 1,
+            }
+        }
+
+        /// Settles the wait at `index` during `tick`, and queues it for the server.
+        fn finish(self: *Self, index: u32, answer: Answer) void {
+            assert(index < self.waits.len);
+            assert(self.answered_count < self.answered.len);
+            self.settle(&self.waits[index], answer);
+            self.answered[self.answered_count] = @intCast(index);
+            self.answered_count += 1;
+        }
+
+        /// One tick: hand each result to its wait, move the pool and the driver on, and
+        /// answer every wait whose time ran out. The server then takes `nextAnswered`.
+        pub fn tick(self: *Self, now: u64) void {
+            assert(self.answered_count == 0); // The server took last tick's.
+            assert(self.active <= self.waits.len);
+            // Strings in the driver's results stay valid until its next tick.
+            var taken: u32 = 0;
+            while (self.driver.nextDone()) |done| : (taken += 1) {
+                assert(taken < driver_type.commands_max);
+                self.onCommand(done, now);
+            }
+            self.outgoing.tick(now);
+            taken = 0;
+            while (self.outgoing.nextDone()) |done| : (taken += 1) {
+                assert(taken < outgoing_type.requests_max);
+                self.onExchange(done, now);
+            }
+            self.expire(now);
+            self.driver.tick(now);
+            assert(self.answered_count <= self.active);
+        }
+
+        /// The next wait answered during the last `tick`, by index.
+        pub fn nextAnswered(self: *Self) ?u32 {
+            assert(self.answered_count <= self.answered.len);
+            if (self.answered_count == 0) return null;
+            self.answered_count -= 1;
+            const index: u32 = self.answered[self.answered_count];
+            assert(self.waits[index].step == .answered);
+            return index;
+        }
+
+        fn expire(self: *Self, now: u64) void {
+            assert(self.active <= self.waits.len);
+            if (self.active == 0) return;
+            for (self.waits, 0..) |*wait, index| {
+                if (wait.step == .free or wait.step == .answered or now < wait.deadline) continue;
+                self.counts.timed_out += 1;
+                self.finish(@intCast(index), .unavailable);
+            }
+            assert(self.answered_count <= self.active);
+        }
+
+        /// The wait a result's tag names, if it still waits for that result.
+        fn waitOf(self: *Self, tag: u64) ?u32 {
+            const index: u32 = @intCast(tag & index_mask);
+            assert(index < self.waits.len);
+            assert(tag >> index_bits > 0 and tag >> index_bits <= self.serial);
+            if (self.waits[index].tag != tag) {
+                self.counts.stale += 1;
+                return null;
+            }
+            assert(self.waits[index].step != .free and self.waits[index].step != .answered);
+            return index;
+        }
+
+        fn onCommand(self: *Self, done: driver_type.Done, now: u64) void {
+            self.unhold(done.tag);
+            const index = self.waitOf(done.tag) orelse return;
+            const wait = &self.waits[index];
+            assert(wait.step != .exchanging);
+            assert(wait.exchange == null);
+            wait.tag = 0;
+            // Valkey down, slow or refusing: any step may work on a retry.
+            const result = done.result catch return self.finish(index, .unavailable);
+            switch (wait.step) {
+                .storing => {
+                    login_wait.stored(result) catch return self.finish(index, .unavailable);
+                    self.finish(index, .redirect_eve);
+                },
+                .fetching => {
+                    wait.verifier = login_wait.verifierOf(result) catch |err| return self.finish(index, claimAnswer(err));
+                    self.send(index, .claiming, login_wait.claim(wait.key[0..login_wait.key_len]), now);
+                    if (wait.step == .answered) self.queue(index);
+                },
+                .claiming => {
+                    login_wait.claimed(result) catch |err| return self.finish(index, claimAnswer(err));
+                    // Claimed: the browser's login cookie names nothing any more.
+                    wait.spent = true;
+                    self.startExchange(index);
+                },
+                .creating => {
+                    session.created(result) catch return self.finish(index, .unavailable);
+                    self.finish(index, .redirect_home);
+                },
+                .free, .exchanging, .answered => unreachable, // `waitOf` and the assert above.
+            }
+        }
+
+        /// Queues a wait a step settled at once, during `tick`.
+        fn queue(self: *Self, index: u32) void {
+            assert(self.waits[index].step == .answered);
+            assert(self.answered_count < self.answered.len);
+            self.answered[self.answered_count] = @intCast(index);
+            self.answered_count += 1;
+        }
+
+        fn claimAnswer(err: login_wait.ClaimError) Answer {
+            const answer: Answer = switch (err) {
+                error.StoreRefused => .unavailable,
+                // Expired, claimed by another callback, or never ours.
+                error.LoginUnknown, error.LoginClaimed, error.StoredValueInvalid => .refused,
+            };
+            assert(answer == .unavailable or answer == .refused);
+            assert((answer == .unavailable) == (err == error.StoreRefused));
+            return answer;
+        }
+
+        fn startExchange(self: *Self, index: u32) void {
+            const wait = &self.waits[index];
+            assert(wait.step == .claiming and wait.tag == 0);
+            const slot = for (self.exchanges, 0..) |exchange, at| {
+                if (exchange.tag == null) break at;
+            } else return self.finish(index, .unavailable);
+            const exchange = &self.exchanges[slot];
+            const len = self.writeExchange(wait, &exchange.request);
+            const tag = self.nextTag(index);
+            const request: tls.Request = .{ .host = .login, .bytes = exchange.request[0..len], .response = &exchange.reply };
+            self.outgoing.submit(tag, request) catch |err| switch (err) {
+                error.PoolFull => return self.finish(index, .unavailable),
+            };
+            exchange.tag = tag;
+            wait.exchange = @intCast(slot);
+            wait.step = .exchanging;
+            wait.tag = tag;
+            // The verifier and the code went out in the request: neither is needed again.
+            std.crypto.secureZero(u8, &wait.verifier);
+            std.crypto.secureZero(u8, &wait.code);
+            assert(exchange.tag == wait.tag);
+        }
+
+        /// Writes the exchange's request; returns its length.
+        fn writeExchange(self: *const Self, wait: *const Wait, buffer: *[request_size]u8) u32 {
+            assert(wait.code_len > 0 and wait.code_len <= code_size_max);
+            assert(self.basic_len > "Basic ".len);
+            const body_len = form_code.len + wait.code_len + form_verifier.len + login_wait.token_len;
+            var stream: std.Io.Writer = .fixed(buffer);
+            // Every part is bounded, and their sum fits (`exchange_size_max`).
+            stream.print("{s}{s}{s}{d}\r\n\r\n{s}{s}{s}{s}", .{
+                exchange_head, self.basic[0..self.basic_len], exchange_fields,
+                body_len,      form_code,                     wait.code[0..wait.code_len],
+                form_verifier, &wait.verifier,
+            }) catch unreachable;
+            const len: u32 = @intCast(stream.end);
+            assert(len <= exchange_size_max);
+            return len;
+        }
+
+        fn onExchange(self: *Self, done: outgoing_type.Done, now: u64) void {
+            const slot = for (self.exchanges, 0..) |exchange, at| {
+                if (exchange.tag == done.tag) break at;
+            } else unreachable; // Only exchanges go to the pool with a tag.
+            assert(slot < self.exchanges.len);
+            self.exchanges[slot].tag = null;
+            const index = self.waitOf(done.tag) orelse return;
+            const wait = &self.waits[index];
+            assert(wait.step == .exchanging and wait.exchange.? == slot);
+            wait.exchange = null;
+            wait.tag = 0;
+            // SSO down, slow or with a bad certificate: a retry may work.
+            const len = done.result catch return self.finish(index, .unavailable);
+            const outcome = self.checkTokens(self.exchanges[slot].reply[0..len], now);
+            // EVE refused the code: this login is over. Anything else may work on a retry.
+            const character = outcome catch |err| {
+                return self.finish(index, if (err == error.CodeRefused) .refused else .unavailable);
+            };
+            self.startSession(index, character, now);
+        }
+
+        const ExchangeError = reply.Error || keys.VerifyError || error{
+            /// EVE refused the code: expired, used, or not this application's.
+            CodeRefused,
+            StatusUnexpected,
+            TokenReplyInvalid,
+        };
+
+        /// Reads the exchange's reply and checks its access token: the character it names.
+        fn checkTokens(self: *Self, bytes: []u8, now: u64) ExchangeError!u64 {
+            assert(bytes.len <= reply_size);
+            assert(now >= self.settings.clock_start_ns);
+            const parsed = try reply.parse(bytes);
+            // 400 is EVE's invalid_grant: the code is spent or not ours. A 401 is a client
+            // secret EVE refuses, the install's fault, not the pilot's.
+            if (parsed.status == 400) return error.CodeRefused;
+            if (parsed.status != 200) return error.StatusUnexpected;
+            var token: [jwt.token_size_max]u8 = undefined;
+            const len = try accessToken(parsed.body, &token);
+            const seconds: i64 = @intCast((now - self.settings.clock_start_ns) / std.time.ns_per_s);
+            var character: jwt.Character = undefined;
+            try self.cache.verify(token[0..len], self.settings.sso.client_id, self.settings.unix_start + seconds, &character);
+            assert(character.id != 0);
+            return character.id;
+        }
+
+        fn startSession(self: *Self, index: u32, character: u64, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.step == .exchanging and wait.tag == 0);
+            assert(character != 0);
+            wait.session_id = session.newId(IO, self.io) catch return self.finish(index, .unavailable);
+            const key = session.keyFor(&wait.session_id);
+            wait.key[0..key.len].* = key;
+            const command = session.create(wait.key[0..session.key_len], character, &wait.user_text);
+            self.send(index, .creating, command, now);
+            if (wait.step == .answered) self.queue(index);
+        }
+
+        /// The answer the wait at `index` settled on, with its headers in this login's
+        /// buffers, valid until the next call. The server writes it, then calls `release`.
+        pub fn response(self: *Self, index: u32) http_response.Response {
+            assert(index < self.waits.len);
+            const wait = &self.waits[index];
+            assert(wait.step == .answered);
+            var count: u32 = 0;
+            self.headers[count] = .{ .name = "Cache-Control", .value = "no-store" };
+            count += 1;
+            // A callback ends its login, so its cookie goes, unless it failed before the
+            // login was claimed: then the same callback may work on a retry.
+            if (wait.route == .callback and (wait.answer != .unavailable or wait.spent)) {
+                self.headers[count] = .{ .name = "Set-Cookie", .value = login_wait.clear_cookie };
+                count += 1;
+            }
+            const status: http_response.Status = switch (wait.answer) {
+                .redirect_eve => self.redirectEve(wait, &count),
+                .redirect_home => self.redirectHome(wait, &count),
+                .refused => .bad_request,
+                .not_allowed => allowed: {
+                    self.headers[count] = .{ .name = "Allow", .value = "GET" };
+                    count += 1;
+                    break :allowed .method_not_allowed;
+                },
+                .unavailable => .service_unavailable,
+            };
+            assert(count <= self.headers.len);
+            return .{ .status = status, .headers = self.headers[0..count] };
+        }
+
+        fn redirectEve(self: *Self, wait: *const Wait, count: *u32) http_response.Status {
+            assert(wait.route == .login and count.* == 1);
+            const settings = &self.settings;
+            // The scopes were checked when the server started (`checkScopes` in tests).
+            const url = authorize.urlFor(&settings.sso, settings.scopes, &wait.state, &wait.verifier, &self.url_buffer) catch unreachable;
+            const cookie = login_wait.setCookie(&wait.state, self.cookie_buffer[0..login_wait.set_cookie_len]);
+            self.headers[1] = .{ .name = "Location", .value = url };
+            self.headers[2] = .{ .name = "Set-Cookie", .value = cookie };
+            count.* = 3;
+            assert(std.mem.startsWith(u8, url, authorize.endpoint));
+            return .found;
+        }
+
+        fn redirectHome(self: *Self, wait: *const Wait, count: *u32) http_response.Status {
+            assert(wait.route == .callback and count.* == 2);
+            const cookie = session.setCookie(&wait.session_id, self.cookie_buffer[0..session.set_cookie_len]);
+            self.headers[2] = .{ .name = "Location", .value = "/" };
+            self.headers[3] = .{ .name = "Set-Cookie", .value = cookie };
+            count.* = 4;
+            assert(std.mem.startsWith(u8, cookie, session.cookie_name ++ "="));
+            return .found;
+        }
+
+        /// Frees the wait at `index` once its response is written.
+        pub fn release(self: *Self, index: u32) void {
+            assert(index < self.waits.len);
+            assert(self.waits[index].step == .answered and self.active > 0);
+            self.wipe(index);
+        }
+
+        /// Frees the wait at `index` whatever its step: its connection closed. A result
+        /// still due for it is dropped when it comes; an exchange stays held until then.
+        pub fn abandon(self: *Self, index: u32) void {
+            assert(index < self.waits.len);
+            assert(self.waits[index].step != .free and self.active > 0);
+            self.counts.abandoned += 1;
+            self.wipe(index);
+        }
+
+        fn wipe(self: *Self, index: u32) void {
+            const wait = &self.waits[index];
+            assert(wait.step != .free);
+            std.crypto.secureZero(u8, std.mem.asBytes(wait));
+            wait.* = .{};
+            assert(self.active > 0);
+            self.active -= 1;
+        }
+
+        /// Waits not yet released.
+        pub fn activeCount(self: *const Self) u32 {
+            assert(self.active <= self.waits.len);
+            assert(self.answered_count <= self.active);
+            return self.active;
+        }
+
+        /// Stops the Valkey driver once the server stops and no wait is left: a login after
+        /// this is answered 503 at once.
+        pub fn stopDriver(self: *Self, now: u64) void {
+            assert(!self.driver_stopped);
+            assert(self.active == 0);
+            self.driver_stopped = true;
+            self.driver.stop(now);
+        }
+
+        /// Whether the driver has stopped and finished, and no exchange is still out.
+        pub fn finished(self: *const Self) bool {
+            assert(self.active <= self.waits.len);
+            assert(self.answered_count <= self.active);
+            if (!self.driver_stopped or self.active > 0) return false;
+            for (self.exchanges) |exchange| if (exchange.tag != null) return false;
+            // A signing key fetch still out writes into the cache's buffer.
+            if (self.cache.fetching) return false;
+            return self.driver.finished();
+        }
+    };
+}
+
+/// Writes "Basic " and base64 of "id:secret" (RFC 6749, section 2.3.1: both are unreserved
+/// characters only, so form-encoding leaves them as they are); returns the length.
+fn writeBasic(buffer: *[basic_size_max]u8, client_id: []const u8, secret: []const u8) u32 {
+    assert(client_id.len > 0 and client_id.len <= constants.sso_client_id_size_max);
+    assert(secret.len > 0 and secret.len <= secret_size_max);
+    var plain: [constants.sso_client_id_size_max + 1 + secret_size_max]u8 = undefined;
+    defer std.crypto.secureZero(u8, &plain);
+    @memcpy(plain[0..client_id.len], client_id);
+    plain[client_id.len] = ':';
+    @memcpy(plain[client_id.len + 1 ..][0..secret.len], secret);
+    const plain_len = client_id.len + 1 + secret.len;
+    buffer[0.."Basic ".len].* = "Basic ".*;
+    const encoded = std.base64.standard.Encoder.encode(buffer["Basic ".len..], plain[0..plain_len]);
+    const len: u32 = @intCast("Basic ".len + encoded.len);
+    assert(len <= basic_size_max);
+    return len;
+}
+
+/// The value of `name` in a query ("a=1&b=2"), or null when it isn't there. A value named
+/// twice, or one with an escape, is an error: the callback takes no such query.
+fn queryValue(query: []const u8, comptime name: []const u8) error{QueryInvalid}!?[]const u8 {
+    assert(query.len <= constants.http_request_size_max);
+    assert(name.len > 0);
+    var found: ?[]const u8 = null;
+    var pairs = std.mem.splitScalar(u8, query, '&');
+    var count: u32 = 0;
+    while (pairs.next()) |pair| : (count += 1) {
+        assert(count <= query.len);
+        if (!std.mem.startsWith(u8, pair, name ++ "=")) continue;
+        if (found != null) return error.QueryInvalid;
+        const value = pair[name.len + 1 ..];
+        if (std.mem.findScalar(u8, value, '%') != null) return error.QueryInvalid;
+        found = value;
+    }
+    return found;
+}
+
+/// The token reply's `access_token`, copied into `out`; returns its length. The body is
+/// EVE's, read from the network: every check is an error, never an assertion.
+fn accessToken(body: []const u8, out: *[jwt.token_size_max]u8) error{TokenReplyInvalid}!u32 {
+    assert(body.len <= reply_size);
+    assert(out.len == jwt.token_size_max);
+    if (!std.unicode.utf8ValidateSlice(body)) return error.TokenReplyInvalid;
+    var reader: json.Reader = .init(body);
+    reader.objectBegin() catch return error.TokenReplyInvalid;
+    var found: ?u32 = null;
+    var first = true;
+    var members: u32 = 0;
+    var name: ["access_token".len + 1]u8 = undefined;
+    while (reader.member(first, &name) catch return error.TokenReplyInvalid) |name_len| : (members += 1) {
+        assert(members <= body.len);
+        first = false;
+        const named = name_len == "access_token".len and std.mem.eql(u8, name[0..name_len], "access_token");
+        if (!named) {
+            reader.skip() catch return error.TokenReplyInvalid;
+            continue;
+        }
+        if (found != null or !reader.atString()) return error.TokenReplyInvalid;
+        const len = reader.string(out) catch return error.TokenReplyInvalid;
+        if (len == 0 or len > out.len) return error.TokenReplyInvalid;
+        found = len;
+    }
+    reader.end() catch return error.TokenReplyInvalid;
+    return found orelse error.TokenReplyInvalid;
+}
+
+test {
+    _ = @import("login_test.zig");
+    _ = @import("server_login_test.zig");
+}

@@ -24,7 +24,9 @@
 //! a ninth loads EVE's signing keys through the outgoing pool while SSO goes down and
 //! rotates its key and tokens name made-up keys (sim/sso_keys.zig), and a tenth drives the
 //! Valkey pool from the loop over a scripted host that goes down, restarts and slows, checked
-//! against a model of its store (sim/valkey_loop.zig). As
+//! against a model of its store (sim/valkey_loop.zig), and an eleventh logs pilots in
+//! through the server loop's login routes while SSO goes down and Valkey crashes
+//! (sim/login.zig). As
 //! components land, each one joins this loop as a real workload (logins, ESI polling, live
 //! updates). A failing seed replays exactly. On seed 1, the seed CI runs, each workload's
 //! trace and counts must also equal the values pinned below, so a change in what a run
@@ -44,6 +46,7 @@ const valkey_command_workload = @import("valkey_commands.zig");
 const session_workload = @import("sessions.zig");
 const sso_key_workload = @import("sso_keys.zig");
 const valkey_loop_workload = @import("valkey_loop.zig");
+const login_workload = @import("login.zig");
 
 const io = cc.io;
 const constants = cc.constants;
@@ -104,6 +107,8 @@ const pinned = struct {
     const sso_keys: Pin = .{ .trace = 0x2e13576d44676af6, .counts = 0xac6a668711c4752c };
     /// Added with the Valkey loop workload.
     const valkey_loop: Pin = .{ .trace = 0x7426f3620e740470, .counts = 0x6fb78808b664131e };
+    /// Added with the login workload.
+    const login: Pin = .{ .trace = 0x12e1e15cae7daf7e, .counts = 0x86bdbc967756c65e };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -328,6 +333,7 @@ pub fn main() SimError!void {
     try runSessions(seed);
     try runSsoKeys(seed);
     try runValkeyLoop(seed);
+    try runLogin(seed);
 }
 
 /// Runs the placeholder send workload above on its own table and prints what it did.
@@ -565,4 +571,23 @@ fn runValkeyLoop(seed: u64) SimError!void {
     try checkPinned(seed, "valkey loop", "trace", v.trace, pinned.valkey_loop.trace);
     try checkPinned(seed, "valkey loop", "counts", digest(v), pinned.valkey_loop.counts);
     std.debug.print("sim: valkey loop trace={x:0>16} ok\n", .{v.trace});
+}
+
+/// Runs the login workload (sim/login.zig) and prints what it did.
+fn runLogin(seed: u64) SimError!void {
+    const l = login_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the login workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: login pilots={d} redirects={d} sessions={d} refused={d} unavailable={d} forged={d} replays={d}\n", .{ l.pilots, l.redirects, l.sessions, l.refused, l.unavailable, l.forged, l.replays });
+    std.debug.print("sim: login sso_outages={d} valkey_crashes={d} timed_out={d} ticks={d}\n", .{ l.sso_outages, l.valkey_crashes, l.timed_out, l.ticks });
+    assert(l.sessions <= l.redirects and l.redirects <= l.pilots);
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ l.sessions, l.refused, l.unavailable, l.forged, l.replays, l.sso_outages, l.valkey_crashes };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "login", "trace", l.trace, pinned.login.trace);
+    try checkPinned(seed, "login", "counts", digest(l), pinned.login.counts);
+    std.debug.print("sim: login trace={x:0>16} ok\n", .{l.trace});
 }

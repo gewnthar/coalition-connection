@@ -159,6 +159,25 @@ pub fn authorize(
     return result;
 }
 
+/// The authorization URL for a login whose state and verifier were drawn already: the
+/// same bytes `authorize` wrote when it drew them. The login keeps only the two tokens
+/// while it waits, and writes its redirect from them.
+pub fn urlFor(
+    settings: *const Settings,
+    scopes: []const []const u8,
+    state: *const [token_len]u8,
+    verifier: *const [token_len]u8,
+    url_buffer: *[url_size_max]u8,
+) ScopeError![]const u8 {
+    assert(settings.valid());
+    assert(!std.mem.eql(u8, state, verifier)); // Two draws of 32 random bytes.
+    try checkScopes(scopes);
+    const challenge = challengeFor(verifier);
+    const url = writeUrl(settings, scopes, state, &challenge, url_buffer);
+    assert(std.mem.startsWith(u8, url, endpoint ++ "?"));
+    return url;
+}
+
 fn checkClientId(client_id: []const u8) SettingsError!void {
     if (client_id.len == 0) return error.ClientIdEmpty;
     if (client_id.len > constants.sso_client_id_size_max) return error.ClientIdTooLong;
@@ -215,7 +234,9 @@ fn isUnreserved(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '.' or byte == '_' or byte == '~';
 }
 
-fn drawToken(comptime Random: type, random: *Random, token: *[token_len]u8) io.RandomError!void {
+/// Draws one state or verifier: 32 random bytes as unpadded base64url. On an error the
+/// token is zeroed.
+pub fn drawToken(comptime Random: type, random: *Random, token: *[token_len]u8) io.RandomError!void {
     var bytes: [token_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &bytes);
     random.randomBytes(&bytes) catch |err| {
@@ -551,4 +572,20 @@ test "sso authorize: the worst case fits the buffer" {
     const scopes_len = scopes.len * 3 * scope.len + (scopes.len - 1) * "%20".len;
     try testing.expectEqual(fixed_text_len + callback_len + client_id.len + scopes_len, login.url.len);
     try testing.expect(login.url.len <= url_size_max);
+}
+
+test "sso authorize: urlFor writes the URL authorize wrote, from the same two tokens" {
+    var random: SeededRandom = .{ .prng = .init(3) };
+    const settings = try Settings.init(test_settings_client_id, test_settings_callback);
+    var first: [url_size_max]u8 = undefined;
+    const scopes: []const []const u8 = &.{"publicData"};
+    const login = try authorize(SeededRandom, &random, &settings, scopes, &first);
+    var second: [url_size_max]u8 = undefined;
+    const url = try urlFor(&settings, scopes, &login.state, &login.verifier, &second);
+    try testing.expectEqualStrings(login.url, url);
+    // Another verifier gives another challenge, so the URL differs.
+    var other = login.verifier;
+    other[0] = if (other[0] == 'A') 'B' else 'A';
+    try testing.expect(!std.mem.eql(u8, login.url, try urlFor(&settings, scopes, &login.state, &other, &second)));
+    try testing.expectError(error.ScopeEmpty, urlFor(&settings, &.{""}, &login.state, &login.verifier, &second));
 }

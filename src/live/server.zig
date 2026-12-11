@@ -60,6 +60,15 @@
 //! contract cancels only a connection's operations), so the caller ends it by connecting to
 //! the listener once itself; the server program does (src/main.zig).
 //!
+//! Login: `LoginServer` adds the login routes (`login.zig`). A whole request whose path is
+//! one of theirs starts a wait there instead of being routed; the connection stays in
+//! `writing`, holding no buffer, until the wait is answered, then writes the answer like
+//! any reply. The loop hands the Valkey driver its completions (their ids say so), ticks
+//! the login after its polls, and drops a connection's wait when the connection closes.
+//! Its deadline meanwhile is the login's timeout and a write deadline, which the login's
+//! own answer at its timeout always beats. Stopping waits for the waits to end, then stops
+//! the driver, and `finished` waits for the login to finish too. `Server` has no login.
+//!
 //! Not yet: a 413 is sent and closed at once rather than after a moment's drain.
 
 const std = @import("std");
@@ -72,6 +81,7 @@ const http_request = @import("http_request.zig");
 const http_response = @import("http_response.zig");
 const router = @import("router.zig");
 const client_ip = @import("client_ip.zig");
+const login_type = @import("login.zig");
 const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
 
 const Table = connections.Table;
@@ -107,23 +117,27 @@ pub const Settings = struct {
     read_ns: u64 = constants.http_read_timeout_ns,
     write_ns: u64 = constants.http_write_timeout_ns,
     requests_max: u32 = constants.http_requests_per_connection_max,
+    /// How long a login route may wait for its answer: the login's timeout with a login
+    /// server, 0 without one.
+    login_ns: u64 = 0,
 
     /// How long a stop may take once `stopAccepting` ran: a connection part way through a
-    /// request reads within the read deadline, writes within the write deadline, and once
-    /// closing is dropped again on each write deadline until the drops run out and a cancel
-    /// goes; one more write deadline covers the cancel and the drain. Idle connections are
-    /// closed at once.
+    /// request reads within the read deadline, may wait for a login's answer, writes within
+    /// the write deadline, and once closing is dropped again on each write deadline until
+    /// the drops run out and a cancel goes; one more write deadline covers the cancel and
+    /// the drain. Idle connections are closed at once.
     pub fn stopNs(settings: Settings) u64 {
         assert(settings.read_ns > 0 and settings.write_ns > 0);
         // Far below the top of a u64, so the sum can't wrap.
-        assert(settings.longest() < std.math.maxInt(u64) / @as(u64, constants.io_drop_attempts_max + 3));
-        return settings.read_ns + settings.write_ns * (constants.io_drop_attempts_max + 2);
+        assert(settings.longest() < std.math.maxInt(u64) / @as(u64, constants.io_drop_attempts_max + 4));
+        assert(settings.idle_ns > 0);
+        return settings.read_ns + settings.login_ns + settings.write_ns * (constants.io_drop_attempts_max + 2);
     }
 
-    /// The longest of the three deadlines, for the bound on a clock reading.
+    /// The longest of the four deadlines, for the bound on a clock reading.
     fn longest(settings: Settings) u64 {
         assert(settings.read_ns > 0 and settings.write_ns > 0 and settings.idle_ns > 0);
-        const result = @max(settings.idle_ns, @max(settings.read_ns, settings.write_ns));
+        const result = @max(@max(settings.idle_ns, settings.login_ns), @max(settings.read_ns, settings.write_ns));
         assert(result >= settings.idle_ns and result >= settings.read_ns and result >= settings.write_ns);
         return result;
     }
@@ -182,6 +196,8 @@ pub const Counts = struct {
     cancels_given_up: u64 = 0,
     cancels: u64 = 0,
     releases: u64 = 0,
+    /// Requests that waited for a login route's answer.
+    login_waits: u64 = 0,
     trace: u64 = fnv_offset,
 };
 
@@ -193,6 +209,8 @@ const fnv_prime: u64 = 0x100000001b3;
 const Reply = union(enum) {
     respond: machine.After,
     refusal: http_response.Status,
+    /// A login route's answer, which the login holds until it is written.
+    login: machine.After,
 };
 
 /// A connection's client before its request's head parses: the value a request with no
@@ -234,12 +252,27 @@ const Conn = struct {
     /// outside the transition that dropped, so no transition runs inside another, unless
     /// the receive or send came back first and left nothing to cancel.
     exhausted: bool = false,
+    /// The request waits for a login route's answer; `after` says whether the connection
+    /// closes after it.
+    login: bool = false,
 };
 
+/// The server without the login routes.
 pub fn Server(comptime IO: type) type {
+    return ServerOf(IO, void);
+}
+
+/// The server with the login routes, over the outgoing pool `Pool`.
+pub fn LoginServer(comptime IO: type, comptime Pool: type) type {
+    return ServerOf(IO, login_type.Login(IO, Pool));
+}
+
+fn ServerOf(comptime IO: type, comptime Routes: type) type {
     comptime io.assertContract(IO);
+    const routing = Routes != void;
     return struct {
         const Self = @This();
+        pub const Login = Routes;
 
         io: *IO,
         table: *Table,
@@ -273,6 +306,8 @@ pub fn Server(comptime IO: type) type {
         accept_backpressure: bool,
         /// Paces the log lines about requests answered as the peer's own.
         fallback_log: client_ip.FallbackLog,
+        /// The login routes, once `attachLogin` ran; void for a server without them.
+        login: if (routing) ?*Routes else void,
         counts: Counts,
 
         /// Sizes everything from the table and `buffers_count` response buffers, during
@@ -327,16 +362,27 @@ pub fn Server(comptime IO: type) type {
                 .accept_resume_at = null,
                 .accept_backpressure = false,
                 .fallback_log = .{},
+                .login = if (routing) null else {},
                 .counts = .{},
             };
             assert(result.free[result.free_count - 1] == 0); // The first taken is buffer 0.
             return result;
         }
 
+        /// Hands the server its login routes, during startup, before the first tick. The
+        /// login must be sized for this server's table, and its timeout fit `login_ns`.
+        pub fn attachLogin(self: *Self, login: *Routes) void {
+            comptime assert(routing);
+            assert(self.login == null and self.ticks == 0);
+            assert(login.waits.len == self.conns.len);
+            assert(self.settings.login_ns >= login.settings.timeout_ns);
+            self.login = login;
+        }
+
         /// Frees what `init` took, during shutdown, once no connection is left and nothing
         /// is in flight.
         pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
-            assert(self.table.count() == 0);
+            assert(self.table.accepted == 0);
             assert(self.accept == null);
             assert(self.free_count == self.free.len); // Every buffer is back.
             assert(self.waiters_count == 0);
@@ -376,12 +422,14 @@ pub fn Server(comptime IO: type) type {
             assert(self.accept == null or (self.accept.? & index_mask) == accept_index);
         }
 
-        /// Whether nothing is left: no connection, no accept in flight.
+        /// Whether nothing is left: no connection, no accept in flight, and with the login
+        /// routes, the login finished (its driver stopped and every exchange back).
         pub fn finished(self: *const Self) bool {
             assert(self.free_count <= self.free.len);
-            const result = self.table.count() == 0 and self.accept == null;
-            assert(!result or self.free_count == self.free.len);
-            return result;
+            const served = self.table.accepted == 0 and self.accept == null;
+            assert(!served or self.free_count == self.free.len);
+            if (!routing) return served;
+            return served and self.login.?.finished();
         }
 
         /// One tick of the loop (see the file comment). Returns the completions it handled,
@@ -391,6 +439,7 @@ pub fn Server(comptime IO: type) type {
             assert(self.serial <= serial_max);
             self.ticks += 1;
             self.now = self.io.now();
+            assert(!routing or self.login != null); // `attachLogin` ran.
             var completions: [batch]io.Completion = undefined;
             var handled: u32 = 0;
             var polls: u32 = 0;
@@ -409,6 +458,7 @@ pub fn Server(comptime IO: type) type {
                 self.accept_backpressure = false;
                 self.accept_resume_at = self.now + constants.io_accept_backpressure_wait_ns;
             }
+            if (routing) self.tickLogin();
             // Buffers given back during the polls go to the connections that asked first.
             self.serveWaiters();
             self.sweep();
@@ -461,6 +511,9 @@ pub fn Server(comptime IO: type) type {
         /// Hands a completion to the accept or to its connection, after checking it is the
         /// operation in flight there: anything else is a broken I/O type.
         fn onCompletion(self: *Self, completion: io.Completion) void {
+            if (routing) {
+                if (Routes.Driver.owns(completion.id)) return self.login.?.driver.onCompletion(completion, self.now);
+            }
             assert((completion.id >> 16) > 0 and (completion.id >> 16) <= self.serial);
             self.trace(completion.id);
             const index: u32 = @intCast(completion.id & index_mask);
@@ -567,7 +620,7 @@ pub fn Server(comptime IO: type) type {
                 // `conn.retry` already names it: it goes on the next tick.
                 .resubmit => assert(conn.retry != null),
                 .receive => self.submitReceive(index),
-                .respond => |after| self.startReply(index, .{ .respond = after }),
+                .respond => |after| self.respond(index, after),
                 .send_refusal => |status| self.startReply(index, .{ .refusal = status }),
                 .send_rest => self.submitSend(index),
                 .next_request => {
@@ -586,6 +639,50 @@ pub fn Server(comptime IO: type) type {
                 .cancel => self.submitCancel(index),
                 .release => self.release(index),
             }
+        }
+
+        /// Answers the whole request in the connection's buffer: routed at once, or, when its
+        /// path is a login route's, once the login answers it.
+        fn respond(self: *Self, index: u32, after: machine.After) void {
+            if (routing) self.respondRouted(index, after) else self.startReply(index, .{ .respond = after });
+        }
+
+        fn respondRouted(self: *Self, index: u32, after: machine.After) void {
+            comptime assert(routing);
+            const conn = self.connAt(index);
+            assert(conn.head_len > 0 and !conn.login);
+            var scan: http_request.HeadScan = .{};
+            // It parsed when it arrived, and its bytes haven't changed since.
+            const request = http_request.parse(self.requestBuffer(index)[0..conn.head_len], &scan) catch |err| {
+                std.debug.panic("server: a parsed head failed to parse again: {t}", .{err});
+            };
+            const login = self.login.?;
+            const route = login.match(request.target) orelse return self.startReply(index, .{ .respond = after });
+            self.counts.login_waits += 1;
+            if (login.begin(index, route, &request, self.now)) return self.startReply(index, .{ .login = after });
+            conn.login = true;
+            conn.after = after;
+            conn.deadline = self.now + self.settings.login_ns + self.settings.write_ns;
+            assert(self.table.get(conn.peer).state == .writing);
+        }
+
+        /// Ticks the login, then starts the reply of each wait it answered. Once the server
+        /// stops and no wait is left, stops the login's driver.
+        fn tickLogin(self: *Self) void {
+            comptime assert(routing);
+            const login = self.login.?;
+            login.tick(self.now);
+            var taken: u32 = 0;
+            while (login.nextAnswered()) |index| : (taken += 1) {
+                assert(taken < self.conns.len);
+                const conn = self.connAt(index);
+                assert(conn.login); // A connection that closed abandoned its wait.
+                conn.login = false;
+                const after = conn.after;
+                conn.deadline = self.now + self.settings.write_ns;
+                self.startReply(index, .{ .login = after });
+            }
+            if (self.stopping and !login.driver_stopped and login.activeCount() == 0) login.stopDriver(self.now);
         }
 
         /// Writes `reply` into a buffer from the pool and sends it, or, with the pool empty
@@ -661,7 +758,7 @@ pub fn Server(comptime IO: type) type {
             conn.response = buffer;
             conn.sent = 0;
             conn.after = switch (reply) {
-                .respond => |after| after,
+                .respond, .login => |after| after,
                 .refusal => .close,
             };
             conn.response_len = self.writeReply(index, reply, self.responseBuffer(buffer));
@@ -692,14 +789,29 @@ pub fn Server(comptime IO: type) type {
                     routed.close = after == .close;
                     break :respond routed;
                 },
+                // Only a login server starts a login reply.
+                .login => |after| if (routing) self.loginAnswer(index, after) else unreachable,
             };
             // The router's pages and every refusal fit a buffer, checked at compile time
             // there and in the writer, so a failure here is a bug in one of them.
             const len = http_response.write(buffer, response) catch |err| {
                 std.debug.panic("server: a {d} response didn't fit its buffer: {t}", .{ @backingInt(response.status), err });
             };
+            // The login's answer is written: its wait is done.
+            if (routing) {
+                if (reply == .login) self.login.?.release(index);
+            }
             assert(len > 0);
             return len;
+        }
+
+        fn loginAnswer(self: *Self, index: u32, after: machine.After) http_response.Response {
+            comptime assert(routing);
+            assert(!self.connAt(index).login);
+            var answer = self.login.?.response(index);
+            answer.close = after == .close;
+            assert(answer.body.len == 0);
+            return answer;
         }
 
         /// Gives the connection's response buffer back to the pool, if it holds one. Never
@@ -922,10 +1034,20 @@ pub fn Server(comptime IO: type) type {
                 // Nothing in flight reads a buffer held for a refused send.
                 if (kind == .send) self.returnBuffer(conn);
             };
-            if (conn.waiting != null) {
+            if (conn.waiting) |reply| {
                 self.removeWaiter(index);
                 conn.waiting = null;
                 self.counts.waits_dropped += 1;
+                // Answered, but never written.
+                if (routing) {
+                    if (reply == .login) self.login.?.abandon(index);
+                }
+            }
+            if (routing) {
+                if (conn.login) {
+                    conn.login = false;
+                    self.login.?.abandon(index);
+                }
             }
             if (!self.table.get(conn.peer).busy()) return;
             self.counts.drops += 1;
@@ -993,7 +1115,7 @@ pub fn Server(comptime IO: type) type {
                 if (entry.state == .closing and drained) self.apply(index, .drained);
             }
             // Only `drained` frees an entry, after it was counted here.
-            assert(live >= self.table.count());
+            assert(live >= self.table.accepted);
         }
 
         /// Keeps one accept in flight while accepting, once any wait after a Backpressure
@@ -1037,6 +1159,8 @@ pub fn Server(comptime IO: type) type {
                 assert((conn.operation != null) == (entry.receiving or entry.sends_in_flight == 1));
                 assert((conn.cancel != null) == entry.cancel_in_flight);
                 assert(conn.waiting == null or (conn.response == null and conn.retry == null));
+                // A request waiting for the login holds nothing and has nothing in flight.
+                assert(!conn.login or (conn.response == null and conn.waiting == null and conn.operation == null));
                 // No client is named before a head parses.
                 assert(conn.head_len > 0 or std.meta.eql(conn.client, client_none));
                 switch (entry.state) {
@@ -1045,12 +1169,14 @@ pub fn Server(comptime IO: type) type {
                         assert(entry.receiving or conn.retry == .receive);
                         assert(conn.response == null and !entry.canceled);
                     },
-                    .writing => assert(entry.sends_in_flight == 1 or conn.retry == .send or conn.waiting != null),
+                    .writing => assert(entry.sends_in_flight == 1 or conn.retry == .send or conn.waiting != null or
+                        conn.login),
                     .closing => assert((conn.retry == null or conn.retry.? == .cancel) and conn.waiting == null),
                 }
                 if (conn.waiting != null) waiting += 1;
             }
-            assert(live == self.table.count());
+            // The table's other entries are the login driver's connections.
+            assert(live == self.table.accepted);
             assert(waiting == self.waiters_count);
             // Every whole request had its client named when its head parsed.
             assert(self.clientsNamed() >= self.counts.requests);

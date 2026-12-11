@@ -77,6 +77,49 @@ pub const sso_keys_reply_size_max: u32 = 16 * 1024;
 /// rotation, or a startup with SSO down, still loads keys within half a minute.
 pub const sso_keys_fetch_interval_ns: u64 = 30 * std.time.ns_per_s;
 
+/// Longest SSO client secret the login may send. Reason: EVE's developer site issues
+/// 40-character secrets; 128 leaves room and bounds the Basic authorization it is sent in.
+pub const sso_client_secret_size_max: u32 = 128;
+
+/// Longest authorization code a callback may carry. Reason: EVE's codes are about 22
+/// base64url characters; 256 leaves room and bounds the one buffer each waiting login
+/// keeps it in until the token exchange.
+pub const sso_code_size_max: u32 = 256;
+
+/// Bytes of one token exchange's request. Reason: the fixed head and form text are under
+/// 400 bytes, the Basic authorization at most 4/3 of a client ID and secret, then the code
+/// and the verifier; 1 KiB holds the longest of each, checked at compile time.
+pub const sso_exchange_request_size_max: u32 = 1024;
+
+/// Bytes of one token exchange's reply, headers and all. Reason: the access token is at
+/// most `sso_jwt_size_max`, beside a short refresh token and a few hundred bytes of JSON
+/// and headers; 16 KiB leaves room for a proxy's longer headers.
+pub const sso_token_reply_size_max: u32 = 16 * 1024;
+
+/// Token exchanges in flight at once: one fewer than the outgoing workers, so each runs on
+/// a worker at once and one is left for the signing key fetch. Reason: an exchange then
+/// ends within the outgoing request timeout of its start, never queued behind another, and
+/// a login holds one only while EVE answers, about a second; one past them is answered 503
+/// at once.
+pub const sso_exchanges_max: u32 = outgoing_workers_max - 1;
+
+/// How long a login or callback request may wait for its steps before it is answered 503.
+/// Reason: a callback waits on at most three Valkey commands, each ending by itself within
+/// the wait for a connection and the command timeout (3 s), and on the token exchange,
+/// which ends within the outgoing request timeout (30 s); 45 s covers all of them, so this
+/// only catches a step that never ends.
+pub const login_request_timeout_ns: u64 = 45 * std.time.ns_per_s;
+
+/// The login routes' state for one waiting request, one per connection table entry.
+/// Reason: two tokens, a key, a code of `sso_code_size_max` and a session ID come to under
+/// 512 bytes; src/live/login.zig checks it at compile time.
+pub const login_wait_size_max: u32 = 512;
+
+/// The login routes' copy of one Valkey command, held until its result: a key and a value.
+/// Reason: a session key and a verifier come to under 128 bytes; src/live/login.zig checks
+/// it at compile time.
+pub const login_command_size_max: u32 = 128;
+
 // ---- Tokens at rest ------------------------------------------------------------------
 
 /// Longest token the token module encrypts, in bytes, and the size of its fixed buffers.
@@ -243,10 +286,11 @@ pub const http_write_timeout_ns: u64 = 30 * std.time.ns_per_s;
 
 /// Bytes of the server loop's own state for one connection: what it keeps beside the
 /// connection table's entry (the operation in flight, the deadline, the response going
-/// out). Reason: the loop sizes it once at startup and counts it in the memory table;
-/// `src/live/server.zig` checks at compile time that its state fits. Raising it means
-/// raising this number in review.
-pub const server_connection_state_size_max: u32 = 128;
+/// out, whether it waits for a login route's answer). Reason: the loop sizes it once at
+/// startup and counts it in the memory table; `src/live/server.zig` checks at compile time
+/// that its state fits, 136 bytes since the login's flag. Raising it means raising this
+/// number in review.
+pub const server_connection_state_size_max: u32 = 136;
 
 /// Completions the server loop takes from the I/O type in one poll. Reason: large enough
 /// that a busy tick takes most of what is ready in a few polls, small enough for the
@@ -717,6 +761,21 @@ pub const memory_table = [_]MemoryRow{
         .size = outgoing_tls_buffer_size,
     },
     .{
+        .name = "Login routes' waiting request, one per table entry",
+        .count = connection_table_size_max,
+        .size = login_wait_size_max,
+    },
+    .{
+        .name = "Login routes' copy of a Valkey command, one per command the driver holds",
+        .count = valkey_commands_max,
+        .size = login_command_size_max,
+    },
+    .{
+        .name = "Token exchange request and reply, one per exchange in flight",
+        .count = sso_exchanges_max,
+        .size = sso_exchange_request_size_max + sso_token_reply_size_max,
+    },
+    .{
         .name = "EVE signing key set reply buffer",
         .count = 1,
         .size = sso_keys_reply_size_max,
@@ -861,6 +920,14 @@ comptime {
     // login waits far less time than the session it starts lasts.
     assert(session_lifetime_seconds > 0 and session_lifetime_seconds <= valkey_expiry_seconds_max);
     assert(login_wait_seconds > 0 and login_wait_seconds < session_lifetime_seconds);
+    // A login request outlasts each of its steps, which end by themselves: three Valkey
+    // commands and the token exchange.
+    assert(login_request_timeout_ns % tick_ns == 0);
+    assert(login_request_timeout_ns > 3 * (valkey_connection_wait_ns + valkey_command_timeout_ns) +
+        @as(u64, outgoing_request_timeout_ms) * std.time.ns_per_ms);
+    assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
+    assert(outgoing_workers_max <= outgoing_requests_max);
+    assert(sso_token_reply_size_max > sso_jwt_size_max);
     // The placeholder check keeps one bit per parameter in a u64, and shifts 1 by the count.
     assert(postgres_parameters_max > 0 and postgres_parameters_max < 64);
     assert(postgres_columns_max > 0);
@@ -1093,6 +1160,9 @@ test "constants: the real memory table counts every planned buffer" {
         live_events_backlog_bytes_max +
         @as(u64, esi_requests_in_flight_max) * esi_response_size_max +
         @as(u64, outgoing_workers_max) * 4 * outgoing_tls_buffer_size +
+        connections * login_wait_size_max +
+        @as(u64, valkey_commands_max) * login_command_size_max +
+        @as(u64, sso_exchanges_max) * (sso_exchange_request_size_max + sso_token_reply_size_max) +
         sso_keys_reply_size_max +
         @as(u64, postgres_connections_max) * postgres_message_size_max +
         @as(u64, valkey_connections_max) * valkey_message_size_max +
@@ -1101,6 +1171,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 17), rows);
+    try std.testing.expectEqual(@as(u32, 20), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }
