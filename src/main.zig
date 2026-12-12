@@ -2,10 +2,18 @@
 //!
 //! Job: start the process in the order every later component follows: close inherited
 //! descriptors, refuse to run as the kernel's overflow user, read the config, make sure the
-//! open-file limit covers every connection it allows, take the stop signals, size memory
-//! through the startup allocator (the connection table, the local listener, the I/O type
-//! and the server loop's buffers), end startup, check the listener, say it is ready,
-//! then serve until a stop signal, and stop in order.
+//! open-file limit covers every connection it allows, take the stop signals, read the
+//! EVE client secret, the Valkey password and the CA bundle and start the outgoing workers
+//! (`Outbound`), size memory through the startup allocator (the connection table, the local
+//! listener, the I/O type, the server loop's buffers, the Valkey driver and the login
+//! routes), end startup, check the listener, say it is ready, then serve until a stop
+//! signal, and stop in order.
+//!
+//! Login: the loop serves `/login` and EVE's callback (src/live/login.zig) with the config's
+//! client ID and callback URL, the secret from its file, Valkey at the pod's 127.0.0.1:6379
+//! as the `valkey_username` user, and token exchanges and signing key fetches on the
+//! outgoing workers. A secret file missing, readable by others or malformed, or a CA bundle
+//! that can't be read, stops startup with a line naming the file.
 //!
 //! Inputs: the path of the config file, which src/config.zig reads and checks, after one
 //! optional option: `coalition-connection [--io=epoll] <config file>`. `--io=epoll` is the
@@ -18,7 +26,8 @@
 //! bad command line logs the usage on stderr and exits 2. Running as the overflow user, a
 //! config the server refuses, an open-file limit that can't cover every connection, a
 //! listener, ring or signal it can't set up, a version line it can't write, or a stop that
-//! doesn't end every connection in time, logs why on stderr and exits 1.
+//! doesn't end every connection in time, logs why on stderr and exits 1; so does a secret
+//! or CA bundle it can't use.
 //!
 //! Overflow user: in a user namespace, a file whose owner isn't mapped shows as owned by
 //! the overflow user (/proc/sys/kernel/overflowuid, 65534 by default), so a server running
@@ -58,7 +67,9 @@
 //! and closes that connection at once; the accept completes with it, and the loop closes it
 //! like any client that sent nothing. Then it ticks until no connection is left, at most
 //! `Settings.stopNs` (every connection ends within its read and write deadlines and the
-//! drops after them), and closes the I/O type, the listener and the table in order. A second
+//! drops after them, and a login's wait), and once no login waits it stops the Valkey
+//! driver and the signing key fetches; then it closes the I/O type, the listener and the
+//! table in order, and stops the outgoing workers. A second
 //! signal, or that bound passing, stops at once instead: it logs how many connections were
 //! left and exits 1 without closing them one by one, leaving the kernel to end them with
 //! the process.
@@ -92,6 +103,10 @@ const Epoll = cc.io.epoll.Epoll;
 
 const Table = cc.live.connections.Table;
 const Listener = cc.io.listener.Listener;
+const tls = cc.net.tls;
+/// The outgoing worker pool, over std's TLS client.
+const Pool = cc.net.pool.Pool(tls.Fetcher);
+const Outgoing = cc.live.outgoing.Outgoing(Pool);
 
 /// Longest version line. Reason: a semantic version with a short pre-release tag fits in
 /// well under 64 bytes, and one bounded line keeps the write to a single call in practice.
@@ -127,8 +142,10 @@ const serve_ticks_max: u64 = std.math.maxInt(u64);
 const stop_margin_ns: u64 = std.time.ns_per_s;
 
 /// The stop's whole bound: `Settings.stopNs` and `stop_margin_ns`. With the default
-/// timeouts it is 191 s, which the app's Quadlet unit waits out before it kills the server
-/// (deploy/coalition-connection.container; a test below checks the unit against it).
+/// timeouts and the login's 45 s waits it is 236 s, which the app's Quadlet unit waits out
+/// before it kills the server (deploy/coalition-connection.container; a test below checks
+/// the unit against it). The login's exchanges and its signing key fetch end within the
+/// outgoing request timeout, well inside the write deadlines' drops that follow a wait.
 fn stopBoundNs(settings: cc.live.server.Settings) u64 {
     const stop_ns = settings.stopNs();
     const result = stop_ns + stop_margin_ns;
@@ -136,6 +153,9 @@ fn stopBoundNs(settings: cc.live.server.Settings) u64 {
     // and every drop after them.
     assert(result > settings.read_ns + settings.write_ns);
     assert(result > settings.write_ns * cc.constants.io_drop_attempts_max);
+    // An exchange or key fetch started at a wait's last moment still ends inside the bound.
+    assert(result > settings.read_ns + settings.login_ns +
+        @as(u64, cc.constants.outgoing_request_timeout_ms) * std.time.ns_per_ms);
     return result;
 }
 
@@ -190,10 +210,18 @@ pub const StopError = error{
     StopUnfinished,
 };
 
-/// Everything setting up the connection table, the listener, the I/O type and the server
-/// loop can fail with.
+pub const OutboundError = error{
+    /// The CA bundle took more than `outgoing_ca_bundle_bytes_max` once read.
+    CaBundleTooLarge,
+    /// The wall clock couldn't be read, so a token's expiry couldn't be checked.
+    ClockUnavailable,
+} || cc.secret_file.Error || cc.valkey.driver.PasswordError || tls.LoadFileError ||
+    cc.net.pool.StartError || cc.live.login.SettingsError;
+
+/// Everything setting up the secrets, the outgoing pool, the connection table, the
+/// listener, the I/O type, the server loop and the login routes can fail with.
 pub const ServeError = cc.io.listener.OpenError || cc.io.real.InitError || cc.io.epoll.InitError ||
-    cc.live.server.InitError;
+    cc.live.server.InitError || OutboundError;
 
 /// Which I/O type the server runs on: `automatic` sets up the ring and falls back to epoll
 /// only when the kernel refuses it; `epoll` (`--io=epoll`) skips the ring.
@@ -351,26 +379,50 @@ fn prepare(
     return config;
 }
 
-/// Takes the stop signals, then serves on the I/O type `io` picks: on `automatic`, the ring,
-/// or epoll when the kernel refuses the ring (logged once, with io_uring_setup's errno); on
-/// `epoll`, epoll (logged once). A refused ring has freed the table set up before it, so
-/// epoll starts from the table again; the listener is opened only after the I/O type.
+/// Takes the stop signals, sets up the secrets and the outgoing side (`Outbound`), then
+/// serves on the I/O type `io` picks (`serveOn`). The outgoing side is closed after the
+/// server, except after a stop that didn't finish, which leaves it to the process's exit.
 fn serve(startup: *cc.StartupAllocator, config: *const cc.config.Config, io: IoChoice) RunError!void {
     assert(startup.allocationAllowed());
     assert(config.connections_max > 0);
+    // First, so the outgoing workers start with both signals blocked, as every thread
+    // must: a thread that took SIGTERM would end the process mid-response.
     var stop: Stop = try .init();
     defer stop.deinit();
+    const outbound = &Outbound.instance;
+    try outbound.open(startup, config);
+    serveOn(startup, config, &stop, outbound, io) catch |err| {
+        if (err != error.StopUnfinished) outbound.close();
+        return err;
+    };
+    outbound.close();
+}
+
+/// Serves on the I/O type `io` picks: on `automatic`, the ring, or epoll when the kernel
+/// refuses the ring (logged once, with io_uring_setup's errno); on `epoll`, epoll (logged
+/// once). A refused ring has freed what it set up after `outbound`, so epoll starts from
+/// the table again; the listener is opened only after the I/O type.
+fn serveOn(
+    startup: *cc.StartupAllocator,
+    config: *const cc.config.Config,
+    stop: *Stop,
+    outbound: *Outbound,
+    io: IoChoice,
+) RunError!void {
+    assert(startup.allocationAllowed());
+    assert(stop.fd > linux.STDERR_FILENO);
+    assert(startup.bytes_live == outbound.bytes);
     switch (io) {
         .epoll => std.log.info("io: epoll, chosen with " ++ option_epoll, .{}),
         .automatic => {
-            if (Serving(Real).serve(startup, config, &stop)) |_| return else |err| switch (err) {
+            if (Serving(Real).serve(startup, config, stop, outbound)) |_| return else |err| switch (err) {
                 error.RingUnavailable => {},
                 else => return err,
             }
             // Only setting up the ring returns RingUnavailable, during startup, and a failed
             // setup frees the table set up before it.
             assert(startup.allocationAllowed());
-            assert(startup.bytes_live == 0);
+            assert(startup.bytes_live == outbound.bytes);
             const refused = ringSetupErrno();
             if (refused == .SUCCESS) {
                 std.log.info("io: io_uring refused after io_uring_setup succeeded, using epoll", .{});
@@ -379,7 +431,150 @@ fn serve(startup: *cc.StartupAllocator, config: *const cc.config.Config, io: IoC
             }
         },
     }
-    try Serving(Epoll).serve(startup, config, &stop);
+    try Serving(Epoll).serve(startup, config, stop, outbound);
+}
+
+/// The secrets and the outgoing side, the same for either I/O type, in static memory: the
+/// workers hold pointers into it. The secrets are read once, checked, and kept for the
+/// Valkey driver's logins and the token exchanges; the CA bundle is read once for every
+/// worker; the workers start here and stop in `close`.
+const Outbound = struct {
+    var instance: Outbound = undefined;
+
+    gpa: std.mem.Allocator,
+    /// What the startup allocator holds once `open` ran: this alone, before the server.
+    bytes: u64,
+    eve_secret_bytes: [cc.secret_file.size_max]u8,
+    valkey_password_bytes: [cc.secret_file.size_max]u8,
+    valkey_password: []const u8,
+    /// Checked, with the clock readings still to be set by the I/O type that serves.
+    login: cc.live.login.Settings,
+    trust: tls.Trust,
+    fetchers: *[cc.net.pool.workers_max]tls.Fetcher,
+    pool: Pool,
+    cache: cc.sso.keys.Cache,
+    outgoing: Outgoing,
+
+    /// Reads and checks both secrets and the login's settings, reads the CA bundle and
+    /// starts the workers, during startup. Logs each failure by name and path, never a
+    /// secret's bytes, with everything before it undone.
+    fn open(self: *Outbound, startup: *cc.StartupAllocator, config: *const cc.config.Config) ServeError!void {
+        assert(startup.allocationAllowed());
+        assert(config.eveClientId().len > 0);
+        self.gpa = startup.allocator();
+        errdefer std.crypto.secureZero(u8, &self.eve_secret_bytes);
+        errdefer std.crypto.secureZero(u8, &self.valkey_password_bytes);
+        const secret = try readSecret("EVE client secret", &config.eve_client_secret_file, &self.eve_secret_bytes);
+        self.login = cc.live.login.Settings.init(config.eveClientId(), secret, config.eveCallbackUrl(), 0, 0) catch |err| {
+            // Only the secret can be wrong here: the config checked the ID and the URL's
+            // form, but not whether a request can reach the URL's path.
+            std.log.err("EVE client secret {s} or callback URL path: {t}", .{ config.eve_client_secret_file.path(), err });
+            return err;
+        };
+        self.valkey_password = try readSecret("Valkey password", &config.valkey_password_file, &self.valkey_password_bytes);
+        cc.valkey.driver.checkPassword(self.valkey_password) catch |err| {
+            std.log.err("Valkey password {s}: {t}", .{ config.valkey_password_file.path(), err });
+            return err;
+        };
+        try self.loadTrust(startup, config.ca_bundle_file.path());
+        errdefer self.trust.bundle.deinit(self.gpa);
+        self.fetchers = self.gpa.create([cc.net.pool.workers_max]tls.Fetcher) catch |err| {
+            std.log.err("outgoing workers' buffers: {t}", .{err});
+            return err;
+        };
+        errdefer self.gpa.destroy(self.fetchers);
+        for (self.fetchers) |*fetcher| fetcher.* = .{ .trust = &self.trust };
+        self.pool = .{ .transports = self.fetchers };
+        self.pool.start() catch |err| {
+            std.log.err("outgoing workers: {t}", .{err});
+            return err;
+        };
+        self.cache = .{};
+        self.outgoing = .{ .pool = &self.pool, .cache = &self.cache };
+        self.bytes = startup.bytes_live;
+        assert(self.bytes > 0);
+    }
+
+    /// Reads the CA bundle at `path`, refusing one that takes more than
+    /// `outgoing_ca_bundle_bytes_max`, the memory table's row.
+    fn loadTrust(self: *Outbound, startup: *cc.StartupAllocator, path: [:0]const u8) OutboundError!void {
+        assert(startup.allocationAllowed());
+        assert(path.len > 1 and path[0] == '/');
+        try checkBundleSize(path);
+        const before = startup.bytes_live;
+        self.trust = .{};
+        self.trust.loadFile(self.gpa, std.Io.Threaded.global_single_threaded.io(), path) catch |err| {
+            self.trust.bundle.deinit(self.gpa);
+            std.log.err("CA bundle {s}: {t}", .{ path, err });
+            return err;
+        };
+        const used = startup.bytes_live - before;
+        if (used > cc.constants.outgoing_ca_bundle_bytes_max) {
+            self.trust.bundle.deinit(self.gpa);
+            const err = error.CaBundleTooLarge;
+            std.log.err("CA bundle {s}: {d} bytes once read, over {d}: {t}", .{
+                path, used, cc.constants.outgoing_ca_bundle_bytes_max, err,
+            });
+            return err;
+        }
+        assert(self.trust.bundle.map.count() > 0);
+    }
+
+    /// Stops the workers once nothing is out in the pool, frees the buffers and the bundle,
+    /// and wipes both secrets, during shutdown or after a failed startup.
+    fn close(self: *Outbound) void {
+        assert(self.trust.bundle.map.count() > 0);
+        assert(!self.cache.fetching);
+        self.pool.stopWorkers();
+        self.gpa.destroy(self.fetchers);
+        self.trust.bundle.deinit(self.gpa);
+        std.crypto.secureZero(u8, &self.eve_secret_bytes);
+        std.crypto.secureZero(u8, &self.valkey_password_bytes);
+        self.valkey_password = &.{};
+    }
+};
+
+/// Refuses a CA bundle file larger than `outgoing_ca_bundle_bytes_max` before it is read:
+/// PEM is larger than the DER it holds, so a file within the limit can't load past it by
+/// much, and a wrong path naming a large file is never read whole. A file whose size can't
+/// be read is left for the load to report.
+fn checkBundleSize(path: [:0]const u8) OutboundError!void {
+    assert(path.len > 1 and path[0] == '/');
+    var status: linux.Statx = undefined;
+    const rc = linux.statx(linux.AT.FDCWD, path, 0, .{ .SIZE = true }, &status);
+    if (linux.errno(rc) != .SUCCESS or !status.mask.SIZE) return;
+    if (status.size > cc.constants.outgoing_ca_bundle_bytes_max) {
+        const err = error.CaBundleTooLarge;
+        std.log.err("CA bundle {s}: {d} bytes, over {d}: {t}", .{ path, status.size, cc.constants.outgoing_ca_bundle_bytes_max, err });
+        return err;
+    }
+    assert(status.size <= cc.constants.outgoing_ca_bundle_bytes_max);
+}
+
+/// Reads the secret `what` from `file` into `buffer`, or logs its path and why not.
+fn readSecret(what: []const u8, file: *const cc.config.FilePath, buffer: *[cc.secret_file.size_max]u8) cc.secret_file.Error![]const u8 {
+    assert(what.len > 0);
+    assert(file.len > 1);
+    return cc.secret_file.read(file.path(), buffer) catch |err| {
+        std.log.err("{s} {s}: {t}", .{ what, file.path(), err });
+        return err;
+    };
+}
+
+/// The wall clock's Unix seconds, read once beside the I/O type's clock so the login can
+/// check a token's expiry. A clock before 1970 is refused as one that can't be read.
+fn unixSeconds() OutboundError!i64 {
+    var now: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    const errno = linux.errno(linux.clock_gettime(.REALTIME, &now));
+    if (errno != .SUCCESS or now.sec <= 0) {
+        const err = error.ClockUnavailable;
+        std.log.err("wall clock: errno {d}, {d} s: {t}", .{ @backingInt(errno), now.sec, err });
+        return err;
+    }
+    // The kernel normalizes what it hands back.
+    assert(now.nsec >= 0 and now.nsec < std.time.ns_per_s);
+    assert(errno == .SUCCESS);
+    return now.sec;
 }
 
 /// The errno io_uring_setup returns, for the log line after the ring was refused: a
@@ -482,7 +677,8 @@ fn Serving(comptime IO: type) type {
     comptime assert(IO == Real or IO == Epoll);
     return struct {
         const Self = @This();
-        const Server = cc.live.server.Server(IO);
+        const Server = cc.live.server.LoginServer(IO, Pool);
+        const Login = Server.Login;
         const name = if (IO == Real) "io_uring ring" else "epoll";
 
         /// The one instance. Each server process serves once, on one of the two types.
@@ -495,36 +691,43 @@ fn Serving(comptime IO: type) type {
         listener: Listener,
         io: IO,
         server: Server,
+        /// The Valkey driver and the login routes, over `Outbound`'s pool.
+        driver: Login.Driver,
+        login: Login,
 
         /// Sets up the components (`open`), ends startup, checks the listener and says the
         /// server is ready, then serves until a stop and stops in order. A failed setup
         /// frees what it took during startup; a failure before serving closes every
         /// component in order; a stop that doesn't finish (`StopUnfinished`) leaves the rest
         /// to the process's exit, since connections are still in flight.
-        fn serve(startup: *cc.StartupAllocator, config: *const cc.config.Config, stop: *Stop) RunError!void {
+        fn serve(startup: *cc.StartupAllocator, config: *const cc.config.Config, stop: *Stop, outbound: *Outbound) RunError!void {
             assert(startup.allocationAllowed());
             assert(stop.fd > linux.STDERR_FILENO);
             const self = &instance;
-            try self.open(startup, config);
+            try self.open(startup, config, outbound);
             startup.finishStartup();
             assert(!startup.allocationAllowed());
-            // Nothing has gone out yet, so on failure everything closes as it is.
+            // Nothing has gone out yet, so on failure everything closes as it is, once the
+            // driver, which has connected nothing, is stopped.
             assert(self.io.inFlight() == 0);
             announceReady(self.listener.socket, self.listener.path()) catch |err| {
+                self.login.stopDriver(self.io.now());
                 self.close(startup);
                 return err;
             };
             self.serveUntilStopped(stop);
             try self.stopInOrder(stop);
             self.close(startup);
-            assert(startup.bytes_live == 0);
+            // Only the outgoing side is left, for `serve` to close.
+            assert(startup.bytes_live == outbound.bytes);
         }
 
         /// Sets up the table sized from the config's `connections_max` (the limit the
-        /// open-file check counted), the I/O type, the listener at the config's socket path
-        /// and the loop, during startup. Logs and returns the first failure, with everything
-        /// before it closed, except a refused ring, which `serve` logs.
-        fn open(self: *Self, startup: *cc.StartupAllocator, config: *const cc.config.Config) ServeError!void {
+        /// open-file check counted), the I/O type, the listener at the config's socket path,
+        /// the loop and its login routes, during startup. Logs and returns the first
+        /// failure, with everything before it closed, except a refused ring, which `serve`
+        /// logs.
+        fn open(self: *Self, startup: *cc.StartupAllocator, config: *const cc.config.Config, outbound: *Outbound) ServeError!void {
             assert(startup.allocationAllowed());
             assert(config.connections_max > 0 and config.connections_max <= cc.constants.http_connections_max);
             const gpa = startup.allocator();
@@ -549,12 +752,41 @@ fn Serving(comptime IO: type) type {
             };
             errdefer self.listener.close();
             const buffers = cc.constants.http_response_buffers_max;
-            self.server = Server.init(startup, &self.io, &self.table, self.listener.socket, buffers, .{}) catch |err| {
+            const settings: cc.live.server.Settings = .{ .login_ns = cc.constants.login_request_timeout_ns };
+            self.server = Server.init(startup, &self.io, &self.table, self.listener.socket, buffers, settings) catch |err| {
                 std.log.err("server loop: {t}", .{err});
                 return err;
             };
-            assert(self.server.accepting and self.server.finished());
+            errdefer self.server.deinit(gpa);
+            try self.openLogin(startup, outbound);
+            assert(self.server.accepting and self.server.login != null);
             assert(self.table.capacity() == config.connections_max + self.table.reserved);
+        }
+
+        /// Sets up the Valkey driver and the login routes, one wait per table entry, and
+        /// hands them to the loop, during startup. The login's clocks are read here, the I/O
+        /// type's first.
+        fn openLogin(self: *Self, startup: *cc.StartupAllocator, outbound: *Outbound) ServeError!void {
+            assert(startup.allocationAllowed());
+            assert(self.server.login == null);
+            self.driver = Login.Driver.init(startup, &self.io, &self.table, .{
+                .address = cc.io.Address.ipv4(cc.constants.valkey_address_ipv4, cc.constants.valkey_port),
+                .username = cc.constants.valkey_username,
+                .password = outbound.valkey_password,
+            }) catch |err| {
+                std.log.err("Valkey driver: {t}", .{err});
+                return err;
+            };
+            errdefer self.driver.deinit(self.gpa);
+            var settings = outbound.login;
+            settings.clock_start_ns = self.io.now();
+            settings.unix_start = try unixSeconds();
+            self.login = Login.init(startup, &self.io, &self.driver, &outbound.outgoing, &outbound.cache, self.table.capacity(), settings) catch |err| {
+                std.log.err("login routes: {t}", .{err});
+                return err;
+            };
+            self.server.attachLogin(&self.login);
+            assert(self.server.login == &self.login);
         }
 
         /// Sets up the I/O type in place: the ring's `init` returns it, epoll's fills it.
@@ -623,8 +855,8 @@ fn Serving(comptime IO: type) type {
             return err;
         }
 
-        /// Closes the I/O type, then the listener, then frees the loop's and the table's memory,
-        /// once nothing is left in flight.
+        /// Closes the I/O type, then the listener, then frees the loop's, the login's, the
+        /// driver's and the table's memory, once nothing is left in flight.
         fn close(self: *Self, startup: *cc.StartupAllocator) void {
             assert(self.server.finished());
             assert(self.io.inFlight() == 0);
@@ -632,6 +864,8 @@ fn Serving(comptime IO: type) type {
             self.listener.close();
             startup.beginShutdown();
             self.server.deinit(self.gpa);
+            self.login.deinit(self.gpa);
+            self.driver.deinit(self.gpa);
             self.table.deinit(self.gpa);
         }
     };
@@ -1164,8 +1398,16 @@ fn childRaisesShortSoftLimit() u8 {
     return child_ok;
 }
 
-/// The config the start test hands prepare: the example config's three fields.
-const child_config = ".{ .socket_path = \"/run/coalition-connection/app.sock\", .connections_max = 1024, .proxy_user = 101 }\n";
+/// The fields after the first three, as the example config has them.
+const child_config_rest = ".eve_client_id = \"0123456789abcdef0123456789abcdef\", " ++
+    ".eve_callback_url = \"https://auth.example.org/sso/callback\", " ++
+    ".eve_client_secret_file = \"/run/secrets/eve-client-secret\", " ++
+    ".valkey_password_file = \"/run/secrets/valkey-password\", " ++
+    ".ca_bundle_file = \"/etc/pki/tls/certs/ca-bundle.crt\"";
+
+/// The config the start test hands prepare: the example config's fields.
+const child_config = ".{ .socket_path = \"/run/coalition-connection/app.sock\", .connections_max = 1024, .proxy_user = 101, " ++
+    child_config_rest ++ " }\n";
 
 /// Child: a start through prepare, up to where components size their memory, with a short
 /// soft limit and an extra descriptor inherited. The config comes from a memory file on
@@ -1285,9 +1527,9 @@ const config_missing_path = "/nonexistent/coalition-connection.zon";
 fn childStartRefusesOverflowProxy() u8 {
     const own = linux.geteuid();
     const proxy: linux.uid_t = if (own == 0) 1 else own - 1;
-    var config_text: [160]u8 = undefined;
+    var config_text: [512]u8 = undefined;
     const config_bytes = std.fmt.bufPrint(&config_text, ".{{ .socket_path = \"/run/coalition-connection/app.sock\", " ++
-        ".connections_max = 1024, .proxy_user = {d} }}\n", .{proxy}) catch return child_setup_failed;
+        ".connections_max = 1024, .proxy_user = {d}, " ++ child_config_rest ++ " }}\n", .{proxy}) catch return child_setup_failed;
     var overflow_text: [cc.constants.overflow_uid_file_size_max]u8 = undefined;
     const overflow_bytes = std.fmt.bufPrint(&overflow_text, "{d}\n", .{proxy}) catch return child_setup_failed;
     var config_path: [overflow_path_size]u8 = @splat(0);
@@ -1488,15 +1730,7 @@ const ServedChild = struct {
         self.dir = @splat(0);
         const dir = try std.fmt.bufPrintSentinel(&self.dir, "/tmp/cc-main-{x}", .{tag}, 0);
         try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdir(dir, 0o700)));
-        // The test's own connections stand in for nginx's, so its user is the proxy's.
-        self.config = .{
-            .socket_path_bytes = @splat(0),
-            .socket_path_len = 0,
-            .connections_max = served_connections,
-            .proxy_user = linux.geteuid(),
-        };
-        const path = try std.fmt.bufPrint(&self.config.socket_path_bytes, "{s}/s", .{dir});
-        self.config.socket_path_len = @intCast(path.len);
+        try servedConfig(&self.config, dir);
         var out: [2]linux.fd_t = undefined;
         var err: [2]linux.fd_t = undefined;
         try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&out, .{ .CLOEXEC = true })));
@@ -1590,12 +1824,145 @@ const ServedChild = struct {
         _ = linux.unlink(&file);
         @memcpy(file[path.len..][0..".lock".len], ".lock");
         _ = linux.unlink(&file);
+        _ = linux.unlink(self.config.eve_client_secret_file.path());
+        _ = linux.unlink(self.config.valkey_password_file.path());
         const dir = std.mem.sliceTo(&self.dir, 0);
         if (linux.errno(linux.rmdir(&self.dir)) != .SUCCESS) std.log.warn("test dir {s}: rmdir failed", .{dir});
         self.stdout = -1;
         self.stderr = -1;
     }
 };
+
+/// The system CA bundle's paths on Debian and on RHEL; the served child reads the first
+/// that exists.
+const served_bundle_paths = [_][:0]const u8{ "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt" };
+
+/// The served child's config: its socket and secrets in `dir`, made-up EVE settings, and
+/// this machine's CA bundle. The test's own connections stand in for nginx's, so its user
+/// is the proxy's. Writes both secret files, 0600, as the server requires.
+fn servedConfig(config: *cc.config.Config, dir: []const u8) !void {
+    assert(dir.len > 0 and dir[0] == '/');
+    assert(served_connections > 0);
+    var bundle: ?[:0]const u8 = null;
+    for (served_bundle_paths) |path| {
+        if (bundle == null and linux.errno(linux.access(path, linux.R_OK)) == .SUCCESS) bundle = path;
+    }
+    var paths: [2][64:0]u8 = undefined;
+    const secret = try std.fmt.bufPrintSentinel(&paths[0], "{s}/e", .{dir}, 0);
+    const password = try std.fmt.bufPrintSentinel(&paths[1], "{s}/v", .{dir}, 0);
+    try writeTestFile(secret, "madeUpEveClientSecret\n");
+    try writeTestFile(password, "madeUpValkeyPassword0123456789abcdef\n");
+    var text: [1024:0]u8 = undefined;
+    const source = try std.fmt.bufPrintSentinel(&text, ".{{ .socket_path = \"{s}/s\", .connections_max = {d}, " ++
+        ".proxy_user = {d}, .eve_client_id = \"0123456789abcdef0123456789abcdef\", " ++
+        ".eve_callback_url = \"https://auth.example.org/sso/callback\", .eve_client_secret_file = \"{s}\", " ++
+        ".valkey_password_file = \"{s}\", .ca_bundle_file = \"{s}\" }}", .{
+        dir, served_connections, linux.geteuid(), secret, password, bundle orelse return error.NoSystemBundle,
+    }, 0);
+    const scratch = try testing.allocator.alloc(u8, cc.constants.config_parse_scratch_size_max);
+    defer testing.allocator.free(scratch);
+    var report: cc.config.SyntaxReport = .{};
+    config.* = try cc.config.parse(source, scratch, &report);
+}
+
+/// Ways a start refuses what the config's files hold, for `childServeRefuses`.
+const Refusal = enum { secret_missing, secret_malformed, password_short, bundle_missing, bundle_too_large };
+
+/// Child: a start through `serve` on the served child's config with one file made wrong
+/// as `refusal` says, which must stop it with that file's error before it serves. It
+/// cleans up its directory itself, since the parent never learns its name.
+fn childServeRefuses(comptime refusal: Refusal) fn () u8 {
+    return struct {
+        fn body() u8 {
+            var random: [8]u8 = undefined;
+            if (linux.getrandom(&random, random.len, 0) != random.len) return child_setup_failed;
+            var dir_bytes: [40:0]u8 = undefined;
+            const dir = std.fmt.bufPrintSentinel(&dir_bytes, "/tmp/cc-refuse-{x}", .{&random}, 0) catch return child_setup_failed;
+            if (linux.errno(linux.mkdir(dir, 0o700)) != .SUCCESS) return child_setup_failed;
+            var config: cc.config.Config = undefined;
+            servedConfig(&config, dir) catch return child_setup_failed;
+            var extra: [64:0]u8 = @splat(0);
+            const expected = breakFile(refusal, &config, dir, &extra) orelse return child_setup_failed;
+            var startup: cc.StartupAllocator = .init(std.heap.page_allocator, cc.constants.memory_budget_bytes);
+            const result = serve(&startup, &config, .epoll);
+            _ = linux.unlink(config.eve_client_secret_file.path());
+            _ = linux.unlink(config.valkey_password_file.path());
+            if (extra[0] != 0) _ = linux.unlink(&extra);
+            _ = linux.rmdir(dir);
+            if (startup.bytes_live != 0) return child_wrong_result;
+            _ = result catch |err| return if (err == expected) child_ok else child_wrong_result;
+            return child_wrong_result;
+        }
+    }.body;
+}
+
+/// Makes the file `refusal` names wrong and returns the error the start must stop with.
+/// A new file's path goes in `extra`, for the child to remove.
+fn breakFile(refusal: Refusal, config: *cc.config.Config, dir: []const u8, extra: *[64:0]u8) ?RunError {
+    assert(dir.len > 0);
+    assert(extra[0] == 0);
+    const secret = config.eve_client_secret_file.path();
+    const password = config.valkey_password_file.path();
+    switch (refusal) {
+        .secret_missing => {
+            _ = linux.unlink(secret);
+            return error.SecretUnavailable;
+        },
+        .secret_malformed => {
+            _ = linux.unlink(secret);
+            writeTestFile(secret, "has a space\n") catch return null;
+            return error.ClientSecretInvalid;
+        },
+        .password_short => {
+            _ = linux.unlink(password);
+            writeTestFile(password, "short\n") catch return null;
+            return error.PasswordTooShort;
+        },
+        .bundle_missing, .bundle_too_large => {
+            const path = std.fmt.bufPrintSentinel(extra, "{s}/bundle", .{dir}, 0) catch return null;
+            config.ca_bundle_file.len = @intCast(path.len);
+            @memcpy(config.ca_bundle_file.bytes[0 .. path.len + 1], path[0 .. path.len + 1]);
+            if (refusal == .bundle_missing) return error.FileNotFound;
+            writeTestFile(path, "x") catch return null;
+            const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+            if (linux.errno(rc) != .SUCCESS) return null;
+            defer _ = linux.close(@intCast(rc));
+            const size = cc.constants.outgoing_ca_bundle_bytes_max + 1;
+            if (linux.errno(linux.ftruncate(@intCast(rc), size)) != .SUCCESS) return null;
+            return error.CaBundleTooLarge;
+        },
+    }
+}
+
+test "main: a missing or malformed secret, or a bad CA bundle, stops the start naming the file" {
+    const cases = [_]struct { refusal: Refusal, logged: []const u8 }{
+        .{ .refusal = .secret_missing, .logged = "/e: SecretUnavailable" },
+        .{ .refusal = .secret_malformed, .logged = "/e or callback URL path: ClientSecretInvalid" },
+        .{ .refusal = .password_short, .logged = "/v: PasswordTooShort" },
+        .{ .refusal = .bundle_missing, .logged = "/bundle: FileNotFound" },
+        .{ .refusal = .bundle_too_large, .logged = "/bundle: 4194305 bytes, over 4194304: CaBundleTooLarge" },
+    };
+    inline for (cases) |case| {
+        const result = try runInChild(childServeRefuses(case.refusal));
+        const logged = result.stderr[0..result.stderr_len];
+        if (result.status != child_ok) std.debug.print("{t}: status {d}, stderr:\n{s}\n", .{ case.refusal, result.status, logged });
+        try testing.expectEqual(child_ok, result.status);
+        try testing.expect(std.mem.find(u8, logged, case.logged) != null);
+        // Neither secret's bytes reach the log.
+        try testing.expect(std.mem.find(u8, logged, "madeUp") == null);
+    }
+}
+
+/// Writes `bytes` to a new 0600 file at `path`.
+fn writeTestFile(path: [:0]const u8, bytes: []const u8) !void {
+    assert(path.len > 0 and bytes.len > 0);
+    const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmod(fd, 0o600)));
+    try testing.expectEqual(bytes.len, linux.write(fd, bytes.ptr, bytes.len));
+}
 
 /// Waits for a client socket or pipe to have bytes, at most `client_wait_ms`.
 const client_wait_ms: i32 = 5_000;
@@ -1831,7 +2198,7 @@ fn unitNumber(text: []const u8) UnitError!u64 {
 }
 
 test "main: the app's unit lets the stop's whole bound pass before Podman, then systemd, kill it" {
-    const bound_ns = stopBoundNs(.{});
+    const bound_ns = stopBoundNs(.{ .login_ns = cc.constants.login_request_timeout_ns });
     const stop_timeout = try unitSeconds(app_unit, "[Container]", "StopTimeout");
     const timeout_stop_sec = try unitSeconds(app_unit, "[Service]", "TimeoutStopSec");
     // Podman kills the server StopTimeout seconds after its SIGTERM. Ten digits at most, so

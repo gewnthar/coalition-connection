@@ -8,7 +8,7 @@
 #
 # Run it as root. The units directory (by default the one this script is in) holds the
 # .container units; the Podman secrets their Secret= lines name must exist for the service
-# user. Each failed check prints what is wrong and the command that fixes it. Every check
+# user, and the host files their Volume= lines name by absolute path must exist. Each failed check prints what is wrong and the command that fixes it. Every check
 # runs, and the script exits 1 if any failed, 2 on a usage error, and 0 when all passed.
 set -eu
 
@@ -291,11 +291,32 @@ check_user() {
     check_secrets "$uid" "$home"
 }
 
+# The host files the units mount by absolute path (Volume=/path:...), one per line, each
+# once: the CA bundle the app reads.
+host_files() {
+    for unit in "$units"/*.container; do
+        [ -f "$unit" ] || continue
+        sed -n 's|^[[:space:]]*Volume=\(/[^:[:space:]]*\):.*|\1|p' "$unit"
+    done | sort -u
+}
+
+check_host_files() {
+    for path in $(host_files); do
+        if [ -f "$path" ] && [ -s "$path" ]; then
+            say "the host file $path exists"
+        else
+            fail "no file at $path, which a unit mounts" \
+                "dnf install ca-certificates (it provides the CA bundle the app checks EVE's certificates with)"
+        fi
+    done
+}
+
 check_selinux
 check_podman
 check_pasta
 check_firewalld
 check_forward
+check_host_files
 check_user
 
 if [ "$failures" -ne 0 ]; then

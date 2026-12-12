@@ -10,6 +10,7 @@ pub const StartupAllocator = @import("startup_allocator.zig").StartupAllocator;
 pub const io = @import("io/root.zig");
 pub const config = @import("config.zig");
 pub const overflow_user = @import("overflow_user.zig");
+pub const secret_file = @import("secret_file.zig");
 pub const cloudflare_ranges = @import("deploy/cloudflare_ranges.zig");
 
 // Components, in build order.
@@ -37,6 +38,7 @@ test {
     _ = io;
     _ = config;
     _ = overflow_user;
+    _ = secret_file;
     _ = cloudflare_ranges;
     _ = sso;
     _ = net;

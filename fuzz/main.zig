@@ -790,7 +790,15 @@ const ConfigModel = struct {
     socket_path_len: u32,
     connections_max: u32,
     proxy_user: u32,
+    client_id: [cc.constants.sso_client_id_size_max]u8,
+    client_id_len: u32,
 };
+
+/// The fields after the client ID, the same in every generated file.
+const config_rest = "    .eve_callback_url = \"https://auth.example.org/sso/callback\",\n" ++
+    "    .eve_client_secret_file = \"/run/secrets/eve-client-secret\",\n" ++
+    "    .valkey_password_file = \"/run/secrets/valkey-password\",\n" ++
+    "    .ca_bundle_file = \"/etc/pki/tls/certs/ca-bundle.crt\",\n";
 
 /// How a config input was made, so the result can be judged.
 const ConfigKind = enum(u8) { valid, mutated, random_bytes, random_tokens, many_fields, heavy };
@@ -819,10 +827,11 @@ const ConfigCounts = struct {
 };
 
 comptime {
-    // A generated file is the path, a limit and a user ID of at most ten digits each and
-    // under 96 bytes of ZON around them, so it always fits: configGenerate's print can't
-    // fail.
-    assert(cc.constants.config_socket_path_max + 10 + 10 + 96 < config_file_size_max);
+    // A generated file is the path, a limit and a user ID of at most ten digits each, a
+    // client ID, the fixed fields after it and under 128 bytes of ZON around them, so it
+    // always fits: configGenerate's print can't fail.
+    assert(cc.constants.config_socket_path_max + 10 + 10 + 128 + cc.constants.sso_client_id_size_max +
+        config_rest.len < config_file_size_max);
 }
 
 /// Writes a valid config file into `buffer` and returns its length and the values in it.
@@ -842,11 +851,15 @@ fn configGenerate(random: std.Random, buffer: *[config_file_size_max:0]u8, model
         1 => std.math.maxInt(u32) - 1,
         else => random.uintLessThan(u32, std.math.maxInt(u32)),
     };
+    const id_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
+    model.client_id_len = random.intRangeAtMost(u32, 1, cc.constants.sso_client_id_size_max);
+    for (model.client_id[0..model.client_id_len]) |*byte| byte.* = id_chars[random.uintLessThan(u32, id_chars.len)];
     const path = model.socket_path[0..model.socket_path_len];
     const written = std.mem.print(
         buffer,
-        ".{{\n    .socket_path = \"{s}\",\n    .connections_max = {d},\n    .proxy_user = {d},\n}}\n",
-        .{ path, model.connections_max, model.proxy_user },
+        ".{{\n    .socket_path = \"{s}\",\n    .connections_max = {d},\n    .proxy_user = {d},\n" ++
+            "    .eve_client_id = \"{s}\",\n" ++ config_rest ++ "}}\n",
+        .{ path, model.connections_max, model.proxy_user, model.client_id[0..model.client_id_len] },
     ) catch unreachable; // The comptime block above proves it fits.
     assert(written.len < config_file_size_max);
     assert(index == model.socket_path_len);
@@ -1049,6 +1062,7 @@ fn configStep(random: std.Random, buffer: *[config_file_size_max:0]u8, scratch: 
     if (!std.mem.eql(u8, parsed.socketPath(), model.socket_path[0..model.socket_path_len])) return error.Mismatch;
     if (parsed.connections_max != model.connections_max) return error.Mismatch;
     if (parsed.proxy_user != model.proxy_user) return error.Mismatch;
+    if (!std.mem.eql(u8, parsed.eveClientId(), model.client_id[0..model.client_id_len])) return error.Mismatch;
 }
 
 fn runConfig(seed: u64) FuzzError!void {

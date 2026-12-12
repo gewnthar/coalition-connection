@@ -809,12 +809,13 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             return self.active;
         }
 
-        /// Stops the Valkey driver once the server stops and no wait is left: a login after
-        /// this is answered 503 at once.
+        /// Stops the Valkey driver and the signing key fetches once the server stops and no
+        /// wait is left: a login after this is answered 503 at once.
         pub fn stopDriver(self: *Self, now: u64) void {
             assert(!self.driver_stopped);
             assert(self.active == 0);
             self.driver_stopped = true;
+            self.outgoing.stopKeys();
             self.driver.stop(now);
         }
 

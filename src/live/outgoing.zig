@@ -71,6 +71,9 @@ pub fn Outgoing(comptime Pool: type) type {
         ready: [requests_max]Done = undefined,
         ready_head: u32 = 0,
         ready_count: u32 = 0,
+        /// `stopKeys` ran: no key fetch starts again, so a stopping server isn't kept up by
+        /// fetches that each start as the last one ends.
+        keys_stopped: bool = false,
         counts: struct {
             polled: u64 = 0,
             /// Key fetches the pool refused; the next tick tries again.
@@ -113,8 +116,20 @@ pub fn Outgoing(comptime Pool: type) type {
                 const completion = self.pool.poll() orelse break;
                 self.handOver(completion);
             }
-            if (self.cache.fetchDue(now)) self.fetchKeys(now);
+            if (!self.keys_stopped and self.cache.fetchDue(now)) self.fetchKeys(now);
             assert(self.ready_count <= self.open);
+        }
+
+        /// Starts no key fetch from now on; one in flight still completes. For a server
+        /// stopping once no login waits: with SSO down, a failed fetch ends just as the
+        /// next falls due, so without this one would always be in flight.
+        pub fn stopKeys(self: *Self) void {
+            assert(!self.keys_stopped);
+            // At most one fetch is out, and none is started from here on.
+            var fetches: u32 = 0;
+            for (self.owners) |owner| fetches += @intFromBool(owner == .keys);
+            assert(fetches == @intFromBool(self.cache.fetching));
+            self.keys_stopped = true;
         }
 
         fn handOver(self: *Self, completion: pool_type.Completion) void {
@@ -302,4 +317,24 @@ test "outgoing: one slot is kept for the key fetch, so requests can't crowd it o
     outgoing.tick(keys.fetch_interval_ns + 1);
     try testing.expect(cache.fetching);
     outgoing.checkInvariants();
+}
+
+test "outgoing: after stopKeys no key fetch starts, and the one in flight still completes" {
+    var pool: HeldPool = .{};
+    var cache: keys.Cache = .{};
+    var outgoing: Outgoing(HeldPool) = .{ .pool = &pool, .cache = &cache };
+    outgoing.tick(0);
+    try testing.expect(cache.fetching);
+    outgoing.stopKeys();
+    // The fetch fails just as the next would fall due: with the keys stopped, none starts.
+    pool.released = 1;
+    const later = keys.fetch_interval_ns;
+    outgoing.tick(later);
+    outgoing.checkInvariants();
+    try testing.expect(!cache.fetching);
+    try testing.expectEqual(@as(u64, 1), cache.counts.fetches);
+    try testing.expectEqual(@as(u64, 1), cache.counts.fetch_failed);
+    outgoing.tick(later * 3);
+    try testing.expect(!cache.fetching);
+    try testing.expectEqual(@as(u32, 0), pool.held_count);
 }

@@ -129,13 +129,22 @@ EVE client secret too before the first start:
 podman secret create coalition-connection-eve-client-secret <file>
 ```
 
+The config names the EVE application's client ID and its callback URL, exactly as
+registered on EVE's developer site: `https://<your site>/sso/callback`. The app reads the
+client secret and the Valkey password from the files the unit mounts at startup, and stops
+there, naming the file, when one is missing, readable by others or malformed. The image
+holds no CA bundle, so the unit mounts the host's
+(`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, kept by the `ca-certificates`
+package) read-only, and the app checks EVE's certificates against it; `check-host.sh`
+checks the host has one.
+
 The unit keeps Podman's default seccomp profile, and the host keeps its io_uring setting.
 Where either refuses io_uring (AlmaLinux 10 does by default), the server logs one line
-saying so and serves on epoll. A stop drains every connection, which takes up to 191 s
-with the default timeouts, so Podman waits 200 s before killing it and systemd waits
-longer. On a shutdown, though, the service user's whole systemd instance
+saying so and serves on epoll. A stop drains every connection, which takes up to 236 s
+with the default timeouts and the login's 45 s waits, so Podman waits 250 s before killing
+it and systemd waits longer. On a shutdown, though, the service user's whole systemd instance
 (`user@<uid>.service`) is stopped within its own timeout, 120 s by default, which cuts a
-long drain short; a root drop-in raising that unit's `TimeoutStopSec=` above 230 s keeps
+long drain short; a root drop-in raising that unit's `TimeoutStopSec=` above 280 s keeps
 it whole. nginx starts after the app, so when both stop together, as on a shutdown,
 systemd stops nginx first and nothing new arrives while the app drains; stopping or
 restarting the app alone leaves nginx running, answering with errors until it is back.

@@ -7,7 +7,11 @@
 //! 0700 under /tmp), writes the result there as a 0600 file, and starts the server on it.
 //! The check's own requests stand in for nginx's, so it also rewrites the example's proxy
 //! user to the user the check runs as; the server closes every connection from anyone
-//! else. Everything else in the example reaches the server unchanged.
+//! else. The example's secret files are the unit's mounts, so the check writes a made-up
+//! EVE client secret and Valkey password as 0600 files in its directory and points the
+//! config at them, and points the CA bundle at this machine's own (Debian's or RHEL's
+//! path). Everything else in the example reaches the server unchanged; with no Valkey to
+//! reach and the made-up client, the server keeps serving the page.
 //!
 //! The server must print its version line once it is ready, answer a kept-alive GET of /
 //! with 200 OK, then on SIGTERM close that connection (the client reads to end of stream)
@@ -31,6 +35,17 @@ const example_socket_path = "\"/run/coalition-connection/app.sock\"";
 /// The example's proxy user, which the check replaces with its own. It must appear exactly
 /// once.
 const example_proxy_user = ".proxy_user = 101,";
+/// The example's secret and bundle files, which the check replaces. Each must appear
+/// exactly once.
+const example_secret_file = "\"/run/secrets/eve-client-secret\"";
+const example_password_file = "\"/run/secrets/valkey-password\"";
+const example_bundle_file = "\"/etc/pki/tls/certs/ca-bundle.crt\"";
+/// The system CA bundle's paths on Debian and on RHEL; the first that exists is used.
+const bundle_paths = [_][:0]const u8{ "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt" };
+/// The made-up secrets: letters and digits, as the server requires, with the newline a
+/// secret file usually ends with.
+const made_up_secret = "madeUpEveClientSecret0123456789\n";
+const made_up_password = "madeUpValkeyPassword0123456789abcdef\n";
 
 /// The largest config handled. Reason: the config file's own limit (4 KiB), with room.
 const config_size_max: u32 = 16 * 1024;
@@ -68,6 +83,8 @@ const Paths = struct {
     config: [80:0]u8 = @splat(0),
     socket: [80:0]u8 = @splat(0),
     lock: [96:0]u8 = @splat(0),
+    secret: [80:0]u8 = @splat(0),
+    password: [80:0]u8 = @splat(0),
 };
 
 /// The server child: its pid and the read ends of its stdout and stderr.
@@ -131,6 +148,8 @@ fn makePaths(paths: *Paths) CheckError!void {
     _ = std.fmt.bufPrintSentinel(&paths.config, "{s}/config.zon", .{dir}, 0) catch return error.SetupFailed;
     const socket = std.fmt.bufPrintSentinel(&paths.socket, "{s}/app.sock", .{dir}, 0) catch return error.SetupFailed;
     _ = std.fmt.bufPrintSentinel(&paths.lock, "{s}.lock", .{socket}, 0) catch return error.SetupFailed;
+    _ = std.fmt.bufPrintSentinel(&paths.secret, "{s}/eve-client-secret", .{dir}, 0) catch return error.SetupFailed;
+    _ = std.fmt.bufPrintSentinel(&paths.password, "{s}/valkey-password", .{dir}, 0) catch return error.SetupFailed;
     if (linux.errno(linux.mkdir(dir, 0o700)) != .SUCCESS) return error.SetupFailed;
     assert(paths.dir[0] == '/' and paths.socket[0] == '/');
     // The server takes a socket path of at most 107 bytes (sun_path less its NUL).
@@ -144,6 +163,8 @@ fn removePaths(paths: *const Paths) void {
     _ = linux.unlink(&paths.config);
     _ = linux.unlink(&paths.socket);
     _ = linux.unlink(&paths.lock);
+    _ = linux.unlink(&paths.secret);
+    _ = linux.unlink(&paths.password);
     if (linux.errno(linux.rmdir(&paths.dir)) != .SUCCESS) {
         std.debug.print("serve_check: {s}: rmdir failed\n", .{std.mem.sliceTo(&paths.dir, 0)});
     }
@@ -183,34 +204,68 @@ fn check(server: [:0]const u8, example: [:0]const u8, version: []const u8, io: I
     }
 }
 
-/// Reads the example config, replaces its socket path and its proxy user with the check's
-/// own, and writes it as a 0600 file in the check's directory.
+/// Reads the example config, replaces its socket path, its proxy user and its files with
+/// the check's own, writes the made-up secrets, and writes the config as a 0600 file in the
+/// check's directory.
 fn writeConfig(example: [:0]const u8, paths: *const Paths) CheckError!void {
     assert(example.len > 0);
+    assert(paths.dir[0] == '/');
     var source: [config_size_max]u8 = undefined;
     const fd = try openFile(example, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     const len = len: {
         defer _ = linux.close(fd);
         break :len readAll(fd, &source) catch return error.ConfigUnusable;
     };
-    // The socket path and its two quotes.
-    var socket_quoted: [@typeInfo(@TypeOf(paths.socket)).array.len + 2]u8 = undefined;
-    const socket = std.fmt.bufPrint(&socket_quoted, "\"{s}\"", .{std.mem.sliceTo(&paths.socket, 0)}) catch
-        return error.ConfigUnusable;
+    try writeFile(&paths.secret, made_up_secret);
+    try writeFile(&paths.password, made_up_password);
     var user_field: [64]u8 = undefined;
     const user = std.fmt.bufPrint(&user_field, ".proxy_user = {d},", .{linux.geteuid()}) catch
         return error.ConfigUnusable;
-    var moved: [config_size_max + 128]u8 = undefined;
-    const with_socket = try replaceOnce(source[0..len], example_socket_path, socket, &moved);
-    var config: [config_size_max + 256]u8 = undefined;
-    const rewritten = try replaceOnce(with_socket, example_proxy_user, user, &config);
+    var quoted: [4][128]u8 = undefined;
+    const replacements = [_][2][]const u8{
+        .{ example_socket_path, try quote(&quoted[0], std.mem.sliceTo(&paths.socket, 0)) },
+        .{ example_proxy_user, user },
+        .{ example_secret_file, try quote(&quoted[1], std.mem.sliceTo(&paths.secret, 0)) },
+        .{ example_password_file, try quote(&quoted[2], std.mem.sliceTo(&paths.password, 0)) },
+        .{ example_bundle_file, try quote(&quoted[3], try systemBundle()) },
+    };
+    // Two buffers, written in turn: each replacement reads the one the last wrote.
+    var buffers: [2][config_size_max + 1024]u8 = undefined;
+    var text: []const u8 = source[0..len];
+    for (replacements, 0..) |pair, index| {
+        text = try replaceOnce(text, pair[0], pair[1], &buffers[index % 2]);
+    }
+    try writeFile(&paths.config, text);
+}
+
+/// `text` between double quotes, in `out`.
+fn quote(out: []u8, text: []const u8) CheckError![]const u8 {
+    assert(text.len > 0);
+    assert(out.len > text.len + 2);
+    return std.fmt.bufPrint(out, "\"{s}\"", .{text}) catch error.ConfigUnusable;
+}
+
+/// The first of `bundle_paths` that exists here.
+fn systemBundle() CheckError![]const u8 {
+    for (bundle_paths) |path| {
+        if (linux.errno(linux.access(path, linux.R_OK)) == .SUCCESS) return path;
+    }
+    std.debug.print("serve_check: no system CA bundle at any of {d} paths\n", .{bundle_paths.len});
+    return error.SetupFailed;
+}
+
+/// Writes `bytes` as a new 0600 file at `path`, which the server requires of its config
+/// and its secrets.
+fn writeFile(path: [*:0]const u8, bytes: []const u8) CheckError!void {
+    assert(path[0] == '/');
+    assert(bytes.len > 0);
     const flags: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true };
-    const out = try openFile(&paths.config, flags, 0o600);
+    const out = try openFile(path, flags, 0o600);
     defer _ = linux.close(out);
     // The mode bits the umask removes are all outside 0600, but the server refuses any
     // other mode, so it is set explicitly.
     if (linux.errno(linux.fchmod(out, 0o600)) != .SUCCESS) return error.SetupFailed;
-    try writeAll(out, rewritten);
+    try writeAll(out, bytes);
 }
 
 /// Writes `text` into `out` with its one `needle` replaced by `replacement`, and returns the

@@ -34,13 +34,27 @@ example's `/run/coalition-connection` is the service's, so once the first line h
 The server accepts connections only from the config's `proxy_user`, nginx's user in
 production, so the copy names you instead, letting your own requests through:
 
+The config also names two secret files, the EVE client secret and the Valkey password
+(letters and digits, at least 32), and the CA bundle the server checks EVE's certificates
+against; the copy points them at files of your own and at your system's bundle (Debian's
+path here; RHEL's is the example's). The secrets must be readable by you alone:
+
 ```sh
 mkdir -m 700 zig-out/run
+openssl rand -hex 32 > zig-out/run/eve-client-secret
+openssl rand -hex 32 > zig-out/run/valkey-password
+chmod 600 zig-out/run/eve-client-secret zig-out/run/valkey-password
 sed -e "s|/run/coalition-connection/app.sock|$PWD/zig-out/run/app.sock|" \
-    -e "s|\.proxy_user = 101,|.proxy_user = $(id -u),|" docs/config.example.zon > zig-out/config.zon
+    -e "s|\.proxy_user = 101,|.proxy_user = $(id -u),|" \
+    -e "s|/run/secrets/|$PWD/zig-out/run/|" \
+    -e "s|/etc/pki/tls/certs/ca-bundle.crt|/etc/ssl/certs/ca-certificates.crt|" \
+    docs/config.example.zon > zig-out/config.zon
 chmod 600 zig-out/config.zon
 zig-out/bin/coalition-connection zig-out/config.zon
 ```
+
+With no Valkey on 127.0.0.1:6379 taking that password, `/login` answers 503; everything
+else is served as usual.
 
 The path must be absolute and at most 107 bytes, so check out the repository somewhere with
 a short path. The server prints its version once it is ready, then answers on the socket:
@@ -48,9 +62,9 @@ a short path. The server prints its version once it is ready, then answers on th
 gets the page. The header stands in for the client address nginx adds; without it the
 server still answers, and logs that the request named no client address. Ctrl-C or SIGTERM
 stops it: it closes idle connections, answers requests already arriving, and exits 0 once
-every connection is closed. A stop waits at most about three minutes for a slow client
-(the read and write timeouts and the retries after them), so a supervisor's stop timeout
-should allow that long. A second Ctrl-C stops it at once.
+every connection is closed. A stop waits at most about four minutes for a slow client
+(the read and write timeouts, a login's wait and the retries after them), so a
+supervisor's stop timeout should allow that long. A second Ctrl-C stops it at once.
 
 The server runs on io_uring where the kernel allows it and on epoll where it doesn't:
 RHEL 10 and AlmaLinux 10 switch io_uring off (`kernel.io_uring_disabled=2`), and container

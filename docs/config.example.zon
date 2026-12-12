@@ -16,4 +16,15 @@
     // other user, so only nginx reaches it. 101 is the nginx user of the official nginx
     // image. Not 4294967295, and not the kernel's overflow user.
     .proxy_user = 101,
+    // The EVE application's client ID and callback URL, exactly as registered on EVE's
+    // developer site (https://developers.eveonline.com). The callback must be https, on
+    // the site's own name, at the path EVE sends the browser back to.
+    .eve_client_id = "0123456789abcdef0123456789abcdef",
+    .eve_callback_url = "https://auth.example.org/sso/callback",
+    // Files read once at startup, where the app's unit mounts them: the EVE client secret
+    // and the Valkey password (Podman secrets, readable by the app's user alone; a
+    // trailing newline is dropped), and the host's CA bundle, mounted read-only.
+    .eve_client_secret_file = "/run/secrets/eve-client-secret",
+    .valkey_password_file = "/run/secrets/valkey-password",
+    .ca_bundle_file = "/etc/pki/tls/certs/ca-bundle.crt",
 }

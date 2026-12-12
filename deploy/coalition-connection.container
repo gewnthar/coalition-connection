@@ -39,6 +39,11 @@ Ulimit=core=0
 
 # Its config, read-only. :Z labels it for the pod alone.
 Volume=%h/.config/coalition-connection/app:/etc/coalition-connection/app:ro,Z
+# The host's CA bundle, read once at startup to check EVE's certificates: the image has
+# none of its own, and the host's updates reach the app on its next start. Read-only and
+# never relabeled: it is the host's own file, whose cert_t label the container policy
+# lets containers read (the SELinux smoke test checks for denials).
+Volume=/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem:/etc/pki/tls/certs/ca-bundle.crt:ro
 # The directory it makes its socket in, the one volume it may write.
 Volume=coalition-connection-run.volume:/run/coalition-connection:Z
 # The Postgres and Valkey passwords and the EVE client secret, readable by the app's user
@@ -47,15 +52,16 @@ Secret=coalition-connection-postgres-password,type=mount,target=/run/secrets/pos
 Secret=coalition-connection-valkey-password,type=mount,target=/run/secrets/valkey-password,uid=10001,gid=10001,mode=0400
 Secret=coalition-connection-eve-client-secret,type=mount,target=/run/secrets/eve-client-secret,uid=10001,gid=10001,mode=0400
 
-# A graceful stop drains every connection, which takes up to 191 s with the default
-# timeouts. Podman would kill it 10 s after SIGTERM by default, so it waits 200 s.
-StopTimeout=200
+# A graceful stop drains every connection, which takes up to 236 s with the default
+# timeouts and the login's 45 s waits. Podman would kill it 10 s after SIGTERM by default,
+# so it waits 250 s.
+StopTimeout=250
 
 [Service]
 Restart=always
 LimitCORE=0
 # Above StopTimeout, so systemd never kills the stop Podman is still waiting on.
-TimeoutStopSec=230
+TimeoutStopSec=280
 
 [Install]
 WantedBy=default.target

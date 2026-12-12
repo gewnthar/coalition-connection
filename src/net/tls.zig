@@ -97,6 +97,22 @@ pub const Trust = struct {
         if (self.bundle.map.count() == 0) return error.BundleEmpty;
         assert(self.bundle.bytes.items.len > 0);
     }
+
+    /// Reads the CA bundle at the absolute path `path`, a PEM file of certificates, as the
+    /// server does: its container has no system bundle of its own, so the deployment mounts
+    /// the host's. Startup only: `gpa` is the startup allocator.
+    pub fn loadFile(self: *Trust, gpa: std.mem.Allocator, io: std.Io, path: []const u8) LoadFileError!void {
+        assert(self.bundle.bytes.items.len == 0);
+        assert(path.len > 1 and path[0] == '/');
+        try self.bundle.addCertsFromFilePathAbsolute(gpa, io, std.Io.Clock.real.now(io), path);
+        if (self.bundle.map.count() == 0) return error.BundleEmpty;
+        assert(self.bundle.bytes.items.len > 0);
+    }
+};
+
+pub const LoadFileError = Bundle.AddCertsFromFilePathError || error{
+    /// The file holds no certificate that hasn't expired.
+    BundleEmpty,
 };
 
 /// How long each step may take; tests shorten them.
@@ -308,6 +324,38 @@ test "tls: the system CA bundle loads" {
     const fetch = try TestFetch.create(.{});
     defer fetch.destroy();
     try testing.expect(fetch.trust.bundle.map.count() > 0);
+}
+
+test "tls: loadFile reads a PEM bundle by path, and refuses a missing or empty one" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // Debian's and RHEL's paths for the system bundle; the build machines have one.
+    const paths = [_][]const u8{ "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt" };
+    var loaded = false;
+    for (paths) |path| {
+        var trust: Trust = .{};
+        trust.loadFile(testing.allocator, io, path) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer trust.bundle.deinit(testing.allocator);
+        try testing.expect(trust.bundle.map.count() > 0);
+        loaded = true;
+    }
+    try testing.expect(loaded);
+    var missing: Trust = .{};
+    try testing.expectError(error.FileNotFound, missing.loadFile(testing.allocator, io, "/nonexistent/ca-bundle.crt"));
+    // An empty regular file holds no certificate.
+    var random: [8]u8 = undefined;
+    try testing.expectEqual(random.len, linux.getrandom(&random, random.len, 0));
+    var name: [48:0]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&name, "/tmp/tls-empty-{x}", .{&random}, 0);
+    const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    _ = linux.close(@intCast(rc));
+    defer _ = linux.unlink(path);
+    var empty: Trust = .{};
+    try testing.expectError(error.BundleEmpty, empty.loadFile(testing.allocator, io, path));
+    empty.bundle.deinit(testing.allocator);
 }
 
 test "tls: a name that isn't a host name is refused before any lookup" {
