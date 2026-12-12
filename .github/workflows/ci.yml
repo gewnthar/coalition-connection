@@ -419,17 +419,18 @@ jobs:
           app_has '^Requires=.*valkey\.service' "a start that requires Valkey"
           app_has '^After=.*postgres\.service' "a start after Postgres"
           app_has '^After=.*valkey\.service' "a start after Valkey"
-          app_has '(^| )--stop-timeout[= ]200( |$)' "Podman's 200 s wait for a graceful stop"
+          app_has '(^| )--stop-timeout[= ]250( |$)' "Podman's 250 s wait for a graceful stop"
+          app_has '(^| )(-v|--volume)[= ]/etc/pki/ca-trust/extracted/pem/tls-ca-bundle\.pem:/etc/pki/tls/certs/ca-bundle\.crt:ro( |$)' "the host's CA bundle, read-only"
           app_has ' /etc/coalition-connection/app/config\.zon$' "the config file as its argument"
-          # A graceful stop takes up to 191 s with the default timeouts; Podman waits 200 s
-          # and systemd must wait longer than Podman.
+          # A graceful stop takes up to 236 s with the default timeouts and the login's wait;
+          # Podman waits 250 s and systemd must wait longer than Podman.
           # systemd takes the last TimeoutStopSec= line.
           stop=$(sed -n 's/^TimeoutStopSec=//p' "$RUNNER_TEMP/app.service" | tail -n 1)
           case "$stop" in
             '' | *[!0-9]*) echo "coalition-connection.service's TimeoutStopSec isn't plain seconds: '$stop'" >&2; exit 1 ;;
           esac
-          if [ "$stop" -le 200 ]; then
-            echo "coalition-connection.service's TimeoutStopSec ($stop) must be above its 200 s stop timeout" >&2
+          if [ "$stop" -le 250 ]; then
+            echo "coalition-connection.service's TimeoutStopSec ($stop) must be above its 250 s stop timeout" >&2
             exit 1
           fi
           # Never privileged, never unlabeled, never a port of its own, never a changed seccomp
