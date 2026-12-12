@@ -165,8 +165,10 @@ const Workload = struct {
     counts: Counts,
 };
 
-fn percent(w: *Workload, chance: u32) bool {
-    assert(chance <= 100);
+/// True on `chance` percent of draws. Every caller names its chance at compile time, so the
+/// check runs there: 0 or 100 would leave one of the caller's branches never drawn.
+fn percent(w: *Workload, comptime chance: u32) bool {
+    comptime assert(chance > 0 and chance < 100);
     assert(w.step <= steps_total);
     return w.random.random().uintLessThan(u32, 100) < chance;
 }
