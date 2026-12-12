@@ -8,7 +8,9 @@
 #
 # Run it as root. The units directory (by default the one this script is in) holds the
 # .container units; the Podman secrets their Secret= lines name must exist for the service
-# user, and the host's CA bundle, which the app's unit copies on every start, must exist. Each failed check prints what is wrong and the command that fixes it. Every check
+# user, and the host's CA bundle, which the app's unit copies on every start, must exist,
+# as must Postgres's init script in the user's config. Each failed check prints what is
+# wrong and the command that fixes it. Every check
 # runs, and the script exits 1 if any failed, 2 on a usage error, and 0 when all passed.
 set -eu
 
@@ -289,6 +291,20 @@ check_user() {
     check_subids /etc/subuid --add-subuids "$uid"
     check_subids /etc/subgid --add-subgids "$uid"
     check_secrets "$uid" "$home"
+    check_postgres_init "$home"
+}
+
+# $1 the service user's home. Postgres runs the script that makes the app's role only on
+# the first start, from a fresh data volume; without it that start makes no role, and
+# nothing makes it later.
+check_postgres_init() {
+    script="$1/.config/coalition-connection/postgres/app-role.sh"
+    if [ -f "$script" ] && [ -s "$script" ]; then
+        say "Postgres's init script $script exists"
+    else
+        fail "no Postgres init script at $script, which makes the app's role on the first start" \
+            "as $user: mkdir -p ~/.config/coalition-connection/postgres && cp deploy/postgres/app-role.sh ~/.config/coalition-connection/postgres/"
+    fi
 }
 
 # The host's CA bundle, which the app's unit copies beside its config on every start.

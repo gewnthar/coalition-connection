@@ -18,7 +18,9 @@ Image=docker.io/library/postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c
 Pod=coalition-connection.pod
 
 # The image's own unprivileged postgres user and group. Its entrypoint makes the database
-# on the first start, as this user, from the variables below.
+# on the first start, as this user, from the variables below: POSTGRES_USER is the
+# superuser, which stays with the admin for backups and upgrades, and postgres/app-role.sh
+# then makes the app's own role, which owns the database.
 User=999
 Group=999
 Environment=POSTGRES_USER=coalition
@@ -41,8 +43,12 @@ Ulimit=core=0
 # The data, on its own named volume. :Z labels it for the pod alone. Postgres 18's image
 # keeps its data in a directory per major release under this mount.
 Volume=coalition-connection-postgres.volume:/var/lib/postgresql:Z
-# The password, readable by the postgres user alone and never in a unit or the image.
+# The script the entrypoint runs once, on a fresh data volume, to make the app's role.
+Volume=%h/.config/coalition-connection/postgres:/docker-entrypoint-initdb.d:ro,Z
+# The superuser's password and the app role's, readable by the postgres user alone and
+# never in a unit or the image. The second is read only on the first start.
 Secret=coalition-connection-postgres-password,type=mount,target=/run/secrets/postgres-password,uid=999,gid=999,mode=0400
+Secret=coalition-connection-postgres-app-password,type=mount,target=/run/secrets/postgres-app-password,uid=999,gid=999,mode=0400
 
 # Healthy once the server itself takes connections on 127.0.0.1, which the first start's
 # temporary server never does. systemd counts the unit started only then, so the app
