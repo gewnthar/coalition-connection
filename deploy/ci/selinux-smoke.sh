@@ -20,7 +20,8 @@
 #      which nginx must close unanswered, logged under that real source address;
 #   4. checks Postgres and Valkey: healthy before the app started, reachable on 127.0.0.1
 #      inside the pod with the password and refused without it, and not reachable from
-#      the host at all;
+#      the host at all; and that the app's own Postgres role can make a table in its
+#      database but can't make a role or connect to another database;
 #   5. runs the Cloudflare ranges refresh as its timer would, six times, through
 #      deploy/ci/ranges-smoke.sh: installed, unchanged, and refused twice with every old
 #      file kept;
@@ -38,6 +39,7 @@
 # $1 is a directory holding: check-host.sh (from deploy/), ranges-smoke.sh (from deploy/ci/),
 # app-image.tar (the app's image, `docker save`d), units/ (the Quadlet units from deploy/,
 # the pod's among them), valkey/ (valkey.conf, start.sh and health.sh from deploy/valkey/),
+# postgres/ (app-role.sh from deploy/postgres/),
 # nginx/ (nginx.conf, site-hosts.map, real-ip.conf and ranges.geo
 # from deploy/ and deploy/ci/), firewalld/ (cloudflare-ipv4.xml and cloudflare-ipv6.xml
 # from deploy/ci/) and ranges/ (what ranges-smoke.sh says).
@@ -106,6 +108,39 @@ postgres_query() {
         "$1; exec psql -w -X -tA $2 -U coalition -d coalition -c 'select 1'" 2>&1
 }
 
+# $1 the database; $2 the SQL, holding no single quote. Runs it on 127.0.0.1
+# inside the pod as the app's role, with its password from its secret, and prints psql's
+# output and errors.
+app_role_query() {
+    as_user podman exec coalition-connection-postgres sh -c \
+        "export PGPASSWORD=\$(cat /run/secrets/postgres-app-password); exec psql -w -X -tA -v ON_ERROR_STOP=1 -h 127.0.0.1 -U coalition_app -d $1 -c '$2'" 2>&1
+}
+
+# The app's own role, made on the fresh volume, signs in with its password, can make a
+# table in its database, and can neither make a role nor connect to another database.
+check_app_role() {
+    reply=$(app_role_query coalition 'create table smoke (id int); drop table smoke; select current_user') ||
+        true
+    [ "$(echo "$reply" | tail -n 1)" = coalition_app ] ||
+        fail "the app's role couldn't make a table in its database: $reply"
+    reply=$(app_role_query coalition 'select rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls from pg_roles where rolname = current_user') ||
+        true
+    [ "$reply" = 'f|f|f|f|f' ] || fail "the app's role holds a right it shouldn't: $reply"
+    reply=$(app_role_query coalition 'create role smoke') || true
+    echo "$reply" | grep -q 'permission denied to create role' ||
+        fail "the app's role made a role: $reply"
+    for database in postgres template1; do
+        reply=$(app_role_query "$database" 'select 1') || true
+        echo "$reply" | grep -q "permission denied for database \"$database\"" ||
+            fail "the app's role connected to the $database database: $reply"
+    done
+    reply=$(as_user podman exec coalition-connection-postgres sh -c \
+        "export PGPASSWORD=wrong-password; exec psql -w -X -tA -h 127.0.0.1 -U coalition_app -d coalition -c 'select 1'" 2>&1) ||
+        true
+    echo "$reply" | grep -q 'password authentication failed' ||
+        fail "Postgres didn't refuse the app's role a wrong password: $reply"
+}
+
 # $1 the commands, one per line, the last with no newline. Prints valkey-cli's replies from 127.0.0.1 inside the pod.
 valkey_send() {
     printf '%s\n' "$1" | as_user podman exec -i coalition-connection-valkey valkey-cli -h 127.0.0.1 -p 6379
@@ -139,7 +174,7 @@ check_stores() {
     # shellcheck disable=SC2016 # expanded inside the container, not here
     reply=$(postgres_query 'export PGPASSWORD=$(cat /run/secrets/postgres-password)' '-h 127.0.0.1') ||
         true
-    [ "$reply" = 1 ] || fail "Postgres didn't answer the app's user with its password: $reply"
+    [ "$reply" = 1 ] || fail "Postgres didn't answer the superuser with its password: $reply"
     reply=$(postgres_query 'export PGPASSWORD=wrong-password' '-h 127.0.0.1') || true
     echo "$reply" | grep -q 'password authentication failed' ||
         fail "Postgres didn't refuse a wrong password: $reply"
@@ -198,7 +233,8 @@ units="$home/.config/containers/systemd"
 work=$(mktemp -d)
 chmod 0755 "$work"
 config="$home/.config/coalition-connection"
-mkdir -p "$config/app" "$config/nginx/cloudflare" "$config/valkey" "$home/.config/containers/systemd"
+mkdir -p "$config/app" "$config/nginx/cloudflare" "$config/valkey" "$config/postgres" \
+    "$home/.config/containers/systemd"
 # A made-up EVE client: /login needs only its ID and callback, and never reaches EVE.
 eve_client_id=0123456789abcdef0123456789abcdef
 cat > "$config/app/config.zon" <<ZON
@@ -217,6 +253,7 @@ cp "$files/nginx/nginx.conf" "$files/nginx/site-hosts.map" "$config/nginx/"
 cp "$files/nginx/real-ip.conf" "$files/nginx/ranges.geo" "$config/nginx/cloudflare/"
 cp "$files"/units/* "$home/.config/containers/systemd/"
 cp "$files"/valkey/* "$config/valkey/"
+cp "$files"/postgres/* "$config/postgres/"
 # Throwaway certificates: the origin certificate for the site's name, and a CA standing in
 # for the zone's origin-pull CA with a client certificate it signed.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$host" \
@@ -229,6 +266,7 @@ openssl x509 -req -days 1 -in "$work/client.csr" -CA "$config/nginx/cloudflare/o
     -CAkey "$work/ca.key" -CAcreateserial -out "$work/client.crt" 2> /dev/null
 openssl rand -hex 32 > "$work/valkey-password"
 openssl rand -hex 32 > "$work/postgres-password"
+openssl rand -hex 32 > "$work/postgres-app-password"
 openssl rand -hex 32 > "$work/eve-client-secret"
 cp "$files/app-image.tar" "$work/"
 chown -R "$user:$user" "$home/.config" "$work"
@@ -261,6 +299,15 @@ for line in "short doesn't linger" "short has 100 ids in /etc/subuid" "short has
 done
 userdel short
 
+# The host check without Postgres's init script: it must report it missing.
+mv "$config/postgres/app-role.sh" "$work/app-role.sh"
+status=0
+checked=$(sh "$files/check-host.sh" "$user" "$units") || status=$?
+mv "$work/app-role.sh" "$config/postgres/app-role.sh"
+[ "$status" -eq 1 ] || fail "the host check exited $status without Postgres's init script, not 1"
+echo "$checked" | grep -qxF "check-host: FAIL: no Postgres init script at $config/postgres/app-role.sh, which makes the app's role on the first start" ||
+    fail "the host check didn't report Postgres's init script missing"
+
 # The host check, before the secrets and the forward exist: it must fail, naming each
 # secret the units name and the forward, and nothing else.
 status=0
@@ -270,14 +317,14 @@ echo "$checked"
 missing=$(echo "$checked" | grep '^check-host: FAIL: ' | sort)
 expected=$({
     for name in coalition-connection-eve-client-secret coalition-connection-origin-cert \
-        coalition-connection-origin-key coalition-connection-postgres-password \
-        coalition-connection-valkey-password; do
+        coalition-connection-origin-key coalition-connection-postgres-app-password \
+        coalition-connection-postgres-password coalition-connection-valkey-password; do
         echo "check-host: FAIL: $user has no Podman secret named $name"
     done
     echo "check-host: FAIL: $forward_missing (now: no, permanent: no)"
 } | sort)
 [ "$missing" = "$expected" ] ||
-    fail "the host check didn't fail on exactly the five missing secrets and the missing forward"
+    fail "the host check didn't fail on exactly the six missing secrets and the missing forward"
 
 # The forward in the running config alone, which a reload or reboot would drop: the host
 # check must still fail on it.
@@ -298,6 +345,7 @@ as_user podman secret create coalition-connection-origin-cert "$work/origin.crt"
 as_user podman secret create coalition-connection-origin-key "$work/origin.key" > /dev/null
 as_user podman secret create coalition-connection-valkey-password "$work/valkey-password" > /dev/null
 as_user podman secret create coalition-connection-postgres-password "$work/postgres-password" > /dev/null
+as_user podman secret create coalition-connection-postgres-app-password "$work/postgres-app-password" > /dev/null
 as_user podman secret create coalition-connection-eve-client-secret "$work/eve-client-secret" > /dev/null
 sh "$files/check-host.sh" "$user" "$units" || fail "the host check failed with every secret and the forward made"
 
@@ -438,6 +486,7 @@ echo "$access"
 
 say "Postgres and Valkey"
 check_stores
+check_app_role
 
 say "the Cloudflare ranges refresh"
 sh "$files/ranges-smoke.sh" "$files" "$user" "$work" "$host" "$gateway" "$inside" ||

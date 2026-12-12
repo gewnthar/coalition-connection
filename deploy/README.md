@@ -14,6 +14,7 @@ This folder holds the units as they are written. The units need Podman 5.1 or la
 | `nginx/nginx.conf` | nginx's config | `~/.config/coalition-connection/nginx/` | - |
 | `postgres.container` | Postgres, on 127.0.0.1 inside the pod only | `~/.config/containers/systemd/` | `postgres.service` |
 | `coalition-connection-postgres.volume` | Postgres's data | `~/.config/containers/systemd/` | `coalition-connection-postgres-volume.service` |
+| `postgres/` | `app-role.sh`, which makes the app's own Postgres role on a fresh data volume | `~/.config/coalition-connection/postgres/` | - |
 | `valkey.container` | Valkey, on 127.0.0.1 inside the pod only | `~/.config/containers/systemd/` | `valkey.service` |
 | `coalition-connection-valkey.volume` | Valkey's snapshots | `~/.config/containers/systemd/` | `coalition-connection-valkey-volume.service` |
 | `valkey/` | Valkey's config (`valkey.conf`), its start script and its health check | `~/.config/coalition-connection/valkey/` | - |
@@ -48,22 +49,48 @@ Both run the images' own unprivileged users, 999, with read-only roots and no
 capabilities, and listen on 127.0.0.1 inside the pod: the pod publishes nginx's port alone,
 so nothing outside the pod reaches either. Each keeps its data on a named volume of its
 own, labeled `:Z`, and each reads its password from a Podman secret readable by its user
-alone; the app's unit mounts both passwords for the app's user. Make both secrets before
-the first start, from long random passwords of letters and digits only (Valkey refuses any
-other, and one shorter than 32 characters):
+alone. Make the three secrets before the first start, from long random passwords of
+letters and digits only (Valkey refuses any other, and one shorter than 32 characters):
 
 ```sh
 openssl rand -hex 32 > postgres-password
+openssl rand -hex 32 > postgres-app-password
 openssl rand -hex 32 > valkey-password
 podman secret create coalition-connection-postgres-password postgres-password
+podman secret create coalition-connection-postgres-app-password postgres-app-password
 podman secret create coalition-connection-valkey-password valkey-password
-shred -u postgres-password valkey-password
+shred -u postgres-password postgres-app-password valkey-password
 ```
 
-Postgres makes the `coalition` user and database on its first start, and asks for the
-password on every connection, its local socket's too. That user is the database's
-superuser for now; the app gets a role of its own, without superuser rights, when its
-first tables arrive. Valkey's default user is off; the
+Postgres has two passwords:
+
+| Secret | Whose | Mounted for |
+| --- | --- | --- |
+| `coalition-connection-postgres-password` | `coalition`, the superuser: backups, upgrades and anything else an admin does | Postgres alone |
+| `coalition-connection-postgres-app-password` | `coalition_app`, the app's own role | Postgres (read on the first start) and the app |
+
+On its first start Postgres makes the `coalition` superuser and the `coalition` database,
+then runs `postgres/app-role.sh`, which makes `coalition_app` and gives it the database.
+That role can make and change tables in its own database and nothing more: it is no
+superuser, can't create databases or roles, replicate or bypass row security, and only a
+superuser may connect to the `postgres` and `template1` databases. Postgres asks for the
+password on every connection, its local socket's too.
+
+The script runs only while the data volume is empty. On a volume made before it existed,
+make the secret as above, put `postgres/` in place and restart Postgres, then make the role
+by hand once, as the superuser:
+
+```sh
+podman exec -it coalition-connection-postgres sh -c \
+    'POSTGRES_USER=coalition POSTGRES_DB=coalition PGHOST=127.0.0.1 \
+    PGPASSWORD=$(cat /run/secrets/postgres-password) \
+    sh /docker-entrypoint-initdb.d/app-role.sh'
+```
+
+Tables the superuser made before then stay the superuser's; hand each to the app's role
+with `ALTER TABLE ... OWNER TO coalition_app`.
+
+Valkey's default user is off; the
 app signs in as the ACL user `coalition`, which may run every command but those in
 Valkey's `@dangerous` category (which also holds `INFO`, `CLIENT` and `SORT`). `valkey/start.sh` gives Valkey its config on standard input, so the password is never
 in a file or on a command line.
@@ -121,7 +148,7 @@ The image holds the static binary and nothing else, and runs as the app's user a
 10001. Its config goes in `~/.config/coalition-connection/app/config.zon`, owned by the
 service user and naming nginx's user, 101, as `proxy_user`
 ([docs/config.example.zon](../docs/config.example.zon) has every field). The unit mounts
-the Postgres and Valkey passwords ([Postgres and Valkey](#postgres-and-valkey) makes them)
+the app role's Postgres password and the Valkey password ([Postgres and Valkey](#postgres-and-valkey) makes them)
 and the EVE client secret as Podman secrets, readable by the app's user alone, so make the
 EVE client secret too before the first start:
 

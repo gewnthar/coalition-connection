@@ -413,7 +413,12 @@ jobs:
           app_has ':/run/coalition-connection:Z( |$)' "the socket directory, labeled"
           app_has 'coalition-connection-valkey-password,type=mount,target=/run/secrets/valkey-password,uid=10001,gid=10001,mode=0400' "the Valkey password as the app's secret"
           app_has 'coalition-connection-eve-client-secret,type=mount,target=/run/secrets/eve-client-secret,uid=10001,gid=10001,mode=0400' "the EVE client secret as the app's secret"
-          app_has 'coalition-connection-postgres-password,type=mount,target=/run/secrets/postgres-password,uid=10001,gid=10001,mode=0400' "the Postgres password as the app's secret"
+          app_has 'coalition-connection-postgres-app-password,type=mount,target=/run/secrets/postgres-app-password,uid=10001,gid=10001,mode=0400' "the app role's Postgres password as the app's secret"
+          # The superuser's password stays with Postgres and the admin.
+          if grep -q 'coalition-connection-postgres-password' "$RUNNER_TEMP/app.service"; then
+            echo "coalition-connection.service mounts the Postgres superuser's password" >&2
+            exit 1
+          fi
           # Postgres and Valkey healthy first, and still up while it drains.
           app_has '^Requires=.*postgres\.service' "a start that requires Postgres"
           app_has '^Requires=.*valkey\.service' "a start that requires Valkey"
@@ -517,6 +522,14 @@ jobs:
           }
           store_checks postgres.service /var/lib/postgresql \
             coalition-connection-postgres-password,type=mount,target=/run/secrets/postgres-password
+          # The app role's password and the script that makes the role on a fresh volume.
+          store_checks postgres.service /var/lib/postgresql \
+            coalition-connection-postgres-app-password,type=mount,target=/run/secrets/postgres-app-password
+          if ! grep -Eq -- '(^| )(-v|--volume)[= ][^ ]+/\.config/coalition-connection/postgres:/docker-entrypoint-initdb\.d:ro,Z( |$)' \
+            "$RUNNER_TEMP/store.exec"; then
+            echo "postgres.service is missing: postgres/ as its init folder, read-only and labeled" >&2
+            exit 1
+          fi
           store_checks valkey.service /data \
             coalition-connection-valkey-password,type=mount,target=/run/secrets/valkey-password
 
@@ -572,7 +585,7 @@ jobs:
         run: |
           set -euo pipefail
           shellcheck deploy/ci/selinux-smoke.sh deploy/ci/ranges-smoke.sh deploy/check-host.sh \
-            deploy/valkey/start.sh deploy/valkey/health.sh
+            deploy/valkey/start.sh deploy/valkey/health.sh deploy/postgres/app-role.sh
           # The runner's KVM device, opened to the job's user.
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
             sudo tee /etc/udev/rules.d/99-kvm.rules > /dev/null
@@ -599,6 +612,8 @@ jobs:
             deploy/coalition-connection-valkey.volume deploy/coalition-connection.pod "$smoke/units/"
           mkdir -p "$smoke/valkey"
           cp deploy/valkey/valkey.conf deploy/valkey/start.sh deploy/valkey/health.sh "$smoke/valkey/"
+          mkdir -p "$smoke/postgres"
+          cp deploy/postgres/app-role.sh "$smoke/postgres/"
           cp deploy/nginx/nginx.conf deploy/ci/site-hosts.map deploy/ci/real-ip.conf deploy/ci/ranges.geo "$smoke/nginx/"
           cp deploy/ci/cloudflare-ipv4.xml deploy/ci/cloudflare-ipv6.xml "$smoke/firewalld/"
           # A one-time SSH key: cloud-init's NoCloud seed gives its public half to the image's
