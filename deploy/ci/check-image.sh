@@ -29,7 +29,7 @@ cat > "$config/config.zon" <<'ZON'
     .eve_callback_url = "https://auth.example.org/sso/callback",
     .eve_client_secret_file = "/run/secrets/eve-client-secret",
     .valkey_password_file = "/run/secrets/valkey-password",
-    .ca_bundle_file = "/etc/pki/tls/certs/ca-bundle.crt",
+    .ca_bundle_file = "/etc/coalition-connection/app/ca-bundle.pem",
 }
 ZON
 chown 0:0 "$config" "$config/config.zon"
@@ -42,19 +42,21 @@ openssl rand -hex 32 > "$secrets/eve-client-secret"
 openssl rand -hex 32 > "$secrets/valkey-password"
 chown 10001:10001 "$secrets/eve-client-secret" "$secrets/valkey-password"
 chmod 0400 "$secrets/eve-client-secret" "$secrets/valkey-password"
-# The runner's CA bundle stands in for the host's, mounted where the unit mounts it.
+# The runner's CA bundle stands in for the host's, copied beside the config as the unit's
+# start copies it.
 bundle=/etc/ssl/certs/ca-certificates.crt
 [ -s "$bundle" ] || {
     echo "image check: the runner has no CA bundle at $bundle" >&2
     exit 1
 }
+install -m 0644 -o 0 -g 0 "$bundle" "$config/ca-bundle.pem"
 
 cleanup() { docker rm -f "$name" > /dev/null 2>&1 || true; }
 trap cleanup EXIT
 docker run -d --name "$name" --user 10001:10001 --read-only --cap-drop all \
     --security-opt no-new-privileges --ulimit core=0 --stop-timeout 250 \
     -v "$config:/etc/coalition-connection/app:ro" -v "$run:/run/coalition-connection" \
-    -v "$secrets:/run/secrets:ro" -v "$bundle:/etc/pki/tls/certs/ca-bundle.crt:ro" \
+    -v "$secrets:/run/secrets:ro" \
     "$image" /etc/coalition-connection/app/config.zon > /dev/null
 
 # Ready: the version line, within 20 s (40 polls).

@@ -23,8 +23,9 @@
     .eve_callback_url = "https://auth.example.org/sso/callback",
     // Files read once at startup, where the app's unit mounts them: the EVE client secret
     // and the Valkey password (Podman secrets, readable by the app's user alone; a
-    // trailing newline is dropped), and the host's CA bundle, mounted read-only.
+    // trailing newline is dropped), and the CA bundle the unit copies from the host's into
+    // the config's directory on every start.
     .eve_client_secret_file = "/run/secrets/eve-client-secret",
     .valkey_password_file = "/run/secrets/valkey-password",
-    .ca_bundle_file = "/etc/pki/tls/certs/ca-bundle.crt",
+    .ca_bundle_file = "/etc/coalition-connection/app/ca-bundle.pem",
 }

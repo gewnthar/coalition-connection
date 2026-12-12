@@ -210,7 +210,7 @@ cat > "$config/app/config.zon" <<ZON
     .eve_callback_url = "https://$host/sso/callback",
     .eve_client_secret_file = "/run/secrets/eve-client-secret",
     .valkey_password_file = "/run/secrets/valkey-password",
-    .ca_bundle_file = "/etc/pki/tls/certs/ca-bundle.crt",
+    .ca_bundle_file = "/etc/coalition-connection/app/ca-bundle.pem",
 }
 ZON
 cp "$files/nginx/nginx.conf" "$files/nginx/site-hosts.map" "$config/nginx/"

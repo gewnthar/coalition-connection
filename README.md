@@ -37,7 +37,7 @@ production, so the copy names you instead, letting your own requests through:
 The config also names two secret files, the EVE client secret and the Valkey password
 (letters and digits, at least 32), and the CA bundle the server checks EVE's certificates
 against; the copy points them at files of your own and at your system's bundle (Debian's
-path here; RHEL's is the example's). The secrets must be readable by you alone:
+path here; on RHEL it is /etc/pki/tls/certs/ca-bundle.crt). The secrets must be readable by you alone:
 
 ```sh
 mkdir -m 700 zig-out/run
@@ -47,7 +47,7 @@ chmod 600 zig-out/run/eve-client-secret zig-out/run/valkey-password
 sed -e "s|/run/coalition-connection/app.sock|$PWD/zig-out/run/app.sock|" \
     -e "s|\.proxy_user = 101,|.proxy_user = $(id -u),|" \
     -e "s|/run/secrets/|$PWD/zig-out/run/|" \
-    -e "s|/etc/pki/tls/certs/ca-bundle.crt|/etc/ssl/certs/ca-certificates.crt|" \
+    -e "s|/etc/coalition-connection/app/ca-bundle.pem|/etc/ssl/certs/ca-certificates.crt|" \
     docs/config.example.zon > zig-out/config.zon
 chmod 600 zig-out/config.zon
 zig-out/bin/coalition-connection zig-out/config.zon

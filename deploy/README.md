@@ -133,10 +133,10 @@ The config names the EVE application's client ID and its callback URL, exactly a
 registered on EVE's developer site: `https://<your site>/sso/callback`. The app reads the
 client secret and the Valkey password from the files the unit mounts at startup, and stops
 there, naming the file, when one is missing, readable by others or malformed. The image
-holds no CA bundle, so the unit mounts the host's
-(`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, kept by the `ca-certificates`
-package) read-only, and the app checks EVE's certificates against it; `check-host.sh`
-checks the host has one.
+holds no CA bundle, and SELinux refuses containers the host's own, so each start of the
+unit copies the host's (`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, kept by the
+`ca-certificates` package) into the config's directory, where the app reads it to check
+EVE's certificates; `check-host.sh` checks the host has one.
 
 The unit keeps Podman's default seccomp profile, and the host keeps its io_uring setting.
 Where either refuses io_uring (AlmaLinux 10 does by default), the server logs one line

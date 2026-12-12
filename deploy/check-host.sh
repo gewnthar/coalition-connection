@@ -8,7 +8,7 @@
 #
 # Run it as root. The units directory (by default the one this script is in) holds the
 # .container units; the Podman secrets their Secret= lines name must exist for the service
-# user, and the host files their Volume= lines name by absolute path must exist. Each failed check prints what is wrong and the command that fixes it. Every check
+# user, and the host's CA bundle, which the app's unit copies on every start, must exist. Each failed check prints what is wrong and the command that fixes it. Every check
 # runs, and the script exits 1 if any failed, 2 on a usage error, and 0 when all passed.
 set -eu
 
@@ -291,24 +291,16 @@ check_user() {
     check_secrets "$uid" "$home"
 }
 
-# The host files the units mount by absolute path (Volume=/path:...), one per line, each
-# once: the CA bundle the app reads.
-host_files() {
-    for unit in "$units"/*.container; do
-        [ -f "$unit" ] || continue
-        sed -n 's|^[[:space:]]*Volume=\(/[^:[:space:]]*\):.*|\1|p' "$unit"
-    done | sort -u
-}
+# The host's CA bundle, which the app's unit copies beside its config on every start.
+ca_bundle=/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
 
-check_host_files() {
-    for path in $(host_files); do
-        if [ -f "$path" ] && [ -s "$path" ]; then
-            say "the host file $path exists"
-        else
-            fail "no file at $path, which a unit mounts" \
-                "dnf install ca-certificates (it provides the CA bundle the app checks EVE's certificates with)"
-        fi
-    done
+check_ca_bundle() {
+    if [ -f "$ca_bundle" ] && [ -s "$ca_bundle" ]; then
+        say "the host's CA bundle $ca_bundle exists"
+    else
+        fail "no CA bundle at $ca_bundle, which the app's unit copies for the app" \
+            "dnf install ca-certificates && update-ca-trust"
+    fi
 }
 
 check_selinux
@@ -316,7 +308,7 @@ check_podman
 check_pasta
 check_firewalld
 check_forward
-check_host_files
+check_ca_bundle
 check_user
 
 if [ "$failures" -ne 0 ]; then

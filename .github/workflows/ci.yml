@@ -420,7 +420,7 @@ jobs:
           app_has '^After=.*postgres\.service' "a start after Postgres"
           app_has '^After=.*valkey\.service' "a start after Valkey"
           app_has '(^| )--stop-timeout[= ]250( |$)' "Podman's 250 s wait for a graceful stop"
-          app_has '(^| )(-v|--volume)[= ]/etc/pki/ca-trust/extracted/pem/tls-ca-bundle\.pem:/etc/pki/tls/certs/ca-bundle\.crt:ro( |$)' "the host's CA bundle, read-only"
+          app_has '^ExecStartPre=/usr/bin/install -m 0644 /etc/pki/ca-trust/extracted/pem/tls-ca-bundle\.pem %h/\.config/coalition-connection/app/ca-bundle\.pem$' "the host's CA bundle copied beside the config"
           app_has ' /etc/coalition-connection/app/config\.zon$' "the config file as its argument"
           # A graceful stop takes up to 236 s with the default timeouts and the login's wait;
           # Podman waits 250 s and systemd must wait longer than Podman.

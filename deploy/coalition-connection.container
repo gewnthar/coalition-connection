@@ -37,13 +37,9 @@ NoNewPrivileges=true
 # It will hold the token key in memory, so it never dumps core.
 Ulimit=core=0
 
-# Its config, read-only. :Z labels it for the pod alone.
+# Its config, read-only. :Z labels it for the pod alone. It also holds the CA bundle the
+# app checks EVE's certificates against, copied there from the host's on every start.
 Volume=%h/.config/coalition-connection/app:/etc/coalition-connection/app:ro,Z
-# The host's CA bundle, read once at startup to check EVE's certificates: the image has
-# none of its own, and the host's updates reach the app on its next start. Read-only and
-# never relabeled: it is the host's own file, whose cert_t label the container policy
-# lets containers read (the SELinux smoke test checks for denials).
-Volume=/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem:/etc/pki/tls/certs/ca-bundle.crt:ro
 # The directory it makes its socket in, the one volume it may write.
 Volume=coalition-connection-run.volume:/run/coalition-connection:Z
 # The Postgres and Valkey passwords and the EVE client secret, readable by the app's user
@@ -58,6 +54,10 @@ Secret=coalition-connection-eve-client-secret,type=mount,target=/run/secrets/eve
 StopTimeout=250
 
 [Service]
+# The image has no CA bundle, and SELinux refuses containers the host's own (cert_t), which
+# must never be relabeled. So each start copies it into the config directory, which the
+# volume above labels for the pod; the host's updates reach the app on its next start.
+ExecStartPre=/usr/bin/install -m 0644 /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem %h/.config/coalition-connection/app/ca-bundle.pem
 Restart=always
 LimitCORE=0
 # Above StopTimeout, so systemd never kills the stop Podman is still waiting on.

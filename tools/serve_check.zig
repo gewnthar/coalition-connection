@@ -39,7 +39,7 @@ const example_proxy_user = ".proxy_user = 101,";
 /// exactly once.
 const example_secret_file = "\"/run/secrets/eve-client-secret\"";
 const example_password_file = "\"/run/secrets/valkey-password\"";
-const example_bundle_file = "\"/etc/pki/tls/certs/ca-bundle.crt\"";
+const example_bundle_file = "\"/etc/coalition-connection/app/ca-bundle.pem\"";
 /// The system CA bundle's paths on Debian and on RHEL; the first that exists is used.
 const bundle_paths = [_][:0]const u8{ "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt" };
 /// The made-up secrets: letters and digits, as the server requires, with the newline a
