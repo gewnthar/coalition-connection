@@ -313,7 +313,14 @@ socket="$home/.local/share/containers/storage/volumes/coalition-connection-run/_
 polls=0
 until [ -S "$socket" ]; do
     polls=$((polls + 1))
-    [ "$polls" -lt 60 ] || fail "the app made no socket at $socket"
+    if [ "$polls" -ge 60 ]; then
+        # Why: the app's own log names the file or step that stopped it, and a denial
+        # names what SELinux refused.
+        as_user podman logs coalition-connection-app >&2 || true
+        as_user systemctl --user status coalition-connection.service >&2 || true
+        denials_after "$mark" >&2 || true
+        fail "the app made no socket at $socket"
+    fi
     sleep 1
 done
 
