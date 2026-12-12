@@ -21,16 +21,28 @@
 //!   config_read_attempts_max: read calls for one file.
 //!   config_fields_max: the most fields the file may hold.
 //!   http_connections_max: the largest connection limit the file may set.
+//!   config_file_field_path_max: the longest path of a file the config names.
 //!
-//! The file holds only what the first release needs: where the local socket lives, which
-//! nginx reaches, how many client connections to accept, and the user nginx connects as.
-//! For example:
+//! The file holds only what the server needs so far: where the local socket lives, which
+//! nginx reaches, how many client connections to accept, the user nginx connects as, the
+//! EVE application's client ID and callback URL, and the files holding the EVE client
+//! secret, the Valkey password and the CA bundle. For example:
 //!
 //!   .{
 //!       .socket_path = "/run/coalition-connection/app.sock",
 //!       .connections_max = 1024,
 //!       .proxy_user = 101,
+//!       .eve_client_id = "0123456789abcdef0123456789abcdef",
+//!       .eve_callback_url = "https://auth.example.org/sso/callback",
+//!       .eve_client_secret_file = "/run/secrets/eve-client-secret",
+//!       .valkey_password_file = "/run/secrets/valkey-password",
+//!       .ca_bundle_file = "/etc/pki/tls/certs/ca-bundle.crt",
 //!   }
+//!
+//! The client ID and callback URL must be ones `sso/authorize.zig` accepts (an https URL).
+//! The secrets themselves never sit in the config: only the paths of the files that hold
+//! them, which src/secret_file.zig reads. Each path is absolute, at most
+//! `config_file_field_path_max` bytes, valid UTF-8 with no NUL or control character.
 //!
 //! `proxy_user` is the user ID nginx's workers run as, as the server sees it (inside a
 //! container, the ID in the server's user namespace). Every connection from any other
@@ -61,16 +73,23 @@ const std = @import("std");
 const assert = std.debug.assert;
 const linux = std.os.linux;
 const constants = @import("constants.zig");
+const authorize = @import("sso/authorize.zig");
 
 const file_size_max = constants.config_file_size_max;
 const scratch_size_max = constants.config_parse_scratch_size_max;
 const socket_path_max = constants.config_socket_path_max;
+const file_path_max = constants.config_file_field_path_max;
+const client_id_max = constants.sso_client_id_size_max;
+const callback_url_max = constants.sso_callback_url_size_max;
 
 comptime {
     assert(file_size_max > 0);
     assert(scratch_size_max > file_size_max);
     // The socket path's length is kept in a u8.
     assert(socket_path_max > 0 and socket_path_max <= std.math.maxInt(u8));
+    assert(file_path_max > 0 and file_path_max <= std.math.maxInt(u8));
+    assert(client_id_max <= std.math.maxInt(u8));
+    assert(callback_url_max <= std.math.maxInt(u16));
     assert(constants.config_read_attempts_max > 0);
     assert(constants.config_fields_max > 0);
 }
@@ -128,7 +147,14 @@ pub const ParseError = error{
     /// The proxy's user ID is the kernel's "no user" value (-1 as a uid_t), which no
     /// process runs as, so no connection could ever be accepted.
     ProxyUserNone,
-};
+    /// The EVE client secret's file path isn't an absolute path of at most
+    /// `config_file_field_path_max` bytes of valid UTF-8 with no NUL or control character.
+    EveClientSecretFileInvalid,
+    /// The same, for the Valkey password's file path.
+    ValkeyPasswordFileInvalid,
+    /// The same, for the CA bundle's file path.
+    CaBundleFileInvalid,
+} || authorize.SettingsError;
 
 pub const LoadError = ReadError || ParseError || error{OutOfMemory};
 
@@ -153,20 +179,60 @@ pub const Config = struct {
     connections_max: u32,
     /// The user ID nginx connects as: the only peer the server accepts.
     proxy_user: linux.uid_t,
+    /// The EVE application's client ID and callback URL, as registered on EVE's developer
+    /// site; `authorize.Settings.init` accepts both.
+    eve_client_id_bytes: [client_id_max]u8,
+    eve_client_id_len: u8,
+    eve_callback_url_bytes: [callback_url_max]u8,
+    eve_callback_url_len: u16,
+    /// Files read once at startup: the EVE client secret, the Valkey password and the CA
+    /// bundle the outgoing workers check certificates against.
+    eve_client_secret_file: FilePath,
+    valkey_password_file: FilePath,
+    ca_bundle_file: FilePath,
 
     pub fn socketPath(self: *const Config) []const u8 {
         assert(self.socket_path_len > 0);
         assert(self.socket_path_len <= socket_path_max);
         return self.socket_path_bytes[0..self.socket_path_len];
     }
+
+    pub fn eveClientId(self: *const Config) []const u8 {
+        assert(self.eve_client_id_len > 0);
+        assert(self.eve_client_id_len <= client_id_max);
+        return self.eve_client_id_bytes[0..self.eve_client_id_len];
+    }
+
+    pub fn eveCallbackUrl(self: *const Config) []const u8 {
+        assert(self.eve_callback_url_len > "https://".len);
+        assert(self.eve_callback_url_len <= callback_url_max);
+        return self.eve_callback_url_bytes[0..self.eve_callback_url_len];
+    }
 };
 
-/// The file's shape, as the ZON parser sees it. The path is a slice into the parser's
-/// scratch memory, so it is checked and copied into a `Config` before that memory goes.
+/// An absolute file path, NUL-terminated for the kernel.
+pub const FilePath = struct {
+    bytes: [file_path_max + 1]u8,
+    len: u8,
+
+    pub fn path(self: *const FilePath) [:0]const u8 {
+        assert(self.len > 1 and self.bytes[0] == '/');
+        assert(self.bytes[self.len] == 0);
+        return self.bytes[0..self.len :0];
+    }
+};
+
+/// The file's shape, as the ZON parser sees it. The strings are slices into the parser's
+/// scratch memory, so they are checked and copied into a `Config` before that memory goes.
 const FileFields = struct {
     socket_path: []const u8,
     connections_max: u32,
     proxy_user: linux.uid_t,
+    eve_client_id: []const u8,
+    eve_callback_url: []const u8,
+    eve_client_secret_file: []const u8,
+    valkey_password_file: []const u8,
+    ca_bundle_file: []const u8,
 };
 
 /// Reads and parses the config file at `path`, using `startup` for the file buffer and the
@@ -558,7 +624,7 @@ fn saturate(value: usize) u32 {
 /// The index of the first control character in the UTF-8 string `bytes`: a byte below 0x20,
 /// 0x7f, or a C1 control U+0080 to U+009F (encoded 0xc2 0x80 to 0xc2 0x9f), or null.
 fn findControl(bytes: []const u8) ?u32 {
-    assert(bytes.len <= socket_path_max);
+    assert(bytes.len <= @max(socket_path_max, file_path_max));
     // Valid UTF-8, so a 0xc2 byte always leads a two-byte character and never ends the string.
     assert(std.unicode.utf8ValidateSlice(bytes));
     for (bytes, 0..) |byte, index| {
@@ -568,30 +634,67 @@ fn findControl(bytes: []const u8) ?u32 {
     return null;
 }
 
-/// Checks each field against its limit and copies the path out of the parser's memory.
+/// Checks each field against its limit and copies the strings out of the parser's memory.
 fn check(fields: FileFields) ParseError!Config {
+    try checkSocketPath(fields.socket_path);
+    if (fields.connections_max == 0) return error.ConnectionsZero;
+    if (fields.connections_max > constants.http_connections_max) return error.ConnectionsOverMax;
+    if (fields.proxy_user == uid_none) return error.ProxyUserNone;
+    // Checked in the order the file lists them, so the first bad one is named.
+    _ = try authorize.Settings.init(fields.eve_client_id, fields.eve_callback_url);
+    const secret_file = filePath(fields.eve_client_secret_file) orelse return error.EveClientSecretFileInvalid;
+    const password_file = filePath(fields.valkey_password_file) orelse return error.ValkeyPasswordFileInvalid;
+    const bundle_file = filePath(fields.ca_bundle_file) orelse return error.CaBundleFileInvalid;
+
     const path = fields.socket_path;
+    var config: Config = .{
+        .socket_path_bytes = @splat(0),
+        .socket_path_len = @intCast(path.len),
+        .connections_max = fields.connections_max,
+        .proxy_user = fields.proxy_user,
+        .eve_client_id_bytes = @splat(0),
+        .eve_client_id_len = @intCast(fields.eve_client_id.len),
+        .eve_callback_url_bytes = @splat(0),
+        .eve_callback_url_len = @intCast(fields.eve_callback_url.len),
+        .eve_client_secret_file = secret_file,
+        .valkey_password_file = password_file,
+        .ca_bundle_file = bundle_file,
+    };
+    @memcpy(config.socket_path_bytes[0..path.len], path);
+    @memcpy(config.eve_client_id_bytes[0..fields.eve_client_id.len], fields.eve_client_id);
+    @memcpy(config.eve_callback_url_bytes[0..fields.eve_callback_url.len], fields.eve_callback_url);
+    assert(std.mem.eql(u8, config.socketPath(), path));
+    assert(std.mem.eql(u8, config.eveCallbackUrl(), fields.eve_callback_url));
+    assert(config.connections_max > 0 and config.connections_max <= constants.http_connections_max);
+    assert(config.proxy_user != uid_none);
+    return config;
+}
+
+fn checkSocketPath(path: []const u8) ParseError!void {
     if (path.len == 0) return error.SocketPathEmpty;
     if (path.len > socket_path_max) return error.SocketPathTooLong;
     if (path[0] != '/') return error.SocketPathNotAbsolute;
     if (std.mem.findScalar(u8, path, 0) != null) return error.SocketPathHasNul;
     if (!std.unicode.utf8ValidateSlice(path)) return error.SocketPathNotUtf8;
     if (findControl(path) != null) return error.SocketPathHasControl;
-    if (fields.connections_max == 0) return error.ConnectionsZero;
-    if (fields.connections_max > constants.http_connections_max) return error.ConnectionsOverMax;
-    if (fields.proxy_user == uid_none) return error.ProxyUserNone;
+    // Only valid UTF-8 reaches the control check, which reads one byte past a lead byte.
+    assert(std.unicode.utf8ValidateSlice(path));
+    assert(path.len <= socket_path_max);
+}
 
-    var config: Config = .{
-        .socket_path_bytes = @splat(0),
-        .socket_path_len = @intCast(path.len),
-        .connections_max = fields.connections_max,
-        .proxy_user = fields.proxy_user,
-    };
-    @memcpy(config.socket_path_bytes[0..path.len], path);
-    assert(std.mem.eql(u8, config.socketPath(), path));
-    assert(config.connections_max > 0 and config.connections_max <= constants.http_connections_max);
-    assert(config.proxy_user != uid_none);
-    return config;
+/// `text` as a `FilePath`, or null unless it is an absolute path of at most
+/// `config_file_field_path_max` bytes of valid UTF-8 with no NUL or control character, and
+/// more than the root directory.
+fn filePath(text: []const u8) ?FilePath {
+    if (text.len < 2 or text.len > file_path_max or text[0] != '/') return null;
+    if (std.mem.findScalar(u8, text, 0) != null) return null;
+    if (!std.unicode.utf8ValidateSlice(text)) return null;
+    if (findControl(text) != null) return null;
+    var result: FilePath = .{ .bytes = @splat(0), .len = @intCast(text.len) };
+    @memcpy(result.bytes[0..text.len], text);
+    assert(std.mem.eql(u8, result.path(), text));
+    assert(result.bytes[text.len] == 0);
+    return result;
 }
 
 const testing = std.testing;
@@ -602,8 +705,20 @@ const valid_source =
     \\    .socket_path = "/run/coalition-connection/app.sock",
     \\    .connections_max = 1024,
     \\    .proxy_user = 101,
+    \\    .eve_client_id = "0123456789abcdef0123456789abcdef",
+    \\    .eve_callback_url = "https://auth.example.org/sso/callback",
+    \\    .eve_client_secret_file = "/run/secrets/eve-client-secret",
+    \\    .valkey_password_file = "/run/secrets/valkey-password",
+    \\    .ca_bundle_file = "/etc/pki/tls/certs/ca-bundle.crt",
     \\}
 ;
+
+/// The fields after the first three, for tests whose cases differ only in those three.
+const test_rest = ".eve_client_id = \"0123456789abcdef0123456789abcdef\", " ++
+    ".eve_callback_url = \"https://auth.example.org/sso/callback\", " ++
+    ".eve_client_secret_file = \"/run/secrets/eve-client-secret\", " ++
+    ".valkey_password_file = \"/run/secrets/valkey-password\", " ++
+    ".ca_bundle_file = \"/etc/pki/tls/certs/ca-bundle.crt\"";
 
 /// The test's scratch region, as large as the server's.
 var test_scratch: [scratch_size_max]u8 = undefined;
@@ -627,21 +742,21 @@ test "config: a valid file parses to its values" {
 
 test "config: the proxy's user may be any user ID but the \"no user\" value" {
     const cases = [_]struct { source: [:0]const u8, user: linux.uid_t }{
-        .{ .source = ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 0 }", .user = 0 },
-        .{ .source = ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 4294967294 }", .user = uid_none - 1 },
+        .{ .source = ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 0, " ++ test_rest ++ " }", .user = 0 },
+        .{ .source = ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 4294967294, " ++ test_rest ++ " }", .user = uid_none - 1 },
     };
     for (cases) |case| try testing.expectEqual(case.user, (try parseTest(case.source)).proxy_user);
-    const none = ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 4294967295 }";
+    const none = ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 4294967295, " ++ test_rest ++ " }";
     try testing.expectError(error.ProxyUserNone, parseTest(none));
     // The connection limit is checked before the proxy's user, so both wrong names the first.
-    const both = ".{ .socket_path = \"/run/app.sock\", .connections_max = 0, .proxy_user = 4294967295 }";
+    const both = ".{ .socket_path = \"/run/app.sock\", .connections_max = 0, .proxy_user = 4294967295, " ++ test_rest ++ " }";
     try testing.expectError(error.ConnectionsZero, parseTest(both));
 }
 
 test "config: limits at their maximum are accepted" {
     const a_run: [socket_path_max - 1]u8 = @splat('a');
     const path = "/" ++ a_run;
-    const source = std.fmt.comptimePrint(".{{ .socket_path = \"{s}\", .connections_max = {d}, .proxy_user = 101 }}", .{
+    const source = std.fmt.comptimePrint(".{{ .socket_path = \"{s}\", .connections_max = {d}, .proxy_user = 101, " ++ test_rest ++ " }}", .{
         path, constants.http_connections_max,
     });
     const config = try parseTest(source);
@@ -652,32 +767,89 @@ test "config: limits at their maximum are accepted" {
 test "config: each bad value has its own error" {
     const a_run: [socket_path_max]u8 = @splat('a');
     const cases = [_]struct { source: [:0]const u8, expected: ParseError }{
-        .{ .source = ".{ .socket_path = \"\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathEmpty },
-        .{ .source = ".{ .socket_path = \"run/app.sock\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathNotAbsolute },
-        .{ .source = ".{ .socket_path = \"/run/a\\x00b\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasNul },
-        .{ .source = ".{ .socket_path = \"/run/a\\nb\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasControl },
-        .{ .source = ".{ .socket_path = \"/run/\\x1b[2J\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasControl },
-        .{ .source = ".{ .socket_path = \"/run/a\\x7f\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasControl },
-        .{ .source = ".{ .socket_path = \"/run/a\\x1f\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasControl },
-        .{ .source = ".{ .socket_path = \"/run/a\\tb\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasControl },
-        .{ .source = ".{ .socket_path = \"/run/a\\rb\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasControl },
-        .{ .source = ".{ .socket_path = \"/run/\\u{9b}2J\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasControl },
-        .{ .source = ".{ .socket_path = \"/run/a\\u{85}b\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathHasControl },
-        .{ .source = ".{ .socket_path = \"/run/\\x9b2J\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathNotUtf8 },
-        .{ .source = ".{ .socket_path = \"/run/\\xff\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathNotUtf8 },
+        .{ .source = ".{ .socket_path = \"\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }", .expected = error.SocketPathEmpty },
+        .{ .source = ".{ .socket_path = \"run/app.sock\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }", .expected = error.SocketPathNotAbsolute },
+        .{ .source = ".{ .socket_path = \"/run/a\\x00b\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }", .expected = error.SocketPathHasNul },
+        .{ .source = ".{ .socket_path = \"/run/a\\nb\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }", .expected = error.SocketPathHasControl },
+        .{ .source = ".{ .socket_path = \"/run/\\x1b[2J\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }", .expected = error.SocketPathHasControl },
+        .{ .source = ".{ .socket_path = \"/run/a\\x7f\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }", .expected = error.SocketPathHasControl },
+        .{ .source = ".{ .socket_path = \"/run/a\\x1f\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }", .expected = error.SocketPathHasControl },
+        .{ .source = ".{ .socket_path = \"/run/a\\tb\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }", .expected = error.SocketPathHasControl },
+        .{ .source = ".{ .socket_path = \"/run/a\\rb\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }", .expected = error.SocketPathHasControl },
+        .{ .source = ".{ .socket_path = \"/run/\\u{9b}2J\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }", .expected = error.SocketPathHasControl },
+        .{ .source = ".{ .socket_path = \"/run/a\\u{85}b\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }", .expected = error.SocketPathHasControl },
+        .{ .source = ".{ .socket_path = \"/run/\\x9b2J\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }", .expected = error.SocketPathNotUtf8 },
+        .{ .source = ".{ .socket_path = \"/run/\\xff\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }", .expected = error.SocketPathNotUtf8 },
         // A lead byte with nothing after it: refused before findControl looks past it.
-        .{ .source = ".{ .socket_path = \"/run/a\\xc2\", .connections_max = 1, .proxy_user = 101 }", .expected = error.SocketPathNotUtf8 },
-        .{ .source = ".{ .socket_path = \"/run/app.sock\", .connections_max = 0, .proxy_user = 101 }", .expected = error.ConnectionsZero },
+        .{ .source = ".{ .socket_path = \"/run/a\\xc2\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }", .expected = error.SocketPathNotUtf8 },
+        .{ .source = ".{ .socket_path = \"/run/app.sock\", .connections_max = 0, .proxy_user = 101, " ++ test_rest ++ " }", .expected = error.ConnectionsZero },
         .{
-            .source = std.fmt.comptimePrint(".{{ .socket_path = \"/run/app.sock\", .connections_max = {d}, .proxy_user = 101 }}", .{
+            .source = std.fmt.comptimePrint(".{{ .socket_path = \"/run/app.sock\", .connections_max = {d}, .proxy_user = 101, " ++ test_rest ++ " }}", .{
                 constants.http_connections_max + 1,
             }),
             .expected = error.ConnectionsOverMax,
         },
         .{
-            .source = ".{ .socket_path = \"/" ++ a_run ++ "\", .connections_max = 1, .proxy_user = 101 }",
+            .source = ".{ .socket_path = \"/" ++ a_run ++ "\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }",
             .expected = error.SocketPathTooLong,
         },
+    };
+    for (cases) |case| try testing.expectError(case.expected, parseTest(case.source));
+}
+
+/// A file with the first three fields valid and the other five as given.
+fn eveSource(
+    comptime client_id: []const u8,
+    comptime callback_url: []const u8,
+    comptime secret_file: []const u8,
+    comptime password_file: []const u8,
+    comptime bundle_file: []const u8,
+) [:0]const u8 {
+    return ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 101, " ++
+        ".eve_client_id = \"" ++ client_id ++ "\", .eve_callback_url = \"" ++ callback_url ++ "\", " ++
+        ".eve_client_secret_file = \"" ++ secret_file ++ "\", .valkey_password_file = \"" ++ password_file ++ "\", " ++
+        ".ca_bundle_file = \"" ++ bundle_file ++ "\" }";
+}
+
+test "config: the EVE fields and the file paths reach the config as written" {
+    const config = try parseTest(valid_source);
+    try testing.expectEqualStrings("0123456789abcdef0123456789abcdef", config.eveClientId());
+    try testing.expectEqualStrings("https://auth.example.org/sso/callback", config.eveCallbackUrl());
+    try testing.expectEqualStrings("/run/secrets/eve-client-secret", config.eve_client_secret_file.path());
+    try testing.expectEqualStrings("/run/secrets/valkey-password", config.valkey_password_file.path());
+    try testing.expectEqualStrings("/etc/pki/tls/certs/ca-bundle.crt", config.ca_bundle_file.path());
+    // The longest client ID and path are taken whole.
+    const id: [client_id_max]u8 = @splat('a');
+    const long: [file_path_max - 1]u8 = @splat('b');
+    const at_max = try parseTest(comptime eveSource(&id, "https://a.example/cb", "/" ++ long, "/p", "/c"));
+    try testing.expectEqualStrings(&id, at_max.eveClientId());
+    try testing.expectEqualStrings("/" ++ long, at_max.eve_client_secret_file.path());
+}
+
+test "config: a bad EVE field or file path is refused by name, the first in file order" {
+    const ok = "https://a.example/cb";
+    const long: [file_path_max]u8 = @splat('b');
+    const id_long: [client_id_max + 1]u8 = @splat('a');
+    const cases = [_]struct { source: [:0]const u8, expected: ParseError }{
+        .{ .source = comptime eveSource("", ok, "/s", "/p", "/c"), .expected = error.ClientIdEmpty },
+        .{ .source = comptime eveSource(&id_long, ok, "/s", "/p", "/c"), .expected = error.ClientIdTooLong },
+        .{ .source = comptime eveSource("a b", ok, "/s", "/p", "/c"), .expected = error.ClientIdInvalid },
+        .{ .source = comptime eveSource("a", "http://a.example/cb", "/s", "/p", "/c"), .expected = error.CallbackUrlNotHttps },
+        .{ .source = comptime eveSource("a", "https://a.example/cb#x", "/s", "/p", "/c"), .expected = error.CallbackUrlHasFragment },
+        .{ .source = comptime eveSource("a", ok, "", "/p", "/c"), .expected = error.EveClientSecretFileInvalid },
+        .{ .source = comptime eveSource("a", ok, "/", "/p", "/c"), .expected = error.EveClientSecretFileInvalid },
+        .{ .source = comptime eveSource("a", ok, "run/s", "/p", "/c"), .expected = error.EveClientSecretFileInvalid },
+        .{ .source = comptime eveSource("a", ok, "/" ++ long, "/p", "/c"), .expected = error.EveClientSecretFileInvalid },
+        .{ .source = comptime eveSource("a", ok, "/a\\x00b", "/p", "/c"), .expected = error.EveClientSecretFileInvalid },
+        .{ .source = comptime eveSource("a", ok, "/a\\nb", "/p", "/c"), .expected = error.EveClientSecretFileInvalid },
+        .{ .source = comptime eveSource("a", ok, "/\\xff", "/p", "/c"), .expected = error.EveClientSecretFileInvalid },
+        .{ .source = comptime eveSource("a", ok, "/s", "p", "/c"), .expected = error.ValkeyPasswordFileInvalid },
+        .{ .source = comptime eveSource("a", ok, "/s", "/p", "c"), .expected = error.CaBundleFileInvalid },
+        // Each pair of neighbours bad at once: the one the file lists first is named.
+        .{ .source = comptime eveSource("", "http://a.example/cb", "/s", "/p", "/c"), .expected = error.ClientIdEmpty },
+        .{ .source = comptime eveSource("a", "http://a.example/cb", "s", "/p", "/c"), .expected = error.CallbackUrlNotHttps },
+        .{ .source = comptime eveSource("a", ok, "s", "p", "/c"), .expected = error.EveClientSecretFileInvalid },
+        .{ .source = comptime eveSource("a", ok, "/s", "p", "c"), .expected = error.ValkeyPasswordFileInvalid },
     };
     for (cases) |case| try testing.expectError(case.expected, parseTest(case.source));
 }
@@ -692,20 +864,20 @@ test "config: printable ASCII and UTF-8 pass the control check; every control is
     try testing.expectEqual(@as(?u32, 2), findControl("/a\x1fb"));
     try testing.expectEqual(@as(?u32, 5), findControl("/run/\xc2\x80"));
     try testing.expectEqual(@as(?u32, 1), findControl("/\xc2\x9fb"));
-    const config = try parseTest(".{ .socket_path = \"/run/caf\\u{e9}.sock\", .connections_max = 1, .proxy_user = 101 }");
+    const config = try parseTest(".{ .socket_path = \"/run/caf\\u{e9}.sock\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }");
     try testing.expectEqualStrings("/run/caf\xc3\xa9.sock", config.socketPath());
 }
 
 test "config: a network address in place of the socket path is SocketPathNotAbsolute" {
     // The server listens only on a local socket, so the field takes a path and nothing else.
     const sources = [_][:0]const u8{
-        ".{ .socket_path = \"0.0.0.0:8080\", .connections_max = 1, .proxy_user = 101 }",
-        ".{ .socket_path = \"127.0.0.1:8080\", .connections_max = 1, .proxy_user = 101 }",
-        ".{ .socket_path = \"[::]:443\", .connections_max = 1, .proxy_user = 101 }",
-        ".{ .socket_path = \"localhost:8080\", .connections_max = 1, .proxy_user = 101 }",
-        ".{ .socket_path = \"tcp://0.0.0.0:80\", .connections_max = 1, .proxy_user = 101 }",
-        ".{ .socket_path = \"unix:/run/app.sock\", .connections_max = 1, .proxy_user = 101 }",
-        ".{ .socket_path = \"\\x00app\", .connections_max = 1, .proxy_user = 101 }",
+        ".{ .socket_path = \"0.0.0.0:8080\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }",
+        ".{ .socket_path = \"127.0.0.1:8080\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }",
+        ".{ .socket_path = \"[::]:443\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }",
+        ".{ .socket_path = \"localhost:8080\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }",
+        ".{ .socket_path = \"tcp://0.0.0.0:80\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }",
+        ".{ .socket_path = \"unix:/run/app.sock\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }",
+        ".{ .socket_path = \"\\x00app\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }",
     };
     for (sources) |source| try testing.expectError(error.SocketPathNotAbsolute, parseTest(source));
 }
@@ -715,25 +887,27 @@ test "config: bad syntax, missing, unknown and mistyped fields are syntax errors
         "",
         ".{ .socket_path = \"/run/app.sock\", .connections_max = 1",
         ".{ .socket_path = \"/run/app.sock\" }",
-        ".{ .connections_max = 1, .proxy_user = 101 }",
+        ".{ .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }",
         ".{ .socket_path = \"/run/app.sock\", .connections_max = 1 }",
         ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = -1 }",
-        ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 4294967296 }",
+        ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 4294967296, " ++ test_rest ++ " }",
         ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = \"nginx\" }",
-        ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 101, .port = 80 }",
-        ".{ .socket_path = 7, .connections_max = 1, .proxy_user = 101 }",
-        ".{ .socket_path = \"/run/app.sock\", .connections_max = -1, .proxy_user = 101 }",
-        ".{ .socket_path = \"/run/app.sock\", .connections_max = 4294967296, .proxy_user = 101 }",
-        ".{ .socket_path = \"/run/app.sock\", .connections_max = 1.5, .proxy_user = 101 }",
+        ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ ", .port = 80 }",
+        ".{ .socket_path = 7, .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }",
+        ".{ .socket_path = \"/run/app.sock\", .connections_max = -1, .proxy_user = 101, " ++ test_rest ++ " }",
+        ".{ .socket_path = \"/run/app.sock\", .connections_max = 4294967296, .proxy_user = 101, " ++ test_rest ++ " }",
+        ".{ .socket_path = \"/run/app.sock\", .connections_max = 1.5, .proxy_user = 101, " ++ test_rest ++ " }",
     };
     for (sources) |source| try testing.expectError(error.ConfigSyntax, parseTest(source));
 }
 
 test "config: a syntax error reports its line and column" {
     var report: SyntaxReport = .{};
-    const source = ".{\n    .socket_path = \"/run/app.sock\",\n    .connections_max = 1,\n    .proxy_user = 101,\n    .port = 80,\n}";
+    const source = ".{\n    .socket_path = \"/run/app.sock\",\n    .connections_max = 1,\n    .proxy_user = 101,\n    " ++
+        test_rest ++ ",\n    .port = 80,\n}";
     try testing.expectError(error.ConfigSyntax, parse(source, &test_scratch, &report));
-    try testing.expectEqual(@as(u32, 5), report.line);
+    // The fields after the first three share line 5; the unknown one is on line 6.
+    try testing.expectEqual(@as(u32, 6), report.line);
     try testing.expect(report.column > 0);
     try testing.expect(report.errors > 0);
 }
@@ -748,7 +922,7 @@ test "config: too little scratch memory is ConfigTooComplex, not a crash" {
 test "config: comments, tabs, CR LF and strings holding any printable byte are accepted" {
     const source = "// The local socket nginx reaches: (any [text] {here} is fine) -!\r\n" ++
         ".{\r\n\t.socket_path = \"/run/a (b) [c] {d} \\\"e\\\" \\\\ !\", // trailing note\n" ++
-        "\t.connections_max = 8 , .proxy_user=0}\n// done";
+        "\t.connections_max = 8 , .proxy_user=0, " ++ test_rest ++ "}\n// done";
     const config = try parseTest(source);
     try testing.expectEqualStrings("/run/a (b) [c] {d} \"e\" \\ !", config.socketPath());
     try testing.expectEqual(@as(linux.uid_t, 0), config.proxy_user);
@@ -831,8 +1005,8 @@ test "config: the largest files the prescan accepts fit the scratch region" {
     // string of nothing but escapes, and one number of thousands of digits.
     var source: [file_size_max:0]u8 = undefined;
     const shapes = [_]struct { head: []const u8, fill: u8, tail: []const u8 }{
-        .{ .head = ".{ .socket_path = \"", .fill = 'a', .tail = "\", .connections_max = 1, .proxy_user = 101 }" },
-        .{ .head = ".{ .socket_path = \"/", .fill = 0, .tail = "\", .connections_max = 1, .proxy_user = 101 }" },
+        .{ .head = ".{ .socket_path = \"", .fill = 'a', .tail = "\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }" },
+        .{ .head = ".{ .socket_path = \"/", .fill = 0, .tail = "\", .connections_max = 1, .proxy_user = 101, " ++ test_rest ++ " }" },
         .{ .head = ".{ .socket_path = \"/r\", .connections_max = 1", .fill = '0', .tail = " }" },
         .{ .head = ".{ .", .fill = 'n', .tail = " = 1 }" },
     };
@@ -1077,7 +1251,7 @@ test "config: load reads and checks a file, then frees everything it allocated" 
 }
 
 test "config: load of a file with a bad value frees everything too" {
-    var file = try TestFile.init(".{ .socket_path = \"/run/app.sock\", .connections_max = 0, .proxy_user = 101 }");
+    var file = try TestFile.init(".{ .socket_path = \"/run/app.sock\", .connections_max = 0, .proxy_user = 101, " ++ test_rest ++ " }");
     defer file.deinit();
     var startup = StartupAllocator.init(testing.allocator, load_bytes);
     try testing.expectError(error.ConnectionsZero, load(startup.allocator(), file.path()));

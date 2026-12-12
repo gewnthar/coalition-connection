@@ -2,7 +2,9 @@
 # CI check for the app's image: starts it as the app's unit runs it (its user, a read-only
 # root, no capabilities, no new privileges, no core dumps, the socket directory and the
 # config mounted where the unit mounts them) and checks that it says it is ready, answers a
-# request on its local socket with the page, and stops in order on SIGTERM, exiting 0 with
+# request on its local socket with the page, answers /login 503 with no Valkey to keep the
+# login in (the SELinux smoke test checks the redirect with Valkey up), and stops in order
+# on SIGTERM, exiting 0 with
 # only the epoll fallback line on stderr. The request comes from nginx's user and group,
 # 101, with the app's group, 10001, added, as nginx's unit runs; a user outside that group
 # must be refused by the socket's mode. Run as root, for docker and to drop to those users.
@@ -14,7 +16,8 @@ work=$2
 name=coalition-connection-check
 config="$work/config"
 run="$work/run"
-mkdir -p "$config" "$run"
+secrets="$work/secrets"
+mkdir -p "$config" "$run" "$secrets"
 # The config belongs to root, as the service user's files do inside a rootless container,
 # and the socket directory to the app's user, as the unit's volume makes it.
 cat > "$config/config.zon" <<'ZON'
@@ -22,6 +25,11 @@ cat > "$config/config.zon" <<'ZON'
     .socket_path = "/run/coalition-connection/app.sock",
     .connections_max = 64,
     .proxy_user = 101,
+    .eve_client_id = "0123456789abcdef0123456789abcdef",
+    .eve_callback_url = "https://auth.example.org/sso/callback",
+    .eve_client_secret_file = "/run/secrets/eve-client-secret",
+    .valkey_password_file = "/run/secrets/valkey-password",
+    .ca_bundle_file = "/etc/coalition-connection/app/ca-bundle.pem",
 }
 ZON
 chown 0:0 "$config" "$config/config.zon"
@@ -29,12 +37,26 @@ chmod 0755 "$config"
 chmod 0644 "$config/config.zon"
 chown 10001:10001 "$run"
 chmod 0755 "$run"
+# Made-up secrets, the app's alone, as the unit's Secret= lines mount them.
+openssl rand -hex 32 > "$secrets/eve-client-secret"
+openssl rand -hex 32 > "$secrets/valkey-password"
+chown 10001:10001 "$secrets/eve-client-secret" "$secrets/valkey-password"
+chmod 0400 "$secrets/eve-client-secret" "$secrets/valkey-password"
+# The runner's CA bundle stands in for the host's, copied beside the config as the unit's
+# start copies it.
+bundle=/etc/ssl/certs/ca-certificates.crt
+[ -s "$bundle" ] || {
+    echo "image check: the runner has no CA bundle at $bundle" >&2
+    exit 1
+}
+install -m 0644 -o 0 -g 0 "$bundle" "$config/ca-bundle.pem"
 
 cleanup() { docker rm -f "$name" > /dev/null 2>&1 || true; }
 trap cleanup EXIT
 docker run -d --name "$name" --user 10001:10001 --read-only --cap-drop all \
-    --security-opt no-new-privileges --ulimit core=0 --stop-timeout 200 \
+    --security-opt no-new-privileges --ulimit core=0 --stop-timeout 250 \
     -v "$config:/etc/coalition-connection/app:ro" -v "$run:/run/coalition-connection" \
+    -v "$secrets:/run/secrets:ro" \
     "$image" /etc/coalition-connection/app/config.zon > /dev/null
 
 # Ready: the version line, within 20 s (40 polls).
@@ -75,7 +97,16 @@ case "$page" in
     *) echo "image check: the page didn't come back: $page" >&2; exit 1 ;;
 esac
 
-docker stop -t 200 "$name" > /dev/null
+# The login route is served: with no Valkey in the container, a retry may work, so 503.
+login=$(setpriv --reuid=101 --regid=101 --groups=10001 \
+    curl -sS --max-time 10 -o /dev/null -w '%{http_code}' --unix-socket "$run/app.sock" \
+    -H 'X-Real-IP: 192.0.2.1' http://localhost/login)
+if [ "$login" != 503 ]; then
+    echo "image check: /login answered $login with no Valkey, not 503" >&2
+    exit 1
+fi
+
+docker stop -t 250 "$name" > /dev/null
 code=$(docker inspect -f '{{.State.ExitCode}}' "$name")
 if [ "$code" -ne 0 ]; then
     echo "image check: the server exited $code after SIGTERM" >&2
@@ -101,4 +132,4 @@ if printf '%s\n' "$stderr" | grep -qv '^info: '; then
     echo "$stderr" >&2
     exit 1
 fi
-echo "image check: ready on epoll, answered on its socket, stopped with 0"
+echo "image check: ready on epoll, answered on its socket and /login, stopped with 0"

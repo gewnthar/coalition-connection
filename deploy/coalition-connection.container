@@ -37,7 +37,8 @@ NoNewPrivileges=true
 # It will hold the token key in memory, so it never dumps core.
 Ulimit=core=0
 
-# Its config, read-only. :Z labels it for the pod alone.
+# Its config, read-only. :Z labels it for the pod alone. It also holds the CA bundle the
+# app checks EVE's certificates against, copied there from the host's on every start.
 Volume=%h/.config/coalition-connection/app:/etc/coalition-connection/app:ro,Z
 # The directory it makes its socket in, the one volume it may write.
 Volume=coalition-connection-run.volume:/run/coalition-connection:Z
@@ -47,15 +48,20 @@ Secret=coalition-connection-postgres-password,type=mount,target=/run/secrets/pos
 Secret=coalition-connection-valkey-password,type=mount,target=/run/secrets/valkey-password,uid=10001,gid=10001,mode=0400
 Secret=coalition-connection-eve-client-secret,type=mount,target=/run/secrets/eve-client-secret,uid=10001,gid=10001,mode=0400
 
-# A graceful stop drains every connection, which takes up to 191 s with the default
-# timeouts. Podman would kill it 10 s after SIGTERM by default, so it waits 200 s.
-StopTimeout=200
+# A graceful stop drains every connection, which takes up to 236 s with the default
+# timeouts and the login's 45 s waits. Podman would kill it 10 s after SIGTERM by default,
+# so it waits 250 s.
+StopTimeout=250
 
 [Service]
+# The image has no CA bundle, and SELinux refuses containers the host's own (cert_t), which
+# must never be relabeled. So each start copies it into the config directory, which the
+# volume above labels for the pod; the host's updates reach the app on its next start.
+ExecStartPre=/usr/bin/install -m 0644 /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem %h/.config/coalition-connection/app/ca-bundle.pem
 Restart=always
 LimitCORE=0
 # Above StopTimeout, so systemd never kills the stop Podman is still waiting on.
-TimeoutStopSec=230
+TimeoutStopSec=280
 
 [Install]
 WantedBy=default.target

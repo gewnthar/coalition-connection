@@ -9,6 +9,10 @@
 #   1. sends a request to port 443 from a source inside the Cloudflare ranges, which must
 #      come back with the app's page, logged by nginx under the CF-Connecting-IP address it
 #      carried (so the forward kept the real, in-range peer);
+#      Then asks for /login the same way, which must redirect to EVE's authorize URL
+#      with the made-up client's ID, the callback, a state, an S256 challenge and the
+#      login cookie for that state, the state's verifier kept in Valkey: the app read its
+#      secrets and the host's CA bundle and logged in to Valkey;
 #   2. sends one to port 443 from a source outside the ranges, and one straight to 8443
 #      from inside them, which firewalld must both refuse: the pod is reachable only through
 #      the forward, and only from the ranges;
@@ -195,11 +199,18 @@ work=$(mktemp -d)
 chmod 0755 "$work"
 config="$home/.config/coalition-connection"
 mkdir -p "$config/app" "$config/nginx/cloudflare" "$config/valkey" "$home/.config/containers/systemd"
-cat > "$config/app/config.zon" <<'ZON'
+# A made-up EVE client: /login needs only its ID and callback, and never reaches EVE.
+eve_client_id=0123456789abcdef0123456789abcdef
+cat > "$config/app/config.zon" <<ZON
 .{
     .socket_path = "/run/coalition-connection/app.sock",
     .connections_max = 64,
     .proxy_user = 101,
+    .eve_client_id = "$eve_client_id",
+    .eve_callback_url = "https://$host/sso/callback",
+    .eve_client_secret_file = "/run/secrets/eve-client-secret",
+    .valkey_password_file = "/run/secrets/valkey-password",
+    .ca_bundle_file = "/etc/coalition-connection/app/ca-bundle.pem",
 }
 ZON
 cp "$files/nginx/nginx.conf" "$files/nginx/site-hosts.map" "$config/nginx/"
@@ -302,7 +313,14 @@ socket="$home/.local/share/containers/storage/volumes/coalition-connection-run/_
 polls=0
 until [ -S "$socket" ]; do
     polls=$((polls + 1))
-    [ "$polls" -lt 60 ] || fail "the app made no socket at $socket"
+    if [ "$polls" -ge 60 ]; then
+        # Why: the app's own log names the file or step that stopped it, and a denial
+        # names what SELinux refused.
+        as_user podman logs coalition-connection-app >&2 || true
+        as_user systemctl --user status coalition-connection.service >&2 || true
+        denials_after "$mark" >&2 || true
+        fail "the app made no socket at $socket"
+    fi
     sleep 1
 done
 
@@ -339,6 +357,30 @@ case "$page" in
     *'<title>Coalition Connection</title>'*) ;;
     *) fail "the request from inside the ranges didn't get the page: $page" ;;
 esac
+
+# The login: a 302 to EVE's authorize URL with every parameter the app must send, and the
+# login cookie naming the same state, whose verifier the app kept in Valkey.
+say "a request for /login from inside the ranges"
+headers=$(ip netns exec smoke curl -sS -o /dev/null -D - --max-time 20 --interface "$inside" \
+    --resolve "$host:$web_port:$gateway" --cacert "$work/origin.crt" \
+    --cert "$work/client.crt" --key "$work/client.key" \
+    -H "CF-Connecting-IP: $client" "https://$host:$web_port/login" | tr -d '\r') ||
+    fail "the request for /login failed"
+echo "$headers"
+echo "$headers" | grep -q '^HTTP/[0-9.]* 302' || fail "/login didn't answer 302"
+location=$(echo "$headers" | sed -n 's/^[Ll]ocation: //p')
+state=$(echo "$location" | sed -n 's/.*[?&]state=\([A-Za-z0-9_-]\{43\}\)\(&.*\)\{0,1\}$/\1/p')
+[ -n "$state" ] || fail "the redirect carries no state: $location"
+expected="https://login.eveonline.com/v2/oauth/authorize?response_type=code"
+expected="$expected&redirect_uri=https%3A%2F%2F$host%2Fsso%2Fcallback&client_id=$eve_client_id&state=$state"
+case "$location" in
+    "$expected&code_challenge="*"&code_challenge_method=S256") ;;
+    *) fail "the redirect isn't EVE's authorize URL with the expected parameters: $location" ;;
+esac
+echo "$headers" | grep -q "^[Ss]et-[Cc]ookie: __Host-login=$state;" ||
+    fail "/login didn't set the login cookie for its state"
+kept=$(valkey_send "$(printf 'AUTH coalition %s\nEXISTS login:%s' "$(cat "$work/valkey-password")" "$state")")
+[ "$(echo "$kept" | tail -n 1)" = 1 ] || fail "Valkey holds no login for the redirect's state: $kept"
 
 # $1 the source address, $2 the port. firewalld must reject the request, so curl can't
 # connect (7). A closed port's reset is 7 too, so nothing may listen on the host's port 443

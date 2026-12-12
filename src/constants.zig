@@ -370,6 +370,31 @@ pub const postgres_login_timeout_ns: u64 = 10 * std.time.ns_per_s;
 /// more connections add no throughput.
 pub const valkey_connections_max: u32 = 8;
 
+/// Where the app reaches Valkey. Reason: Valkey shares the app's pod and listens only on
+/// the pod's loopback, port 6379 (deploy/valkey/valkey.conf).
+pub const valkey_address_ipv4 = [4]u8{ 127, 0, 0, 1 };
+pub const valkey_port: u16 = 6379;
+
+/// The Valkey user the app logs in as. Reason: deploy/valkey/start.sh makes this user, with
+/// the password secret, and switches the default user off.
+pub const valkey_username = "coalition";
+
+/// Shortest and longest Valkey password the app accepts. Reason: deploy/valkey/start.sh
+/// refuses a password shorter than 32 characters, and 128 letters and digits are far more
+/// than any generator writes; the HELLO command carrying it stays small.
+pub const valkey_password_size_min: u32 = 32;
+pub const valkey_password_size_max: u32 = 128;
+
+/// Largest secret file the app reads at startup, before a trailing newline is dropped.
+/// Reason: the longest secret it reads, the EVE client secret or the Valkey password, is
+/// 128 bytes; a larger file is not one of them.
+pub const secret_file_size_max: u32 = 256;
+
+/// Most memory the system CA bundle may take once read: its certificates and their index.
+/// Reason: RHEL's bundle holds about 150 certificates, some 200 KiB of DER; 4 MiB leaves
+/// room for a site's own additions while bounding a file that isn't a bundle at all.
+pub const outgoing_ca_bundle_bytes_max: u32 = 4 * 1024 * 1024;
+
 /// Largest Valkey message, a command sent or a reply read. Reason: sessions and live
 /// events are small.
 pub const valkey_message_size_max: u32 = 512 * 1024;
@@ -461,6 +486,11 @@ pub const config_file_path_max: u32 = 4095;
 /// Fields in the config file. Reason: the file holds two today; 16 leaves room for later
 /// settings and bounds what the ZON parser is given.
 pub const config_fields_max: u32 = 16;
+
+/// Longest path of a file the config names (a secret, the CA bundle). Reason: the paths
+/// the units mount are under 64 bytes; 255 leaves room and keeps each copy in the config
+/// small.
+pub const config_file_field_path_max: u32 = 255;
 
 /// read calls for the config file. Reason: a regular file of at most
 /// `config_file_size_max` bytes reads whole in one or two calls; the bound leaves room for
@@ -672,13 +702,16 @@ pub const io_shared_in_flight_max: u32 = io_operations_in_flight_max - accepts_i
 ///      full connection table closes at once.
 ///   `io_connects_in_flight_max`  the socket each outgoing connect in flight holds until it
 ///      completes; a connected one then takes a table entry, and a failed one is closed.
+///   4  the outgoing pool's two pipes, both ends of each (src/net/pool.zig);
+///   2 * `outgoing_workers_max`  each worker's TLS socket and, while it looks up a host,
+///      the DNS socket or resolver file std's lookup opens beside it.
 /// A released connection's socket is closed before the next accept is submitted, so it
 /// needs no line of its own. Reason: the server refuses to start unless the open-file
 /// limit covers every connection the config allows plus these, so an accept never fails
 /// for want of a descriptor while the table has room. A component that holds descriptors
 /// of its own (Postgres, Valkey, ESI) adds its line here in the change that opens them.
 pub const descriptors_besides_connections: u32 = 3 + 1 + 1 + 1 + 1 + 1 + 1 + accepts_in_flight_max +
-    io_connects_in_flight_max;
+    io_connects_in_flight_max + 4 + 2 * outgoing_workers_max;
 
 /// The open-file limit the largest config needs: one descriptor for each of
 /// `http_connections_max` connections and the `connection_table_reserved` entries kept for
@@ -759,6 +792,11 @@ pub const memory_table = [_]MemoryRow{
         .name = "Outgoing TLS buffers, four per worker",
         .count = outgoing_workers_max * 4,
         .size = outgoing_tls_buffer_size,
+    },
+    .{
+        .name = "System CA bundle, read once for the outgoing workers",
+        .count = 1,
+        .size = outgoing_ca_bundle_bytes_max,
     },
     .{
         .name = "Login routes' waiting request, one per table entry",
@@ -1160,6 +1198,7 @@ test "constants: the real memory table counts every planned buffer" {
         live_events_backlog_bytes_max +
         @as(u64, esi_requests_in_flight_max) * esi_response_size_max +
         @as(u64, outgoing_workers_max) * 4 * outgoing_tls_buffer_size +
+        outgoing_ca_bundle_bytes_max +
         connections * login_wait_size_max +
         @as(u64, valkey_commands_max) * login_command_size_max +
         @as(u64, sso_exchanges_max) * (sso_exchange_request_size_max + sso_token_reply_size_max) +
@@ -1171,6 +1210,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 20), rows);
+    try std.testing.expectEqual(@as(u32, 21), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

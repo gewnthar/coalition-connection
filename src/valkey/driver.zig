@@ -99,6 +99,44 @@ pub const CommandError = error{
 
 pub const SubmitError = error{QueueFull};
 
+pub const PasswordError = error{
+    /// Shorter than `valkey_password_size_min`, which deploy/valkey/start.sh refuses too.
+    PasswordTooShort,
+    /// Longer than `valkey_password_size_max`.
+    PasswordTooLong,
+    /// Holds a byte other than a letter or a digit, as deploy/valkey/start.sh requires.
+    PasswordInvalid,
+};
+
+/// Checks a password read at startup against the rules Valkey's start script applies, so a
+/// password Valkey would never have been started with is refused by name at once instead
+/// of failing every login.
+pub fn checkPassword(password: []const u8) PasswordError!void {
+    if (password.len < constants.valkey_password_size_min) return error.PasswordTooShort;
+    if (password.len > constants.valkey_password_size_max) return error.PasswordTooLong;
+    for (password) |byte| if (!std.ascii.isAlphanumeric(byte)) return error.PasswordInvalid;
+    // HELLO's encoder refuses an empty credential; this one is never empty.
+    assert(password.len > 0);
+    assert(constants.valkey_password_size_min > 0);
+}
+
+test "driver: checkPassword takes letters and digits within the length limits only" {
+    const shortest: [constants.valkey_password_size_min]u8 = @splat('a');
+    const longest: [constants.valkey_password_size_max]u8 = @splat('Z');
+    try checkPassword(&shortest);
+    try checkPassword(&longest);
+    try checkPassword("0123456789abcdefghijklmnopqrstuvwxyzABCDEF");
+    try std.testing.expectError(error.PasswordTooShort, checkPassword(shortest[1..]));
+    try std.testing.expectError(error.PasswordTooShort, checkPassword(""));
+    const too_long: [constants.valkey_password_size_max + 1]u8 = @splat('a');
+    try std.testing.expectError(error.PasswordTooLong, checkPassword(&too_long));
+    var bad = shortest;
+    for ([_]u8{ ' ', '-', '\n', 0, 0xff }) |byte| {
+        bad[7] = byte;
+        try std.testing.expectError(error.PasswordInvalid, checkPassword(&bad));
+    }
+}
+
 pub const Done = struct {
     tag: u64,
     result: CommandError!commands.Result,
