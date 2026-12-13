@@ -453,8 +453,8 @@ pub fn subjectId(subject: []const u8) ?u64 {
 
 /// EVE's character names are printable ASCII, never starting or ending with a space; a
 /// name outside that (a control character, a direction override, any non-ASCII) is refused
-/// before it can reach a page.
-fn nameValid(name: []const u8) bool {
+/// before it can reach a page. Sessions check a stored name against the same rule.
+pub fn nameValid(name: []const u8) bool {
     assert(name.len > 0);
     assert(name.len <= name_size_max);
     if (name[0] == ' ' or name[name.len - 1] == ' ') return false;

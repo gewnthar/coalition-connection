@@ -43,7 +43,9 @@ pub const head_room = constants.http_response_head_room;
 pub const Status = enum(u16) {
     ok = 200,
     found = 302,
+    see_other = 303,
     bad_request = 400,
+    forbidden = 403,
     not_found = 404,
     method_not_allowed = 405,
     content_too_large = 413,
@@ -61,7 +63,9 @@ pub fn statusLine(status: Status) []const u8 {
     const result: []const u8 = switch (status) {
         .ok => "HTTP/1.1 200 OK\r\n",
         .found => "HTTP/1.1 302 Found\r\n",
+        .see_other => "HTTP/1.1 303 See Other\r\n",
         .bad_request => "HTTP/1.1 400 Bad Request\r\n",
+        .forbidden => "HTTP/1.1 403 Forbidden\r\n",
         .not_found => "HTTP/1.1 404 Not Found\r\n",
         .method_not_allowed => "HTTP/1.1 405 Method Not Allowed\r\n",
         .content_too_large => "HTTP/1.1 413 Content Too Large\r\n",
@@ -480,7 +484,9 @@ test "http_response: every status writes its code and reason" {
     const cases = [_]struct { status: Status, line: []const u8 }{
         .{ .status = .ok, .line = "HTTP/1.1 200 OK\r\n" },
         .{ .status = .found, .line = "HTTP/1.1 302 Found\r\n" },
+        .{ .status = .see_other, .line = "HTTP/1.1 303 See Other\r\n" },
         .{ .status = .bad_request, .line = "HTTP/1.1 400 Bad Request\r\n" },
+        .{ .status = .forbidden, .line = "HTTP/1.1 403 Forbidden\r\n" },
         .{ .status = .not_found, .line = "HTTP/1.1 404 Not Found\r\n" },
         .{ .status = .method_not_allowed, .line = "HTTP/1.1 405 Method Not Allowed\r\n" },
         .{ .status = .content_too_large, .line = "HTTP/1.1 413 Content Too Large\r\n" },

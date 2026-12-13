@@ -29,11 +29,12 @@ const vectors = @import("../sso/jwt_vectors.zig");
 
 /// The character the vectors' token names.
 pub const character_id: u64 = 2112625428;
+pub const character_name = "Gewnthar Test";
 
 const pending_max: u32 = 64;
 const conns_max: u32 = 16;
 const store_max: u32 = 64;
-const text_max: u32 = 64;
+const text_max: u32 = 96;
 const output_max: u32 = 2048;
 const arrivals_max: u32 = 8;
 const hello_accepted = "%2\r\n$6\r\nserver\r\n$6\r\nvalkey\r\n$5\r\nproto\r\n:3\r\n";
@@ -202,6 +203,17 @@ pub const World = struct {
         return null;
     }
 
+    /// Stores `value` under `key` as a SET would: for a test to plant what Valkey holds.
+    pub fn put(self: *World, key: []const u8, value: []const u8) void {
+        assert(key.len > 0 and key.len <= text_max);
+        assert(value.len <= text_max);
+        const entry = self.find(key) orelse self.room();
+        @memcpy(entry.key[0..key.len], key);
+        entry.key_len = @intCast(key.len);
+        @memcpy(entry.value[0..value.len], value);
+        entry.value_len = @intCast(value.len);
+    }
+
     /// Completes up to `completions.len` operations due by now.
     pub fn poll(self: *World, completions: []io.Completion) u32 {
         assert(completions.len > 0);
@@ -314,11 +326,7 @@ pub const World = struct {
         if (std.mem.eql(u8, name, "HELLO")) return hello_accepted;
         const key = arguments[1];
         if (std.mem.eql(u8, name, "SET")) {
-            const entry = self.find(key) orelse self.room();
-            @memcpy(entry.key[0..key.len], key);
-            entry.key_len = @intCast(key.len);
-            @memcpy(entry.value[0..arguments[2].len], arguments[2]);
-            entry.value_len = @intCast(arguments[2].len);
+            self.put(key, arguments[2]);
             return "+OK\r\n";
         }
         if (std.mem.eql(u8, name, "GET")) {

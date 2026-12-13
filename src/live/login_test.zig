@@ -166,8 +166,8 @@ test "login: /login redirects to EVE and the callback starts a session for the c
     // The login is claimed, and the session names the character.
     try testing.expectEqual(@as(?[]const u8, null), f.world.valueOf(&login_wait.keyFor(&state)));
     const id = f.field("Set-Cookie: __Host-session=").?[0..session.id_len].*;
-    var digits: [24]u8 = undefined;
-    const want = try std.fmt.bufPrint(&digits, "{d}", .{world_type.character_id});
+    var digits: [session.value_size_max]u8 = undefined;
+    const want = try std.fmt.bufPrint(&digits, "{d} {s}", .{ world_type.character_id, world_type.character_name });
     try testing.expectEqualStrings(want, f.world.valueOf(&session.keyFor(&id)).?);
     // The exchange sent the code and the verifier, under the app's Basic authorization.
     const sent = f.pool.last_request[0..f.pool.last_request_len];
@@ -210,16 +210,29 @@ test "login: a callback that can't be this browser's login is refused at once, c
     try testing.expectEqual(@as(u64, refused.len + 1), f.login.counts.refused);
 }
 
-test "login: only GET reaches the routes, and other paths aren't theirs" {
+test "login: each route takes only its methods, and other paths aren't theirs" {
     var f: Fixture = undefined;
     try f.setUp();
     defer f.tearDown();
     try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(0, "POST /login HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"));
     try testing.expectEqualStrings("GET", f.field("Allow: ").?);
     try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(0, "HEAD /sso/callback?code=a HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expectEqualStrings("GET", f.field("Allow: ").?);
+    try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(0, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"));
+    try testing.expectEqualStrings("GET, HEAD", f.field("Allow: ").?);
+    // The method is checked before the Origin: neither request carries one.
+    const logout_methods = [_][]const u8{ "GET", "HEAD", "PUT", "DELETE" };
+    for (logout_methods) |method| {
+        var buffer: [128]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{s} /logout HTTP/1.1\r\nHost: a\r\n\r\n", .{method});
+        try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(0, text));
+        try testing.expectEqualStrings("POST", f.field("Allow: ").?);
+    }
     try testing.expectEqual(login_type.Route.login, f.login.match("/login?next=/x").?);
     try testing.expectEqual(login_type.Route.callback, f.login.match("/sso/callback").?);
-    const others = [_][]const u8{ "/", "/login/", "/Login", "/sso/callback/", "/sso", "*" };
+    try testing.expectEqual(login_type.Route.home, f.login.match("/?a=1").?);
+    try testing.expectEqual(login_type.Route.logout, f.login.match("/logout").?);
+    const others = [_][]const u8{ "/login/", "/Login", "/logout/", "/sso/callback/", "/sso", "//", "/index.html", "*" };
     for (others) |target| try testing.expectEqual(@as(?login_type.Route, null), f.login.match(target));
 }
 
@@ -345,12 +358,20 @@ test "login settings: the secret and the callback's path are checked" {
     const long: [constants.sso_client_secret_size_max + 1]u8 = @splat('a');
     try testing.expectError(error.ClientSecretTooLong, login_type.Settings.init(id, &long, callback_url, 0, 0));
     const paths = [_][]const u8{
-        "https://a.example",       "https://a.example/",      "https://a.example/login", "https://a.example?x=/y",
-        "https://a.example/a%20b", "https://a.example/a/./b", "https://a.example//b",    "https://a.example/a/../b",
+        "https://a.example",        "https://a.example/",      "https://a.example/login", "https://a.example?x=/y",
+        "https://a.example/a%20b",  "https://a.example/a/./b", "https://a.example//b",    "https://a.example/a/../b",
+        "https://a.example/logout",
     };
     for (paths) |url| try testing.expectError(error.CallbackPathInvalid, login_type.Settings.init(id, secret, url, 0, 0));
     const settings = try login_type.Settings.init(id, secret, "https://a.example:8443/sso/cb?x=1", 0, 0);
     try testing.expectEqualStrings("/sso/cb", settings.callback_path);
+    try testing.expectEqualStrings("https://a.example:8443", settings.origin);
+    const plain = try login_type.Settings.init(id, secret, callback_url, 0, 0);
+    try testing.expectEqualStrings("https://auth.example.org", plain.origin);
+    // A browser's Origin leaves out the default port.
+    const default_port = try login_type.Settings.init(id, secret, "https://a.example:443/sso/cb", 0, 0);
+    try testing.expectEqualStrings("https://a.example", default_port.origin);
+    try testing.expectEqualStrings("/sso/cb", default_port.callback_path);
     try testing.expectError(error.CallbackUrlNotHttps, login_type.Settings.init(id, secret, "http://a.example/cb", 0, 0));
 }
 
@@ -446,4 +467,185 @@ test "login: a callback answered 503 before its login was claimed keeps the logi
     while (tick < 600) : (tick += 1) _ = f.step();
     try testing.expectEqual(http_response.Status.found, try f.ask(1, callback));
     try testing.expect(std.mem.find(u8, f.answer(), "Set-Cookie: " ++ login_wait.clear_cookie ++ "\r\n") != null);
+}
+
+/// The session cookie a login just set, as a request's Cookie line.
+fn sessionCookie(f: *const Fixture, buffer: *[128]u8) ![]const u8 {
+    const id = f.field("Set-Cookie: __Host-session=").?[0..session.id_len];
+    return std.fmt.bufPrint(buffer, "Cookie: theme=dark; __Host-session={s}\r\n", .{id});
+}
+
+/// The answer's body: what follows its head.
+fn body(f: *const Fixture) []const u8 {
+    const text = f.answer();
+    return text[std.mem.find(u8, text, "\r\n\r\n").? + 4 ..];
+}
+
+const logged_in_line = "<p>Logged in as <strong>" ++ world_type.character_name ++ "</strong>.</p>\n";
+const logout_form = "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Log out</button></form>\n";
+const login_line = "<p><a href=\"/login\">Log in with EVE Online</a></p>\n";
+
+test "login: the page offers the login button with no session, and names the character with one" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expect(std.mem.find(u8, body(&f), login_line) != null);
+    try testing.expect(std.mem.find(u8, body(&f), "Logged in") == null);
+    try testing.expectEqualStrings("text/html; charset=utf-8", f.field("Content-Type: ").?);
+    try testing.expectEqualStrings("no-store", f.field("Cache-Control: ").?);
+    try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    try testing.expectEqual(http_response.Status.found, try f.logIn(1, "c"));
+    var cookie: [128]u8 = undefined;
+    const line = try sessionCookie(&f, &cookie);
+    var buffer: [256]u8 = undefined;
+    const page = try std.fmt.bufPrint(&buffer, "GET /?x=1 HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{line});
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, page));
+    try testing.expect(std.mem.find(u8, body(&f), logged_in_line ++ logout_form) != null);
+    try testing.expect(std.mem.find(u8, body(&f), login_line) == null);
+    try testing.expect(std.mem.endsWith(u8, body(&f), "</body>\n</html>\n"));
+    try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    const length = f.field("Content-Length: ").?;
+    var digits: [8]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{body(&f).len}), length);
+    // A HEAD gets the same head, Content-Length included, and no body.
+    const head = try std.fmt.bufPrint(&buffer, "HEAD / HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{line});
+    try testing.expectEqual(http_response.Status.ok, try f.ask(3, head));
+    try testing.expectEqual(@as(usize, 0), body(&f).len);
+    try testing.expectEqualStrings(length, f.field("Content-Length: ").?);
+    try testing.expectEqual(@as(u64, 3), f.login.counts.pages);
+    try testing.expectEqual(@as(u32, 0), f.login.activeCount());
+}
+
+test "login: the page escapes the stored name, and clears a cookie that names no session" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const id = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO-_";
+    const key = session.keyFor(id);
+    const cookie = "\r\nCookie: __Host-session=" ++ id ++ "\r\n\r\n";
+    f.world.put(&key, "7 A<b>&'\" x");
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, "GET / HTTP/1.1\r\nHost: a" ++ cookie));
+    try testing.expect(std.mem.find(u8, body(&f), "<strong>A&lt;b&gt;&amp;&#39;&quot; x</strong>") != null);
+    try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    // A stored value that can't be a session, a session Valkey doesn't hold, and a cookie
+    // that can't name one: each is the page without a session, and the cookie goes.
+    const stored_invalid = [_][]const u8{ "7", "7 ", "0 Ann", "7 Ann\x01" };
+    for (stored_invalid) |value| {
+        f.world.put(&key, value);
+        try testing.expectEqual(http_response.Status.ok, try f.ask(0, "GET / HTTP/1.1\r\nHost: a" ++ cookie));
+        try testing.expect(std.mem.find(u8, body(&f), login_line) != null);
+        try testing.expectEqualStrings(session.clear_cookie, f.field("Set-Cookie: ").?);
+    }
+    const unknown = "\r\nCookie: __Host-session=" ++ "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ" ++ "\r\n\r\n";
+    const garbled = [_][]const u8{
+        "GET / HTTP/1.1\r\nHost: a" ++ unknown,
+        "GET / HTTP/1.1\r\nHost: a\r\nCookie: __Host-session=bad\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\nCookie: __Host-session=" ++ id ++ "; __Host-session=" ++ id ++ "\r\n\r\n",
+    };
+    for (garbled) |text| {
+        try testing.expectEqual(http_response.Status.ok, try f.ask(1, text));
+        try testing.expect(std.mem.find(u8, body(&f), login_line) != null);
+        try testing.expectEqualStrings(session.clear_cookie, f.field("Set-Cookie: ").?);
+    }
+}
+
+test "login: logout needs the site's Origin, then deletes the session and clears its cookie" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    try testing.expectEqual(http_response.Status.found, try f.logIn(0, "c"));
+    const id = f.field("Set-Cookie: __Host-session=").?[0..session.id_len].*;
+    var cookie: [128]u8 = undefined;
+    const line = try sessionCookie(&f, &cookie);
+    // No Origin, another site's, or the site's with a path: refused, the session kept.
+    // The Origin is checked before the cookie: the last carries a garbled one too.
+    const origins = [_][]const u8{
+        "",
+        "Origin: https://evil.example\r\n",
+        "Origin: https://auth.example.org.evil.example\r\n",
+        "Origin: https://auth.example.org/\r\n",
+        "Origin: http://auth.example.org\r\n",
+        "Origin: null\r\nCookie: __Host-session=bad\r\n",
+    };
+    for (origins) |origin| {
+        var buffer: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "POST /logout HTTP/1.1\r\nHost: a\r\n{s}{s}Content-Length: 0\r\n\r\n", .{ origin, line });
+        try testing.expectEqual(http_response.Status.forbidden, try f.ask(1, text));
+        try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+        try testing.expect(f.world.valueOf(&session.keyFor(&id)) != null);
+    }
+    // The site's Origin, in any case: home, the cookie cleared, the session gone.
+    var buffer: [256]u8 = undefined;
+    const logout = try std.fmt.bufPrint(&buffer, "POST /logout HTTP/1.1\r\nHost: a\r\nOrigin: HTTPS://Auth.Example.org\r\n{s}Content-Length: 0\r\n\r\n", .{line});
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(1, logout));
+    try testing.expectEqualStrings("/", f.field("Location: ").?);
+    try testing.expectEqualStrings(session.clear_cookie, f.field("Set-Cookie: ").?);
+    try testing.expectEqual(@as(?[]const u8, null), f.world.valueOf(&session.keyFor(&id)));
+    const commands_before = f.world.commands;
+    // Again, the session already gone; then with no cookie at all, which sends nothing.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(1, logout));
+    try testing.expectEqual(commands_before + 1, f.world.commands);
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(1, "POST /logout HTTP/1.1\r\nHost: a\r\nOrigin: https://auth.example.org\r\nContent-Length: 0\r\n\r\n"));
+    try testing.expectEqualStrings(session.clear_cookie, f.field("Set-Cookie: ").?);
+    try testing.expectEqual(commands_before + 1, f.world.commands);
+    try testing.expectEqual(@as(u64, origins.len + 3), f.login.counts.logouts);
+    try testing.expectEqual(@as(u64, origins.len), f.login.counts.refused);
+}
+
+test "login: with Valkey down the page with a session and the logout are answered 503" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const cookie = "Cookie: __Host-session=" ++ "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ" ++ "\r\n";
+    f.world.valkey_down = true;
+    f.world.crash();
+    const texts = [_][]const u8{
+        "GET / HTTP/1.1\r\nHost: a\r\n" ++ cookie ++ "\r\n",
+        "POST /logout HTTP/1.1\r\nHost: a\r\nOrigin: https://auth.example.org\r\n" ++ cookie ++ "Content-Length: 0\r\n\r\n",
+    };
+    for (texts) |text| {
+        var scan: http_request.HeadScan = .{};
+        const request = try http_request.parse(text, &scan);
+        try testing.expect(!f.login.begin(2, f.login.match(request.target).?, &request, f.now));
+        var tick: u32 = 0;
+        while (f.step() & (1 << 2) == 0) : (tick += 1) try testing.expect(tick < 1_000);
+        try testing.expectEqual(http_response.Status.service_unavailable, try f.take(2));
+        // The session may still be there: its cookie stays.
+        try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    }
+    // With no session to look up, the page needs no Valkey.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"));
+    f.world.valkey_down = false;
+}
+
+test "login: after the driver stops, only what needs Valkey is answered 503" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    f.login.stopDriver(f.now);
+    const garbled = "Cookie: __Host-session=bad\r\n";
+    const unknown = "Cookie: __Host-session=QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ\r\n";
+    const origin = "Origin: https://auth.example.org\r\n";
+    const cases = [_]struct { text: []const u8, status: http_response.Status, clears: ?[]const u8 }{
+        .{ .text = "GET / HTTP/1.1\r\nHost: a\r\n\r\n", .status = .ok, .clears = null },
+        .{ .text = "GET / HTTP/1.1\r\nHost: a\r\n" ++ garbled ++ "\r\n", .status = .ok, .clears = session.clear_cookie },
+        .{ .text = "GET / HTTP/1.1\r\nHost: a\r\n" ++ unknown ++ "\r\n", .status = .service_unavailable, .clears = null },
+        .{ .text = "POST /logout HTTP/1.1\r\nHost: a\r\n" ++ unknown ++ "Content-Length: 0\r\n\r\n", .status = .forbidden, .clears = null },
+        .{ .text = "POST /logout HTTP/1.1\r\nHost: a\r\n" ++ origin ++ "Content-Length: 0\r\n\r\n", .status = .see_other, .clears = session.clear_cookie },
+        .{ .text = "POST /logout HTTP/1.1\r\nHost: a\r\n" ++ origin ++ unknown ++ "Content-Length: 0\r\n\r\n", .status = .service_unavailable, .clears = null },
+        .{ .text = "GET /sso/callback HTTP/1.1\r\nHost: a\r\n\r\n", .status = .bad_request, .clears = login_wait.clear_cookie },
+    };
+    for (cases) |case| {
+        var scan: http_request.HeadScan = .{};
+        const request = try http_request.parse(case.text, &scan);
+        // Each is answered at once: nothing waits on a stopped driver.
+        try testing.expect(f.login.begin(0, f.login.match(request.target).?, &request, f.now));
+        try testing.expectEqual(case.status, try f.take(0));
+        if (case.clears) |cookie| {
+            try testing.expectEqualStrings(cookie, f.field("Set-Cookie: ").?);
+        } else {
+            try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+        }
+    }
 }

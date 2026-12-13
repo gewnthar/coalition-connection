@@ -14,6 +14,7 @@ const world_type = @import("login_world.zig");
 const keys = @import("../sso/keys.zig");
 const vectors = @import("../sso/jwt_vectors.zig");
 const login_wait = @import("../sessions/login_wait.zig");
+const session = @import("../sessions/session.zig");
 const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
 
 const World = world_type.World;
@@ -115,10 +116,20 @@ test "server with login: a client logs in through the loop, and a stop ends the 
     try testing.expectEqualStrings("/", header(home, "Location: ").?);
     try testing.expect(header(home, "Set-Cookie: __Host-session=") != null);
     try testing.expectEqualStrings("close", header(home, "Connection: ").?);
-    // Other paths still get the page, beside the login's routes.
-    run.world.arrive("GET / HTTP/1.1\r\nHost: a\r\n\r\n", false);
-    try testing.expect(std.mem.startsWith(u8, try run.response(1, false), "HTTP/1.1 200 OK\r\n"));
-    try testing.expectEqual(@as(u64, 2), run.server.counts.login_waits);
+    // The page names the character, with its body, through the loop.
+    var page_buffer: [256]u8 = undefined;
+    const page = try std.fmt.bufPrint(&page_buffer, "GET / HTTP/1.1\r\nHost: a\r\nCookie: __Host-session={s}\r\n\r\n", .{
+        header(home, "Set-Cookie: __Host-session=").?[0..session.id_len],
+    });
+    run.world.arrive(page, false);
+    const named = try run.response(1, false);
+    try testing.expect(std.mem.startsWith(u8, named, "HTTP/1.1 200 OK\r\n"));
+    try testing.expect(std.mem.endsWith(u8, named, "<strong>Gewnthar Test</strong>.</p>\n" ++
+        "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Log out</button></form>\n</body>\n</html>\n"));
+    // Other paths still get the router's answer, beside the login's routes.
+    run.world.arrive("GET /x HTTP/1.1\r\nHost: a\r\n\r\n", false);
+    try testing.expect(std.mem.startsWith(u8, try run.response(2, false), "HTTP/1.1 404 Not Found\r\n"));
+    try testing.expectEqual(@as(u64, 3), run.server.counts.login_waits);
     try testing.expectEqual(@as(u64, 1), run.login.counts.sessions);
     // The stop closes the idle clients, then stops the driver once no wait is left; the
     // last client ends the accept in flight.

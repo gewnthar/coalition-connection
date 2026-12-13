@@ -9,14 +9,21 @@
 //!   the caller sends the commands through the pool and hands back their parsed results.
 //!
 //! Inputs:
-//!   A random source with the I/O boundary's `randomBytes` method; a user's ID at login;
+//!   A random source with the I/O boundary's `randomBytes` method; a user's ID and name
+//!   at login;
 //!   the parsed result of each command; a request's Cookie header value (untrusted).
 //!
 //! Outputs:
 //!   An `Id` and its `Key`; `commands.Command` values that point into the caller's key and
-//!   value buffers; the user a session names, or null for no session; the Set-Cookie
-//!   values. Named errors for a refused command, a stored value that isn't a user ID, two
-//!   session cookies in one request, and a session cookie that isn't an ID.
+//!   value buffers; the user a session names, with the name, or null for no session; the
+//!   Set-Cookie values. Named errors for a refused command, a stored value that isn't a
+//!   user ID and a name, two session cookies in one request, and a session cookie that
+//!   isn't an ID.
+//!
+//! A session's value is the user's ID in decimal, one space, and the name ("90000001 Ann
+//! Bee"), both from the verified token. It is read back split at the first space, since a
+//! name may hold spaces, and the name is checked against EVE's rule again (sso/jwt.zig),
+//! since the value comes back from storage.
 //!
 //! The ID is 32 random bytes as unpadded base64url (43 characters), sent in a cookie named
 //! with the __Host- prefix, so a browser takes it only over HTTPS, for the whole site, and
@@ -26,13 +33,14 @@
 //! extended.
 //!
 //! Limits (src/constants.zig):
-//!   session_lifetime_seconds, http_request_size_max.
+//!   session_lifetime_seconds, http_request_size_max, sso_character_name_size_max.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const io = @import("../io/root.zig");
 const commands = @import("../valkey/commands.zig");
+const jwt = @import("../sso/jwt.zig");
 
 const base64 = std.base64.url_safe_no_pad.Encoder;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -53,6 +61,24 @@ pub const UserId = u64;
 /// Digits in the largest user ID.
 pub const user_id_digits_max: u32 = 20;
 pub const UserIdText = [user_id_digits_max]u8;
+/// Characters in the longest name.
+pub const name_size_max: u32 = constants.sso_character_name_size_max;
+/// Characters in the longest session value: the ID, a space and the name.
+pub const value_size_max: u32 = user_id_digits_max + 1 + name_size_max;
+pub const ValueText = [value_size_max]u8;
+
+/// Whom a session names: the user's ID and name.
+pub const Holder = struct {
+    user: UserId,
+    name: [name_size_max]u8,
+    name_len: u8,
+
+    pub fn nameSlice(holder: *const Holder) []const u8 {
+        assert(holder.name_len > 0);
+        assert(holder.name_len <= name_size_max);
+        return holder.name[0..holder.name_len];
+    }
+};
 
 pub const cookie_name = "__Host-session";
 const cookie_attributes = "; Path=/; Secure; HttpOnly; SameSite=Lax";
@@ -68,6 +94,7 @@ comptime {
     assert(std.math.maxInt(UserId) < std.math.pow(u128, 10, user_id_digits_max));
     assert(std.math.maxInt(UserId) >= std.math.pow(u128, 10, user_id_digits_max - 1));
     assert(constants.session_lifetime_seconds <= constants.valkey_expiry_seconds_max);
+    assert(name_size_max == jwt.name_size_max and name_size_max <= std.math.maxInt(u8));
 }
 
 pub const StoreError = error{
@@ -76,8 +103,9 @@ pub const StoreError = error{
 };
 
 pub const LookupError = StoreError || error{
-    /// The stored value is not a user ID: not 1 to 20 digits, a leading zero, 0, or more
-    /// than a u64 holds.
+    /// The stored value is not a user ID, a space and a name: the ID not 1 to 20 digits,
+    /// with a leading zero, 0, or more than a u64 holds; or the name empty, too long, or
+    /// outside EVE's rule.
     StoredValueInvalid,
 };
 
@@ -114,12 +142,19 @@ pub fn keyFor(id: *const Id) Key {
     return key;
 }
 
-/// SET key user EX session_lifetime_seconds: starts the session for `user`. The command
-/// points into `key` and `text`.
-pub fn create(key: *const Key, user: UserId, text: *UserIdText) commands.Command {
+/// SET key "user name" EX session_lifetime_seconds: starts the session for `user`, called
+/// `name`, which a verified token gave. The command points into `key` and `text`.
+pub fn create(key: *const Key, user: UserId, name: []const u8, text: *ValueText) commands.Command {
     assert(user != 0);
     assert(std.mem.startsWith(u8, key, key_prefix));
-    const value = userIdText(user, text);
+    assert(name.len > 0 and name.len <= name_size_max and jwt.nameValid(name));
+    var digits: UserIdText = undefined;
+    const id = userIdText(user, &digits);
+    @memcpy(text[0..id.len], id);
+    text[id.len] = ' ';
+    @memcpy(text[id.len + 1 ..][0..name.len], name);
+    const value = text[0 .. id.len + 1 + name.len];
+    assert(std.mem.findScalar(u8, value, ' ').? == id.len);
     return .{ .set = .{ .key = key, .value = value, .seconds = constants.session_lifetime_seconds } };
 }
 
@@ -143,9 +178,9 @@ pub fn created(result: commands.Result) StoreError!void {
     if (result == .refused) return error.StoreRefused;
 }
 
-/// Reads the reply to `lookup`: the session's user, or null when there is no session
-/// (never made, expired, or logged out).
-pub fn userOf(result: commands.Result) LookupError!?UserId {
+/// Reads the reply to `lookup`: the session's user and name, or null when there is no
+/// session (never made, expired, or logged out).
+pub fn holderOf(result: commands.Result) LookupError!?Holder {
     assert(result == .value or result == .refused);
     const text = switch (result) {
         .value => |value| value orelse return null,
@@ -153,9 +188,16 @@ pub fn userOf(result: commands.Result) LookupError!?UserId {
         // A GET's reply parses to a value or a refusal, never these.
         .ok, .flag, .length => unreachable,
     };
-    const id = try parseUserId(text);
-    assert(id != 0);
-    return id;
+    const space = std.mem.findScalar(u8, text, ' ') orelse return error.StoredValueInvalid;
+    const user = try parseUserId(text[0..space]);
+    const name = text[space + 1 ..];
+    if (name.len == 0 or name.len > name_size_max) return error.StoredValueInvalid;
+    if (!jwt.nameValid(name)) return error.StoredValueInvalid;
+    var holder: Holder = .{ .user = user, .name = undefined, .name_len = @intCast(name.len) };
+    @memcpy(holder.name[0..name.len], name);
+    assert(holder.user != 0);
+    assert(std.mem.eql(u8, holder.nameSlice(), name));
+    return holder;
 }
 
 /// Reads the reply to `logout`: whether a session was there to end. Either way none is now.
@@ -308,31 +350,65 @@ test "sessions: the key is the SHA-256 of the ID, never the ID itself" {
 
 test "sessions: create, lookup and logout build their commands" {
     const key = keyFor(&@as(Id, @splat('x')));
-    var text: UserIdText = undefined;
-    const set = create(&key, 18_446_744_073_709_551_615, &text).set;
+    var text: ValueText = undefined;
+    const longest = repeat('n', name_size_max);
+    const set = create(&key, 18_446_744_073_709_551_615, longest, &text).set;
     try testing.expectEqualStrings(&key, set.key);
-    try testing.expectEqualStrings("18446744073709551615", set.value);
+    try testing.expectEqualStrings("18446744073709551615 " ++ longest, set.value);
+    try testing.expectEqual(@as(usize, value_size_max), set.value.len);
     try testing.expectEqual(constants.session_lifetime_seconds, set.seconds);
-    try testing.expectEqualStrings("7", create(&key, 7, &text).set.value);
-    try testing.expectEqualStrings("10", create(&key, 10, &text).set.value);
+    try testing.expectEqualStrings("7 Ann Bee", create(&key, 7, "Ann Bee", &text).set.value);
+    try testing.expectEqualStrings("10 x", create(&key, 10, "x", &text).set.value);
     try testing.expectEqualStrings(&key, lookup(&key).get);
     try testing.expectEqualStrings(&key, logout(&key).del);
     // Each encodes as a valid command.
     var buffer: [256]u8 = undefined;
-    _ = try commands.encode(&buffer, create(&key, 1, &text));
+    _ = try commands.encode(&buffer, create(&key, 1, longest, &text));
     _ = try commands.encode(&buffer, lookup(&key));
     _ = try commands.encode(&buffer, logout(&key));
 }
 
-test "sessions: replies read as the session's user, no session, or a named error" {
+/// Expects `text`, read back as a session's value, to name `user` called `name`.
+fn expectHolder(text: []const u8, user: UserId, name: []const u8) !void {
+    const holder = (try holderOf(.{ .value = text })).?;
+    try testing.expectEqual(user, holder.user);
+    try testing.expectEqualStrings(name, holder.nameSlice());
+}
+
+test "sessions: replies read as the session's user and name, no session, or a named error" {
     try created(.ok);
     try testing.expectError(error.StoreRefused, created(.{ .refused = "OOM" }));
-    try testing.expectEqual(@as(?UserId, 42), try userOf(.{ .value = "42" }));
-    try testing.expectEqual(@as(?UserId, std.math.maxInt(u64)), try userOf(.{ .value = "18446744073709551615" }));
-    try testing.expectEqual(@as(?UserId, null), try userOf(.{ .value = null }));
-    try testing.expectError(error.StoreRefused, userOf(.{ .refused = "ERR" }));
-    const invalid = [_][]const u8{ "", "0", "042", "-1", "+1", "1.0", " 1", "1 ", "abc", "18446744073709551616", "99999999999999999999", "123456789012345678901" };
-    for (invalid) |text| try testing.expectError(error.StoredValueInvalid, userOf(.{ .value = text }));
+    try expectHolder("42 Ann", 42, "Ann");
+    // Split at the first space: the name keeps its own.
+    try expectHolder("42 Ann Bee  Cee", 42, "Ann Bee  Cee");
+    try expectHolder("18446744073709551615 " ++ repeat('n', name_size_max), std.math.maxInt(u64), repeat('n', name_size_max));
+    try expectHolder("1 ~", 1, "~");
+    try testing.expectEqual(@as(?Holder, null), try holderOf(.{ .value = null }));
+    try testing.expectError(error.StoreRefused, holderOf(.{ .refused = "ERR" }));
+    // No name, or none after the space; the ID wrong; the name outside EVE's rule or too
+    // long.
+    const invalid = [_][]const u8{
+        "",
+        "42",
+        "42 ",
+        "0 Ann",
+        "042 Ann",
+        "-1 Ann",
+        "+1 Ann",
+        "1.0 Ann",
+        " 1 Ann",
+        "abc Ann",
+        "18446744073709551616 Ann",
+        "99999999999999999999 Ann",
+        "123456789012345678901 Ann",
+        "42  Ann",
+        "42 Ann ",
+        "42 Ann\x07",
+        "42 \xc3\xa9",
+        "42 Ann\x7f",
+        "42 " ++ repeat('n', name_size_max + 1),
+    };
+    for (invalid) |text| try testing.expectError(error.StoredValueInvalid, holderOf(.{ .value = text }));
     try testing.expect(try loggedOut(.{ .flag = true }));
     try testing.expect(!try loggedOut(.{ .flag = false }));
     try testing.expectError(error.StoreRefused, loggedOut(.{ .refused = "ERR" }));
