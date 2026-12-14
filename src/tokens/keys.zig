@@ -6,7 +6,8 @@
 //! bytes is refused with its own error, and the server refuses to start.
 //!
 //! The file is read through the config file's reader, so it gets the same checks: a regular
-//! file, owned by the server's user or by root, writable by neither its group nor others.
+//! file, owned by the server's user or by root, writable by neither its group nor others,
+//! and, since it holds keys, readable by neither of them either.
 //! Every buffer that held key bytes on the way in is wiped before `load` returns.
 
 const std = @import("std");
@@ -60,6 +61,8 @@ pub const LoadError = ParseError || error{
     KeyFileOwnerWrong,
     /// The file is writable by its group or by others.
     KeyFileWritableByOthers,
+    /// The file is readable by its group or by others, so another user may hold the keys.
+    KeyFileReadableByOthers,
     /// A read failed part way, or took more read calls than the bound.
     KeyFileReadFailed,
     /// The file is larger than the config reader's limit, far past any key file.
@@ -129,12 +132,17 @@ pub const Keys = struct {
 /// this returns, whether or not the file was good; on an error `out` holds no key.
 pub fn load(path: [:0]const u8, out: *Keys) LoadError!void {
     assert(path.len > 0);
+    // No key from an earlier load is left in `out` if the file is refused.
+    std.crypto.secureZero(u8, std.mem.sliceAsBytes(&out.bytes));
+    out.ids = @splat(0);
+    out.count = 0;
     var buffer: [read_buffer_size]u8 = @splat(0);
     defer std.crypto.secureZero(u8, &buffer);
-    const file = config.readFile(path, &buffer) catch |err| return switch (err) {
+    const file = config.readPrivateFile(path, &buffer) catch |err| return switch (err) {
         error.ConfigUnavailable => error.KeyFileUnavailable,
         error.ConfigOwnerWrong => error.KeyFileOwnerWrong,
         error.ConfigWritableByOthers => error.KeyFileWritableByOthers,
+        error.ConfigOpenToOthers => error.KeyFileReadableByOthers,
         error.ConfigReadFailed => error.KeyFileReadFailed,
         error.ConfigTooLarge => error.KeyFileTooLarge,
     };
@@ -251,6 +259,17 @@ test "keys: load reads a good file and maps each refusal to its own error" {
     var writable = try TestFile.init(&two, 0o620);
     defer writable.deinit();
     try testing.expectError(error.KeyFileWritableByOthers, load(writable.path(), &keys));
+    var mine = try TestFile.init(&two, 0o600);
+    defer mine.deinit();
+    try load(mine.path(), &keys);
+    try testing.expectEqual(@as(u8, 9), keys.current());
+    for ([_]linux.mode_t{ 0o640, 0o604 }) |mode| {
+        var readable = try TestFile.init(&two, mode);
+        defer readable.deinit();
+        try testing.expectError(error.KeyFileReadableByOthers, load(readable.path(), &keys));
+        // A refused file leaves no key behind.
+        try testing.expectEqual(@as(u8, 0), keys.count);
+    }
     const large: [read_buffer_size]u8 = @splat(1);
     var too_large = try TestFile.init(&large, 0o400);
     defer too_large.deinit();

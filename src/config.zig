@@ -110,6 +110,9 @@ pub const ReadError = error{
     /// The file is writable by its group or by others, any of whom could change where the
     /// server listens.
     ConfigWritableByOthers,
+    /// A file read with `Access.private` that its group or others may read or write: it
+    /// holds a secret no other user may see.
+    ConfigOpenToOthers,
     /// A read failed part way (an I/O error), or the file took more than
     /// `config_read_attempts_max` read calls (short reads or signals).
     ConfigReadFailed,
@@ -261,17 +264,29 @@ pub fn load(startup: std.mem.Allocator, path: [:0]const u8) LoadError!Config {
     return config;
 }
 
+/// Who besides the owner may read a file: `shared` lets its group and others read it (a
+/// config); `private` refuses any bit for them (a key file), with `ConfigOpenToOthers`.
+pub const Access = enum { shared, private };
+
 /// Reads the whole file at `path` into `buffer`, NUL-terminated. `buffer` must hold
 /// `file_buffer_size` bytes: room to see one byte too many, and the sentinel.
 pub fn readFile(path: [:0]const u8, buffer: []u8) ReadError![:0]const u8 {
     assert(path.len > 0);
     assert(buffer.len == file_buffer_size);
-    return readFileAs(path, buffer, linux.geteuid());
+    return readFileAs(path, buffer, linux.geteuid(), .shared);
+}
+
+/// `readFile` for a file holding a secret: refused with `ConfigOpenToOthers` when its group
+/// or others have any bit at all.
+pub fn readPrivateFile(path: [:0]const u8, buffer: []u8) ReadError![:0]const u8 {
+    assert(path.len > 0);
+    assert(buffer.len == file_buffer_size);
+    return readFileAs(path, buffer, linux.geteuid(), .private);
 }
 
 /// `readFile` for a server running as `server_uid`, so tests can check the owner rule
 /// against a user other than their own without changing who they run as.
-fn readFileAs(path: [:0]const u8, buffer: []u8, server_uid: linux.uid_t) ReadError![:0]const u8 {
+fn readFileAs(path: [:0]const u8, buffer: []u8, server_uid: linux.uid_t, access: Access) ReadError![:0]const u8 {
     assert(path.len > 0);
     assert(buffer.len == file_buffer_size);
     assert(server_uid != uid_none);
@@ -283,7 +298,7 @@ fn readFileAs(path: [:0]const u8, buffer: []u8, server_uid: linux.uid_t) ReadErr
         else => return error.ConfigUnavailable,
     };
     defer _ = linux.close(fd);
-    try checkFile(fd, server_uid);
+    try checkFile(fd, server_uid, access);
 
     const room = buffer[0 .. file_size_max + 1];
     const len = try readAll(fd, room);
@@ -296,8 +311,9 @@ fn readFileAs(path: [:0]const u8, buffer: []u8, server_uid: linux.uid_t) ReadErr
 /// Checks the open file `fd`: a regular file (not a directory, FIFO, socket or device, any
 /// of which could block or never end), owned by `server_uid` (the server's effective user
 /// ID, the one it acts as) or by root, and writable by neither its group nor others
-/// (`fileVerdict`). The checks run on the descriptor, so the file checked is the file read.
-fn checkFile(fd: linux.fd_t, server_uid: linux.uid_t) ReadError!void {
+/// (`fileVerdict`); for `Access.private`, neither readable. The checks run on the
+/// descriptor, so the file checked is the file read.
+fn checkFile(fd: linux.fd_t, server_uid: linux.uid_t, access: Access) ReadError!void {
     assert(fd >= 0);
     assert(server_uid != uid_none);
     var status: linux.Statx = undefined;
@@ -307,7 +323,7 @@ fn checkFile(fd: linux.fd_t, server_uid: linux.uid_t) ReadError!void {
     // The kernel filled in the type it said it did.
     assert(status.mode & linux.S.IFMT != 0);
     if (!linux.S.ISREG(status.mode)) return error.ConfigUnavailable;
-    switch (fileVerdict(status.mode, status.uid, server_uid)) {
+    switch (fileVerdict(status.mode, status.uid, server_uid, access)) {
         .ok => {},
         .owner_wrong => {
             std.log.info("config: owned by user {d}; only root or user {d}, the server's, may own it", .{ status.uid, server_uid });
@@ -316,6 +332,10 @@ fn checkFile(fd: linux.fd_t, server_uid: linux.uid_t) ReadError!void {
         .writable => {
             std.log.info("config: mode {o} lets its group or others write it", .{status.mode & 0o7777});
             return error.ConfigWritableByOthers;
+        },
+        .open => {
+            std.log.info("config: mode {o} lets its group or others read a private file", .{status.mode & 0o7777});
+            return error.ConfigOpenToOthers;
         },
     }
 }
@@ -328,12 +348,12 @@ const uid_none: linux.uid_t = std.math.maxInt(linux.uid_t);
 
 /// What a config file's owner and mode allow. Pure, so tests can check owners a test can't
 /// make (another user; root, when the test isn't root).
-const FileVerdict = enum { ok, owner_wrong, writable };
+const FileVerdict = enum { ok, owner_wrong, writable, open };
 
 /// `mode` is the file's type and mode, `uid` its owner and `server_uid` the server's user.
 /// Only the server's user or root may own it: the one already acts as the server, and the
-/// other can replace it.
-fn fileVerdict(mode: u32, uid: linux.uid_t, server_uid: linux.uid_t) FileVerdict {
+/// other can replace it. A private file may have no bit at all for its group or others.
+fn fileVerdict(mode: u32, uid: linux.uid_t, server_uid: linux.uid_t, access: Access) FileVerdict {
     assert(linux.S.ISREG(mode));
     assert(server_uid != uid_none);
     const owner_ok = uid == server_uid or uid == root_uid;
@@ -341,11 +361,15 @@ fn fileVerdict(mode: u32, uid: linux.uid_t, server_uid: linux.uid_t) FileVerdict
         .owner_wrong
     else if (mode & (linux.S.IWGRP | linux.S.IWOTH) != 0)
         .writable
+    else if (access == .private and (mode & 0o077) != 0)
+        .open
     else
         .ok;
     // The owner is judged first: another user's file is refused for its owner, never for
-    // its mode, so the log names the problem that matters.
+    // its mode, so the log names the problem that matters. Write bits come before read
+    // bits, so a shared file's verdict never depends on the private rule.
     assert(verdict != .writable or owner_ok);
+    assert(verdict != .open or owner_ok);
     return verdict;
 }
 
@@ -1156,7 +1180,38 @@ test "config: only the server's user or root may own the file, and the owner is 
         .{ .mode = writable, .file = root_uid, .server = 1000, .verdict = .writable },
         .{ .mode = writable, .file = 1001, .server = 1000, .verdict = .owner_wrong },
     };
-    for (cases) |case| try testing.expectEqual(case.verdict, fileVerdict(case.mode, case.file, case.server));
+    for (cases) |case| try testing.expectEqual(case.verdict, fileVerdict(case.mode, case.file, case.server, .shared));
+}
+
+test "config: a private file may have no bit for its group or others; a shared one may be read" {
+    const Case = struct { mode: u32, file: linux.uid_t, shared: FileVerdict, private: FileVerdict };
+    const cases = [_]Case{
+        .{ .mode = 0o600, .file = 1000, .shared = .ok, .private = .ok },
+        .{ .mode = 0o400, .file = root_uid, .shared = .ok, .private = .ok },
+        .{ .mode = 0o640, .file = 1000, .shared = .ok, .private = .open },
+        .{ .mode = 0o604, .file = 1000, .shared = .ok, .private = .open },
+        .{ .mode = 0o610, .file = 1000, .shared = .ok, .private = .open },
+        .{ .mode = 0o601, .file = 1000, .shared = .ok, .private = .open },
+        // Write bits and a wrong owner are judged first, the same for both.
+        .{ .mode = 0o660, .file = 1000, .shared = .writable, .private = .writable },
+        .{ .mode = 0o644, .file = 1001, .shared = .owner_wrong, .private = .owner_wrong },
+    };
+    for (cases) |case| {
+        const mode = linux.S.IFREG | case.mode;
+        try testing.expectEqual(case.shared, fileVerdict(mode, case.file, 1000, .shared));
+        try testing.expectEqual(case.private, fileVerdict(mode, case.file, 1000, .private));
+    }
+    for ([_]u32{ 0o640, 0o604 }) |mode| {
+        var file = try TestFile.init(valid_source);
+        defer file.deinit();
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmod(file.fd, mode)));
+        try testing.expectError(error.ConfigOpenToOthers, readPrivateFile(file.path(), &test_buffer));
+        try testing.expectEqualStrings(valid_source, try readFile(file.path(), &test_buffer));
+    }
+    var file = try TestFile.init(valid_source);
+    defer file.deinit();
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmod(file.fd, 0o600)));
+    try testing.expectEqualStrings(valid_source, try readPrivateFile(file.path(), &test_buffer));
 }
 
 test "config: a root-owned file passes the checks for a server running as another user" {
@@ -1175,11 +1230,11 @@ test "config: a root-owned file passes the checks for a server running as anothe
     try testing.expect(status.mode & (linux.S.IWGRP | linux.S.IWOTH) == 0);
     const server = foreignUser();
     if (status.uid == root_uid) {
-        try checkFile(fd, server);
+        try checkFile(fd, server, .shared);
     } else {
         // The overflow user owns it: the server, as another user still, refuses it.
         try testing.expect(status.uid != server);
-        try testing.expectError(error.ConfigOwnerWrong, checkFile(fd, server));
+        try testing.expectError(error.ConfigOwnerWrong, checkFile(fd, server, .shared));
     }
 }
 
@@ -1190,7 +1245,7 @@ test "config: a file another user owns is ConfigOwnerWrong, and its owner's serv
     const foreign = foreignUser();
     if (self_uid == root_uid) {
         // Root's file is read by a server running as another user...
-        try testing.expectEqualStrings(valid_source, try readFileAs(file.path(), &test_buffer, foreign));
+        try testing.expectEqualStrings(valid_source, try readFileAs(file.path(), &test_buffer, foreign, .shared));
         // ...and given away, it becomes another user's. A user namespace that maps root
         // alone has no other user to give a file to; the verdict table covers that case.
         const chowned = linux.errno(linux.fchown(file.fd, foreign, foreign));
@@ -1201,9 +1256,9 @@ test "config: a file another user owns is ConfigOwnerWrong, and its owner's serv
     // A server running as neither the owner nor root refuses the file.
     const other: linux.uid_t = if (owner == 65533) 65532 else 65533;
     try testing.expect(other != owner and other != root_uid);
-    try testing.expectError(error.ConfigOwnerWrong, readFileAs(file.path(), &test_buffer, other));
+    try testing.expectError(error.ConfigOwnerWrong, readFileAs(file.path(), &test_buffer, other, .shared));
     // The same file is read by a server running as its owner.
-    try testing.expectEqualStrings(valid_source, try readFileAs(file.path(), &test_buffer, owner));
+    try testing.expectEqualStrings(valid_source, try readFileAs(file.path(), &test_buffer, owner, .shared));
 }
 
 test "config: an I/O error part way through is ConfigReadFailed" {
