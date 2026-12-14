@@ -465,7 +465,7 @@ fn nameValid(name: []const u8) bool {
 }
 
 /// An owner hash is printable ASCII without spaces.
-fn ownerValid(owner: []const u8) bool {
+pub fn ownerValid(owner: []const u8) bool {
     assert(owner.len > 0);
     assert(owner.len <= owner_hash_size_max);
     for (owner) |byte| {
