@@ -40,7 +40,9 @@ const query = @import("query.zig");
 pub const Migration = struct { version: u32, sql: []const u8 };
 
 /// The schema, oldest first. The tables arrive with the slices that first use them.
-pub const schema = [_]Migration{};
+pub const schema = [_]Migration{
+    .{ .version = 1, .sql = @import("../users/root.zig").schema_sql },
+};
 
 /// Most bytes one migration's SQL may hold: far more than a schema change needs, and well
 /// inside one Query message.
@@ -680,15 +682,24 @@ test "rows outside the read are refused" {
     try testing.expectError(error.UnexpectedMessage, feed(&m, &backend, &writer));
 }
 
-test "the shipped schema migrates an empty database in two queries" {
+test "the shipped schema migrates an empty database, one step per migration" {
     const Shipped = Migrator(&schema);
-    var buffer: [512]u8 = undefined;
+    var buffer: [4096]u8 = undefined;
     var writer: wire.Writer = .init(&buffer);
     var m = try created(Shipped, &writer);
     writer = .init(&buffer);
     var backend: Backend = .{};
     backend.read(0, 0);
-    try testing.expectEqual(Step{ .done = schema.len }, try feed(&m, &backend, &writer));
+    try testing.expectEqual(Step.pending, try feed(&m, &backend, &writer));
+    for (Shipped.step_texts, 0..) |text, index| {
+        try testing.expectEqualStrings(text, simpleText(writer.written()));
+        writer = .init(&buffer);
+        backend = .{};
+        backend.command("INSERT 0 1\x00", 'I');
+        const want: Step = if (index + 1 == schema.len) .{ .done = schema.len } else .pending;
+        try testing.expectEqual(want, try feed(&m, &backend, &writer));
+    }
+    try testing.expectEqual(@as(u32, schema.len), m.version);
 }
 
 test "transaction control at a statement's start is refused, anywhere else it isn't" {

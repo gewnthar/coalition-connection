@@ -1,0 +1,428 @@
+//! Users, mains and alts (roadmap core 20): a pilot is a person with a main and alts, not
+//! one character.
+//!
+//! Job:
+//!   Own the schema that ties characters to users, decide what a login does to it, and
+//!   build the statements that do it. A user is a person; each character linked to them is
+//!   their main or an alt. Logging in with a character no user holds makes a new user with
+//!   it as main, or, when someone is already logged in, links it to that user as an alt.
+//!   A character whose owner hash changed has changed EVE accounts, so it is unlinked from
+//!   its old user before it is linked again. Like pg/query.zig, nothing here does I/O: the
+//!   caller runs each statement through the pool and hands back the fields of its rows.
+//!
+//! Inputs:
+//!   The character a checked token names (sso/jwt.zig); the user the request's session
+//!   names, if any; and the fields of the rows `Find`, `CreateUser`, `LinkAlt` and `Unlink`
+//!   return (untrusted: read back from Postgres, so parsed with named errors).
+//!
+//! Outputs:
+//!   A `Plan`: whether to unlink the character first, then what to do. The parameters of
+//!   each statement. A `Stored` row or a user ID, or a named error.
+//!
+//! The schema, migration 1: `users` numbers people from 1 and names each one's main;
+//! `characters` holds every linked character with its user, owner hash and name. A user's
+//! main must be one of their own characters (a two-column foreign key). Unlinking a main
+//! leaves the user with none rather than picking another for them; the next character
+//! linked to them becomes their main. A user left with no characters stays, so a later
+//! slice can keep their history. Each statement is one implicit transaction: `CreateUser`
+//! makes the user and links its main together, `LinkAlt` links and names a missing main
+//! together, and `Unlink` deletes only while the row holds the user and owner hash `Find`
+//! read, so a login that raced it and linked the character again is never undone.
+//!
+//! Races end in a refusal the caller sees, never in a wrong link: two logins that link the
+//! same character both try the insert and the primary key refuses the second (SQLSTATE
+//! 23505); `Unlink` returns no row when the row changed since `Find`; and `LinkAlt` to a
+//! user deleted since the session began breaks the foreign key (SQLSTATE 23503). The
+//! caller may run the login again from `Find`, a bounded number of times, or refuse it.
+//!
+//! Limits (src/constants.zig):
+//!   sso_character_name_size_max, sso_owner_hash_size_max.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const constants = @import("../constants.zig");
+const query = @import("../pg/query.zig");
+const jwt = @import("../sso/jwt.zig");
+
+/// A user's ID, as the users table numbers them from 1.
+pub const UserId = u64;
+
+pub const name_size_max: u32 = constants.sso_character_name_size_max;
+pub const owner_hash_size_max: u32 = constants.sso_owner_hash_size_max;
+
+comptime {
+    assert(owner_hash_size_max <= std.math.maxInt(u8));
+    assert(name_size_max == jwt.name_size_max and owner_hash_size_max == jwt.owner_hash_size_max);
+}
+
+/// Migration 1: users, and the characters linked to them.
+pub const schema_sql = std.fmt.comptimePrint(
+    \\CREATE TABLE users (
+    \\    id int8 GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    \\    main_character_id int8,
+    \\    created_at timestamptz NOT NULL DEFAULT now()
+    \\);
+    \\CREATE TABLE characters (
+    \\    character_id int8 PRIMARY KEY CHECK (character_id > 0),
+    \\    user_id int8 NOT NULL REFERENCES users (id),
+    \\    owner_hash text NOT NULL CHECK (octet_length(owner_hash) BETWEEN 1 AND {d}),
+    \\    name text NOT NULL CHECK (octet_length(name) BETWEEN 1 AND {d}),
+    \\    linked_at timestamptz NOT NULL DEFAULT now(),
+    \\    UNIQUE (user_id, character_id)
+    \\);
+    \\ALTER TABLE users ADD CONSTRAINT users_main_is_own FOREIGN KEY (id, main_character_id)
+    \\    REFERENCES characters (user_id, character_id) ON DELETE SET NULL (main_character_id)
+, .{ owner_hash_size_max, name_size_max });
+
+/// The user a character is linked to, and the owner hash it was linked with.
+pub const Find = query.Statement(
+    "SELECT user_id, owner_hash FROM characters WHERE character_id = $1",
+    &.{.int8},
+    &.{ .int8, .text },
+);
+
+/// A new user with the character as main, in one statement. Returns the user's ID.
+pub const CreateUser = query.Statement(
+    "WITH created AS (INSERT INTO users (main_character_id) VALUES ($1) RETURNING id) " ++
+        "INSERT INTO characters (character_id, user_id, owner_hash, name) " ++
+        "SELECT $1, id, $2, $3 FROM created RETURNING user_id",
+    &.{ .int8, .text, .text },
+    &.{.int8},
+);
+
+/// The character as an alt of a user, and as their main when they have none. Returns the
+/// user's ID.
+pub const LinkAlt = query.Statement(
+    "WITH linked AS (INSERT INTO characters (character_id, user_id, owner_hash, name) " ++
+        "VALUES ($1, $2, $3, $4) RETURNING user_id), " ++
+        "named AS (UPDATE users SET main_character_id = $1 WHERE id = $2 AND main_character_id IS NULL) " ++
+        "SELECT user_id FROM linked",
+    &.{ .int8, .int8, .text, .text },
+    &.{.int8},
+);
+
+/// Unlinks the character while its row still holds the user and owner hash `Find` read.
+/// Returns the old user's ID, or no row when a racing login got there first.
+pub const Unlink = query.Statement(
+    "DELETE FROM characters WHERE character_id = $1 AND owner_hash = $2 AND user_id = $3 RETURNING user_id",
+    &.{ .int8, .text, .int8 },
+    &.{.int8},
+);
+
+pub const Error = error{
+    /// A character ID above int8's range, which the table can't hold.
+    CharacterIdInvalid,
+    /// A user ID read back or given that is null, not an int8, or not above zero.
+    UserIdInvalid,
+    /// An owner hash read back that is null, empty, too long, or holds a byte outside
+    /// printable ASCII or a space.
+    OwnerHashInvalid,
+};
+
+/// A character's row, as `Find` read it.
+pub const Stored = struct {
+    user: UserId,
+    owner_hash: [owner_hash_size_max]u8,
+    owner_hash_len: u8,
+
+    pub fn ownerHashSlice(stored: *const Stored) []const u8 {
+        assert(stored.owner_hash_len > 0);
+        assert(stored.owner_hash_len <= owner_hash_size_max);
+        return stored.owner_hash[0..stored.owner_hash_len];
+    }
+};
+
+pub const Action = union(enum) {
+    /// The character is already this user's: log in as them, change nothing.
+    existing: UserId,
+    /// Nobody is logged in and no user holds the character: `CreateUser`.
+    create_user,
+    /// The character becomes an alt of the logged-in user: `LinkAlt`.
+    link_alt: UserId,
+    /// Another user holds the character, under the same owner: change nothing and refuse
+    /// the login; the session that was there stays as it was.
+    linked_elsewhere,
+};
+
+pub const Plan = struct {
+    /// The character changed EVE accounts: `Unlink` it from its old user first.
+    unlink: bool,
+    action: Action,
+};
+
+/// What a login with `character` does, given its row (null when no user holds it) and the
+/// user the request's session names (null when nobody is logged in).
+pub fn plan(character: *const jwt.Character, stored: ?*const Stored, session_user: ?UserId) Plan {
+    assert(character.id > 0);
+    assert(session_user == null or session_user.? > 0);
+    const unlink = if (stored) |row|
+        !std.mem.eql(u8, row.ownerHashSlice(), character.ownerHashSlice())
+    else
+        false;
+    const result: Plan = if (stored != null and !unlink) .{
+        .unlink = false,
+        .action = if (session_user == null or session_user.? == stored.?.user)
+            .{ .existing = stored.?.user }
+        else
+            .linked_elsewhere,
+    } else .{
+        .unlink = unlink,
+        .action = if (session_user) |user| .{ .link_alt = user } else .create_user,
+    };
+    assert(!result.unlink or stored != null);
+    assert(result.action != .existing or (stored != null and !result.unlink));
+    return result;
+}
+
+/// The character's ID as int8, or an error when it is above int8's range.
+pub fn characterId(id: u64) Error!i64 {
+    assert(id > 0);
+    if (id > std.math.maxInt(i64)) return error.CharacterIdInvalid;
+    const result: i64 = @intCast(id);
+    assert(@as(u64, @intCast(result)) == id);
+    return result;
+}
+
+fn userIdValue(user: UserId) Error!i64 {
+    if (user == 0 or user > std.math.maxInt(i64)) return error.UserIdInvalid;
+    assert(user > 0);
+    const result: i64 = @intCast(user);
+    assert(@as(UserId, @intCast(result)) == user);
+    return result;
+}
+
+pub fn findParameters(character: *const jwt.Character) Error!Find.Parameters {
+    assert(character.id > 0);
+    const id = try characterId(character.id);
+    const parameters: Find.Parameters = .{.{ .int8 = id }};
+    assert(@as(u64, @intCast(parameters[0].?.int8)) == character.id);
+    return parameters;
+}
+
+/// `CreateUser`'s parameters; they point into `character`.
+pub fn createParameters(character: *const jwt.Character) Error!CreateUser.Parameters {
+    assertCharacter(character);
+    const id = try characterId(character.id);
+    const parameters: CreateUser.Parameters = .{
+        .{ .int8 = id },
+        .{ .text = character.ownerHashSlice() },
+        .{ .text = character.nameSlice() },
+    };
+    assert(@as(u64, @intCast(parameters[0].?.int8)) == character.id);
+    return parameters;
+}
+
+/// `LinkAlt`'s parameters; they point into `character`.
+pub fn linkParameters(character: *const jwt.Character, user: UserId) Error!LinkAlt.Parameters {
+    assertCharacter(character);
+    const id = try characterId(character.id);
+    const parameters: LinkAlt.Parameters = .{
+        .{ .int8 = id },
+        .{ .int8 = try userIdValue(user) },
+        .{ .text = character.ownerHashSlice() },
+        .{ .text = character.nameSlice() },
+    };
+    assert(@as(u64, @intCast(parameters[0].?.int8)) == character.id);
+    return parameters;
+}
+
+/// `Unlink`'s parameters: the character, and the owner hash and user its row holds. They
+/// point into `stored`.
+pub fn unlinkParameters(character: *const jwt.Character, stored: *const Stored) Error!Unlink.Parameters {
+    assert(character.id > 0);
+    assert(stored.user > 0);
+    const id = try characterId(character.id);
+    const parameters: Unlink.Parameters = .{
+        .{ .int8 = id },
+        .{ .text = stored.ownerHashSlice() },
+        .{ .int8 = try userIdValue(stored.user) },
+    };
+    assert(@as(u64, @intCast(parameters[2].?.int8)) == stored.user);
+    return parameters;
+}
+
+/// A character a checked token names: an ID, and a name and owner hash within limits.
+fn assertCharacter(character: *const jwt.Character) void {
+    assert(character.id > 0);
+    assert(character.name_len > 0 and character.name_len <= name_size_max);
+    assert(character.owner_hash_len > 0 and character.owner_hash_len <= owner_hash_size_max);
+}
+
+/// A user ID column in binary format: an int8 above zero.
+pub fn decodeUserId(field: ?[]const u8) Error!UserId {
+    const bytes = field orelse return error.UserIdInvalid;
+    const value = query.decodeInt(i64, bytes) catch return error.UserIdInvalid;
+    if (value <= 0) return error.UserIdInvalid;
+    const user: UserId = @intCast(value);
+    assert(@as(i64, @intCast(user)) == value);
+    assert(bytes.len == @sizeOf(i64));
+    return user;
+}
+
+/// `Find`'s row, from its two fields as `query.Row.field` gives them.
+pub fn decodeStored(user_field: ?[]const u8, owner_hash_field: ?[]const u8) Error!Stored {
+    const user = try decodeUserId(user_field);
+    const owner_hash = owner_hash_field orelse return error.OwnerHashInvalid;
+    if (owner_hash.len == 0 or owner_hash.len > owner_hash_size_max) return error.OwnerHashInvalid;
+    if (!jwt.ownerValid(owner_hash)) return error.OwnerHashInvalid;
+    var stored: Stored = .{ .user = user, .owner_hash = undefined, .owner_hash_len = @intCast(owner_hash.len) };
+    @memcpy(stored.owner_hash[0..owner_hash.len], owner_hash);
+    assert(stored.user == user);
+    assert(std.mem.eql(u8, stored.ownerHashSlice(), owner_hash));
+    return stored;
+}
+
+// ---- Tests -------------------------------------------------------------------------------
+
+const testing = std.testing;
+const wire = @import("../pg/wire.zig");
+
+fn testCharacter(id: u64, owner_hash: []const u8) jwt.Character {
+    assert(id > 0);
+    assert(owner_hash.len > 0 and owner_hash.len <= owner_hash_size_max);
+    const name = "Test Pilot";
+    var character: jwt.Character = .{
+        .id = id,
+        .name = undefined,
+        .name_len = name.len,
+        .owner_hash = undefined,
+        .owner_hash_len = @intCast(owner_hash.len),
+    };
+    @memcpy(character.name[0..name.len], name);
+    @memcpy(character.owner_hash[0..owner_hash.len], owner_hash);
+    return character;
+}
+
+/// `count` bytes of 'h', for tests.
+fn hashes(comptime count: u32) []const u8 {
+    comptime assert(count > 0 and count <= 2 * owner_hash_size_max);
+    const filled = comptime fill: {
+        var bytes: [count]u8 = undefined;
+        @memset(&bytes, 'h');
+        break :fill bytes;
+    };
+    assert(filled.len == count);
+    return &filled;
+}
+
+fn testStored(user: UserId, owner_hash: []const u8) !Stored {
+    assert(user > 0 and user <= std.math.maxInt(i64));
+    assert(owner_hash.len > 0);
+    var bytes: [8]u8 = undefined;
+    std.mem.writeInt(i64, &bytes, @intCast(user), .big);
+    return decodeStored(&bytes, owner_hash);
+}
+
+test "plan: every pairing of the character's row and the session" {
+    const character = testCharacter(90000001, "hashA");
+    const same = try testStored(7, "hashA");
+    const moved = try testStored(7, "hashB");
+    const Case = struct { stored: ?*const Stored, session: ?UserId, want: Plan };
+    const cases = [_]Case{
+        .{ .stored = null, .session = null, .want = .{ .unlink = false, .action = .create_user } },
+        .{ .stored = null, .session = 3, .want = .{ .unlink = false, .action = .{ .link_alt = 3 } } },
+        .{ .stored = &same, .session = null, .want = .{ .unlink = false, .action = .{ .existing = 7 } } },
+        .{ .stored = &same, .session = 7, .want = .{ .unlink = false, .action = .{ .existing = 7 } } },
+        .{ .stored = &same, .session = 3, .want = .{ .unlink = false, .action = .linked_elsewhere } },
+        .{ .stored = &moved, .session = null, .want = .{ .unlink = true, .action = .create_user } },
+        .{ .stored = &moved, .session = 7, .want = .{ .unlink = true, .action = .{ .link_alt = 7 } } },
+        .{ .stored = &moved, .session = 3, .want = .{ .unlink = true, .action = .{ .link_alt = 3 } } },
+    };
+    for (cases) |case| {
+        try testing.expectEqual(case.want, plan(&character, case.stored, case.session));
+    }
+}
+
+test "plan: an owner hash that differs only in case or length has changed hands" {
+    const character = testCharacter(90000001, "hashA");
+    for ([_][]const u8{ "hasha", "hashA1", "hash" }) |other| {
+        const stored = try testStored(7, other);
+        const got = plan(&character, &stored, null);
+        try testing.expect(got.unlink);
+        try testing.expectEqual(Action.create_user, got.action);
+    }
+}
+
+test "decodeStored: a row read back is checked field by field" {
+    var user: [8]u8 = undefined;
+    std.mem.writeInt(i64, &user, 42, .big);
+    const at_max = hashes(owner_hash_size_max);
+    const stored = try decodeStored(&user, at_max);
+    try testing.expectEqual(@as(UserId, 42), stored.user);
+    try testing.expectEqualStrings(at_max, stored.ownerHashSlice());
+
+    try testing.expectError(error.UserIdInvalid, decodeStored(null, "hashA"));
+    try testing.expectError(error.UserIdInvalid, decodeStored(user[0..4], "hashA"));
+    for ([_]i64{ 0, -1, std.math.minInt(i64) }) |value| {
+        std.mem.writeInt(i64, &user, value, .big);
+        try testing.expectError(error.UserIdInvalid, decodeStored(&user, "hashA"));
+    }
+    std.mem.writeInt(i64, &user, std.math.maxInt(i64), .big);
+    try testing.expectEqual(@as(UserId, std.math.maxInt(i64)), (try decodeStored(&user, "hashA")).user);
+
+    const refused = [_][]const u8{ "", hashes(owner_hash_size_max + 1), "has h", "hash\x7f", "hash\x1f", "h\xc3\xa9" };
+    for (refused) |owner_hash| {
+        try testing.expectError(error.OwnerHashInvalid, decodeStored(&user, owner_hash));
+    }
+    try testing.expectError(error.OwnerHashInvalid, decodeStored(&user, null));
+    // The user is checked before the owner hash.
+    try testing.expectError(error.UserIdInvalid, decodeStored(null, null));
+}
+
+test "characterId: int8's range, and no further" {
+    try testing.expectEqual(@as(i64, 1), try characterId(1));
+    try testing.expectEqual(@as(i64, std.math.maxInt(i64)), try characterId(std.math.maxInt(i64)));
+    try testing.expectError(error.CharacterIdInvalid, characterId(@as(u64, std.math.maxInt(i64)) + 1));
+    try testing.expectError(error.CharacterIdInvalid, characterId(std.math.maxInt(u64)));
+}
+
+test "parameters: each statement's values, written as an extended query" {
+    const character = testCharacter(90000001, "hashA");
+    const stored = try testStored(7, "hashB");
+    var buffer: [1024]u8 = undefined;
+    var writer: wire.Writer = .init(&buffer);
+
+    const find = try findParameters(&character);
+    try testing.expectEqual(@as(i64, 90000001), find[0].?.int8);
+    _ = try query.startExtended(&writer, Find, &find);
+
+    const create = try createParameters(&character);
+    try testing.expectEqualStrings("hashA", create[1].?.text);
+    try testing.expectEqualStrings("Test Pilot", create[2].?.text);
+    _ = try query.startExtended(&writer, CreateUser, &create);
+
+    const link = try linkParameters(&character, 7);
+    try testing.expectEqual(@as(i64, 7), link[1].?.int8);
+    try testing.expectEqualStrings("hashA", link[2].?.text);
+    _ = try query.startExtended(&writer, LinkAlt, &link);
+
+    // Unlink deletes only while the row holds the hash it was read with, not the token's.
+    const unlink = try unlinkParameters(&character, &stored);
+    try testing.expectEqualStrings("hashB", unlink[1].?.text);
+    try testing.expectEqual(@as(i64, 7), unlink[2].?.int8);
+    _ = try query.startExtended(&writer, Unlink, &unlink);
+
+    try testing.expectError(error.UserIdInvalid, linkParameters(&character, 0));
+    try testing.expectError(error.UserIdInvalid, linkParameters(&character, @as(u64, std.math.maxInt(i64)) + 1));
+    const too_big = testCharacter(@as(u64, std.math.maxInt(i64)) + 1, "hashA");
+    try testing.expectError(error.CharacterIdInvalid, findParameters(&too_big));
+    try testing.expectError(error.CharacterIdInvalid, createParameters(&too_big));
+    try testing.expectError(error.CharacterIdInvalid, linkParameters(&too_big, 7));
+    try testing.expectError(error.CharacterIdInvalid, unlinkParameters(&too_big, &stored));
+}
+
+test "schema: the table checks match the token's limits" {
+    const owner_check = std.fmt.comptimePrint("octet_length(owner_hash) BETWEEN 1 AND {d}", .{jwt.owner_hash_size_max});
+    const name_check = std.fmt.comptimePrint("octet_length(name) BETWEEN 1 AND {d}", .{jwt.name_size_max});
+    try testing.expect(std.mem.find(u8, schema_sql, owner_check) != null);
+    try testing.expect(std.mem.find(u8, schema_sql, name_check) != null);
+    const main_check = "FOREIGN KEY (id, main_character_id)\n    REFERENCES characters (user_id, character_id) " ++
+        "ON DELETE SET NULL (main_character_id)";
+    try testing.expect(std.mem.endsWith(u8, schema_sql, main_check));
+}
+
+test "statements: the guards that keep a race from linking wrongly" {
+    try testing.expect(std.mem.endsWith(u8, Unlink.text, "WHERE character_id = $1 AND owner_hash = $2 AND user_id = $3 RETURNING user_id"));
+    try testing.expect(std.mem.find(u8, LinkAlt.text, "WHERE id = $2 AND main_character_id IS NULL") != null);
+    try testing.expect(std.mem.startsWith(u8, CreateUser.text, "WITH created AS (INSERT INTO users (main_character_id) VALUES ($1)"));
+}

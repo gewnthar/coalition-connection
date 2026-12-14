@@ -60,6 +60,10 @@
 //!                  which must be refused or give a character that meets the checks' rules;
 //!                  and a signed token changed by one byte, which must be refused (see
 //!                  fuzz/jwt.zig).
+//!   users          a character's row as Postgres hands it back: user fields near every int8
+//!                  edge or of the wrong length, owner hashes at, past and under the limit
+//!                  or with any byte, checked against a model, with every refusal required
+//!                  to come up (see fuzz/users.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -78,6 +82,7 @@ const resp3_fuzz = @import("resp3.zig");
 const pg_wire_fuzz = @import("pg_wire.zig");
 const html_fuzz = @import("html.zig");
 const jwt_fuzz = @import("jwt.zig");
+const users_fuzz = @import("users.zig");
 
 const capacity: u32 = 16;
 const Queue = cc.BoundedQueue(u32, capacity);
@@ -1130,6 +1135,7 @@ pub fn main() FuzzError!void {
     try pg_wire_fuzz.run(seed);
     try html_fuzz.run(seed);
     try jwt_fuzz.run(seed);
+    try users_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };
