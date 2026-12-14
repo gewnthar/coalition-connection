@@ -2,8 +2,8 @@
 # Starts Valkey for valkey.container. It reads the password from the Podman secret and
 # gives Valkey its config on standard input, so the password is never written to a file
 # or shown on a command line. The default user is off: the app's ACL user, coalition, is
-# the only one, and may use every command but the dangerous ones (KEYS, FLUSHALL, CONFIG,
-# DEBUG and the like).
+# the only one. It may run only what the app and health.sh send (HELLO, AUTH, PING, GET,
+# SET and DEL), only on the app's keys (login: and session:), and on no pub/sub channel.
 set -eu
 secret=/run/secrets/valkey-password
 # The shortest password accepted, as 32 hex digits are 128 bits.
@@ -30,5 +30,5 @@ esac
 exec valkey-server - <<CONFIG
 include /etc/coalition-connection/valkey/valkey.conf
 user default off
-user coalition on >$password ~* &* +@all -@dangerous
+user coalition on >$password resetchannels -@all +hello +auth +ping +get +set +del ~login:* ~session:*
 CONFIG

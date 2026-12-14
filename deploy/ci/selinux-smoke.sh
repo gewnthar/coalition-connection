@@ -30,11 +30,12 @@
 #   7. proves the denial check can fail: a container reads a file in the user's home
 #      without a :Z label, which SELinux must refuse, and the check must then report it.
 #
-# Before the units start it runs deploy/check-host.sh three times: for a user made short of
+# Before the units start it runs deploy/check-host.sh several times: for a user made short of
 # subordinate ids and without linger, which must fail on those; for the service user before
 # its secrets and the forward exist, which must fail on each of them and nothing else; with
 # the forward in the running config alone, which must still fail on it; and once they all
-# exist, which must pass.
+# exist, which must pass. Between those, with the pod's port opened to anyone by port and
+# then by a service, it must report each, naming the zone.
 #
 # $1 is a directory holding: check-host.sh (from deploy/), ranges-smoke.sh (from deploy/ci/),
 # app-image.tar (the app's image, `docker save`d), units/ (the Quadlet units from deploy/,
@@ -188,8 +189,12 @@ check_stores() {
         fail "Postgres didn't refuse a connection to $pod_address: $reply"
 
     password=$(cat "$work/valkey-password")
-    reply=$(valkey_send "$(printf 'AUTH coalition %s\nSET smoke 1\nGET smoke' "$password")")
-    [ "$(echo "$reply" | tail -n 1)" = 1 ] || fail "Valkey didn't serve the app's user: $reply"
+    reply=$(valkey_send "$(printf 'AUTH coalition %s\nSET session:smoke 1\nGET session:smoke\nDEL session:smoke' "$password")")
+    [ "$(echo "$reply" | tail -n 2 | head -n 1)" = 1 ] || fail "Valkey didn't serve the app's user: $reply"
+    reply=$(valkey_send "$(printf 'AUTH coalition %s\nSET smoke 1' "$password")")
+    echo "$reply" | grep -q NOPERM || fail "Valkey let the app's user write a key outside its prefixes: $reply"
+    reply=$(valkey_send "$(printf 'AUTH coalition %s\nEXISTS session:smoke' "$password")")
+    echo "$reply" | grep -q NOPERM || fail "Valkey let the app's user run a command it never sends: $reply"
     valkey_send PING | grep -q NOAUTH || fail "Valkey answered a client that never signed in"
     reply=$(valkey_send "$(printf 'AUTH coalition %s\nFLUSHALL' "$password")")
     echo "$reply" | grep -q NOPERM || fail "Valkey let the app's user run FLUSHALL: $reply"
@@ -336,6 +341,33 @@ echo "$checked"
 echo "$checked" | grep -qxF "check-host: FAIL: $forward_missing (now: yes, permanent: no)" ||
     fail "the host check didn't report the forward missing from the permanent config"
 
+# The pod's port opened to anyone, by port and then by a service: the host check must fail,
+# naming the zone and how, both now and in the permanent config.
+for opener in port service; do
+    if [ "$opener" = port ]; then
+        firewall-cmd -q --permanent --zone=public --add-port="$pod_port/tcp" || fail "firewalld refused the port"
+    else
+        firewall-cmd -q --permanent --new-service=smoke-web || fail "firewalld refused the service"
+        firewall-cmd -q --permanent --service=smoke-web --add-port="$pod_port/tcp" || fail "firewalld refused the service's port"
+        firewall-cmd -q --permanent --zone=public --add-service=smoke-web || fail "firewalld refused the service in the zone"
+    fi
+    firewall-cmd -q --reload || fail "firewalld didn't load the open port"
+    how=$([ "$opener" = port ] && echo port || echo "service smoke-web")
+    # Other checks still fail here too, so only the reported lines prove this one.
+    checked=$(sh "$files/check-host.sh" "$user" "$units") || true
+    for where in "the running config" "the permanent config"; do
+        echo "$checked" | grep -q "^check-host: FAIL: firewalld's public zone opens port $pod_port by $how in $where," ||
+            fail "the host check didn't report port $pod_port open by $how in $where"
+    done
+    if [ "$opener" = port ]; then
+        firewall-cmd -q --permanent --zone=public --remove-port="$pod_port/tcp" || fail "firewalld kept the port"
+    else
+        firewall-cmd -q --permanent --zone=public --remove-service=smoke-web || fail "firewalld kept the service"
+        firewall-cmd -q --permanent --delete-service=smoke-web || fail "firewalld kept the service's definition"
+    fi
+    firewall-cmd -q --reload || fail "firewalld didn't close the port"
+done
+
 # The forward as deploy/README.md sets it up, in the public zone, where the VM's default
 # route leaves and the test's client arrives.
 firewall-cmd -q --permanent --zone=public --add-rich-rule="$forward_rule" || fail "firewalld refused the forward"
@@ -427,8 +459,10 @@ case "$location" in
 esac
 echo "$headers" | grep -q "^[Ss]et-[Cc]ookie: __Host-login=$state;" ||
     fail "/login didn't set the login cookie for its state"
-kept=$(valkey_send "$(printf 'AUTH coalition %s\nEXISTS login:%s' "$(cat "$work/valkey-password")" "$state")")
-[ "$(echo "$kept" | tail -n 1)" = 1 ] || fail "Valkey holds no login for the redirect's state: $kept"
+# GET, one of the app's own commands: its reply is the verifier, never empty.
+kept=$(valkey_send "$(printf 'AUTH coalition %s\nGET login:%s' "$(cat "$work/valkey-password")" "$state")")
+printf '%s\n' "$kept" | sed -n 2p | grep -qxE '[A-Za-z0-9_-]{43}' ||
+    fail "Valkey holds no login for the redirect's state: $kept"
 
 # $1 the source address, $2 the port. firewalld must reject the request, so curl can't
 # connect (7). A closed port's reset is 7 too, so nothing may listen on the host's port 443
