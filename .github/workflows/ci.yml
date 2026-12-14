@@ -310,6 +310,50 @@ jobs:
           check_image postgres.container docker.io/library/postgres 18 postgres '^postgres \(PostgreSQL\) 18\.[0-9]+' postgres
           check_image valkey.container docker.io/valkey/valkey 9 valkey-server '^Valkey server v=9\.[0-9]+\.[0-9]+ ' valkey
 
+      - name: Valkey's ACL gives the app's user only what the app sends
+        run: |
+          set -euo pipefail
+          # deploy/valkey/start.sh in the pinned image, as valkey.container runs it, with a
+          # throwaway password.
+          image=$(sed -n 's/^Image=//p' deploy/valkey.container)
+          secrets="$RUNNER_TEMP/valkey-secrets"
+          mkdir -p "$secrets"
+          openssl rand -hex 32 > "$secrets/valkey-password"
+          chmod 0444 "$secrets/valkey-password"
+          docker run -d --name acl-check --user 999:999 --entrypoint /bin/sh \
+            -v "$PWD/deploy/valkey:/etc/coalition-connection/valkey:ro" \
+            -v "$secrets/valkey-password:/run/secrets/valkey-password:ro" \
+            --tmpfs /data:uid=999,gid=999 "$image" /etc/coalition-connection/valkey/start.sh > /dev/null
+          trap 'docker rm -f acl-check > /dev/null' EXIT
+          password=$(cat "$secrets/valkey-password")
+          send() { printf '%s\n' "$@" | docker exec -i acl-check valkey-cli -h 127.0.0.1 -p 6379; }
+          for attempt in $(seq 1 50); do
+            send "AUTH coalition $password" PING 2> /dev/null | grep -q PONG && break
+            [ "$attempt" -lt 50 ] || { docker logs acl-check >&2; echo "Valkey never answered" >&2; exit 1; }
+            sleep 0.2
+          done
+          docker exec acl-check sh /etc/coalition-connection/valkey/health.sh || { echo "health.sh failed under the ACL" >&2; exit 1; }
+          # What the app sends, on its own keys, works, reply for reply.
+          reply=$(send "AUTH coalition $password" "SET login:x v EX 60" "GET login:x" "DEL login:x" \
+            "SET session:x v EX 60" "GET session:x" "DEL session:x")
+          expected=$(printf 'OK\nOK\nv\n1\nOK\nv\n1')
+          if [ "$reply" != "$expected" ]; then echo "the app's own commands got: $reply" >&2; exit 1; fi
+          # The driver's login: HELLO with AUTH, answered with the server's map, which
+          # valkey-cli prints a pair to a line.
+          reply=$(send "HELLO 3 AUTH coalition $password")
+          if ! echo "$reply" | grep -qx 'proto 3' || echo "$reply" | grep -qE 'ERR|NOPERM|WRONGPASS'; then
+            echo "HELLO got: $reply" >&2
+            exit 1
+          fi
+          # Anything else is refused: another key, or another command. -@all already
+          # refuses PUBLISH, so resetchannels is a second guard no command here can reach.
+          for command in "SET other v" "GET other" "KEYS *" "EXISTS login:x" "EXPIRE session:x 1" \
+            "FLUSHALL" "CONFIG GET *" "PUBLISH events x" "LPUSH login:x v"; do
+            reply=$(send "AUTH coalition $password" "$command")
+            echo "$reply" | grep -q NOPERM || { echo "the ACL let the app's user run: $command ($reply)" >&2; exit 1; }
+          done
+          echo "the ACL holds"
+
       - name: nginx -t and the config's rules
         run: |
           set -euo pipefail

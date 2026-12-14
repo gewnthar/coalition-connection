@@ -91,8 +91,10 @@ Tables the superuser made before then stay the superuser's; hand each to the app
 with `ALTER TABLE ... OWNER TO coalition_app`.
 
 Valkey's default user is off; the
-app signs in as the ACL user `coalition`, which may run every command but those in
-Valkey's `@dangerous` category (which also holds `INFO`, `CLIENT` and `SORT`). `valkey/start.sh` gives Valkey its config on standard input, so the password is never
+app signs in as the ACL user `coalition`, which may run only what the app and the health
+check send (`HELLO`, `AUTH`, `PING`, `GET`, `SET` and `DEL`), only on the app's keys
+(`login:*` and `session:*`), and on no pub/sub channel. CI's `deploy-check` job starts
+the pinned image with `valkey/start.sh` and checks that those work and others are refused. `valkey/start.sh` gives Valkey its config on standard input, so the password is never
 in a file or on a command line.
 
 Both report healthy only once they answer (`pg_isready` on 127.0.0.1, and a signed-in
@@ -114,7 +116,8 @@ next boot (the config file, and no kernel booting with `selinux=0` or `enforcing
 Podman is 5.1 or later, pasta is installed (Podman's package requires the passt its
 release works with), firewalld is running, the service user exists and
 lingers with at least 10001 subordinate user and group ids, firewalld forwards port 443 from
-Cloudflare's IPv4 ipset to port 8443 ([The web port](#the-web-port)), and every Podman secret the
+Cloudflare's IPv4 ipset to port 8443 ([The web port](#the-web-port)) while that zone opens
+8443 to no one by port or by service, and every Podman secret the
 units' `Secret=` lines name exists for that user. Each failure prints what is wrong and the
 command that fixes it; none of them turns SELinux off. It exits 1 if any check failed, 2 on a usage error and 0
 when all passed. It asks Podman for the secrets as the service user, which may start that
@@ -303,7 +306,8 @@ Cloudflare's ranges. The forward is a local redirect, so nginx still sees Cloudf
 address as its peer, and no system-wide setting changes. The origin is IPv4 only: nginx
 listens on IPv4 and the site has no AAAA record, so Cloudflare reaches it over IPv4 and
 only the IPv4 ipset is forwarded. 8443 itself stays closed in the zone Cloudflare's
-traffic arrives in; from loopback, or an interface in another zone that lets it through,
+traffic arrives in, and `check-host.sh` fails, naming the zone, if it is opened there by
+port or by a service; from loopback, or an interface in another zone that lets it through,
 nginx's own range check is the only guard.
 
 The forward names the IPv4 ipset, so set it up once the first refresh has loaded it, as

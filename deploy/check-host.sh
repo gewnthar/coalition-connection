@@ -157,6 +157,73 @@ forward_query() {
     esac
 }
 
+# $1 a firewalld port entry, such as 8443/tcp or 8000-9000/tcp. Succeeds when it holds the
+# pod's port over TCP.
+holds_pod_port() {
+    case "$1" in
+        */tcp) range=${1%/tcp} ;;
+        *) return 1 ;;
+    esac
+    low=${range%-*}
+    high=${range#*-}
+    case "$low$high" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    [ "$low" -le "$pod_port" ] && [ "$pod_port" -le "$high" ]
+}
+
+# $1 the zone, $2 empty or --permanent, as for forward_query. Prints how the zone opens the
+# pod's port to anyone, "port" or "service <name>"; "error" when firewall-cmd fails; or
+# nothing when it doesn't. Only the forward from Cloudflare's ranges may reach it.
+pod_port_opener() {
+    # shellcheck disable=SC2086 # $2 is one option or none
+    ports=$(firewall-cmd $2 --zone="$1" --list-ports 2> /dev/null) || {
+        echo error
+        return 0
+    }
+    for port in $ports; do
+        if holds_pod_port "$port"; then
+            echo port
+            return 0
+        fi
+    done
+    # shellcheck disable=SC2086
+    services=$(firewall-cmd $2 --zone="$1" --list-services 2> /dev/null) || {
+        echo error
+        return 0
+    }
+    for service in $services; do
+        # shellcheck disable=SC2086
+        info=$(firewall-cmd $2 --info-service="$service" 2> /dev/null) || {
+            echo error
+            return 0
+        }
+        for port in $(echo "$info" | sed -n 's/^ *ports: //p'); do
+            if holds_pod_port "$port"; then
+                echo "service $service"
+                return 0
+            fi
+        done
+    done
+}
+
+# $1 the zone. Fails, naming the zone, when it opens the pod's port, now or permanently.
+check_pod_port_closed() {
+    for config in "" --permanent; do
+        opener=$(pod_port_opener "$1" "$config")
+        [ -n "$opener" ] || continue
+        where=$([ -n "$config" ] && echo "the permanent config" || echo "the running config")
+        case "$opener" in
+            error)
+                fail "firewall-cmd can't list what the $1 zone opens in $where" "systemctl status firewalld, and fix what it reports"
+                continue ;;
+            port) fix="firewall-cmd${config:+ $config} --zone=$1 --remove-port=$pod_port/tcp" ;;
+            *) fix="firewall-cmd${config:+ $config} --zone=$1 --remove-service=${opener#service }" ;;
+        esac
+        fail "firewalld's $1 zone opens port $pod_port by $opener in $where, so clients can skip Cloudflare" "$fix"
+    done
+}
+
 # The forward, in the zone of the interface the default route leaves by (where Cloudflare's
 # traffic arrives), now and in the permanent config. Without firewalld running there is
 # nothing to ask, and check_firewalld has already reported that.
@@ -184,6 +251,7 @@ check_forward() {
             *) fail "firewall-cmd --query-rich-rule failed in the $zone zone (now: $now, permanent: $kept)" \
                 "systemctl status firewalld, and fix what it reports" ;;
         esac
+        check_pod_port_closed "$zone"
     done
 }
 
