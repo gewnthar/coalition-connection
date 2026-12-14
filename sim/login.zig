@@ -241,8 +241,8 @@ fn answeredCallback(w: *Workload, sent: []const u8, status: u16, calm: bool) Err
             const id: session.Id = cookie[0..session.id_len].*;
             const stored = w.world.valueOf(&session.keyFor(&id));
             if (!w.crashed_since) {
-                var digits: [24]u8 = undefined;
-                const want = std.fmt.bufPrint(&digits, "{d}", .{world_type.character_id}) catch unreachable;
+                var value: [session.value_size_max]u8 = undefined;
+                const want = std.fmt.bufPrint(&value, "{d} {s}", .{ world_type.character_id, world_type.character_name }) catch unreachable;
                 if (stored == null or !std.mem.eql(u8, stored.?, want)) return error.InvariantBroken;
             }
             // Now and then the pilot's browser sends the same callback again.

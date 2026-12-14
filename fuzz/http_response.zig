@@ -198,7 +198,9 @@ fn modelStatusLine(status: writer.Status) []const u8 {
     const line: []const u8 = switch (status) {
         .ok => "HTTP/1.1 200 OK\r\n",
         .found => "HTTP/1.1 302 Found\r\n",
+        .see_other => "HTTP/1.1 303 See Other\r\n",
         .bad_request => "HTTP/1.1 400 Bad Request\r\n",
+        .forbidden => "HTTP/1.1 403 Forbidden\r\n",
         .not_found => "HTTP/1.1 404 Not Found\r\n",
         .method_not_allowed => "HTTP/1.1 405 Method Not Allowed\r\n",
         .content_too_large => "HTTP/1.1 413 Content Too Large\r\n",

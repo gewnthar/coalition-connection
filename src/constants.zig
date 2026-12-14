@@ -111,14 +111,15 @@ pub const sso_exchanges_max: u32 = outgoing_workers_max - 1;
 pub const login_request_timeout_ns: u64 = 45 * std.time.ns_per_s;
 
 /// The login routes' state for one waiting request, one per connection table entry.
-/// Reason: two tokens, a key, a code of `sso_code_size_max` and a session ID come to under
-/// 512 bytes; src/live/login.zig checks it at compile time.
-pub const login_wait_size_max: u32 = 512;
+/// Reason: two tokens, a key, a code of `sso_code_size_max`, a session ID, a session's
+/// value and a character's name come to under 768 bytes; src/live/login.zig checks it at
+/// compile time.
+pub const login_wait_size_max: u32 = 768;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
-/// Reason: a session key and a verifier come to under 128 bytes; src/live/login.zig checks
-/// it at compile time.
-pub const login_command_size_max: u32 = 128;
+/// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;
+/// src/live/login.zig checks it at compile time.
+pub const login_command_size_max: u32 = 192;
 
 // ---- Tokens at rest ------------------------------------------------------------------
 

@@ -5,7 +5,7 @@
 //! command encoder, RESP3 decoder and reply parser. The scripted server decodes each
 //! command the client wrote, runs it on a small key store with expiries on a simulated
 //! clock, and writes its reply; now and then it refuses a command, or answers a GET with a
-//! value that is neither a user ID nor a verifier. The clock moves by a drawn number of
+//! value that is neither a session's value (a user ID and a name) nor a verifier. The clock moves by a drawn number of
 //! seconds each step, now and then by days, so waiting logins and sessions expire.
 //!
 //! Each step draws one action:
@@ -55,16 +55,16 @@ const foreign_percent: u32 = 3;
 /// Percent of callbacks run as a race of two with the same state.
 const race_percent: u32 = 10;
 const key_size_max: u32 = 64;
-const value_size_max: u32 = 64;
+const value_size_max: u32 = 96;
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
 const fnv_prime: u64 = 0x100000001b3;
 
 comptime {
     for (foreign_values) |value| assert(value.len <= value_size_max);
-    assert(foreign_values[5].len == login_wait.token_len);
+    assert(foreign_values[9].len == login_wait.token_len);
     assert(session.key_len <= key_size_max and login_wait.key_len <= key_size_max);
-    assert(session.user_id_digits_max <= value_size_max and login_wait.token_len <= value_size_max);
+    assert(session.value_size_max <= value_size_max and login_wait.token_len <= value_size_max);
     assert(refuse_percent + foreign_percent < 100);
 }
 
@@ -91,9 +91,13 @@ const Fault = enum(u8) { none, refused, foreign };
 
 const Action = enum(u8) { login, callback, session, request, logout };
 
-/// Values a GET may come back with that are neither a user ID nor a verifier, near misses
-/// among them.
+/// Values a GET may come back with that are neither a session's value nor a verifier,
+/// near misses among them.
 const foreign_values = [_][]const u8{
+    "42",
+    "42 ",
+    "42 Ann ",
+    "0 Ann",
     "0",
     "042",
     "18446744073709551616",
@@ -101,6 +105,15 @@ const foreign_values = [_][]const u8{
     "0x2a",
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP=",
     "",
+};
+
+/// Names sessions are made for: EVE's rule at its edges, spaces inside included.
+const names = [_][]const u8{
+    "A",
+    "Ann Bee",
+    "Ann  Bee Cee",
+    "~ !\"#",
+    &@as([session.name_size_max]u8, @splat('n')),
 };
 
 /// Callback states no redirect could have drawn.
@@ -133,6 +146,8 @@ const Login = struct {
 const Session = struct {
     id: session.Id,
     user: session.UserId,
+    /// Index into `names`.
+    name: u8,
     expires_at: u64,
     logged_out: bool,
 };
@@ -463,13 +478,14 @@ fn startSession(w: *Workload) Error!void {
     assert(w.counts.sessions < w.counts.callbacks);
     const id = session.newId(Tokens, &w.tokens) catch return error.InvariantBroken;
     const key = session.keyFor(&id);
-    var text: session.UserIdText = undefined;
+    var text: session.ValueText = undefined;
     const user = w.next_user;
     w.next_user += 1;
-    if (session.created(try send(w, session.create(&key, user, &text)))) |_| {
+    const name: u8 = @intCast(user % names.len);
+    if (session.created(try send(w, session.create(&key, user, names[name], &text)))) |_| {
         w.counts.sessions += 1;
         const slot = w.counts.sessions % sessions_kept;
-        w.sessions[slot] = .{ .id = id, .user = user, .expires_at = w.now + constants.session_lifetime_seconds, .logged_out = false };
+        w.sessions[slot] = .{ .id = id, .user = user, .name = name, .expires_at = w.now + constants.session_lifetime_seconds, .logged_out = false };
         outcome(w, .session, 0);
     } else |err| switch (err) {
         error.StoreRefused => {
@@ -505,18 +521,19 @@ fn request(w: *Workload) Error!void {
     };
     assert(model == null or std.mem.eql(u8, &id, &model.?.id));
     const key = session.keyFor(&id);
-    const found = session.userOf(try send(w, session.lookup(&key)));
+    const found = session.holderOf(try send(w, session.lookup(&key)));
     try checkLookup(w, model, found);
 }
 
-fn checkLookup(w: *Workload, model: ?*Session, found: session.LookupError!?session.UserId) Error!void {
+fn checkLookup(w: *Workload, model: ?*Session, found: session.LookupError!?session.Holder) Error!void {
     assert(w.step < steps_total);
     assert(model == null or model.?.user != 0);
     const live = if (model) |known| !known.logged_out and w.now < known.expires_at else false;
     if (found) |user| {
         if (w.fault != .none) return error.InvariantBroken;
-        if (user) |id| {
-            if (!live or id != model.?.user) return error.InvariantBroken;
+        if (user) |holder| {
+            if (!live or holder.user != model.?.user) return error.InvariantBroken;
+            if (!std.mem.eql(u8, holder.nameSlice(), names[model.?.name])) return error.InvariantBroken;
             w.counts.found += 1;
             return outcome(w, .request, 1);
         }

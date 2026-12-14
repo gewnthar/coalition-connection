@@ -1,5 +1,5 @@
-//! Login routes (roadmap core 18, part 1): a pilot clicks, signs in at EVE and comes back
-//! logged in.
+//! Login routes (roadmap core 18, part 1, and core 36, part 1): a pilot clicks, signs in
+//! at EVE, comes back logged in, sees who logged in, and logs out.
 //!
 //! Job:
 //!   Answer `/login` and EVE's callback. `/login` draws a state and a PKCE verifier, keeps
@@ -11,6 +11,15 @@
 //!   starts a session in Valkey (sessions/session.zig) and redirects home with the session's
 //!   cookie. The tokens aren't kept yet: storing them comes with the token refresh.
 //!
+//!   `/` is the page (core 36, part 1). With no session cookie, or one Valkey no longer
+//!   holds, it offers the login button; with a session, it names the character, escaped
+//!   (html/render.zig), and offers a logout button. A session cookie that is garbled or
+//!   names nothing is cleared. `/logout` takes only a POST, from that button: it is
+//!   refused 403 unless its Origin header is the site's (the callback URL's scheme and
+//!   host), so another site can't log a pilot out; then it deletes the session (DEL) and
+//!   sends the browser home (303) with the cookie cleared. A session's value holds the
+//!   character's ID and name (sessions/session.zig), so the page needs no other lookup.
+//!
 //! Each waiting request is a small step machine in a fixed table: one wait per connection
 //! table entry, by the entry's index, so the server never runs out of them. A step sends one
 //! Valkey command or one exchange and waits for its result under a tag that names the wait
@@ -20,7 +29,8 @@
 //! once: 400 for a callback that can't be this browser's login
 //! (no or another state, a code that can't be EVE's, a login unknown, claimed or refused by
 //! EVE), 503 for anything that may work on a retry (Valkey or SSO down or slow, the signing
-//! keys not loaded, every exchange in use). A wait still running `Settings.timeout_ns` after
+//! keys not loaded, every exchange in use), 405 for a method the route doesn't take, and
+//! 403 for a logout from another site. A wait still running `Settings.timeout_ns` after
 //! its request is answered 503; every step ends by itself well before (constants.zig), so
 //! this only catches a step that never ends. Every answer says Cache-Control: no-store, and
 //! every callback answer clears the login cookie but a 503 before the login was claimed,
@@ -42,7 +52,9 @@
 //! lifetime is minutes.
 //!
 //! Stopping: once the server stops and no wait is left, `stopDriver` stops the Valkey
-//! driver; a login or callback that arrives after that is answered 503 at once. `finished`
+//! driver; a request that arrives after that is answered 503 at once when it would need
+//! Valkey, and as before when it wouldn't (the page with no session, a refused callback,
+//! a logout from another site or with no session cookie). `finished`
 //! says when the driver is done and no exchange is still out in the pool.
 //!
 //! Inputs:
@@ -53,7 +65,8 @@
 //! Limits (src/constants.zig):
 //!   sso_code_size_max, sso_client_secret_size_max, sso_exchange_request_size_max,
 //!   sso_token_reply_size_max, sso_exchanges_max, login_request_timeout_ns,
-//!   login_wait_size_max.
+//!   login_wait_size_max, login_command_size_max, sso_character_name_size_max; the page's
+//!   own bound, `page_size_max`, is checked against http_response_size_max.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -72,6 +85,7 @@ const driver_type = @import("../valkey/driver.zig");
 const commands = @import("../valkey/commands.zig");
 const login_wait = @import("../sessions/login_wait.zig");
 const session = @import("../sessions/session.zig");
+const html = @import("../html/root.zig");
 const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
 
 const Header = http_response.Header;
@@ -82,8 +96,12 @@ const request_size = constants.sso_exchange_request_size_max;
 const reply_size = constants.sso_token_reply_size_max;
 pub const exchanges_max = constants.sso_exchanges_max;
 
+/// The page that says who is logged in.
+pub const home_path = "/";
 /// The route that starts a login.
 pub const login_path = "/login";
+/// The route the logout button posts to.
+pub const logout_path = "/logout";
 /// Where a wait's tag keeps its turn: above the 16 bits of its index.
 const index_bits = 16;
 const index_mask: u64 = std.math.maxInt(u16);
@@ -120,15 +138,16 @@ comptime {
     assert(constants.login_request_timeout_ns > 0);
 }
 
-pub const Route = enum(u8) { login, callback };
+pub const Route = enum(u8) { login, callback, home, logout };
 
 pub const SettingsError = authorize.SettingsError || error{
     ClientSecretEmpty,
     ClientSecretTooLong,
     /// The secret holds a character other than a letter, a digit, `-`, `.`, `_` or `~`.
     ClientSecretInvalid,
-    /// The callback URL's path is "/", "/login", or holds a character other than a letter,
-    /// a digit, `/`, `-`, `.`, `_` or `~`, or a "." segment: no request could reach it.
+    /// The callback URL's path is "/", "/login", "/logout", or holds a character other
+    /// than a letter, a digit, `/`, `-`, `.`, `_` or `~`, or a "." segment: no request
+    /// could reach it.
     CallbackPathInvalid,
 };
 
@@ -137,6 +156,9 @@ pub const Settings = struct {
     client_secret: []const u8,
     /// The callback URL's path: where EVE sends the browser back.
     callback_path: []const u8,
+    /// The callback URL's scheme and host ("https://example.org"): the Origin a logout
+    /// must carry.
+    origin: []const u8,
     /// Scopes every login asks for; none yet, as the login only names the character.
     scopes: []const []const u8 = &.{},
     /// Unix seconds when the I/O type's clock read `clock_start_ns`.
@@ -161,11 +183,13 @@ pub const Settings = struct {
             .sso = sso,
             .client_secret = client_secret,
             .callback_path = path,
+            .origin = originOf(callback_url),
             .unix_start = unix_start,
             .clock_start_ns = clock_start_ns,
         };
         assert(settings.callback_path.len > 1 and settings.callback_path[0] == '/');
         assert(path.len < callback_url.len);
+        assert(std.mem.startsWith(u8, callback_url, settings.origin));
         return settings;
     }
 };
@@ -179,7 +203,8 @@ fn callbackPath(url: []const u8) SettingsError![]const u8 {
     const end = std.mem.findScalar(u8, rest, '?') orelse rest.len;
     if (end < start) return error.CallbackPathInvalid; // A query before any path.
     const path = rest[start..end];
-    if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, login_path)) return error.CallbackPathInvalid;
+    const taken = [_][]const u8{ home_path, login_path, logout_path };
+    for (taken) |route_path| if (std.mem.eql(u8, path, route_path)) return error.CallbackPathInvalid;
     for (path, 0..) |byte, index| {
         if (byte != '/' and !isUnreserved(byte)) return error.CallbackPathInvalid;
         // A "." segment, or "//", which nginx would rewrite before it reached us.
@@ -189,6 +214,19 @@ fn callbackPath(url: []const u8) SettingsError![]const u8 {
     }
     assert(path.len > 1 and path[0] == '/');
     return path;
+}
+
+/// The scheme and host of a callback URL `callbackPath` took: up to its path's '/', less
+/// an explicit ":443", which a browser's Origin header leaves out.
+fn originOf(url: []const u8) []const u8 {
+    assert(std.mem.startsWith(u8, url, "https://"));
+    // `callbackPath` found a '/' after the host, before any '?'.
+    const host_end = "https://".len + std.mem.findScalar(u8, url["https://".len..], '/').?;
+    const with_port = url[0..host_end];
+    const origin = if (std.mem.endsWith(u8, with_port, ":443")) with_port[0 .. with_port.len - ":443".len] else with_port;
+    assert(origin.len > "https://".len);
+    assert(std.mem.findScalar(u8, origin["https://".len..], '?') == null);
+    return origin;
 }
 
 /// RFC 3986's unreserved characters.
@@ -207,6 +245,10 @@ pub const Step = enum(u8) {
     exchanging,
     /// The callback: the session going into Valkey.
     creating,
+    /// `/`: the session coming out of Valkey.
+    looking_up,
+    /// `/logout`: the session being deleted.
+    ending,
     /// The answer is set; the server writes it, then releases the wait.
     answered,
 };
@@ -218,8 +260,14 @@ pub const Answer = enum(u8) {
     redirect_home,
     /// 400: the callback can't be this browser's login.
     refused,
-    /// 405: only GET reaches the login routes.
+    /// 405: the route takes another method.
     not_allowed,
+    /// 200: the page, naming the session's character if the wait holds one.
+    page,
+    /// 403: a logout whose Origin isn't the site's.
+    forbidden,
+    /// 303 home, clearing the session's cookie: logged out.
+    redirect_out,
     /// 503: something that may work on a retry failed.
     unavailable,
 };
@@ -232,6 +280,12 @@ const Wait = struct {
     exchange: ?u8 = null,
     /// The callback claimed its login.
     spent: bool = false,
+    /// A HEAD of the page: the answer goes without its body.
+    head: bool = false,
+    /// The page's answer clears the session cookie: it was garbled or names nothing.
+    clear_session: bool = false,
+    /// The name of the session's character, for the page; 0 when there is no session.
+    name_len: u8 = 0,
     code_len: u16 = 0,
     /// The current step's tag; 0 when no step waits for a result.
     tag: u64 = 0,
@@ -241,7 +295,8 @@ const Wait = struct {
     /// The login's key while the callback reads and claims it, then the session's.
     key: [@max(login_wait.key_len, session.key_len)]u8 = undefined,
     session_id: session.Id = undefined,
-    user_text: session.UserIdText = undefined,
+    value_text: session.ValueText = undefined,
+    name: [session.name_size_max]u8 = undefined,
     code: [code_size_max]u8 = undefined,
 };
 
@@ -250,7 +305,7 @@ const Wait = struct {
 const Sent = struct {
     tag: ?u64 = null,
     key: [@max(login_wait.key_len, session.key_len)]u8 = undefined,
-    value: [@max(login_wait.token_len, session.user_id_digits_max)]u8 = undefined,
+    value: [@max(login_wait.token_len, session.value_size_max)]u8 = undefined,
 
     /// Copies `command`'s key and value, and returns the same command over the copies.
     fn hold(held: *Sent, command: commands.Command) commands.Command {
@@ -287,6 +342,8 @@ const Exchange = struct {
 pub const Counts = struct {
     logins: u64 = 0,
     callbacks: u64 = 0,
+    pages: u64 = 0,
+    logouts: u64 = 0,
     sessions: u64 = 0,
     refused: u64 = 0,
     unavailable: u64 = 0,
@@ -320,9 +377,10 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         active: u32 = 0,
         serial: u64 = 0,
         driver_stopped: bool = false,
-        /// What `response` points its headers into: valid until its next call.
+        /// What `response` points its headers and body into: valid until its next call.
         url_buffer: [constants.sso_authorize_url_size_max]u8 = undefined,
         cookie_buffer: [@max(login_wait.set_cookie_len, session.set_cookie_len)]u8 = undefined,
+        page_buffer: [page_size_max]u8 = undefined,
         headers: [4]Header = undefined,
         counts: Counts = .{},
 
@@ -392,7 +450,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(self.settings.callback_path.len > 1);
             const end = std.mem.findScalar(u8, target, '?') orelse target.len;
             const path = target[0..end];
+            if (std.mem.eql(u8, path, home_path)) return .home;
             if (std.mem.eql(u8, path, login_path)) return .login;
+            if (std.mem.eql(u8, path, logout_path)) return .logout;
             if (std.mem.eql(u8, path, self.settings.callback_path)) return .callback;
             return null;
         }
@@ -406,14 +466,20 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             self.waits[index] = .{ .route = route, .deadline = now + self.settings.timeout_ns };
             self.active += 1;
             const wait = &self.waits[index];
-            if (route == .login) self.counts.logins += 1 else self.counts.callbacks += 1;
-            if (request.method != .get) {
+            switch (route) {
+                .login => self.counts.logins += 1,
+                .callback => self.counts.callbacks += 1,
+                .home => self.counts.pages += 1,
+                .logout => self.counts.logouts += 1,
+            }
+            wait.head = request.method == .head;
+            if (!methodAllowed(route, request.method)) {
                 self.settle(wait, .not_allowed);
-            } else if (self.driver_stopped) {
-                self.settle(wait, .unavailable);
             } else switch (route) {
                 .login => self.startLogin(index, now),
                 .callback => self.startCallback(index, request, now),
+                .home => self.startHome(index, request, now),
+                .logout => self.startLogout(index, request, now),
             }
             assert(wait.step != .free);
             return wait.step == .answered;
@@ -451,11 +517,48 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.code_len > 0 and wait.code_len <= code_size_max);
         }
 
+        /// `/`: the page at once when no session cookie names a session to look up, or
+        /// else the lookup.
+        fn startHome(self: *Self, index: u32, request: *const http_request.Request, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.route == .home and wait.step == .free);
+            const found = session.idFromCookies(request.header("Cookie") orelse "") catch {
+                // Garbled or twice: no session, and the browser drops it.
+                wait.clear_session = true;
+                return self.settle(wait, .page);
+            };
+            const id = found orelse return self.settle(wait, .page);
+            const key = session.keyFor(&id);
+            wait.key[0..key.len].* = key;
+            self.send(index, .looking_up, session.lookup(wait.key[0..session.key_len]), now);
+            assert(wait.step == .looking_up or wait.step == .answered);
+        }
+
+        /// `/logout`: refused unless the Origin is the site's; home at once when no session
+        /// cookie names a session, or else the session's deletion.
+        fn startLogout(self: *Self, index: u32, request: *const http_request.Request, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.route == .logout and wait.step == .free);
+            assert(request.method == .post);
+            const origin = request.header("Origin") orelse return self.settle(wait, .forbidden);
+            if (!std.ascii.eqlIgnoreCase(origin, self.settings.origin)) return self.settle(wait, .forbidden);
+            // A garbled or doubled session cookie names no one session to delete: the
+            // browser drops it, and any session it held ends at its expiry.
+            const found = session.idFromCookies(request.header("Cookie") orelse "") catch null;
+            const id = found orelse return self.settle(wait, .redirect_out);
+            const key = session.keyFor(&id);
+            wait.key[0..key.len].* = key;
+            self.send(index, .ending, session.logout(wait.key[0..session.key_len]), now);
+            assert(wait.step == .ending or wait.step == .answered);
+        }
+
         /// Sends `command` for the wait at `index`, which moves to `step` until its result.
         fn send(self: *Self, index: u32, step: Step, command: commands.Command, now: u64) void {
             const wait = &self.waits[index];
-            assert(step == .storing or step == .fetching or step == .claiming or step == .creating);
+            assert(step != .free and step != .exchanging and step != .answered);
             assert(wait.step != .answered and wait.tag == 0);
+            // Stopped: anything that needs Valkey is answered at once.
+            if (self.driver_stopped) return self.settle(wait, .unavailable);
             // The driver encodes a command only when a connection takes it, so it goes out
             // from a copy the login holds until its result: the wait may end before that.
             const slot = for (self.sent, 0..) |held, at| {
@@ -502,9 +605,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             wait.step = .answered;
             wait.answer = answer;
             switch (answer) {
-                .refused, .not_allowed => self.counts.refused += 1,
+                .refused, .not_allowed, .forbidden => self.counts.refused += 1,
                 .unavailable => self.counts.unavailable += 1,
-                .redirect_eve => {},
+                .redirect_eve, .page, .redirect_out => {},
                 .redirect_home => self.counts.sessions += 1,
             }
         }
@@ -603,8 +706,35 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     session.created(result) catch return self.finish(index, .unavailable);
                     self.finish(index, .redirect_home);
                 },
+                .looking_up => self.onLookup(index, result),
+                .ending => {
+                    // Whether or not the session was still there, none is now.
+                    _ = session.loggedOut(result) catch return self.finish(index, .unavailable);
+                    self.finish(index, .redirect_out);
+                },
                 .free, .exchanging, .answered => unreachable, // `waitOf` and the assert above.
             }
+        }
+
+        /// The page for the session the lookup found; with none, or a stored value that
+        /// can't be a session, the page without one, clearing the cookie.
+        fn onLookup(self: *Self, index: u32, result: commands.Result) void {
+            const wait = &self.waits[index];
+            assert(wait.step == .looking_up and wait.tag == 0);
+            assert(wait.name_len == 0);
+            const found = session.holderOf(result) catch |err| switch (err) {
+                error.StoreRefused => return self.finish(index, .unavailable),
+                error.StoredValueInvalid => null,
+            };
+            if (found) |holder| {
+                const name = holder.nameSlice();
+                @memcpy(wait.name[0..name.len], name);
+                wait.name_len = holder.name_len;
+            } else {
+                wait.clear_session = true;
+            }
+            self.finish(index, .page);
+            assert(wait.clear_session == (wait.name_len == 0));
         }
 
         /// Queues a wait a step settled at once, during `tick`.
@@ -684,7 +814,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const character = outcome catch |err| {
                 return self.finish(index, if (err == error.CodeRefused) .refused else .unavailable);
             };
-            self.startSession(index, character, now);
+            self.startSession(index, &character, now);
         }
 
         const ExchangeError = reply.Error || keys.VerifyError || error{
@@ -695,7 +825,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         };
 
         /// Reads the exchange's reply and checks its access token: the character it names.
-        fn checkTokens(self: *Self, bytes: []u8, now: u64) ExchangeError!u64 {
+        fn checkTokens(self: *Self, bytes: []u8, now: u64) ExchangeError!jwt.Character {
             assert(bytes.len <= reply_size);
             assert(now >= self.settings.clock_start_ns);
             const parsed = try reply.parse(bytes);
@@ -709,17 +839,19 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             var character: jwt.Character = undefined;
             try self.cache.verify(token[0..len], self.settings.sso.client_id, self.settings.unix_start + seconds, &character);
             assert(character.id != 0);
-            return character.id;
+            assert(character.name_len > 0);
+            return character;
         }
 
-        fn startSession(self: *Self, index: u32, character: u64, now: u64) void {
+        fn startSession(self: *Self, index: u32, character: *const jwt.Character, now: u64) void {
             const wait = &self.waits[index];
             assert(wait.step == .exchanging and wait.tag == 0);
-            assert(character != 0);
+            assert(character.id != 0);
             wait.session_id = session.newId(IO, self.io) catch return self.finish(index, .unavailable);
             const key = session.keyFor(&wait.session_id);
             wait.key[0..key.len].* = key;
-            const command = session.create(wait.key[0..session.key_len], character, &wait.user_text);
+            // The verified token's ID and name: the page reads both back from the session.
+            const command = session.create(wait.key[0..session.key_len], character.id, character.nameSlice(), &wait.value_text);
             self.send(index, .creating, command, now);
             if (wait.step == .answered) self.queue(index);
         }
@@ -739,19 +871,49 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 self.headers[count] = .{ .name = "Set-Cookie", .value = login_wait.clear_cookie };
                 count += 1;
             }
+            var body: []const u8 = "";
             const status: http_response.Status = switch (wait.answer) {
                 .redirect_eve => self.redirectEve(wait, &count),
                 .redirect_home => self.redirectHome(wait, &count),
                 .refused => .bad_request,
                 .not_allowed => allowed: {
-                    self.headers[count] = .{ .name = "Allow", .value = "GET" };
+                    self.headers[count] = .{ .name = "Allow", .value = allowedMethods(wait.route) };
                     count += 1;
                     break :allowed .method_not_allowed;
                 },
                 .unavailable => .service_unavailable,
+                .forbidden => .forbidden,
+                .page => page: {
+                    body = self.page(wait, &count);
+                    break :page .ok;
+                },
+                .redirect_out => out: {
+                    self.headers[count] = .{ .name = "Location", .value = home_path };
+                    self.headers[count + 1] = .{ .name = "Set-Cookie", .value = session.clear_cookie };
+                    count += 2;
+                    break :out .see_other;
+                },
             };
             assert(count <= self.headers.len);
-            return .{ .status = status, .headers = self.headers[0..count] };
+            assert((status == .ok) == (body.len > 0));
+            return .{ .status = status, .headers = self.headers[0..count], .body = body, .omit_body = wait.head };
+        }
+
+        /// Renders the page for the wait into this login's buffer, with its headers.
+        fn page(self: *Self, wait: *const Wait, count: *u32) []const u8 {
+            assert(wait.route == .home and count.* == 1);
+            assert(wait.name_len <= session.name_size_max);
+            self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
+            count.* = 2;
+            if (wait.clear_session) {
+                self.headers[2] = .{ .name = "Set-Cookie", .value = session.clear_cookie };
+                count.* = 3;
+            }
+            const name: ?[]const u8 = if (wait.name_len > 0) wait.name[0..wait.name_len] else null;
+            // The page's fixed parts and the longest name, escaped, fit (`page_size_max`).
+            const written = renderPage(&self.page_buffer, name) catch unreachable;
+            assert(written.len > 0 and written.ptr == &self.page_buffer);
+            return written;
         }
 
         fn redirectEve(self: *Self, wait: *const Wait, count: *u32) http_response.Status {
@@ -830,6 +992,108 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             return self.driver.finished();
         }
     };
+}
+
+/// Whether `route` takes `method`: the login and the callback GET, the page GET and HEAD,
+/// and the logout POST, from its form.
+fn methodAllowed(route: Route, method: http_request.Method) bool {
+    const allowed = switch (route) {
+        .login, .callback => method == .get,
+        .home => method == .get or method == .head,
+        .logout => method == .post,
+    };
+    // A 405 names exactly the methods the route takes.
+    assert(allowed == listsMethod(allowedMethods(route), method));
+    // Only the page answers a HEAD: the others' answers have no body to leave out.
+    assert(!allowed or method != .head or route == .home);
+    return allowed;
+}
+
+/// Whether an Allow field's value ("GET, HEAD") names `method`.
+fn listsMethod(list: []const u8, method: http_request.Method) bool {
+    assert(list.len > 0 and list.len <= "GET, HEAD".len);
+    const tag = @tagName(method);
+    var name: ["options".len]u8 = undefined;
+    assert(tag.len <= name.len);
+    const upper = std.ascii.upperString(name[0..tag.len], tag);
+    var parts = std.mem.splitSequence(u8, list, ", ");
+    var count: u32 = 0;
+    while (parts.next()) |part| : (count += 1) {
+        assert(count < list.len);
+        if (std.mem.eql(u8, part, upper)) return true;
+    }
+    return false;
+}
+
+/// The Allow field of a 405 for `route`.
+fn allowedMethods(route: Route) []const u8 {
+    const methods: []const u8 = switch (route) {
+        .login, .callback => "GET",
+        .home => "GET, HEAD",
+        .logout => "POST",
+    };
+    // Every route but the logout takes GET; the logout takes only POST.
+    assert(listsMethod(methods, .get) != (route == .logout));
+    assert(listsMethod(methods, .post) == (route == .logout));
+    return methods;
+}
+
+const page_start = html.markup(
+    \\<!doctype html>
+    \\<html lang="en">
+    \\<head>
+    \\<meta charset="utf-8">
+    \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\<title>Coalition Connection</title>
+    \\</head>
+    \\<body>
+    \\<h1>Coalition Connection</h1>
+    \\
+);
+const page_logged_out = html.markup(
+    \\<p><a href="/login">Log in with EVE Online</a></p>
+    \\
+);
+const page_name_start = html.markup("<p>Logged in as <strong>");
+const page_name_end = html.markup(
+    \\</strong>.</p>
+    \\<form method="post" action="/logout"><button type="submit">Log out</button></form>
+    \\
+);
+const page_end = html.markup(
+    \\</body>
+    \\</html>
+    \\
+);
+/// The longest page: its fixed parts with the logged-in lines, and the longest name with
+/// every byte escaped at its longest.
+const page_size_max: u32 = page_start.trusted_bytes.len + page_name_start.trusted_bytes.len +
+    session.name_size_max * html.render.escape_expansion_max + page_name_end.trusted_bytes.len +
+    page_end.trusted_bytes.len;
+
+comptime {
+    assert(page_logged_out.trusted_bytes.len <= page_name_start.trusted_bytes.len + page_name_end.trusted_bytes.len);
+    // The page and its head fit one response buffer.
+    assert(page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
+}
+
+/// Writes the page into `buffer`: who `name` is, escaped, with the logout button, or with
+/// no name the login button.
+fn renderPage(buffer: *[page_size_max]u8, name: ?[]const u8) html.render.Error![]const u8 {
+    assert(name == null or (name.?.len > 0 and name.?.len <= session.name_size_max));
+    var writer: html.Writer = .init(buffer);
+    try writer.raw(page_start);
+    if (name) |text| {
+        try writer.raw(page_name_start);
+        try writer.text(text);
+        try writer.raw(page_name_end);
+    } else {
+        try writer.raw(page_logged_out);
+    }
+    try writer.raw(page_end);
+    const written = writer.written();
+    assert(std.mem.endsWith(u8, written, "</html>\n"));
+    return written;
 }
 
 /// Writes "Basic " and base64 of "id:secret" (RFC 6749, section 2.3.1: both are unreserved
