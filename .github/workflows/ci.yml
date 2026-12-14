@@ -338,9 +338,10 @@ jobs:
             "SET session:x v EX 60" "GET session:x" "DEL session:x")
           expected=$(printf 'OK\nOK\nv\n1\nOK\nv\n1')
           if [ "$reply" != "$expected" ]; then echo "the app's own commands got: $reply" >&2; exit 1; fi
-          # The driver's login: HELLO with AUTH, answered with the server's map.
+          # The driver's login: HELLO with AUTH, answered with the server's map, which
+          # valkey-cli prints a pair to a line.
           reply=$(send "HELLO 3 AUTH coalition $password")
-          if ! echo "$reply" | grep -qx proto || echo "$reply" | grep -qE 'ERR|NOPERM|WRONGPASS'; then
+          if ! echo "$reply" | grep -qx 'proto 3' || echo "$reply" | grep -qE 'ERR|NOPERM|WRONGPASS'; then
             echo "HELLO got: $reply" >&2
             exit 1
           fi
