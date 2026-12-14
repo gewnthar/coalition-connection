@@ -138,11 +138,11 @@ Built so far: every slice of 0.1 (core 1 to 6, core 8, core 47 to 54), released 
 | core 33 | Event ids, the catch-up backlog (capped in events and in bytes, its index added to the memory table) and the fall-back reload | unit; simulation with dropped sockets |
 | core 34 | Fan-out from Valkey pub/sub to watching pages | simulation |
 | core 35 | The small client script that swaps fragments in | browser test |
-| core 36 | First member-space pages: login and characters (after the Deployment group below, so they run deployed from the start) | unit |
+| core 36 | First member-space pages: login, and a characters page where one person manages every character on every EVE account they own: add a character by logging in with it, choose the main, remove one (a character that changes hands also leaves at its new owner's login, core 20), label each with the EVE account it's on, since EVE doesn't say which characters share an account, and sort or group the list by name or label (after the Deployment group below, so they run deployed from the start) | unit; the CI VM |
 | core 56 | Admin frame for the admin space at `/admin/`: its routes, its menu (links a user can't use are left out), and the per-page permission check the router runs before a page, deny by default; member pages take the user from the session, never from the request ([architecture.md](architecture.md#member-and-admin-spaces)) (needs core 16, core 29) | unit: every admin route names a permission, and a route without one fails the check; a request without the permission is refused before the page runs; the menu leaves out links the user can't use; removing the last person who holds every admin permission from a group, dropping such a permission from that person's last group, or deleting that group is refused |
-| core 57 | First admin pages: users, states, groups, permissions and join requests (needs core 56) | unit: each page requires its permission; each action writes an audit-log entry |
+| core 57 | First admin pages: users (each shown as one person, with their main and every alt, and found by any of their characters), states, groups, permissions and join requests (needs core 56) | unit: each page requires its permission; each action writes an audit-log entry |
 | core 58 | Member-space groups page: the user's groups and requests, taken from the session (needs core 28, core 36) | unit |
-| core 59 | My characters: a member-space page showing each of the user's own characters' skills and skill queue, location and ship, and wallet balance, read through the ESI client and taken from the session. The pilot grants the scopes these reads need character by character, through a second EVE login that asks for them; no one else's characters are shown. Audits 2 and 5 later add history to these reads (needs core 18, core 22 to 26, core 36, core 38) | unit; simulation with ESI down, a refused token refresh and a character whose scopes no longer cover a read |
+| core 59 | My characters: one member-space page for all of the user's own characters, showing each one's skills and skill queue, location and ship, and wallet balance, read through the ESI client and taken from the session; sortable by any column, grouped by account label (core 36), with totals such as combined wallet balance and skill points. The pilot grants the scopes these reads need character by character, through a second EVE login that asks for them; no one else's characters are shown. Audits 2 and 5 later add history to these reads (needs core 18, core 22 to 26, core 36, core 38) | unit; simulation with ESI down, a refused token refresh and a character whose scopes no longer cover a read |
 | core 37 | Leave alerts | unit; simulation |
 
 ### Importer
@@ -225,7 +225,7 @@ their history.
 | audits 8 | Mail headers and bodies | unit |
 | audits 9 | Character finder | unit |
 | audits 10 | "Registered every character" check and removal alerts | unit; simulation |
-| audits 11 | Audit views, each logged in the audit log | unit |
+| audits 11 | Audit views for corporations and alliances: each member shown as one person, their main with every alt, with the audited data sortable and filterable across all of their characters; each view logged in the audit log | unit |
 | audits 12 | Import older audit records | unit with a sample export |
 
 ## SRP
