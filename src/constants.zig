@@ -52,6 +52,11 @@ pub const sso_authorize_url_size_max: u32 = 256 + 3 * sso_callback_url_size_max 
 /// 1 KB, growing with the scopes asked for; 4096 bounds the one decode buffer on the stack.
 pub const sso_jwt_size_max: u32 = 4096;
 
+/// How far EVE's clock may run ahead of the server's when a token's `nbf` is checked.
+/// Reason: EVE sets `nbf` to the moment it signs, so a token fresh from the exchange would
+/// be refused on a server whose clock lags by a second; a minute covers ordinary drift.
+pub const sso_clock_skew_seconds: u32 = 60;
+
 /// Signing keys the token check is handed at once. Reason: EVE publishes two (one RS256,
 /// one ES256); four leaves room for a key rotation.
 pub const sso_jwt_keys_max: u32 = 4;

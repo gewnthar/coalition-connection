@@ -9,7 +9,11 @@
 //!   DEL), exchanges the code and the verifier for tokens at EVE's token endpoint over the
 //!   outgoing pool, checks the access token against EVE's signing keys (sso/keys.zig),
 //!   starts a session in Valkey (sessions/session.zig) and redirects home with the session's
-//!   cookie. The tokens aren't kept yet: storing them comes with the token refresh.
+//!   cookie. A session the callback's own cookie already named is deleted first, so a login
+//!   never leaves an older one alive beside it. The tokens aren't kept yet: storing them
+//!   comes with the token refresh. The exchange's request (the code, the verifier and the
+//!   client secret) and its reply (the tokens) are wiped once the reply is read, on every
+//!   path, a reply that came after its wait ended included.
 //!
 //!   `/` is the page (core 36, part 1). With no session cookie, or one Valkey no longer
 //!   holds, it offers the login button; with a session, it names the character, escaped
@@ -129,6 +133,8 @@ const exchange_size_max = exchange_head.len + basic_size_max + exchange_fields.l
 comptime {
     assert(exchange_size_max <= request_size);
     assert(@sizeOf(Wait) <= constants.login_wait_size_max);
+    // A callback keeps the checked character's name in the page's field.
+    assert(jwt.name_size_max <= session.name_size_max);
     assert(@sizeOf(Sent) <= constants.login_command_size_max);
     assert(constants.connection_table_size_max <= index_mask);
     assert(exchanges_max <= std.math.maxInt(u8));
@@ -243,6 +249,8 @@ pub const Step = enum(u8) {
     claiming,
     /// The callback: the token exchange in the outgoing pool.
     exchanging,
+    /// The callback: the session its cookie named being deleted, before the new one.
+    replacing,
     /// The callback: the session going into Valkey.
     creating,
     /// `/`: the session coming out of Valkey.
@@ -284,8 +292,13 @@ const Wait = struct {
     head: bool = false,
     /// The page's answer clears the session cookie: it was garbled or names nothing.
     clear_session: bool = false,
-    /// The name of the session's character, for the page; 0 when there is no session.
+    /// The callback's request named a session (`old_session`) to delete before the new one.
+    replaces: bool = false,
+    /// The name of the session's character, for the page; 0 when there is no session. A
+    /// callback keeps the checked character's name here for its new session.
     name_len: u8 = 0,
+    /// The callback: the checked character's ID, for its new session.
+    character_id: u64 = 0,
     code_len: u16 = 0,
     /// The current step's tag; 0 when no step waits for a result.
     tag: u64 = 0,
@@ -295,6 +308,7 @@ const Wait = struct {
     /// The login's key while the callback reads and claims it, then the session's.
     key: [@max(login_wait.key_len, session.key_len)]u8 = undefined,
     session_id: session.Id = undefined,
+    old_session: session.Id = undefined,
     value_text: session.ValueText = undefined,
     name: [session.name_size_max]u8 = undefined,
     code: [code_size_max]u8 = undefined,
@@ -335,8 +349,8 @@ const Sent = struct {
 /// back, even when its wait has ended since.
 const Exchange = struct {
     tag: ?u64 = null,
-    request: [request_size]u8 = undefined,
-    reply: [reply_size]u8 = undefined,
+    request: [request_size]u8 = @splat(0),
+    reply: [reply_size]u8 = @splat(0),
 };
 
 pub const Counts = struct {
@@ -409,7 +423,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const answered = try gpa.alloc(u16, capacity);
             @memset(waits, .{});
             @memset(sent, .{});
-            for (exchanges) |*exchange| exchange.tag = null;
+            // Zeroed, so a buffer never used holds nothing either.
+            for (exchanges) |*exchange| exchange.* = .{};
             var result: Self = .{
                 .io = io_type,
                 .driver = driver,
@@ -507,9 +522,15 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const code_text = code orelse return self.settle(wait, .refused);
             if (code_text.len == 0 or code_text.len > code_size_max) return self.settle(wait, .refused);
             for (code_text) |byte| if (!isUnreserved(byte)) return self.settle(wait, .refused);
-            const key = login_wait.callbackKey(state orelse "", request.header("Cookie") orelse "") catch {
+            const cookies = request.header("Cookie") orelse "";
+            const key = login_wait.callbackKey(state orelse "", cookies) catch {
                 return self.settle(wait, .refused);
             };
+            // A garbled or doubled session cookie names no one session: nothing to delete.
+            if (session.idFromCookies(cookies) catch null) |old| {
+                wait.old_session = old;
+                wait.replaces = true;
+            }
             @memcpy(wait.code[0..code_text.len], code_text);
             wait.code_len = @intCast(code_text.len);
             wait.key[0..key.len].* = key;
@@ -702,6 +723,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     wait.spent = true;
                     self.startExchange(index);
                 },
+                .replacing => {
+                    // Whether or not the old session was still there, none is now.
+                    _ = session.loggedOut(result) catch return self.finish(index, .unavailable);
+                    self.createSession(index, now);
+                },
                 .creating => {
                     session.created(result) catch return self.finish(index, .unavailable);
                     self.finish(index, .redirect_home);
@@ -767,7 +793,10 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const tag = self.nextTag(index);
             const request: tls.Request = .{ .host = .login, .bytes = exchange.request[0..len], .response = &exchange.reply };
             self.outgoing.submit(tag, request) catch |err| switch (err) {
-                error.PoolFull => return self.finish(index, .unavailable),
+                error.PoolFull => {
+                    self.wipeExchange(slot);
+                    return self.finish(index, .unavailable);
+                },
             };
             exchange.tag = tag;
             wait.exchange = @intCast(slot);
@@ -802,6 +831,10 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             } else unreachable; // Only exchanges go to the pool with a tag.
             assert(slot < self.exchanges.len);
             self.exchanges[slot].tag = null;
+            const exchange = &self.exchanges[slot];
+            // The request held the code, the verifier and the client secret, and the reply
+            // holds the tokens: none is needed past this call, whatever happens to the wait.
+            defer self.wipeExchange(slot);
             const index = self.waitOf(done.tag) orelse return;
             const wait = &self.waits[index];
             assert(wait.step == .exchanging and wait.exchange.? == slot);
@@ -809,7 +842,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             wait.tag = 0;
             // SSO down, slow or with a bad certificate: a retry may work.
             const len = done.result catch return self.finish(index, .unavailable);
-            const outcome = self.checkTokens(self.exchanges[slot].reply[0..len], now);
+            const outcome = self.checkTokens(exchange.reply[0..len], now);
             // EVE refused the code: this login is over. Anything else may work on a retry.
             const character = outcome catch |err| {
                 return self.finish(index, if (err == error.CodeRefused) .refused else .unavailable);
@@ -824,6 +857,17 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             TokenReplyInvalid,
         };
 
+        /// Overwrites an exchange's request and reply once the pool is done with them, so
+        /// the secrets they carried can't outlive their use.
+        fn wipeExchange(self: *Self, slot: usize) void {
+            const exchange = &self.exchanges[slot];
+            assert(exchange.tag == null); // The pool no longer holds either buffer.
+            // No wait still names the slot, so nothing reads the buffers again.
+            for (self.waits) |wait| assert(wait.exchange == null or wait.exchange.? != slot);
+            std.crypto.secureZero(u8, &exchange.request);
+            std.crypto.secureZero(u8, &exchange.reply);
+        }
+
         /// Reads the exchange's reply and checks its access token: the character it names.
         fn checkTokens(self: *Self, bytes: []u8, now: u64) ExchangeError!jwt.Character {
             assert(bytes.len <= reply_size);
@@ -834,6 +878,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (parsed.status == 400) return error.CodeRefused;
             if (parsed.status != 200) return error.StatusUnexpected;
             var token: [jwt.token_size_max]u8 = undefined;
+            defer std.crypto.secureZero(u8, &token);
             const len = try accessToken(parsed.body, &token);
             const seconds: i64 = @intCast((now - self.settings.clock_start_ns) / std.time.ns_per_s);
             var character: jwt.Character = undefined;
@@ -843,15 +888,34 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             return character;
         }
 
+        /// Keeps the checked character for the new session, then deletes the session the
+        /// request named, if any, before making the new one.
         fn startSession(self: *Self, index: u32, character: *const jwt.Character, now: u64) void {
             const wait = &self.waits[index];
             assert(wait.step == .exchanging and wait.tag == 0);
             assert(character.id != 0);
+            // Kept in the page's fields, which a callback doesn't use otherwise.
+            const name = character.nameSlice();
+            @memcpy(wait.name[0..name.len], name);
+            wait.name_len = character.name_len;
+            wait.character_id = character.id;
+            if (!wait.replaces) return self.createSession(index, now);
+            const key = session.keyFor(&wait.old_session);
+            wait.key[0..key.len].* = key;
+            self.send(index, .replacing, session.logout(wait.key[0..session.key_len]), now);
+            if (wait.step == .answered) self.queue(index);
+        }
+
+        fn createSession(self: *Self, index: u32, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.step == .exchanging or wait.step == .replacing);
+            assert(wait.tag == 0);
+            assert(wait.character_id != 0 and wait.name_len > 0);
             wait.session_id = session.newId(IO, self.io) catch return self.finish(index, .unavailable);
             const key = session.keyFor(&wait.session_id);
             wait.key[0..key.len].* = key;
             // The verified token's ID and name: the page reads both back from the session.
-            const command = session.create(wait.key[0..session.key_len], character.id, character.nameSlice(), &wait.value_text);
+            const command = session.create(wait.key[0..session.key_len], wait.character_id, wait.name[0..wait.name_len], &wait.value_text);
             self.send(index, .creating, command, now);
             if (wait.step == .answered) self.queue(index);
         }

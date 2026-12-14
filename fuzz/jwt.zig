@@ -5,7 +5,8 @@
 //!     repeated, of the wrong type or with a wrong value, plus unknown members nested up
 //!     to one level past the reader's depth limit, in a drawn order, with drawn spacing and
 //!     escapes. A model that knows what was drawn says what must come back: ClaimsInvalid
-//!     for any missing, repeated or mistyped claim or a value nested too deep, else the
+//!     for any repeated or mistyped claim, a missing one but `nbf` and `azp`, which may be
+//!     left out, or a value nested too deep, else the
 //!     first wrong claim's own error in the checks' order, else exactly the character
 //!     drawn.
 //!   - mutates such an object (a byte changed, dropped or put in). The checks may refuse
@@ -36,12 +37,17 @@ const text_size: u32 = 4096;
 const now = vectors.now;
 
 /// The checked claims, in the order the checks look at them.
-const claim_names = [_][]const u8{ "iss", "aud", "exp", "sub", "name", "owner" };
+const claim_names = [_][]const u8{ "iss", "aud", "exp", "sub", "name", "owner", "nbf", "azp" };
 const claim_errors = [_]jwt.Error{
-    error.IssuerWrong,    error.AudienceWrong, error.Expired,
-    error.SubjectInvalid, error.NameInvalid,   error.OwnerInvalid,
+    error.IssuerWrong,    error.AudienceWrong,        error.Expired,
+    error.SubjectInvalid, error.NameInvalid,          error.OwnerInvalid,
+    error.NotYetValid,    error.AuthorizedPartyWrong,
 };
-const unknown_names = [_][]const u8{ "scp", "jti", "azp", "tenant", "iss_", "Name" };
+/// The claims a token may leave out: from here on in `claim_names`.
+const optional_first: u32 = 6;
+const unknown_names = [_][]const u8{ "scp", "jti", "azp_", "tenant", "iss_", "Name" };
+/// Authorized parties the checks refuse, the last longer than their buffer.
+const bad_parties = [_][]const u8{ "other", "", vectors.client_id ++ "x", vectors.client_id ++ vectors.client_id ++ "x" };
 const spaces = [_][]const u8{ "", "", "", " ", "\n", "\t ", "\r\n" };
 /// Pieces of a drawn name: whole UTF-8 sequences, some that must be escaped.
 const name_pieces = [_][]const u8{ "a", "Z", "0", " ", "'", "-", "\"", "\\", "/", "ab", "Xy-" };
@@ -65,6 +71,7 @@ const Fault = enum { none, missing, repeated, mistyped, wrong };
 
 comptime {
     assert(claim_names.len == claim_errors.len);
+    assert(optional_first < claim_names.len);
     assert(text_size <= cc.constants.sso_jwt_size_max);
     for (name_pieces) |piece| assert(piece.len <= 4);
 }
@@ -208,8 +215,10 @@ fn checkClaims(random: std.Random, counts: *Counts) Error!void {
 fn expectedError(draw: *const Draw) ?jwt.Error {
     assert(draw.len > 0);
     if (draw.too_deep) return error.ClaimsInvalid;
-    for (draw.faults) |fault| switch (fault) {
-        .missing, .repeated, .mistyped => return error.ClaimsInvalid,
+    for (draw.faults, 0..) |fault, claim| switch (fault) {
+        // An optional claim left out is no fault.
+        .missing => if (claim < optional_first) return error.ClaimsInvalid,
+        .repeated, .mistyped => return error.ClaimsInvalid,
         .none, .wrong => {},
     };
     for (draw.faults, claim_errors) |fault, claim_error| {
@@ -301,7 +310,7 @@ fn writeClaim(random: std.Random, draw: *Draw, claim: u32) void {
         draw.write(":");
         draw.space(random);
         if (fault == .mistyped) {
-            draw.write(if (claim == 1) "[7]" else if (claim == 2) "1.5" else "null");
+            draw.write(if (claim == 1) "[7]" else if (claim == 2 or claim == 6) "1.5" else "null");
         } else {
             writeValue(random, draw, claim, fault == .wrong and copy == 0);
         }
@@ -334,7 +343,15 @@ fn writeValue(random: std.Random, draw: *Draw, claim: u32, wrong: bool) void {
             draw.string(random, text);
         },
         4 => draw.string(random, if (wrong) bad_names[random.uintLessThan(u32, bad_names.len)] else draw.character.nameSlice()),
-        else => draw.string(random, if (wrong) "a b" else draw.character.ownerHashSlice()),
+        5 => draw.string(random, if (wrong) "a b" else draw.character.ownerHashSlice()),
+        6 => {
+            // Up to the skew past now passes, to the second; a second later is refused.
+            const offset = random.intRangeAtMost(i64, 0, 1_000_000);
+            const latest = now + cc.constants.sso_clock_skew_seconds;
+            const nbf = if (wrong) latest + 1 + offset else latest - offset;
+            draw.write(std.fmt.bufPrint(&number, "{d}", .{nbf}) catch unreachable);
+        },
+        else => draw.string(random, if (wrong) bad_parties[random.uintLessThan(u32, bad_parties.len)] else vectors.client_id),
     }
     assert(draw.len > before);
     assert(draw.len <= text_size);

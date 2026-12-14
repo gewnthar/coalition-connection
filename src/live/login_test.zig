@@ -132,13 +132,27 @@ const Fixture = struct {
 
     /// A /login, then the callback EVE would send the same browser to.
     fn logIn(self: *Fixture, index: u32, code: []const u8) !http_response.Status {
+        return self.logInWith(index, code, "");
+    }
+
+    /// `logIn` with `cookies` after the login cookie on the callback, such as a session's.
+    fn logInWith(self: *Fixture, index: u32, code: []const u8, cookies: []const u8) !http_response.Status {
         try testing.expectEqual(http_response.Status.found, try self.ask(index, "GET /login HTTP/1.1\r\nHost: a\r\n\r\n"));
         const cookie = self.field("Set-Cookie: __Host-login=").?;
         const state = cookie[0..login_wait.token_len].*;
         var buffer: [512]u8 = undefined;
         const text = try std.fmt.bufPrint(&buffer, "GET /sso/callback?code={s}&state={s} HTTP/1.1\r\nHost: a\r\n" ++
-            "Cookie: __Host-login={s}\r\n\r\n", .{ code, &state, &state });
+            "Cookie: __Host-login={s}{s}\r\n\r\n", .{ code, &state, &state, cookies });
         return self.ask(index, text);
+    }
+
+    /// Whether every exchange's request and reply buffers hold only zeros.
+    fn exchangesWiped(self: *const Fixture) bool {
+        for (self.login.exchanges) |*exchange| {
+            if (!std.mem.allEqual(u8, &exchange.request, 0)) return false;
+            if (!std.mem.allEqual(u8, &exchange.reply, 0)) return false;
+        }
+        return true;
     }
 };
 
@@ -176,6 +190,8 @@ test "login: /login redirects to EVE and the callback starts a session for the c
     var basic: [128]u8 = undefined;
     const encoded = std.base64.standard.Encoder.encode(&basic, vectors.client_id ++ ":" ++ secret);
     try testing.expect(std.mem.find(u8, sent, encoded) != null);
+    // The exchange's request and reply, with the code, the secret and the tokens, are gone.
+    try testing.expect(f.exchangesWiped());
     try testing.expectEqual(@as(u64, 1), f.login.counts.sessions);
     try testing.expectEqual(@as(u32, 0), f.login.activeCount());
 }
@@ -317,10 +333,13 @@ test "login: a step that never ends is answered 503 at the timeout, and its exch
     tick = 0;
     while (!f.driver.finished() and tick < ticks_max) : (tick += 1) _ = f.step();
     try testing.expect(f.driver.finished() and !f.login.finished());
+    try testing.expect(!f.exchangesWiped());
     f.pool.stalled = false;
     _ = f.step();
     try testing.expect(f.login.finished());
     try testing.expectEqual(@as(u64, 1), f.login.counts.stale);
+    // The reply came after its wait ended, and its buffers were wiped all the same.
+    try testing.expect(f.exchangesWiped());
 }
 
 test "login: an abandoned wait drops its result, and the entry starts afresh" {
@@ -648,4 +667,27 @@ test "login: after the driver stops, only what needs Valkey is answered 503" {
             try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
         }
     }
+}
+
+test "login: a login over an existing session deletes it, leaving one session" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    try testing.expectEqual(http_response.Status.found, try f.logIn(0, "c"));
+    const old = f.field("Set-Cookie: __Host-session=").?[0..session.id_len].*;
+    try testing.expect(f.world.valueOf(&session.keyFor(&old)) != null);
+    const sessions_before = f.world.storeCount();
+    try testing.expectEqual(http_response.Status.found, try f.logInWith(1, "c", "; __Host-session=" ++ old));
+    const new = f.field("Set-Cookie: __Host-session=").?[0..session.id_len].*;
+    try testing.expect(!std.mem.eql(u8, &old, &new));
+    try testing.expectEqual(@as(?[]const u8, null), f.world.valueOf(&session.keyFor(&old)));
+    try testing.expect(f.world.valueOf(&session.keyFor(&new)) != null);
+    try testing.expectEqual(sessions_before, f.world.storeCount());
+    // A cookie naming no session, or a garbled one, changes nothing: the login still works.
+    const unknown = "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ";
+    try testing.expectEqual(http_response.Status.found, try f.logInWith(2, "c", "; __Host-session=" ++ unknown));
+    try testing.expectEqual(http_response.Status.found, try f.logInWith(3, "c", "; __Host-session=bad"));
+    try testing.expect(f.world.valueOf(&session.keyFor(&new)) != null);
+    try testing.expectEqual(sessions_before + 2, f.world.storeCount());
+    try testing.expectEqual(@as(u64, 4), f.login.counts.sessions);
 }

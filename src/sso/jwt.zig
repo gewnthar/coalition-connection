@@ -6,8 +6,9 @@
 //!   algorithm on the allow list) and a key ID; an RSASSA-PKCS1-v1_5 SHA-256 signature
 //!   by the RSA-2048 key with that ID; then the claims: the issuer is EVE's login host,
 //!   the audience holds both this app's client ID and "EVE Online", the token hasn't
-//!   expired, and the subject names a character. Only then return the character's ID,
-//!   name and owner hash.
+//!   expired, the subject names a character, a `nbf` (not before) is no later than now
+//!   plus `sso_clock_skew_seconds`, and an `azp` (authorized party) is this app's client
+//!   ID. Only then return the character's ID, name and owner hash.
 //!
 //! Inputs:
 //!   The token as text; EVE's signing keys, each built by `Key.init` from a JWK's `kid`,
@@ -22,11 +23,12 @@
 //! checks use may appear once; a second copy refuses the token, so two readers can never
 //! disagree about which copy counts. A header with `crit` is refused, since no extension
 //! is understood. The claims are checked in a fixed order: the JSON first, then issuer,
-//! audience, expiry, subject, name and owner hash; when two are wrong the first one named.
+//! audience, expiry, subject, name, owner hash, not-before and authorized party; when two
+//! are wrong the first one named. `nbf` and `azp` may be left out; the others may not.
 //!
 //! Limits (src/constants.zig):
 //!   sso_jwt_size_max, sso_jwt_keys_max, sso_jwt_key_id_size_max, sso_client_id_size_max,
-//!   sso_character_name_size_max, sso_owner_hash_size_max.
+//!   sso_character_name_size_max, sso_owner_hash_size_max, sso_clock_skew_seconds.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -59,6 +61,7 @@ pub const key_id_size_max = constants.sso_jwt_key_id_size_max;
 pub const name_size_max = constants.sso_character_name_size_max;
 pub const owner_hash_size_max = constants.sso_owner_hash_size_max;
 const client_id_size_max = constants.sso_client_id_size_max;
+const clock_skew: i64 = constants.sso_clock_skew_seconds;
 
 /// Room for a decoded header or claims: the most a token's base64 can decode to.
 const decoded_size_max: u32 = token_size_max / 4 * 3 + 2;
@@ -107,6 +110,10 @@ pub const Error = error{
     NameInvalid,
     /// The owner hash is empty, too long, or holds a byte outside printable ASCII.
     OwnerInvalid,
+    /// `nbf` is later than the time given plus `sso_clock_skew_seconds`.
+    NotYetValid,
+    /// `azp` names a party other than this app's client ID.
+    AuthorizedPartyWrong,
 };
 
 pub const KeyError = error{ KeyIdInvalid, ModulusInvalid, ExponentInvalid };
@@ -313,6 +320,9 @@ const Claims = struct {
     subject_seen: bool = false,
     name_valid: ?bool = null,
     owner_valid: ?bool = null,
+    not_before: ?i64 = null,
+    /// Null when the token has no `azp`; otherwise whether it is the client ID.
+    party_client: ?bool = null,
 };
 
 /// Reads decoded claims and checks them against `client_id` and `now`; on success writes
@@ -385,6 +395,14 @@ fn claim(
         const len = try reader.string(&result.name);
         claims.name_valid = len > 0 and len <= name_size_max and nameValid(result.name[0..len]);
         result.name_len = if (claims.name_valid.?) @intCast(len) else 0;
+    } else if (std.mem.eql(u8, name, "nbf")) {
+        if (claims.not_before != null) return error.Duplicate;
+        claims.not_before = try reader.integer();
+    } else if (std.mem.eql(u8, name, "azp")) {
+        if (claims.party_client != null) return error.Duplicate;
+        var value: [client_id_size_max]u8 = undefined;
+        const len = try reader.string(&value);
+        claims.party_client = len <= value.len and std.mem.eql(u8, value[0..len], client_id);
     } else if (std.mem.eql(u8, name, "owner")) {
         if (claims.owner_valid != null) return error.Duplicate;
         const len = try reader.string(&result.owner_hash);
@@ -430,6 +448,14 @@ fn checkClaims(claims: *const Claims, now: i64) Error!void {
     if (claims.subject == null) return error.SubjectInvalid;
     if (!name_valid) return error.NameInvalid;
     if (!owner_valid) return error.OwnerInvalid;
+    if (claims.not_before) |not_before| {
+        // The skew is small, so the sum can't overflow for any `now` a clock gives.
+        assert(now <= std.math.maxInt(i64) - clock_skew);
+        if (not_before > now + clock_skew) return error.NotYetValid;
+    }
+    if (claims.party_client) |party_client| {
+        if (!party_client) return error.AuthorizedPartyWrong;
+    }
     assert(claims.subject.? > 0);
 }
 
@@ -694,6 +720,13 @@ test "jwt: each claim check refuses with its own error" {
     try expectClaims(error.AudienceWrong, .{ .aud = "[]" });
     try expectClaims(error.Expired, .{ .exp = "1765000000" });
     try expectClaims(error.Expired, .{ .exp = "-1" });
+    const skew = constants.sso_clock_skew_seconds;
+    try expectClaims(error.NotYetValid, .{ .extra = std.fmt.comptimePrint(",\"nbf\":{d}", .{vectors.now + skew + 1}) });
+    try expectClaims(error.NotYetValid, .{ .extra = ",\"nbf\":9223372036854775807" });
+    try expectClaims(error.AuthorizedPartyWrong, .{ .extra = ",\"azp\":\"other\"" });
+    try expectClaims(error.AuthorizedPartyWrong, .{ .extra = ",\"azp\":\"" ++ vectors.client_id ++ "x\"" });
+    try expectClaims(error.AuthorizedPartyWrong, .{ .extra = ",\"azp\":\"" ++ repeat("c", client_id_size_max + 1) ++ "\"" });
+    try expectClaims(error.AuthorizedPartyWrong, .{ .extra = ",\"azp\":\"\"" });
     const subjects = [_][]const u8{
         "\"CHARACTER:EVE:\"",                          "\"CHARACTER:EVE:0\"",  "\"CHARACTER:EVE:0123\"",
         "\"CHARACTER:EVE:18446744073709551616\"",      "\"CHARACTER:EVE:1a\"", "\"CHARACTER:EVE:+1\"",
@@ -716,6 +749,34 @@ test "jwt: each claim check refuses with its own error" {
     try expectClaims(error.OwnerInvalid, .{ .owner = "\"a b\"" });
     try expectClaims(error.OwnerInvalid, .{ .owner = "\"\xc3\xa9\"" });
     try expectClaims(error.OwnerInvalid, .{ .owner = "\"" ++ repeat("o", (owner_hash_size_max + 1)) ++ "\"" });
+}
+
+test "jwt: nbf and azp may be left out, and pass when met" {
+    var buffer: [1024]u8 = undefined;
+    var character: Character = undefined;
+    const skew = constants.sso_clock_skew_seconds;
+    const passing = [_][]const u8{
+        "",
+        std.fmt.comptimePrint(",\"nbf\":{d}", .{vectors.now + skew}),
+        std.fmt.comptimePrint(",\"nbf\":{d}", .{vectors.now}),
+        ",\"nbf\":-9223372036854775808",
+        ",\"azp\":\"" ++ vectors.client_id ++ "\"",
+        std.fmt.comptimePrint(",\"azp\":\"{s}\",\"nbf\":{d}", .{ vectors.client_id, vectors.now - 5 }),
+    };
+    for (passing) |extra| {
+        try parseClaims(claimsText(&buffer, .{ .extra = extra }), vectors.client_id, vectors.now, &character);
+        try testing.expectEqual(@as(u64, 93265215), character.id);
+    }
+    // Twice, or of the wrong type, they are refused like any other checked claim.
+    const invalid = [_][]const u8{
+        ",\"nbf\":1,\"nbf\":1", ",\"azp\":\"" ++ vectors.client_id ++ "\",\"azp\":\"x\"",
+        ",\"nbf\":\"1\"",       ",\"nbf\":1.5",
+        ",\"azp\":null",        ",\"azp\":[\"" ++ vectors.client_id ++ "\"]",
+    };
+    for (invalid) |extra| try expectClaims(error.ClaimsInvalid, .{ .extra = extra });
+    // They come last in the checks' order.
+    try expectClaims(error.OwnerInvalid, .{ .owner = "\"\"", .extra = ",\"nbf\":9223372036854775807" });
+    try expectClaims(error.NotYetValid, .{ .extra = ",\"azp\":\"x\",\"nbf\":9223372036854775807" });
 }
 
 test "jwt: when two claims are wrong the earlier check names the error" {
