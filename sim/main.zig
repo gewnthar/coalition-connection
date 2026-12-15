@@ -26,7 +26,8 @@
 //! Valkey pool from the loop over a scripted host that goes down, restarts and slows, checked
 //! against a model of its store (sim/valkey_loop.zig), and an eleventh logs pilots in
 //! through the server loop's login routes while SSO goes down and Valkey crashes
-//! (sim/login.zig). As
+//! (sim/login.zig), and a twelfth drives the Postgres pool from the loop, signing in with
+//! SCRAM, over a scripted host that goes down, restarts and slows (sim/pg_loop.zig). As
 //! components land, each one joins this loop as a real workload (logins, ESI polling, live
 //! updates). A failing seed replays exactly. On seed 1, the seed CI runs, each workload's
 //! trace and counts must also equal the values pinned below, so a change in what a run
@@ -47,6 +48,7 @@ const session_workload = @import("sessions.zig");
 const sso_key_workload = @import("sso_keys.zig");
 const valkey_loop_workload = @import("valkey_loop.zig");
 const login_workload = @import("login.zig");
+const pg_loop_workload = @import("pg_loop.zig");
 
 const io = cc.io;
 const constants = cc.constants;
@@ -109,6 +111,8 @@ const pinned = struct {
     const valkey_loop: Pin = .{ .trace = 0x7426f3620e740470, .counts = 0x6fb78808b664131e };
     /// Added with the login workload.
     const login: Pin = .{ .trace = 0x12e1e15cae7daf7e, .counts = 0x86bdbc967756c65e };
+    /// Added with the Postgres loop workload.
+    const pg_loop: Pin = .{ .trace = 0x2d9cd44758b52031, .counts = 0x6c81265bbaa3fae7 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -334,6 +338,7 @@ pub fn main() SimError!void {
     try runSsoKeys(seed);
     try runValkeyLoop(seed);
     try runLogin(seed);
+    try runPgLoop(seed);
 }
 
 /// Runs the placeholder send workload above on its own table and prints what it did.
@@ -590,4 +595,24 @@ fn runLogin(seed: u64) SimError!void {
     try checkPinned(seed, "login", "trace", l.trace, pinned.login.trace);
     try checkPinned(seed, "login", "counts", digest(l), pinned.login.counts);
     std.debug.print("sim: login trace={x:0>16} ok\n", .{l.trace});
+}
+
+/// Runs the Postgres loop workload (sim/pg_loop.zig) and prints what it did.
+fn runPgLoop(seed: u64) SimError!void {
+    const p = pg_loop_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the Postgres loop workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: pg loop jobs={d} done={d} unavailable={d} timeouts={d} lost={d} ticks={d}\n", .{ p.jobs, p.done, p.unavailable, p.timeouts, p.lost, p.ticks });
+    std.debug.print("sim: pg loop connects={d} refused={d} silent={d} logins={d} queries={d} crashes={d} drops_failed={d} cancels={d}\n", .{ p.connects, p.connects_refused, p.connects_silent, p.logins, p.queries, p.crashes, p.drops_failed, p.cancels });
+    assert(p.done + p.unavailable + p.timeouts + p.lost == p.jobs);
+    assert(p.crashes == 5);
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ p.done, p.unavailable, p.timeouts, p.lost, p.connects_refused, p.connects_silent, p.drops_failed, p.cancels };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "pg loop", "trace", p.trace, pinned.pg_loop.trace);
+    try checkPinned(seed, "pg loop", "counts", digest(p), pinned.pg_loop.counts);
+    std.debug.print("sim: pg loop trace={x:0>16} ok\n", .{p.trace});
 }

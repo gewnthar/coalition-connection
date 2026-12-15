@@ -160,9 +160,13 @@ podman secret create coalition-connection-eve-client-secret <file>
 ```
 
 The config names the EVE application's client ID and its callback URL, exactly as
-registered on EVE's developer site: `https://<your site>/sso/callback`. The app reads the
-client secret and the Valkey password from the files the unit mounts at startup, and stops
-there, naming the file, when one is missing, readable by others or malformed. The image
+registered on EVE's developer site: `https://<your site>/sso/callback`, and Postgres's
+port on the pod's loopback, 5432 unless Postgres runs elsewhere. The app reads the client
+secret and the Valkey and Postgres passwords from the files the unit mounts at startup,
+and stops there, naming the file, when one is missing, readable by others or malformed.
+Before it serves, it brings the database's schema up to its own version as the app's
+role, and stops, naming why, when the schema is newer than the binary's, a step is
+refused, or Postgres can't be reached within a minute. The image
 holds no CA bundle, and SELinux refuses containers the host's own, so each start of the
 unit copies the host's (`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, kept by the
 `ca-certificates` package) into the config's directory, where the app reads it to check

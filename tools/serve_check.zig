@@ -10,8 +10,12 @@
 //! else. The example's secret files are the unit's mounts, so the check writes a made-up
 //! EVE client secret and Valkey password as 0600 files in its directory and points the
 //! config at them, and points the CA bundle at this machine's own (Debian's or RHEL's
-//! path). Everything else in the example reaches the server unchanged; with no Valkey to
-//! reach and the made-up client, the server keeps serving the page.
+//! path). It stands in for Postgres too: a child process listens on a free port of
+//! 127.0.0.1 and answers as src/pg/stand_in.zig does, and the check points the config's
+//! Postgres port and password file at it and a made-up password. Everything else in the
+//! example reaches the server unchanged; with no Valkey to reach and the made-up client,
+//! the server keeps serving the page. The server must have brought the stand-in's schema
+//! up from nothing before it says it is ready.
 //!
 //! The server must print its version line once it is ready, answer a kept-alive GET of /
 //! with 200 OK, then on SIGTERM close that connection (the client reads to end of stream)
@@ -29,6 +33,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const linux = std.os.linux;
+const stand_in = @import("pg_stand_in");
 
 /// The example's socket path, which the check replaces. It must appear exactly once.
 const example_socket_path = "\"/run/coalition-connection/app.sock\"";
@@ -40,12 +45,15 @@ const example_proxy_user = ".proxy_user = 101,";
 const example_secret_file = "\"/run/secrets/eve-client-secret\"";
 const example_password_file = "\"/run/secrets/valkey-password\"";
 const example_bundle_file = "\"/etc/coalition-connection/app/ca-bundle.pem\"";
+const example_postgres_port = ".postgres_port = 5432,";
+const example_postgres_file = "\"/run/secrets/postgres-app-password\"";
 /// The system CA bundle's paths on Debian and on RHEL; the first that exists is used.
 const bundle_paths = [_][:0]const u8{ "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt" };
 /// The made-up secrets: letters and digits, as the server requires, with the newline a
 /// secret file usually ends with.
 const made_up_secret = "madeUpEveClientSecret0123456789\n";
 const made_up_password = "madeUpValkeyPassword0123456789abcdef\n";
+const made_up_postgres_password = "madeUpPostgresPassword0123456789abcdef";
 
 /// The largest config handled. Reason: the config file's own limit (4 KiB), with room.
 const config_size_max: u32 = 16 * 1024;
@@ -85,6 +93,7 @@ const Paths = struct {
     lock: [96:0]u8 = @splat(0),
     secret: [80:0]u8 = @splat(0),
     password: [80:0]u8 = @splat(0),
+    postgres: [80:0]u8 = @splat(0),
 };
 
 /// The server child: its pid and the read ends of its stdout and stderr.
@@ -150,6 +159,7 @@ fn makePaths(paths: *Paths) CheckError!void {
     _ = std.fmt.bufPrintSentinel(&paths.lock, "{s}.lock", .{socket}, 0) catch return error.SetupFailed;
     _ = std.fmt.bufPrintSentinel(&paths.secret, "{s}/eve-client-secret", .{dir}, 0) catch return error.SetupFailed;
     _ = std.fmt.bufPrintSentinel(&paths.password, "{s}/valkey-password", .{dir}, 0) catch return error.SetupFailed;
+    _ = std.fmt.bufPrintSentinel(&paths.postgres, "{s}/postgres-password", .{dir}, 0) catch return error.SetupFailed;
     if (linux.errno(linux.mkdir(dir, 0o700)) != .SUCCESS) return error.SetupFailed;
     assert(paths.dir[0] == '/' and paths.socket[0] == '/');
     // The server takes a socket path of at most 107 bytes (sun_path less its NUL).
@@ -165,6 +175,7 @@ fn removePaths(paths: *const Paths) void {
     _ = linux.unlink(&paths.lock);
     _ = linux.unlink(&paths.secret);
     _ = linux.unlink(&paths.password);
+    _ = linux.unlink(&paths.postgres);
     if (linux.errno(linux.rmdir(&paths.dir)) != .SUCCESS) {
         std.debug.print("serve_check: {s}: rmdir failed\n", .{std.mem.sliceTo(&paths.dir, 0)});
     }
@@ -174,7 +185,25 @@ fn removePaths(paths: *const Paths) void {
 fn check(server: [:0]const u8, example: [:0]const u8, version: []const u8, io: Io, paths: *const Paths) CheckError!void {
     assert(server.len > 0 and example.len > 0);
     assert(version.len > 0);
-    try writeConfig(example, paths);
+    const postgres = stand_in.Process.start(.{
+        .user = "coalition_app",
+        .database = "coalition",
+        .password = made_up_postgres_password,
+    }, 0) catch return error.SetupFailed;
+    const served = serveOn(server, example, version, io, paths, postgres.port);
+    const schema = postgres.stop();
+    try served;
+    // The server migrated the empty database before it said it was ready.
+    if (schema == null or schema.? == 0) {
+        std.debug.print("serve_check: the stand-in Postgres's schema is at {?d}, not migrated\n", .{schema});
+        return error.ServerFailed;
+    }
+}
+
+fn serveOn(server: [:0]const u8, example: [:0]const u8, version: []const u8, io: Io, paths: *const Paths, port: u16) CheckError!void {
+    assert(port > 0);
+    assert(version.len > 0);
+    try writeConfig(example, paths, port);
     const child = try spawn(server, &paths.config, io);
     defer _ = linux.close(child.stdout);
     defer _ = linux.close(child.stderr);
@@ -207,8 +236,9 @@ fn check(server: [:0]const u8, example: [:0]const u8, version: []const u8, io: I
 /// Reads the example config, replaces its socket path, its proxy user and its files with
 /// the check's own, writes the made-up secrets, and writes the config as a 0600 file in the
 /// check's directory.
-fn writeConfig(example: [:0]const u8, paths: *const Paths) CheckError!void {
+fn writeConfig(example: [:0]const u8, paths: *const Paths, postgres_port: u16) CheckError!void {
     assert(example.len > 0);
+    assert(postgres_port > 0);
     assert(paths.dir[0] == '/');
     var source: [config_size_max]u8 = undefined;
     const fd = try openFile(example, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
@@ -218,16 +248,22 @@ fn writeConfig(example: [:0]const u8, paths: *const Paths) CheckError!void {
     };
     try writeFile(&paths.secret, made_up_secret);
     try writeFile(&paths.password, made_up_password);
+    try writeFile(&paths.postgres, made_up_postgres_password ++ "\n");
     var user_field: [64]u8 = undefined;
     const user = std.fmt.bufPrint(&user_field, ".proxy_user = {d},", .{linux.geteuid()}) catch
         return error.ConfigUnusable;
-    var quoted: [4][128]u8 = undefined;
+    var port_field: [64]u8 = undefined;
+    const port = std.fmt.bufPrint(&port_field, ".postgres_port = {d},", .{postgres_port}) catch
+        return error.ConfigUnusable;
+    var quoted: [5][128]u8 = undefined;
     const replacements = [_][2][]const u8{
         .{ example_socket_path, try quote(&quoted[0], std.mem.sliceTo(&paths.socket, 0)) },
         .{ example_proxy_user, user },
         .{ example_secret_file, try quote(&quoted[1], std.mem.sliceTo(&paths.secret, 0)) },
         .{ example_password_file, try quote(&quoted[2], std.mem.sliceTo(&paths.password, 0)) },
         .{ example_bundle_file, try quote(&quoted[3], try systemBundle()) },
+        .{ example_postgres_port, port },
+        .{ example_postgres_file, try quote(&quoted[4], std.mem.sliceTo(&paths.postgres, 0)) },
     };
     // Two buffers, written in turn: each replacement reads the one the last wrote.
     var buffers: [2][config_size_max + 1024]u8 = undefined;

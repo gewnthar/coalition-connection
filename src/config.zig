@@ -25,8 +25,9 @@
 //!
 //! The file holds only what the server needs so far: where the local socket lives, which
 //! nginx reaches, how many client connections to accept, the user nginx connects as, the
-//! EVE application's client ID and callback URL, and the files holding the EVE client
-//! secret, the Valkey password and the CA bundle. For example:
+//! EVE application's client ID and callback URL, the files holding the EVE client secret,
+//! the Valkey password and the CA bundle, and Postgres's port on the pod's loopback and the
+//! file holding the app role's password. For example:
 //!
 //!   .{
 //!       .socket_path = "/run/coalition-connection/app.sock",
@@ -37,6 +38,8 @@
 //!       .eve_client_secret_file = "/run/secrets/eve-client-secret",
 //!       .valkey_password_file = "/run/secrets/valkey-password",
 //!       .ca_bundle_file = "/etc/pki/tls/certs/ca-bundle.crt",
+//!       .postgres_port = 5432,
+//!       .postgres_password_file = "/run/secrets/postgres-app-password",
 //!   }
 //!
 //! The client ID and callback URL must be ones `sso/authorize.zig` accepts (an https URL).
@@ -157,6 +160,10 @@ pub const ParseError = error{
     ValkeyPasswordFileInvalid,
     /// The same, for the CA bundle's file path.
     CaBundleFileInvalid,
+    /// A Postgres port of 0, which no server listens on.
+    PostgresPortZero,
+    /// The same as the other file paths, for the Postgres password's file path.
+    PostgresPasswordFileInvalid,
 } || authorize.SettingsError;
 
 pub const LoadError = ReadError || ParseError || error{OutOfMemory};
@@ -193,6 +200,9 @@ pub const Config = struct {
     eve_client_secret_file: FilePath,
     valkey_password_file: FilePath,
     ca_bundle_file: FilePath,
+    /// Postgres's port on 127.0.0.1, and the file holding the app role's password.
+    postgres_port: u16,
+    postgres_password_file: FilePath,
 
     pub fn socketPath(self: *const Config) []const u8 {
         assert(self.socket_path_len > 0);
@@ -236,6 +246,8 @@ const FileFields = struct {
     eve_client_secret_file: []const u8,
     valkey_password_file: []const u8,
     ca_bundle_file: []const u8,
+    postgres_port: u16,
+    postgres_password_file: []const u8,
 };
 
 /// Reads and parses the config file at `path`, using `startup` for the file buffer and the
@@ -669,6 +681,8 @@ fn check(fields: FileFields) ParseError!Config {
     const secret_file = filePath(fields.eve_client_secret_file) orelse return error.EveClientSecretFileInvalid;
     const password_file = filePath(fields.valkey_password_file) orelse return error.ValkeyPasswordFileInvalid;
     const bundle_file = filePath(fields.ca_bundle_file) orelse return error.CaBundleFileInvalid;
+    if (fields.postgres_port == 0) return error.PostgresPortZero;
+    const postgres_file = filePath(fields.postgres_password_file) orelse return error.PostgresPasswordFileInvalid;
 
     const path = fields.socket_path;
     var config: Config = .{
@@ -683,6 +697,8 @@ fn check(fields: FileFields) ParseError!Config {
         .eve_client_secret_file = secret_file,
         .valkey_password_file = password_file,
         .ca_bundle_file = bundle_file,
+        .postgres_port = fields.postgres_port,
+        .postgres_password_file = postgres_file,
     };
     @memcpy(config.socket_path_bytes[0..path.len], path);
     @memcpy(config.eve_client_id_bytes[0..fields.eve_client_id.len], fields.eve_client_id);
@@ -734,6 +750,8 @@ const valid_source =
     \\    .eve_client_secret_file = "/run/secrets/eve-client-secret",
     \\    .valkey_password_file = "/run/secrets/valkey-password",
     \\    .ca_bundle_file = "/etc/pki/tls/certs/ca-bundle.crt",
+    \\    .postgres_port = 5432,
+    \\    .postgres_password_file = "/run/secrets/postgres-app-password",
     \\}
 ;
 
@@ -742,7 +760,8 @@ const test_rest = ".eve_client_id = \"0123456789abcdef0123456789abcdef\", " ++
     ".eve_callback_url = \"https://auth.example.org/sso/callback\", " ++
     ".eve_client_secret_file = \"/run/secrets/eve-client-secret\", " ++
     ".valkey_password_file = \"/run/secrets/valkey-password\", " ++
-    ".ca_bundle_file = \"/etc/pki/tls/certs/ca-bundle.crt\"";
+    ".ca_bundle_file = \"/etc/pki/tls/certs/ca-bundle.crt\", " ++
+    ".postgres_port = 5432, .postgres_password_file = \"/run/secrets/postgres-app-password\"";
 
 /// The test's scratch region, as large as the server's.
 var test_scratch: [scratch_size_max]u8 = undefined;
@@ -832,7 +851,8 @@ fn eveSource(
     return ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 101, " ++
         ".eve_client_id = \"" ++ client_id ++ "\", .eve_callback_url = \"" ++ callback_url ++ "\", " ++
         ".eve_client_secret_file = \"" ++ secret_file ++ "\", .valkey_password_file = \"" ++ password_file ++ "\", " ++
-        ".ca_bundle_file = \"" ++ bundle_file ++ "\" }";
+        ".ca_bundle_file = \"" ++ bundle_file ++ "\", " ++
+        ".postgres_port = 5432, .postgres_password_file = \"/run/secrets/postgres-app-password\" }";
 }
 
 test "config: the EVE fields and the file paths reach the config as written" {
@@ -842,6 +862,8 @@ test "config: the EVE fields and the file paths reach the config as written" {
     try testing.expectEqualStrings("/run/secrets/eve-client-secret", config.eve_client_secret_file.path());
     try testing.expectEqualStrings("/run/secrets/valkey-password", config.valkey_password_file.path());
     try testing.expectEqualStrings("/etc/pki/tls/certs/ca-bundle.crt", config.ca_bundle_file.path());
+    try testing.expectEqual(@as(u16, 5432), config.postgres_port);
+    try testing.expectEqualStrings("/run/secrets/postgres-app-password", config.postgres_password_file.path());
     // The longest client ID and path are taken whole.
     const id: [client_id_max]u8 = @splat('a');
     const long: [file_path_max - 1]u8 = @splat('b');
@@ -876,6 +898,22 @@ test "config: a bad EVE field or file path is refused by name, the first in file
         .{ .source = comptime eveSource("a", ok, "/s", "p", "c"), .expected = error.ValkeyPasswordFileInvalid },
     };
     for (cases) |case| try testing.expectError(case.expected, parseTest(case.source));
+}
+
+test "config: Postgres's port and password file are checked after the others, in file order" {
+    const head = ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 101, " ++
+        ".eve_client_id = \"a\", .eve_callback_url = \"https://a.example/cb\", " ++
+        ".eve_client_secret_file = \"/s\", .valkey_password_file = \"/p\", .ca_bundle_file = \"/c\", ";
+    const port_top = try parseTest(head ++ ".postgres_port = 65535, .postgres_password_file = \"/q\" }");
+    try testing.expectEqual(@as(u16, 65535), port_top.postgres_port);
+    try testing.expectEqualStrings("/q", port_top.postgres_password_file.path());
+    try testing.expectError(error.PostgresPortZero, parseTest(head ++ ".postgres_port = 0, .postgres_password_file = \"/q\" }"));
+    try testing.expectError(error.PostgresPasswordFileInvalid, parseTest(head ++ ".postgres_port = 1, .postgres_password_file = \"q\" }"));
+    try testing.expectError(error.PostgresPortZero, parseTest(head ++ ".postgres_port = 0, .postgres_password_file = \"q\" }"));
+    // A port past u16 is no port at all, and either field missing is refused as any field is.
+    try testing.expectError(error.ConfigSyntax, parseTest(head ++ ".postgres_port = 65536, .postgres_password_file = \"/q\" }"));
+    try testing.expectError(error.ConfigSyntax, parseTest(head ++ ".postgres_password_file = \"/q\" }"));
+    try testing.expectError(error.ConfigSyntax, parseTest(head ++ ".postgres_port = 5432 }"));
 }
 
 test "config: printable ASCII and UTF-8 pass the control check; every control is found" {

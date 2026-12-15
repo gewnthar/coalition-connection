@@ -463,7 +463,9 @@ fn checkSlots(w: *const Workload) Error!void {
 fn runOnce(seed: u64, w: *Workload) Error!Counts {
     w.* = .{
         .random = .init(seed ^ 0x9e3779b97f4a7c15),
-        .pool = .init(slots, .{}),
+        // No retry wait: this workload checks queries and their deadlines, and a slot that
+        // closes logs in again on the same tick; sim/pg_loop.zig waits as the server does.
+        .pool = .init(slots, .{ .retry_ns = 0 }),
         .connections = @splat(.{}),
         .ended = @splat(false),
         .submitted = 0,

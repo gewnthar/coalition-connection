@@ -69,6 +69,11 @@
 //! own answer at its timeout always beats. Stopping waits for the waits to end, then stops
 //! the driver, and `finished` waits for the login to finish too. `Server` has no login.
 //!
+//! Storage: a login server may also hold the Postgres driver (src/pg/driver.zig), handed
+//! over with `attachStorage` once startup has migrated the schema through it. The loop
+//! hands it its completions (their ids say so) and ticks it after its polls; a stop stops
+//! it at once, since no request waits on it yet, and `finished` waits for it to finish.
+//!
 //! Not yet: a 413 is sent and closed at once rather than after a moment's drain.
 
 const std = @import("std");
@@ -82,6 +87,8 @@ const http_response = @import("http_response.zig");
 const router = @import("router.zig");
 const client_ip = @import("client_ip.zig");
 const login_type = @import("login.zig");
+const pg_driver = @import("../pg/driver.zig");
+const valkey_driver = @import("../valkey/driver.zig");
 const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
 
 const Table = connections.Table;
@@ -104,6 +111,10 @@ pub const polls_per_tick_max: u32 = constants.io_operations_in_flight_max / batc
 
 comptime {
     assert(constants.connection_table_size_max <= accept_index);
+    // The Valkey and Postgres drivers' operation ids never name each other's slots, nor
+    // the accept.
+    assert(valkey_driver.id_index_first + valkey_driver.slots_max <= pg_driver.id_index_first);
+    assert(pg_driver.id_index_first + pg_driver.slots_max <= accept_index);
     assert(constants.http_response_buffers_max <= std.math.maxInt(u16));
     assert(batch <= constants.io_operations_in_flight_max);
     assert(@sizeOf(?Conn) <= constants.server_connection_state_size_max);
@@ -273,6 +284,8 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
     return struct {
         const Self = @This();
         pub const Login = Routes;
+        /// The Postgres driver a login server ticks once `attachStorage` ran.
+        pub const Storage = if (routing) pg_driver.Driver(IO) else void;
 
         io: *IO,
         table: *Table,
@@ -308,6 +321,8 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
         fallback_log: client_ip.FallbackLog,
         /// The login routes, once `attachLogin` ran; void for a server without them.
         login: if (routing) ?*Routes else void,
+        /// The Postgres driver, once `attachStorage` ran; void for a server without logins.
+        storage: if (routing) ?*Storage else void,
         counts: Counts,
 
         /// Sizes everything from the table and `buffers_count` response buffers, during
@@ -363,6 +378,7 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
                 .accept_backpressure = false,
                 .fallback_log = .{},
                 .login = if (routing) null else {},
+                .storage = if (routing) null else {},
                 .counts = .{},
             };
             assert(result.free[result.free_count - 1] == 0); // The first taken is buffer 0.
@@ -377,6 +393,15 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
             assert(login.waits.len == self.conns.len);
             assert(self.settings.login_ns >= login.settings.timeout_ns);
             self.login = login;
+        }
+
+        /// Hands the server the Postgres driver, during startup, before the first tick. Its
+        /// slots may already be logged in: startup migrates the schema through it first.
+        pub fn attachStorage(self: *Self, storage: *Storage) void {
+            comptime assert(routing);
+            assert(self.storage == null and self.ticks == 0);
+            assert(!storage.stopping and storage.io == self.io);
+            self.storage = storage;
         }
 
         /// Frees what `init` took, during shutdown, once no connection is left and nothing
@@ -417,6 +442,10 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
                 // Idle: no byte of a request yet, so nothing is cut short.
                 if (self.table.get(conn.peer).state == .idle) conn.deadline = self.now;
             }
+            // No request waits on the storage's jobs yet, so it stops with the loop.
+            if (routing) {
+                if (self.storage) |storage| storage.stop(self.now);
+            }
             // The accept in flight, if any, is the only operation the stop leaves to finish
             // on its own; the caller ends it.
             assert(self.accept == null or (self.accept.? & index_mask) == accept_index);
@@ -429,7 +458,8 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
             const served = self.table.accepted == 0 and self.accept == null;
             assert(!served or self.free_count == self.free.len);
             if (!routing) return served;
-            return served and self.login.?.finished();
+            const stored = if (self.storage) |storage| storage.finished() else true;
+            return served and self.login.?.finished() and stored;
         }
 
         /// One tick of the loop (see the file comment). Returns the completions it handled,
@@ -459,6 +489,7 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
                 self.accept_resume_at = self.now + constants.io_accept_backpressure_wait_ns;
             }
             if (routing) self.tickLogin();
+            if (routing) self.tickStorage();
             // Buffers given back during the polls go to the connections that asked first.
             self.serveWaiters();
             self.sweep();
@@ -513,6 +544,7 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
         fn onCompletion(self: *Self, completion: io.Completion) void {
             if (routing) {
                 if (Routes.Driver.owns(completion.id)) return self.login.?.driver.onCompletion(completion, self.now);
+                if (Storage.owns(completion.id)) return self.storage.?.onCompletion(completion, self.now);
             }
             assert((completion.id >> 16) > 0 and (completion.id >> 16) <= self.serial);
             self.trace(completion.id);
@@ -683,6 +715,16 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
                 self.startReply(index, .{ .login = after });
             }
             if (self.stopping and !login.driver_stopped and login.activeCount() == 0) login.stopDriver(self.now);
+        }
+
+        /// Ticks the Postgres driver, and takes the jobs it ended: none is submitted while
+        /// serving yet, so only the migration's, already taken, could have been one.
+        fn tickStorage(self: *Self) void {
+            comptime assert(routing);
+            const storage = self.storage orelse return;
+            storage.tick(self.now);
+            if (storage.nextDone()) |_| unreachable; // No job is submitted while serving.
+            assert(storage.waitingCount() == 0);
         }
 
         /// Writes `reply` into a buffer from the pool and sends it, or, with the pool empty

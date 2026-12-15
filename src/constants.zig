@@ -372,6 +372,55 @@ pub const postgres_query_timeout_ns: u64 = 5 * std.time.ns_per_s;
 /// a few round trips plus one SCRAM key derivation, far under this on a local network.
 pub const postgres_login_timeout_ns: u64 = 10 * std.time.ns_per_s;
 
+/// Where the app reaches Postgres. Reason: Postgres shares the app's pod and listens only
+/// on the pod's loopback (deploy/postgres.container); the port is the config's
+/// `postgres_port`, 5432 in the example config.
+pub const postgres_address_ipv4 = [4]u8{ 127, 0, 0, 1 };
+
+/// The Postgres role and database the app signs in to. Reason: deploy/postgres/app-role.sh
+/// makes this role, with the app's own password secret, and gives it the database the
+/// image makes (POSTGRES_DB in deploy/postgres.container).
+pub const postgres_username = "coalition_app";
+pub const postgres_database = "coalition";
+
+/// Largest batch of frontend messages one connection sends at once. Reason: the longest is
+/// a migration step, at most `migrate.migration_size_max` (64 KiB) with its INSERT; queries
+/// bind a few small values.
+pub const postgres_send_size_max: u32 = 128 * 1024;
+
+/// Shortest Postgres password the app accepts; the longest is
+/// `postgres_credential_size_max`. Reason: deploy/postgres/app-role.sh refuses a password
+/// shorter than 32 characters when it makes the role.
+pub const postgres_password_size_min: u32 = 32;
+
+/// How long a closed Postgres connection waits before it connects again. Reason: a
+/// restarting Postgres takes seconds to take connections; one try a second per slot finds
+/// it soon after, without a connect per tick while it is down.
+pub const postgres_retry_wait_ns: u64 = 1 * std.time.ns_per_s;
+
+/// How long a Postgres job may wait for a logged-in connection to come free before it ends
+/// with `error.ConnectionUnavailable`. Reason: a query holds a connection for milliseconds,
+/// so one that finds none free for two seconds finds Postgres down or restarting.
+pub const postgres_connection_wait_ns: u64 = 2 * std.time.ns_per_s;
+
+/// Postgres jobs the loop holds at once: waiting for a connection, on one, or ended and not
+/// yet taken. Reason: requests run a query or two each, far under this at the load one
+/// coalition brings; one past it is refused at once with `error.QueueFull`.
+pub const postgres_jobs_max: u32 = 256;
+
+/// How long startup waits for the schema to reach the binary's version before it gives up
+/// and exits. Reason: the app's unit starts after Postgres reports healthy, so a migration
+/// starts at once and runs in well under a second; a minute covers a slow first start and
+/// a Postgres restarting under it, and a database still unreachable after it needs an
+/// admin, not a longer wait.
+pub const postgres_migration_wait_ns: u64 = 60 * std.time.ns_per_s;
+
+/// How long one migration attempt may run on its connection, from its first statement to
+/// its last ReadyForQuery. Reason: a first start creates every table at once, which can
+/// take far longer than an ordinary query's deadline; an attempt cut off is tried again
+/// within `postgres_migration_wait_ns`, and reads the schema's version afresh.
+pub const postgres_migration_timeout_ns: u64 = 30 * std.time.ns_per_s;
+
 /// Valkey connections, including one for pub/sub. Reason: Valkey is single-threaded, so
 /// more connections add no throughput.
 pub const valkey_connections_max: u32 = 8;
@@ -830,6 +879,11 @@ pub const memory_table = [_]MemoryRow{
         .size = postgres_message_size_max,
     },
     .{
+        .name = "Postgres send buffer, one per connection",
+        .count = postgres_connections_max,
+        .size = postgres_send_size_max,
+    },
+    .{
         .name = "Valkey reply buffer, one per connection",
         .count = valkey_connections_max,
         .size = valkey_message_size_max,
@@ -948,6 +1002,14 @@ comptime {
     // than a login.
     assert(postgres_query_timeout_ns % tick_ns == 0 and postgres_login_timeout_ns % tick_ns == 0);
     assert(postgres_query_timeout_ns > 0 and postgres_query_timeout_ns <= postgres_login_timeout_ns);
+    // The waits are whole ticks too, a login fits a connect's longest deadline, and startup
+    // waits for its migration through several logins and waits.
+    assert(postgres_retry_wait_ns % tick_ns == 0 and postgres_connection_wait_ns % tick_ns == 0);
+    assert(postgres_login_timeout_ns <= io_connect_timeout_max_ns);
+    assert(postgres_migration_wait_ns > 2 * (postgres_login_timeout_ns + postgres_connection_wait_ns));
+    assert(postgres_migration_timeout_ns % tick_ns == 0 and postgres_migration_timeout_ns >= postgres_query_timeout_ns);
+    assert(postgres_migration_timeout_ns < postgres_migration_wait_ns);
+    assert(postgres_jobs_max > 0 and postgres_send_size_max <= http_response_size_max);
     // A Valkey deadline is a whole number of simulated ticks, and a command gets less time
     // than a login.
     assert(valkey_command_timeout_ns % tick_ns == 0 and valkey_login_timeout_ns % tick_ns == 0);
@@ -1210,12 +1272,13 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, sso_exchanges_max) * (sso_exchange_request_size_max + sso_token_reply_size_max) +
         sso_keys_reply_size_max +
         @as(u64, postgres_connections_max) * postgres_message_size_max +
+        @as(u64, postgres_connections_max) * postgres_send_size_max +
         @as(u64, valkey_connections_max) * valkey_message_size_max +
         @as(u64, valkey_connections_max) * valkey_message_size_max +
         io_ring_size_max +
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 21), rows);
+    try std.testing.expectEqual(@as(u32, 22), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

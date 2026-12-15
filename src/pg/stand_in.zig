@@ -1,0 +1,570 @@
+//! A stand-in Postgres: the few backend answers the app's login and migrations need, for
+//! tests, the simulator and tools/serve_check.zig.
+//!
+//! Job:
+//!   Take a connection's frontend bytes and write what Postgres would answer: the SASL
+//!   offer for the startup message, then SCRAM-SHA-256 with the given password (the
+//!   client's proof checked, the server's signature sent), then queries. The answers are
+//!   the ones the migrator (migrate.zig) and a plain `SELECT 1` get from a real server:
+//!   the migrations table's creation, the read of its versions as one row, each step as
+//!   one INSERT, which raises the schema's version; any other simple query is a syntax
+//!   error. Every extended query is taken for the migrator's read.
+//!
+//!   It does no I/O and imports nothing but std, so a build tool can take this file alone.
+//!   The schema's version is the caller's, so every connection to one stand-in database
+//!   shares it.
+//!
+//! Inputs:
+//!   The options (the user, database and password it takes, the salt, the iteration count
+//!   and the server's nonce); then the bytes the client sent, any number of whole messages
+//!   followed by part of one.
+//!
+//! Outputs:
+//!   The backend messages, appended to the caller's buffer; `feed` returns how many input
+//!   bytes it took, always whole messages. A wrong password, user or database is answered
+//!   with Postgres's FATAL error, after which the connection takes nothing more
+//!   (`closed`).
+//!
+//! `Process` runs it as a child process listening on a free port of 127.0.0.1, for tests
+//! and tools that start the real server and need a Postgres for it to migrate: the child
+//! answers every connection until the parent tells it to stop, then exits with the
+//! schema's version as its status.
+//!
+//! Limits: `message_size_max` per frontend message, the SCRAM messages' own sizes;
+//! `process_connections_max` connections to the child at once.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const linux = std.os.linux;
+
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+const base64 = std.base64.standard;
+
+/// The largest frontend message taken. Reason: a migration step with its INSERT, the
+/// largest the app sends, fits well inside.
+pub const message_size_max: u32 = 256 * 1024;
+/// The largest SCRAM message either side writes here.
+const scram_size_max: u32 = 512;
+const key_size: u32 = Sha256.digest_length;
+const protocol_version: i32 = 3 << 16;
+
+pub const Options = struct {
+    user: []const u8,
+    database: []const u8,
+    password: []const u8,
+    salt: [16]u8 = "stand-in-salt-16".*,
+    iterations: u32 = 4096,
+    /// Appended to the client's nonce: printable, with no comma.
+    server_nonce: []const u8 = "standInServerNonce",
+};
+
+pub const Error = error{
+    /// The client sent something Postgres would refuse outright.
+    Malformed,
+    /// The caller's output buffer has no room for the answer.
+    OutputFull,
+};
+
+pub const State = enum { startup, sasl_initial, sasl_response, ready, closed };
+
+/// The output buffer the answers go into.
+pub const Output = struct {
+    buffer: []u8,
+    length: u32 = 0,
+    /// Where the open message's length word goes.
+    open_at: ?u32 = null,
+
+    fn begin(self: *Output, kind: u8) Error!void {
+        assert(self.open_at == null);
+        assert(self.length <= self.buffer.len);
+        try self.bytes(&.{ kind, 0, 0, 0, 0 });
+        self.open_at = self.length - 4;
+    }
+
+    fn bytes(self: *Output, value: []const u8) Error!void {
+        assert(self.length <= self.buffer.len);
+        if (self.buffer.len - self.length < value.len) return error.OutputFull;
+        @memcpy(self.buffer[self.length..][0..value.len], value);
+        self.length += @intCast(value.len);
+    }
+
+    fn int(self: *Output, comptime T: type, value: T) Error!void {
+        var word: [@sizeOf(T)]u8 = undefined;
+        std.mem.writeInt(T, &word, value, .big);
+        try self.bytes(&word);
+        assert(self.length >= @sizeOf(T));
+    }
+
+    fn string(self: *Output, value: []const u8) Error!void {
+        assert(std.mem.findScalar(u8, value, 0) == null);
+        try self.bytes(value);
+        try self.bytes(&.{0});
+        assert(self.length > value.len);
+    }
+
+    fn finish(self: *Output) void {
+        const at = self.open_at.?;
+        assert(self.length >= at + 4);
+        std.mem.writeInt(i32, self.buffer[at..][0..4], @intCast(self.length - at), .big);
+        self.open_at = null;
+    }
+
+    /// One message whose body is `body`.
+    fn message(self: *Output, kind: u8, body: []const u8) Error!void {
+        assert(self.open_at == null);
+        try self.begin(kind);
+        try self.bytes(body);
+        self.finish();
+        assert(self.open_at == null);
+    }
+
+    fn ready(self: *Output) Error!void {
+        assert(self.open_at == null);
+        try self.message('Z', "I");
+    }
+};
+
+pub const StandIn = struct {
+    options: Options,
+    /// The schema's version, shared by every connection to the same stand-in database.
+    schema: *u32,
+    state: State = .startup,
+    /// client-first-message-bare, then server-first, kept for the signatures.
+    first_bare: [scram_size_max]u8 = undefined,
+    first_bare_length: u32 = 0,
+    server_first: [scram_size_max]u8 = undefined,
+    server_first_length: u32 = 0,
+    /// Logins and queries answered, for the caller's checks.
+    logins: u32 = 0,
+    queries: u32 = 0,
+
+    pub fn init(options: Options, schema: *u32) StandIn {
+        assert(options.password.len > 0 and options.user.len > 0);
+        assert(options.iterations >= 4096);
+        return .{ .options = options, .schema = schema };
+    }
+
+    /// Answers every whole message at the front of `input` into `out`, and returns the
+    /// bytes it took. After a FATAL answer it takes everything and answers nothing.
+    pub fn feed(self: *StandIn, input: []const u8, out: *Output) Error!u32 {
+        assert(out.open_at == null);
+        var taken: u32 = 0;
+        // Each message is at least four bytes long.
+        var messages: u32 = 0;
+        while (messages <= input.len / 4) : (messages += 1) {
+            if (self.state == .closed) return @intCast(input.len);
+            const rest = input[taken..];
+            const size = try messageSize(rest, self.state == .startup) orelse break;
+            try self.answer(rest[0..size], out);
+            taken += size;
+        }
+        assert(taken <= input.len);
+        return taken;
+    }
+
+    fn answer(self: *StandIn, whole: []const u8, out: *Output) Error!void {
+        assert(whole.len >= 4);
+        assert(self.state != .closed);
+        switch (self.state) {
+            .startup => return self.startup(whole[4..], out),
+            .sasl_initial => return self.saslInitial(whole, out),
+            .sasl_response => return self.saslResponse(whole, out),
+            .ready => return self.query(whole, out),
+            .closed => unreachable,
+        }
+    }
+
+    fn startup(self: *StandIn, body: []const u8, out: *Output) Error!void {
+        assert(self.state == .startup);
+        if (body.len < 5) return error.Malformed;
+        if (std.mem.readInt(i32, body[0..4], .big) != protocol_version) return error.Malformed;
+        var user: []const u8 = "";
+        var database: []const u8 = "";
+        var reader: Reader = .{ .body = body[4..] };
+        var pairs: u32 = 0;
+        while (pairs < 16) : (pairs += 1) {
+            const name = try reader.string();
+            if (name.len == 0) break;
+            const value = try reader.string();
+            if (std.mem.eql(u8, name, "user")) user = value;
+            if (std.mem.eql(u8, name, "database")) database = value;
+        }
+        if (!std.mem.eql(u8, user, self.options.user) or !std.mem.eql(u8, database, self.options.database)) {
+            return self.fatal(out, "28000", "role or database does not exist");
+        }
+        try out.message('R', "\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00");
+        self.state = .sasl_initial;
+        assert(pairs <= 16);
+    }
+
+    fn saslInitial(self: *StandIn, whole: []const u8, out: *Output) Error!void {
+        assert(self.state == .sasl_initial);
+        if (whole[0] != 'p') return error.Malformed;
+        var reader: Reader = .{ .body = whole[5..] };
+        if (!std.mem.eql(u8, try reader.string(), "SCRAM-SHA-256")) return error.Malformed;
+        const length = try reader.int32();
+        const first = try reader.take(length);
+        // "n,,n=<user>,r=<nonce>": no channel binding, and the user from the startup message.
+        if (!std.mem.startsWith(u8, first, "n,,") or first.len - 3 > scram_size_max) return error.Malformed;
+        const bare = first[3..];
+        const nonce_at = std.mem.find(u8, bare, ",r=") orelse return error.Malformed;
+        const client_nonce = bare[nonce_at + 3 ..];
+        @memcpy(self.first_bare[0..bare.len], bare);
+        self.first_bare_length = @intCast(bare.len);
+        var salt_text: [base64.Encoder.calcSize(16)]u8 = undefined;
+        _ = base64.Encoder.encode(&salt_text, &self.options.salt);
+        const server_first = std.fmt.bufPrint(&self.server_first, "r={s}{s},s={s},i={d}", .{
+            client_nonce, self.options.server_nonce, salt_text, self.options.iterations,
+        }) catch return error.Malformed;
+        self.server_first_length = @intCast(server_first.len);
+        try out.begin('R');
+        try out.int(i32, 11);
+        try out.bytes(server_first);
+        out.finish();
+        self.state = .sasl_response;
+        assert(self.server_first_length > self.first_bare_length - nonce_at);
+    }
+
+    fn saslResponse(self: *StandIn, whole: []const u8, out: *Output) Error!void {
+        assert(self.state == .sasl_response);
+        if (whole[0] != 'p') return error.Malformed;
+        const final = whole[5..];
+        const proof_at = std.mem.find(u8, final, ",p=") orelse return error.Malformed;
+        const without_proof = final[0..proof_at];
+        var proof: [key_size]u8 = undefined;
+        const proof_text = final[proof_at + 3 ..];
+        if (proof_text.len != base64.Encoder.calcSize(key_size)) return error.Malformed;
+        base64.Decoder.decode(&proof, proof_text) catch return error.Malformed;
+        var auth_buffer: [3 * scram_size_max]u8 = undefined;
+        const auth_message = std.fmt.bufPrint(&auth_buffer, "{s},{s},{s}", .{
+            self.first_bare[0..self.first_bare_length], self.server_first[0..self.server_first_length], without_proof,
+        }) catch return error.Malformed;
+        const keys = self.signatures(auth_message);
+        if (!std.mem.eql(u8, &proof, &keys.proof)) return self.fatal(out, "28P01", "password authentication failed");
+        var signature_text: [base64.Encoder.calcSize(key_size)]u8 = undefined;
+        _ = base64.Encoder.encode(&signature_text, &keys.server_signature);
+        try out.begin('R');
+        try out.int(i32, 12);
+        try out.bytes("v=");
+        try out.bytes(&signature_text);
+        out.finish();
+        try out.message('R', "\x00\x00\x00\x00");
+        try out.message('S', "server_version\x0018.1\x00");
+        try out.message('K', "\x00\x00\x00\x2a\x00\x00\x00\x07");
+        try out.ready();
+        self.state = .ready;
+        self.logins += 1;
+        assert(self.logins > 0);
+    }
+
+    const Keys = struct { proof: [key_size]u8, server_signature: [key_size]u8 };
+
+    /// The proof the client must send for `auth_message`, and the signature the server
+    /// answers with (RFC 5802).
+    fn signatures(self: *const StandIn, auth_message: []const u8) Keys {
+        assert(auth_message.len > 0);
+        assert(self.options.iterations >= 4096);
+        var salted: [key_size]u8 = undefined;
+        std.crypto.pwhash.pbkdf2(&salted, self.options.password, &self.options.salt, self.options.iterations, HmacSha256) catch unreachable;
+        var client_key: [key_size]u8 = undefined;
+        HmacSha256.create(&client_key, "Client Key", &salted);
+        var stored_key: [key_size]u8 = undefined;
+        Sha256.hash(&client_key, &stored_key, .{});
+        var client_signature: [key_size]u8 = undefined;
+        HmacSha256.create(&client_signature, auth_message, &stored_key);
+        var keys: Keys = undefined;
+        for (&keys.proof, client_key, client_signature) |*byte, key, signature| byte.* = key ^ signature;
+        var server_key: [key_size]u8 = undefined;
+        HmacSha256.create(&server_key, "Server Key", &salted);
+        HmacSha256.create(&keys.server_signature, auth_message, &server_key);
+        assert(!std.mem.eql(u8, &keys.proof, &keys.server_signature));
+        return keys;
+    }
+
+    fn query(self: *StandIn, whole: []const u8, out: *Output) Error!void {
+        assert(self.state == .ready);
+        assert(whole.len >= 5);
+        switch (whole[0]) {
+            'Q' => {
+                self.queries += 1;
+                var reader: Reader = .{ .body = whole[5..] };
+                return self.simple(try reader.string(), out);
+            },
+            // Parse, Bind, Describe and Execute of the migrator's read, answered on Sync.
+            'P', 'B', 'D', 'E', 'H' => {},
+            'S' => {
+                self.queries += 1;
+                return self.read(out);
+            },
+            'X' => self.state = .closed,
+            else => return error.Malformed,
+        }
+        assert(self.state == .ready or self.state == .closed);
+    }
+
+    fn simple(self: *StandIn, text: []const u8, out: *Output) Error!void {
+        assert(self.state == .ready);
+        if (std.mem.startsWith(u8, text, "CREATE TABLE IF NOT EXISTS schema_migrations")) {
+            try out.message('C', "CREATE TABLE\x00");
+        } else if (std.mem.find(u8, text, "INSERT INTO schema_migrations") != null) {
+            self.schema.* += 1;
+            try out.message('C', "INSERT 0 1\x00");
+        } else if (std.mem.eql(u8, text, "SELECT 1")) {
+            try out.message('T', "\x00\x01?column?\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00");
+            try out.message('D', "\x00\x01\x00\x00\x00\x011");
+            try out.message('C', "SELECT 1\x00");
+        } else {
+            try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
+        }
+        try out.ready();
+        assert(out.length >= 6);
+    }
+
+    /// The migrator's read: the highest version and the count, both the schema's version.
+    fn read(self: *StandIn, out: *Output) Error!void {
+        assert(self.state == .ready);
+        const version = self.schema.*;
+        try out.message('1', "");
+        try out.message('2', "");
+        try out.message('T', "\x00\x02max\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x01" ++
+            "count\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01");
+        try out.begin('D');
+        try out.int(i16, 2);
+        try out.int(i32, 4);
+        try out.int(i32, @intCast(version));
+        try out.int(i32, 8);
+        try out.int(i64, version);
+        out.finish();
+        try out.message('C', "SELECT 1\x00");
+        try out.ready();
+        assert(self.schema.* == version);
+    }
+
+    fn fatal(self: *StandIn, out: *Output, code: *const [5]u8, text: []const u8) Error!void {
+        assert(self.state != .closed);
+        assert(text.len > 0);
+        try out.begin('E');
+        try out.string("SFATAL");
+        try out.bytes("C");
+        try out.string(code);
+        try out.bytes("M");
+        try out.string(text);
+        try out.bytes(&.{0});
+        out.finish();
+        self.state = .closed;
+    }
+};
+
+/// The size of the whole message at the front of `input`, or null while part of it is
+/// still to come. A startup message has no type byte.
+fn messageSize(input: []const u8, startup: bool) Error!?u32 {
+    const header: u32 = if (startup) 4 else 5;
+    assert(header == 4 or header == 5);
+    if (input.len < header) return null;
+    const length = std.mem.readInt(i32, input[header - 4 ..][0..4], .big);
+    if (length < 4 or length > message_size_max) return error.Malformed;
+    const size: u32 = @as(u32, @intCast(length)) + header - 4;
+    if (input.len < size) return null;
+    assert(size >= 4);
+    return size;
+}
+
+const Reader = struct {
+    body: []const u8,
+    position: u32 = 0,
+
+    fn string(self: *Reader) Error![]const u8 {
+        assert(self.position <= self.body.len);
+        const end = std.mem.findScalarPos(u8, self.body, self.position, 0) orelse return error.Malformed;
+        const value = self.body[self.position..end];
+        self.position = @intCast(end + 1);
+        assert(self.position <= self.body.len);
+        return value;
+    }
+
+    fn int32(self: *Reader) Error!u32 {
+        const bytes = try self.take(4);
+        const value = std.mem.readInt(i32, bytes[0..4], .big);
+        if (value < 0) return error.Malformed;
+        assert(self.position <= self.body.len);
+        return @intCast(value);
+    }
+
+    fn take(self: *Reader, count: u32) Error![]const u8 {
+        assert(self.position <= self.body.len);
+        if (self.body.len - self.position < count) return error.Malformed;
+        const value = self.body[self.position..][0..count];
+        self.position += count;
+        assert(self.position <= self.body.len);
+        return value;
+    }
+};
+
+// ---- The child process -------------------------------------------------------------------
+
+/// The child's connections at once. Reason: the server's pool opens at most 16.
+pub const process_connections_max: u32 = 24;
+/// Bytes one connection holds unanswered, and writes in one answer. Reason: the largest
+/// message taken; answers are a few hundred bytes.
+const process_input_max: u32 = message_size_max;
+const process_output_max: u32 = 16 * 1024;
+/// Polls the child makes before it gives up on its parent. Reason: one each 100 ms is
+/// more than a day.
+const process_polls_max: u32 = 1_000_000;
+const process_poll_ms: i32 = 100;
+/// The status of a child that failed rather than stopping when told.
+const process_failed: u8 = 255;
+
+/// A stand-in Postgres in a child process: its pid, its port on 127.0.0.1, and the pipe
+/// whose closing tells it to exit.
+pub const Process = struct {
+    pid: linux.pid_t,
+    port: u16,
+    quit: linux.fd_t,
+
+    /// Listens on a free port of 127.0.0.1 and forks the child that answers there, its
+    /// schema starting at `schema`.
+    pub fn start(options: Options, schema: u32) error{SetupFailed}!Process {
+        assert(options.password.len > 0);
+        assert(schema < process_failed);
+        const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.SetupFailed;
+        const listener: linux.fd_t = @intCast(rc);
+        defer _ = linux.close(listener);
+        var address: linux.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+        var size: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+        if (linux.errno(linux.bind(listener, @ptrCast(&address), size)) != .SUCCESS) return error.SetupFailed;
+        if (linux.errno(linux.listen(listener, 64)) != .SUCCESS) return error.SetupFailed;
+        if (linux.errno(linux.getsockname(listener, @ptrCast(&address), &size)) != .SUCCESS) return error.SetupFailed;
+        var quit: [2]linux.fd_t = undefined;
+        if (linux.errno(linux.pipe2(&quit, .{ .CLOEXEC = true })) != .SUCCESS) return error.SetupFailed;
+        const pid_rc = linux.fork();
+        if (linux.errno(pid_rc) != .SUCCESS) {
+            _ = linux.close(quit[0]);
+            _ = linux.close(quit[1]);
+            return error.SetupFailed;
+        }
+        if (pid_rc == 0) {
+            _ = linux.close(quit[1]);
+            serveProcess(listener, quit[0], options, schema);
+        }
+        _ = linux.close(quit[0]);
+        const process: Process = .{ .pid = @intCast(pid_rc), .port = std.mem.bigToNative(u16, address.port), .quit = quit[1] };
+        assert(process.pid > 0 and process.port > 0);
+        return process;
+    }
+
+    /// Tells the child to exit, waits for it, and returns its schema's version; null when
+    /// it failed instead. Every other holder of the pipe's write end (a forked server not
+    /// yet gone) must have exited first, or the child never sees the pipe close.
+    pub fn stop(self: Process) ?u32 {
+        assert(self.pid > 0);
+        assert(self.quit >= 0);
+        _ = linux.close(self.quit);
+        var raw: i32 = 0;
+        var calls: u32 = 0;
+        while (calls < 64) : (calls += 1) {
+            const rc = linux.waitpid(self.pid, &raw, 0);
+            if (linux.errno(rc) == .INTR) continue;
+            if (linux.errno(rc) != .SUCCESS) return null;
+            const word: u32 = @bitCast(raw);
+            if (!linux.W.IFEXITED(word)) return null;
+            const status = linux.W.EXITSTATUS(word);
+            return if (status == process_failed) null else status;
+        }
+        return null;
+    }
+};
+
+/// One connection to the child: its socket, its stand-in, and bytes not yet whole
+/// messages.
+const ProcessConn = struct {
+    fd: linux.fd_t = -1,
+    server: StandIn = undefined,
+    input: [process_input_max]u8 = undefined,
+    input_len: u32 = 0,
+};
+
+/// The child's loop: accepts connections and answers each until the quit pipe closes,
+/// then exits with its schema's version.
+fn serveProcess(listener: linux.fd_t, quit: linux.fd_t, options: Options, schema_start: u32) noreturn {
+    assert(listener >= 0 and quit >= 0);
+    const static = struct {
+        var conns: [process_connections_max]ProcessConn = @splat(.{});
+        var schema: u32 = 0;
+    };
+    static.schema = schema_start;
+    var polls: u32 = 0;
+    while (polls < process_polls_max) : (polls += 1) {
+        var fds: [2 + process_connections_max]linux.pollfd = undefined;
+        fds[0] = .{ .fd = quit, .events = linux.POLL.IN, .revents = 0 };
+        fds[1] = .{ .fd = listener, .events = linux.POLL.IN, .revents = 0 };
+        for (&static.conns, fds[2..]) |*conn, *fd| fd.* = .{ .fd = conn.fd, .events = linux.POLL.IN, .revents = 0 };
+        const polled = linux.poll(&fds, fds.len, process_poll_ms);
+        if (linux.errno(polled) == .INTR) continue;
+        if (linux.errno(polled) != .SUCCESS) linux.exit_group(process_failed);
+        if (fds[0].revents != 0) linux.exit_group(@intCast(@min(static.schema, process_failed - 1)));
+        if (fds[1].revents != 0) acceptProcess(listener, &static.conns, options, &static.schema);
+        for (&static.conns, fds[2..]) |*conn, fd| {
+            if (conn.fd >= 0 and fd.revents != 0) serveConn(conn);
+        }
+    }
+    linux.exit_group(process_failed);
+}
+
+fn acceptProcess(listener: linux.fd_t, conns: *[process_connections_max]ProcessConn, options: Options, schema: *u32) void {
+    assert(listener >= 0);
+    assert(options.password.len > 0);
+    const rc = linux.accept4(listener, null, null, linux.SOCK.CLOEXEC);
+    if (linux.errno(rc) != .SUCCESS) return;
+    const fd: linux.fd_t = @intCast(rc);
+    for (conns) |*conn| {
+        if (conn.fd >= 0) continue;
+        conn.* = .{ .fd = fd };
+        conn.server = .init(options, schema);
+        return;
+    }
+    _ = linux.close(fd); // Full: refused, as Postgres past max_connections.
+}
+
+/// Reads what the connection sent, answers every whole message, and closes it at end of
+/// stream, on an error, or once the stand-in has closed it.
+fn serveConn(conn: *ProcessConn) void {
+    assert(conn.fd >= 0);
+    assert(conn.input_len < conn.input.len);
+    const rc = linux.read(conn.fd, conn.input[conn.input_len..].ptr, conn.input.len - conn.input_len);
+    if (linux.errno(rc) == .INTR) return;
+    if (linux.errno(rc) != .SUCCESS or rc == 0) return closeConn(conn);
+    conn.input_len += @intCast(rc);
+    var out: [process_output_max]u8 = undefined;
+    var output: Output = .{ .buffer = &out };
+    const taken = conn.server.feed(conn.input[0..conn.input_len], &output) catch return closeConn(conn);
+    if (!writeWhole(conn.fd, out[0..output.length])) return closeConn(conn);
+    @memmove(conn.input[0 .. conn.input_len - taken], conn.input[taken..conn.input_len]);
+    conn.input_len -= taken;
+    if (conn.server.state == .closed or conn.input_len == conn.input.len) closeConn(conn);
+}
+
+fn writeWhole(fd: linux.fd_t, bytes: []const u8) bool {
+    assert(fd >= 0);
+    var written: u32 = 0;
+    var calls: u32 = 0;
+    while (written < bytes.len and calls < 64) : (calls += 1) {
+        const rc = linux.write(fd, bytes[written..].ptr, bytes.len - written);
+        switch (linux.errno(rc)) {
+            .SUCCESS => written += @intCast(rc),
+            .INTR => {},
+            else => return false,
+        }
+    }
+    assert(written <= bytes.len);
+    return written == bytes.len;
+}
+
+fn closeConn(conn: *ProcessConn) void {
+    assert(conn.fd >= 0);
+    _ = linux.close(conn.fd);
+    conn.* = .{};
+    assert(conn.fd == -1);
+}
