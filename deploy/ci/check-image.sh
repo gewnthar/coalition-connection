@@ -1,7 +1,9 @@
 #!/bin/sh
 # CI check for the app's image: starts it as the app's unit runs it (its user, a read-only
 # root, no capabilities, no new privileges, no core dumps, the socket directory and the
-# config mounted where the unit mounts them) and checks that it says it is ready, answers a
+# config mounted where the unit mounts them), beside the Postgres image postgres.container
+# pins, in that container's network namespace as in the pod, with the app's role made by
+# deploy/postgres/app-role.sh, and checks that it migrates the schema, says it is ready, answers a
 # request on its local socket with the page, answers /login 503 with no Valkey to keep the
 # login in (the SELinux smoke test checks the redirect with Valkey up), and stops in order
 # on SIGTERM, exiting 0 with
@@ -14,6 +16,9 @@ set -eu
 image=$1
 work=$2
 name=coalition-connection-check
+postgres_name=coalition-connection-check-postgres
+here=$(dirname "$0")
+postgres_image=$(sed -n 's/^Image=//p' "$here/../postgres.container")
 config="$work/config"
 run="$work/run"
 secrets="$work/secrets"
@@ -30,6 +35,8 @@ cat > "$config/config.zon" <<'ZON'
     .eve_client_secret_file = "/run/secrets/eve-client-secret",
     .valkey_password_file = "/run/secrets/valkey-password",
     .ca_bundle_file = "/etc/coalition-connection/app/ca-bundle.pem",
+    .postgres_port = 5432,
+    .postgres_password_file = "/run/secrets/postgres-app-password",
 }
 ZON
 chown 0:0 "$config" "$config/config.zon"
@@ -40,8 +47,19 @@ chmod 0755 "$run"
 # Made-up secrets, the app's alone, as the unit's Secret= lines mount them.
 openssl rand -hex 32 > "$secrets/eve-client-secret"
 openssl rand -hex 32 > "$secrets/valkey-password"
-chown 10001:10001 "$secrets/eve-client-secret" "$secrets/valkey-password"
-chmod 0400 "$secrets/eve-client-secret" "$secrets/valkey-password"
+openssl rand -hex 32 > "$secrets/postgres-app-password"
+chown 10001:10001 "$secrets/eve-client-secret" "$secrets/valkey-password" "$secrets/postgres-app-password"
+chmod 0400 "$secrets/eve-client-secret" "$secrets/valkey-password" "$secrets/postgres-app-password"
+# Postgres's own: the superuser's password, the app role's, and the script that makes the
+# role, as postgres.container mounts them for the image's user, 999.
+postgres_secrets="$work/postgres-secrets"
+postgres_init="$work/postgres-init"
+mkdir -p "$postgres_secrets" "$postgres_init"
+openssl rand -hex 32 > "$postgres_secrets/postgres-password"
+cp "$secrets/postgres-app-password" "$postgres_secrets/postgres-app-password"
+cp "$here/../postgres/app-role.sh" "$postgres_init/"
+chown -R 999:999 "$postgres_secrets" "$postgres_init"
+chmod 0400 "$postgres_secrets/postgres-password" "$postgres_secrets/postgres-app-password"
 # The runner's CA bundle stands in for the host's, copied beside the config as the unit's
 # start copies it.
 bundle=/etc/ssl/certs/ca-certificates.crt
@@ -51,9 +69,28 @@ bundle=/etc/ssl/certs/ca-certificates.crt
 }
 install -m 0644 -o 0 -g 0 "$bundle" "$config/ca-bundle.pem"
 
-cleanup() { docker rm -f "$name" > /dev/null 2>&1 || true; }
+cleanup() { docker rm -f "$name" "$postgres_name" > /dev/null 2>&1 || true; }
 trap cleanup EXIT
+# Postgres as its unit runs it: the image's user, SCRAM for every connection, 127.0.0.1
+# alone. Healthy once the server itself takes connections, after the first start's init.
+docker run -d --name "$postgres_name" --user 999:999 \
+    -e POSTGRES_USER=coalition -e POSTGRES_DB=coalition \
+    -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres-password \
+    -e "POSTGRES_INITDB_ARGS=--auth-local=scram-sha-256 --auth-host=scram-sha-256" \
+    -v "$postgres_secrets:/run/secrets:ro" -v "$postgres_init:/docker-entrypoint-initdb.d:ro" \
+    "$postgres_image" postgres -c listen_addresses=127.0.0.1 > /dev/null
+polls=0
+until docker exec "$postgres_name" pg_isready -q -h 127.0.0.1 -p 5432 -U coalition -d coalition; do
+    polls=$((polls + 1))
+    if [ "$polls" -ge 240 ]; then
+        echo "image check: Postgres didn't come up" >&2
+        docker logs "$postgres_name" >&2 || true
+        exit 1
+    fi
+    sleep 0.5
+done
 docker run -d --name "$name" --user 10001:10001 --read-only --cap-drop all \
+    --network "container:$postgres_name" \
     --security-opt no-new-privileges --ulimit core=0 --stop-timeout 250 \
     -v "$config:/etc/coalition-connection/app:ro" -v "$run:/run/coalition-connection" \
     -v "$secrets:/run/secrets:ro" \
@@ -97,6 +134,15 @@ case "$page" in
     *) echo "image check: the page didn't come back: $page" >&2; exit 1 ;;
 esac
 
+# Before it said it was ready, the app brought the schema to its version, as its own role.
+# The superuser's password is read inside the container, never put on a command line here.
+schema=$(docker exec "$postgres_name" sh -c 'export PGPASSWORD=$(cat /run/secrets/postgres-password); exec psql -w -X -tA -h 127.0.0.1 -U coalition -d coalition -c "select (select max(version) from schema_migrations), (select pg_get_userbyid(relowner) from pg_class where oid = \$\$schema_migrations\$\$::regclass)"' 2>&1) ||
+    true
+if [ "$schema" != '1|coalition_app' ]; then
+    echo "image check: the schema isn't at version 1, owned by the app's role: $schema" >&2
+    exit 1
+fi
+
 # The login route is served: with no Valkey in the container, a retry may work, so 503.
 login=$(setpriv --reuid=101 --regid=101 --groups=10001 \
     curl -sS --max-time 10 -o /dev/null -w '%{http_code}' --unix-socket "$run/app.sock" \
@@ -132,4 +178,4 @@ if printf '%s\n' "$stderr" | grep -qv '^info: '; then
     echo "$stderr" >&2
     exit 1
 fi
-echo "image check: ready on epoll, answered on its socket and /login, stopped with 0"
+echo "image check: migrated, ready on epoll, answered on its socket and /login, stopped with 0"

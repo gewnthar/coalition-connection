@@ -20,8 +20,9 @@
 #      which nginx must close unanswered, logged under that real source address;
 #   4. checks Postgres and Valkey: healthy before the app started, reachable on 127.0.0.1
 #      inside the pod with the password and refused without it, and not reachable from
-#      the host at all; and that the app's own Postgres role can make a table in its
-#      database but can't make a role or connect to another database;
+#      the host at all; that the app's own Postgres role can make a table in its
+#      database but can't make a role or connect to another database; and that the app
+#      brought the schema up to its version, as its role, before it served;
 #   5. runs the Cloudflare ranges refresh as its timer would, six times, through
 #      deploy/ci/ranges-smoke.sh: installed, unchanged, and refused twice with every old
 #      file kept;
@@ -127,6 +128,9 @@ check_app_role() {
     reply=$(app_role_query coalition 'select rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls from pg_roles where rolname = current_user') ||
         true
     [ "$reply" = 'f|f|f|f|f' ] || fail "the app's role holds a right it shouldn't: $reply"
+    reply=$(app_role_query coalition 'select (select max(version) from schema_migrations), (select pg_get_userbyid(relowner) from pg_class where oid = $$schema_migrations$$::regclass)') ||
+        true
+    [ "$reply" = '1|coalition_app' ] || fail "the app didn't migrate the schema as its role: $reply"
     reply=$(app_role_query coalition 'create role smoke') || true
     echo "$reply" | grep -q 'permission denied to create role' ||
         fail "the app's role made a role: $reply"
@@ -252,6 +256,8 @@ cat > "$config/app/config.zon" <<ZON
     .eve_client_secret_file = "/run/secrets/eve-client-secret",
     .valkey_password_file = "/run/secrets/valkey-password",
     .ca_bundle_file = "/etc/coalition-connection/app/ca-bundle.pem",
+    .postgres_port = 5432,
+    .postgres_password_file = "/run/secrets/postgres-app-password",
 }
 ZON
 cp "$files/nginx/nginx.conf" "$files/nginx/site-hosts.map" "$config/nginx/"

@@ -28,4 +28,9 @@
     .eve_client_secret_file = "/run/secrets/eve-client-secret",
     .valkey_password_file = "/run/secrets/valkey-password",
     .ca_bundle_file = "/etc/coalition-connection/app/ca-bundle.pem",
+    // Postgres's port on the pod's 127.0.0.1, where postgres.container listens, and the
+    // app role's password (a Podman secret, readable by the app's user alone), which
+    // deploy/postgres/app-role.sh gave the role on Postgres's first start.
+    .postgres_port = 5432,
+    .postgres_password_file = "/run/secrets/postgres-app-password",
 }

@@ -232,6 +232,8 @@ fn serveCheck(b: *std.Build, exe: *std.Build.Step.Compile, io: []const u8) *std.
             .optimize = .safe,
         }),
     });
+    // The stand-in Postgres the check answers the server's logins and migration with.
+    tool.root_module.addAnonymousImport("pg_stand_in", .{ .root_source_file = b.path("src/pg/stand_in.zig") });
     const run = b.addRunArtifact(tool);
     run.setName(b.fmt("coalition-connection serves the page and stops on SIGTERM ({s})", .{io}));
     run.addArtifactArg(exe);

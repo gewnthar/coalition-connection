@@ -3,11 +3,21 @@
 //! Job: start the process in the order every later component follows: close inherited
 //! descriptors, refuse to run as the kernel's overflow user, read the config, make sure the
 //! open-file limit covers every connection it allows, take the stop signals, read the
-//! EVE client secret, the Valkey password and the CA bundle and start the outgoing workers
-//! (`Outbound`), size memory through the startup allocator (the connection table, the local
-//! listener, the I/O type, the server loop's buffers, the Valkey driver and the login
-//! routes), end startup, check the listener, say it is ready, then serve until a stop
+//! EVE client secret, the Valkey and Postgres passwords and the CA bundle and start the
+//! outgoing workers (`Outbound`), size memory through the startup allocator (the connection
+//! table, the local listener, the I/O type, the server loop's buffers, the Valkey driver,
+//! the login routes and the Postgres driver), end startup, bring the database's schema to
+//! the binary's version, check the listener, say it is ready, then serve until a stop
 //! signal, and stop in order.
+//!
+//! Schema: before it serves, the server runs the migrator (src/pg/migrate.zig) as a job on
+//! the Postgres driver, signing in at 127.0.0.1 on the config's `postgres_port` as the
+//! `postgres_username` role with the password from `postgres_password_file`. A job the
+//! driver couldn't run (Postgres down, restarting, or slow) is tried again, until
+//! `postgres_migration_wait_ns` has passed; then it exits with `MigrationTimedOut`. A
+//! migration that fails (a newer schema, a step Postgres refused) exits at once with the
+//! migrator's error. A stop signal meanwhile stops it cleanly, without serving. The
+//! driver's connections then stay with the loop for the requests that query it.
 //!
 //! Login: the loop serves `/login` and EVE's callback (src/live/login.zig) with the config's
 //! client ID and callback URL, the secret from its file, Valkey at the pod's 127.0.0.1:6379
@@ -215,13 +225,20 @@ pub const OutboundError = error{
     CaBundleTooLarge,
     /// The wall clock couldn't be read, so a token's expiry couldn't be checked.
     ClockUnavailable,
-} || cc.secret_file.Error || cc.valkey.driver.PasswordError || tls.LoadFileError ||
+} || cc.secret_file.Error || cc.valkey.driver.PasswordError || cc.pg.driver.PasswordError || tls.LoadFileError ||
     cc.net.pool.StartError || cc.live.login.SettingsError;
 
 /// Everything setting up the secrets, the outgoing pool, the connection table, the
-/// listener, the I/O type, the server loop and the login routes can fail with.
+/// listener, the I/O type, the server loop and the login routes can fail with, and the
+/// schema's migration.
 pub const ServeError = cc.io.listener.OpenError || cc.io.real.InitError || cc.io.epoll.InitError ||
-    cc.live.server.InitError || OutboundError;
+    cc.live.server.InitError || OutboundError || MigrationError;
+
+pub const MigrationError = error{
+    /// The schema didn't reach the binary's version within `postgres_migration_wait_ns`:
+    /// Postgres stayed unreachable, refused the login, or never answered in time.
+    MigrationTimedOut,
+} || cc.pg.migrate.Error;
 
 /// Which I/O type the server runs on: `automatic` sets up the ring and falls back to epoll
 /// only when the kernel refuses it; `epoll` (`--io=epoll`) skips the ring.
@@ -447,6 +464,8 @@ const Outbound = struct {
     eve_secret_bytes: [cc.secret_file.size_max]u8,
     valkey_password_bytes: [cc.secret_file.size_max]u8,
     valkey_password: []const u8,
+    postgres_password_bytes: [cc.secret_file.size_max]u8,
+    postgres_password: []const u8,
     /// Checked, with the clock readings still to be set by the I/O type that serves.
     login: cc.live.login.Settings,
     trust: tls.Trust,
@@ -464,6 +483,7 @@ const Outbound = struct {
         self.gpa = startup.allocator();
         errdefer std.crypto.secureZero(u8, &self.eve_secret_bytes);
         errdefer std.crypto.secureZero(u8, &self.valkey_password_bytes);
+        errdefer std.crypto.secureZero(u8, &self.postgres_password_bytes);
         const secret = try readSecret("EVE client secret", &config.eve_client_secret_file, &self.eve_secret_bytes);
         self.login = cc.live.login.Settings.init(config.eveClientId(), secret, config.eveCallbackUrl(), 0, 0) catch |err| {
             // Only the secret can be wrong here: the config checked the ID and the URL's
@@ -474,6 +494,11 @@ const Outbound = struct {
         self.valkey_password = try readSecret("Valkey password", &config.valkey_password_file, &self.valkey_password_bytes);
         cc.valkey.driver.checkPassword(self.valkey_password) catch |err| {
             std.log.err("Valkey password {s}: {t}", .{ config.valkey_password_file.path(), err });
+            return err;
+        };
+        self.postgres_password = try readSecret("Postgres password", &config.postgres_password_file, &self.postgres_password_bytes);
+        cc.pg.driver.checkPassword(self.postgres_password) catch |err| {
+            std.log.err("Postgres password {s}: {t}", .{ config.postgres_password_file.path(), err });
             return err;
         };
         try self.loadTrust(startup, config.ca_bundle_file.path());
@@ -531,6 +556,8 @@ const Outbound = struct {
         std.crypto.secureZero(u8, &self.eve_secret_bytes);
         std.crypto.secureZero(u8, &self.valkey_password_bytes);
         self.valkey_password = &.{};
+        std.crypto.secureZero(u8, &self.postgres_password_bytes);
+        self.postgres_password = &.{};
     }
 };
 
@@ -679,6 +706,7 @@ fn Serving(comptime IO: type) type {
         const Self = @This();
         const Server = cc.live.server.LoginServer(IO, Pool);
         const Login = Server.Login;
+        const Migrator = cc.pg.migrate.Migrator(&cc.pg.migrate.schema);
         const name = if (IO == Real) "io_uring ring" else "epoll";
 
         /// The one instance. Each server process serves once, on one of the two types.
@@ -694,6 +722,9 @@ fn Serving(comptime IO: type) type {
         /// The Valkey driver and the login routes, over `Outbound`'s pool.
         driver: Login.Driver,
         login: Login,
+        /// The Postgres driver, and the migration startup runs on it.
+        storage: Server.Storage,
+        migration: cc.pg.driver.MigrationExchange(Migrator),
 
         /// Sets up the components (`open`), ends startup, checks the listener and says the
         /// server is ready, then serves until a stop and stops in order. A failed setup
@@ -707,12 +738,19 @@ fn Serving(comptime IO: type) type {
             try self.open(startup, config, outbound);
             startup.finishStartup();
             assert(!startup.allocationAllowed());
-            // Nothing has gone out yet, so on failure everything closes as it is, once the
-            // driver, which has connected nothing, is stopped.
-            assert(self.io.inFlight() == 0);
+            // Only the Postgres driver has gone out yet, so on failure everything closes as
+            // it is, once the Valkey driver, which has connected nothing, is stopped and
+            // the Postgres driver has drained.
+            const stopped = self.migrate(stop) catch |err| {
+                // The migration's error is logged already; a drain that doesn't finish
+                // leaves the rest to the process's exit, as a stop that doesn't.
+                try self.closeUnserved(startup, stop);
+                return err;
+            };
+            if (stopped) return self.closeUnserved(startup, stop);
+            self.server.attachStorage(&self.storage);
             announceReady(self.listener.socket, self.listener.path()) catch |err| {
-                self.login.stopDriver(self.io.now());
-                self.close(startup);
+                try self.closeUnserved(startup, stop);
                 return err;
             };
             self.serveUntilStopped(stop);
@@ -759,6 +797,17 @@ fn Serving(comptime IO: type) type {
             };
             errdefer self.server.deinit(gpa);
             try self.openLogin(startup, outbound);
+            errdefer self.driver.deinit(gpa);
+            errdefer self.login.deinit(gpa);
+            self.storage = Server.Storage.init(startup, &self.io, &self.table, .{
+                .address = cc.io.Address.ipv4(cc.constants.postgres_address_ipv4, config.postgres_port),
+                .user = cc.constants.postgres_username,
+                .database = cc.constants.postgres_database,
+                .password = outbound.postgres_password,
+            }) catch |err| {
+                std.log.err("Postgres driver: {t}", .{err});
+                return err;
+            };
             assert(self.server.accepting and self.server.login != null);
             assert(self.table.capacity() == config.connections_max + self.table.reserved);
         }
@@ -798,6 +847,123 @@ fn Serving(comptime IO: type) type {
             } else {
                 try io.init(startup, table, proxy_user);
             }
+        }
+
+        /// Runs the migrator on the Postgres driver until the schema is the binary's, trying
+        /// a job the driver couldn't run again until `postgres_migration_wait_ns` passes.
+        /// Returns whether a stop signal came first; logs a failure.
+        fn migrate(self: *Self, signals: *Stop) MigrationError!bool {
+            assert(self.server.ticks == 0);
+            assert(self.io.inFlight() == 0);
+            const started = self.io.now();
+            var submitted = false;
+            var ticks: u64 = 0;
+            while (ticks < serve_ticks_max) : (ticks += 1) {
+                const now = self.io.now();
+                if (now - started > cc.constants.postgres_migration_wait_ns) {
+                    const err = error.MigrationTimedOut;
+                    // The driver's counts say why: no connect, no login, or no answer in time.
+                    const counts = self.storage.counts;
+                    std.log.err("Postgres: the schema didn't reach version {d} within {d} s (connect failures {d}, " ++
+                        "login failures {d}, timeouts {d}, lost {d}): {t}", .{
+                        Migrator.version_latest, cc.constants.postgres_migration_wait_ns / std.time.ns_per_s,
+                        counts.connect_failures, counts.login_failures,
+                        counts.timeouts,         counts.lost,
+                        err,
+                    });
+                    return err;
+                }
+                if (!submitted) {
+                    self.migration = .{};
+                    // The only job, so the line has room.
+                    self.storage.submitTimed(0, self.migration.exchange(), now, cc.constants.postgres_migration_timeout_ns) catch unreachable;
+                    submitted = true;
+                }
+                const handled = self.pollStorage(now);
+                self.storage.tick(self.io.now());
+                if (self.storage.nextDone()) |done| {
+                    submitted = false;
+                    if (done.result) |_| {
+                        assert(self.migration.version == Migrator.version_latest);
+                        return false;
+                    } else |err| {
+                        // Postgres unreachable, slow or restarting: the next round tries again.
+                        if (err == error.ExchangeFailed) return self.migrationFailed();
+                    }
+                }
+                switch (signals.requested(if (handled == 0) idle_wait_ns else 0)) {
+                    .none => {},
+                    .signal, .broken => return true,
+                }
+            }
+            unreachable; // serve_ticks_max is never reached.
+        }
+
+        fn migrationFailed(self: *Self) MigrationError {
+            const err = self.migration.failure.?;
+            assert(self.migration.version == null);
+            if (self.migration.sqlstate) |sqlstate| {
+                std.log.err("Postgres: migration refused with SQLSTATE {s}: {t}", .{ &sqlstate, err });
+            } else {
+                std.log.err("Postgres: migration: {t}", .{err});
+            }
+            return err;
+        }
+
+        /// Hands every completion the I/O type has to the Postgres driver, the only one
+        /// with operations out before serving. Returns how many there were.
+        fn pollStorage(self: *Self, now: u64) u32 {
+            assert(self.server.ticks == 0);
+            var completions: [cc.constants.server_completions_batch]cc.io.Completion = undefined;
+            var handled: u32 = 0;
+            var polls: u32 = 0;
+            while (polls < cc.live.server.polls_per_tick_max) : (polls += 1) {
+                const count = self.io.poll(&completions);
+                for (completions[0..count]) |completion| {
+                    assert(Server.Storage.owns(completion.id));
+                    self.storage.onCompletion(completion, now);
+                }
+                handled += count;
+                if (count < completions.len) break;
+            }
+            assert(polls <= cc.live.server.polls_per_tick_max);
+            return handled;
+        }
+
+        /// Closes everything after startup ended without serving: stops both drivers, ticks
+        /// the Postgres driver until its connections are back (each ends within a login
+        /// timeout and its drops), then closes in order.
+        fn closeUnserved(self: *Self, startup: *cc.StartupAllocator, signals: *Stop) StopError!void {
+            assert(self.server.ticks == 0);
+            assert(!startup.allocationAllowed());
+            self.login.stopDriver(self.io.now());
+            if (!self.storage.stopping) self.storage.stop(self.io.now());
+            // A connect in flight ends by its own deadline, the longest anything here waits;
+            // drops and a cancel follow within a few ticks.
+            const started = self.io.now();
+            const bound = 2 * cc.constants.postgres_login_timeout_ns;
+            var ticks: u64 = 0;
+            while (!self.storage.finished() and ticks < serve_ticks_max) : (ticks += 1) {
+                if (self.io.now() - started > bound) {
+                    // Left to the process's exit, as a stop that didn't finish is.
+                    const err = error.StopUnfinished;
+                    std.log.err("Postgres: connections still out {d} s after startup ended: {t}", .{ bound / std.time.ns_per_s, err });
+                    return err;
+                }
+                const handled = self.pollStorage(self.io.now());
+                self.storage.tick(self.io.now());
+                var taken: u32 = 0;
+                while (taken < cc.pg.driver.jobs_max) : (taken += 1) _ = self.storage.nextDone() orelse break;
+                // Signals only pace the wait here: the drain ends on its own.
+                switch (signals.requested(if (handled == 0) idle_wait_ns else 0)) {
+                    .none, .signal => {},
+                    .broken => {
+                        const pause: linux.timespec = .{ .sec = 0, .nsec = idle_wait_ns };
+                        _ = linux.nanosleep(&pause, null);
+                    },
+                }
+            }
+            self.close(startup);
         }
 
         /// Ticks the loop until a stop signal, waiting on the signal after a tick that handled
@@ -864,6 +1030,7 @@ fn Serving(comptime IO: type) type {
             self.listener.close();
             startup.beginShutdown();
             self.server.deinit(self.gpa);
+            self.storage.deinit(self.gpa);
             self.login.deinit(self.gpa);
             self.driver.deinit(self.gpa);
             self.table.deinit(self.gpa);
@@ -1403,7 +1570,8 @@ const child_config_rest = ".eve_client_id = \"0123456789abcdef0123456789abcdef\"
     ".eve_callback_url = \"https://auth.example.org/sso/callback\", " ++
     ".eve_client_secret_file = \"/run/secrets/eve-client-secret\", " ++
     ".valkey_password_file = \"/run/secrets/valkey-password\", " ++
-    ".ca_bundle_file = \"/etc/pki/tls/certs/ca-bundle.crt\"";
+    ".ca_bundle_file = \"/etc/pki/tls/certs/ca-bundle.crt\", " ++
+    ".postgres_port = 5432, .postgres_password_file = \"/run/secrets/postgres-app-password\"";
 
 /// The config the start test hands prepare: the example config's fields.
 const child_config = ".{ .socket_path = \"/run/coalition-connection/app.sock\", .connections_max = 1024, .proxy_user = 101, " ++
@@ -1721,16 +1889,24 @@ const ServedChild = struct {
     stderr: linux.fd_t,
     dir: [32:0]u8,
     config: cc.config.Config,
+    /// The stand-in Postgres the child migrates and keeps its connections to, and the
+    /// schema's version it ended at (`cleanUp`).
+    postgres: cc.pg.stand_in.Process,
+    schema: ?u32,
 
-    /// Makes the directory, then forks a child that serves on `<dir>/s` until stopped.
-    fn start(self: *ServedChild, io: IoChoice, ring_errno: linux.E) !void {
+    /// Starts the stand-in Postgres with its schema at `schema`, makes the directory, then
+    /// forks a child that serves on `<dir>/s` until stopped.
+    fn start(self: *ServedChild, io: IoChoice, ring_errno: linux.E, schema: u32) !void {
+        self.schema = null;
+        self.postgres = try cc.pg.stand_in.Process.start(served_postgres, schema);
+        errdefer _ = self.postgres.stop();
         var random: [8]u8 = undefined;
         try testing.expectEqual(random.len, linux.getrandom(&random, random.len, 0));
         const tag = std.mem.readInt(u64, &random, .little);
         self.dir = @splat(0);
         const dir = try std.fmt.bufPrintSentinel(&self.dir, "/tmp/cc-main-{x}", .{tag}, 0);
         try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdir(dir, 0o700)));
-        try servedConfig(&self.config, dir);
+        try servedConfig(&self.config, dir, self.postgres.port);
         var out: [2]linux.fd_t = undefined;
         var err: [2]linux.fd_t = undefined;
         try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&out, .{ .CLOEXEC = true })));
@@ -1826,6 +2002,9 @@ const ServedChild = struct {
         _ = linux.unlink(&file);
         _ = linux.unlink(self.config.eve_client_secret_file.path());
         _ = linux.unlink(self.config.valkey_password_file.path());
+        _ = linux.unlink(self.config.postgres_password_file.path());
+        // The child is gone, so the stand-in alone holds its quit pipe: it exits now.
+        self.schema = self.postgres.stop();
         const dir = std.mem.sliceTo(&self.dir, 0);
         if (linux.errno(linux.rmdir(&self.dir)) != .SUCCESS) std.log.warn("test dir {s}: rmdir failed", .{dir});
         self.stdout = -1;
@@ -1837,27 +2016,39 @@ const ServedChild = struct {
 /// that exists.
 const served_bundle_paths = [_][:0]const u8{ "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt" };
 
-/// The served child's config: its socket and secrets in `dir`, made-up EVE settings, and
-/// this machine's CA bundle. The test's own connections stand in for nginx's, so its user
-/// is the proxy's. Writes both secret files, 0600, as the server requires.
-fn servedConfig(config: *cc.config.Config, dir: []const u8) !void {
+/// The stand-in Postgres's role, database and made-up password, as the server signs in.
+const served_postgres: cc.pg.stand_in.Options = .{
+    .user = cc.constants.postgres_username,
+    .database = cc.constants.postgres_database,
+    .password = "madeUpPostgresPassword0123456789",
+};
+
+/// The served child's config: its socket and secrets in `dir`, made-up EVE settings, this
+/// machine's CA bundle, and Postgres at `postgres_port`. The test's own connections stand
+/// in for nginx's, so its user is the proxy's. Writes the three secret files, 0600, as the
+/// server requires.
+fn servedConfig(config: *cc.config.Config, dir: []const u8, postgres_port: u16) !void {
     assert(dir.len > 0 and dir[0] == '/');
-    assert(served_connections > 0);
+    assert(served_connections > 0 and postgres_port > 0);
     var bundle: ?[:0]const u8 = null;
     for (served_bundle_paths) |path| {
         if (bundle == null and linux.errno(linux.access(path, linux.R_OK)) == .SUCCESS) bundle = path;
     }
-    var paths: [2][64:0]u8 = undefined;
+    var paths: [3][64:0]u8 = undefined;
     const secret = try std.fmt.bufPrintSentinel(&paths[0], "{s}/e", .{dir}, 0);
     const password = try std.fmt.bufPrintSentinel(&paths[1], "{s}/v", .{dir}, 0);
+    const postgres = try std.fmt.bufPrintSentinel(&paths[2], "{s}/p", .{dir}, 0);
     try writeTestFile(secret, "madeUpEveClientSecret\n");
     try writeTestFile(password, "madeUpValkeyPassword0123456789abcdef\n");
+    try writeTestFile(postgres, served_postgres.password ++ "\n");
     var text: [1024:0]u8 = undefined;
     const source = try std.fmt.bufPrintSentinel(&text, ".{{ .socket_path = \"{s}/s\", .connections_max = {d}, " ++
         ".proxy_user = {d}, .eve_client_id = \"0123456789abcdef0123456789abcdef\", " ++
         ".eve_callback_url = \"https://auth.example.org/sso/callback\", .eve_client_secret_file = \"{s}\", " ++
-        ".valkey_password_file = \"{s}\", .ca_bundle_file = \"{s}\" }}", .{
-        dir, served_connections, linux.geteuid(), secret, password, bundle orelse return error.NoSystemBundle,
+        ".valkey_password_file = \"{s}\", .ca_bundle_file = \"{s}\", " ++
+        ".postgres_port = {d}, .postgres_password_file = \"{s}\" }}", .{
+        dir,           served_connections, linux.geteuid(), secret, password, bundle orelse return error.NoSystemBundle,
+        postgres_port, postgres,
     }, 0);
     const scratch = try testing.allocator.alloc(u8, cc.constants.config_parse_scratch_size_max);
     defer testing.allocator.free(scratch);
@@ -1866,7 +2057,7 @@ fn servedConfig(config: *cc.config.Config, dir: []const u8) !void {
 }
 
 /// Ways a start refuses what the config's files hold, for `childServeRefuses`.
-const Refusal = enum { secret_missing, secret_malformed, password_short, bundle_missing, bundle_too_large };
+const Refusal = enum { secret_missing, secret_malformed, password_short, postgres_short, bundle_missing, bundle_too_large };
 
 /// Child: a start through `serve` on the served child's config with one file made wrong
 /// as `refusal` says, which must stop it with that file's error before it serves. It
@@ -1880,13 +2071,15 @@ fn childServeRefuses(comptime refusal: Refusal) fn () u8 {
             const dir = std.fmt.bufPrintSentinel(&dir_bytes, "/tmp/cc-refuse-{x}", .{&random}, 0) catch return child_setup_failed;
             if (linux.errno(linux.mkdir(dir, 0o700)) != .SUCCESS) return child_setup_failed;
             var config: cc.config.Config = undefined;
-            servedConfig(&config, dir) catch return child_setup_failed;
+            // Every refusal comes before Postgres is reached, so no port answers.
+            servedConfig(&config, dir, 1) catch return child_setup_failed;
             var extra: [64:0]u8 = @splat(0);
             const expected = breakFile(refusal, &config, dir, &extra) orelse return child_setup_failed;
             var startup: cc.StartupAllocator = .init(std.heap.page_allocator, cc.constants.memory_budget_bytes);
             const result = serve(&startup, &config, .epoll);
             _ = linux.unlink(config.eve_client_secret_file.path());
             _ = linux.unlink(config.valkey_password_file.path());
+            _ = linux.unlink(config.postgres_password_file.path());
             if (extra[0] != 0) _ = linux.unlink(&extra);
             _ = linux.rmdir(dir);
             if (startup.bytes_live != 0) return child_wrong_result;
@@ -1918,6 +2111,12 @@ fn breakFile(refusal: Refusal, config: *cc.config.Config, dir: []const u8, extra
             writeTestFile(password, "short\n") catch return null;
             return error.PasswordTooShort;
         },
+        .postgres_short => {
+            const postgres = config.postgres_password_file.path();
+            _ = linux.unlink(postgres);
+            writeTestFile(postgres, "short\n") catch return null;
+            return error.PasswordTooShort;
+        },
         .bundle_missing, .bundle_too_large => {
             const path = std.fmt.bufPrintSentinel(extra, "{s}/bundle", .{dir}, 0) catch return null;
             config.ca_bundle_file.len = @intCast(path.len);
@@ -1939,6 +2138,7 @@ test "main: a missing or malformed secret, or a bad CA bundle, stops the start n
         .{ .refusal = .secret_missing, .logged = "/e: SecretUnavailable" },
         .{ .refusal = .secret_malformed, .logged = "/e or callback URL path: ClientSecretInvalid" },
         .{ .refusal = .password_short, .logged = "/v: PasswordTooShort" },
+        .{ .refusal = .postgres_short, .logged = "/p: PasswordTooShort" },
         .{ .refusal = .bundle_missing, .logged = "/bundle: FileNotFound" },
         .{ .refusal = .bundle_too_large, .logged = "/bundle: 4194305 bytes, over 4194304: CaBundleTooLarge" },
     };
@@ -2000,7 +2200,7 @@ const served_get = "GET / HTTP/1.1\r\nHost: a\r\nX-Real-IP: 127.0.0.1\r\n\r\n";
 fn servesAndStops(io: IoChoice, ring_errno: linux.E, logged: []const u8) !void {
     assert(io == .automatic or ring_errno == .SUCCESS);
     var child: ServedChild = undefined;
-    try child.start(io, ring_errno);
+    try child.start(io, ring_errno, 0);
     errdefer child.abandon();
     try child.waitReady();
     const client = try child.connect();
@@ -2018,6 +2218,8 @@ fn servesAndStops(io: IoChoice, ring_errno: linux.E, logged: []const u8) !void {
     const result = try child.finish();
     if (result.status != exit_success) std.debug.print("{s}\n", .{result.stderr[0..result.stderr_len]});
     try testing.expectEqual(exit_success, result.status);
+    // It migrated the empty database before it said it was ready.
+    try testing.expectEqual(@as(?u32, cc.pg.migrate.Migrator(&cc.pg.migrate.schema).version_latest), child.schema);
     const stderr = result.stderr[0..result.stderr_len];
     if (logged.len == 0) return testing.expectEqualStrings("", stderr);
     try testing.expect(std.mem.endsWith(u8, stderr, logged));
@@ -2040,10 +2242,23 @@ test "main: a ring the kernel refuses falls back to epoll, naming io_uring_setup
     try servesAndStops(.automatic, .NOSYS, "(info): io: io_uring refused (io_uring_setup errno 38), using epoll\n");
 }
 
+test "main: a database whose schema is newer than the binary's stops the start, naming why" {
+    var child: ServedChild = undefined;
+    try child.start(.epoll, .SUCCESS, 99);
+    errdefer child.abandon();
+    const result = try child.finish();
+    const stderr = result.stderr[0..result.stderr_len];
+    if (result.status != exit_failure) std.debug.print("{s}\n", .{stderr});
+    try testing.expectEqual(exit_failure, result.status);
+    try testing.expect(std.mem.endsWith(u8, stderr, "(err): Postgres: migration: SchemaNewer\n"));
+    // The schema was only read, never changed.
+    try testing.expectEqual(@as(?u32, 99), child.schema);
+}
+
 test "main: any other error setting up the ring stops the server, without trying epoll" {
     // ENOMEM is RingResources: the system is short of memory, not refusing io_uring.
     var child: ServedChild = undefined;
-    try child.start(.automatic, .NOMEM);
+    try child.start(.automatic, .NOMEM, 0);
     errdefer child.abandon();
     const result = try child.finish();
     try testing.expectEqual(exit_failure, result.status);
@@ -2062,7 +2277,7 @@ test "main: a second stop signal with a request still arriving stops at once wit
 /// stops at once with `StopUnfinished`, logged.
 fn stopsAtSecondSignal(io: IoChoice) !void {
     var child: ServedChild = undefined;
-    try child.start(io, .SUCCESS);
+    try child.start(io, .SUCCESS, 0);
     errdefer child.abandon();
     try child.waitReady();
     const client = try child.connect();
@@ -2101,7 +2316,7 @@ test "main: a stop with a request still arriving answers it, closes the connecti
 fn answersDuringStop(io: IoChoice, logged: []const u8) !void {
     assert(logged.len == 0 or logged[logged.len - 1] == '\n');
     var child: ServedChild = undefined;
-    try child.start(io, .SUCCESS);
+    try child.start(io, .SUCCESS, 0);
     errdefer child.abandon();
     try child.waitReady();
     const client = try child.connect();
