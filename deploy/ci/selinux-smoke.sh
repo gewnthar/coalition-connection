@@ -128,7 +128,7 @@ check_app_role() {
     reply=$(app_role_query coalition 'select rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls from pg_roles where rolname = current_user') ||
         true
     [ "$reply" = 'f|f|f|f|f' ] || fail "the app's role holds a right it shouldn't: $reply"
-    reply=$(app_role_query coalition 'select (select max(version) from schema_migrations), (select pg_get_userbyid(relowner) from pg_class where oid = $$schema_migrations$$::regclass)') ||
+    reply=$(app_role_query coalition 'select (select max(version) from schema_migrations), (select pg_get_userbyid(relowner) from pg_class where oid = (select tableoid from schema_migrations limit 1))') ||
         true
     [ "$reply" = '1|coalition_app' ] || fail "the app didn't migrate the schema as its role: $reply"
     reply=$(app_role_query coalition 'create role smoke') || true
