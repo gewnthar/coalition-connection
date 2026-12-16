@@ -152,7 +152,8 @@ pub fn seal(
 }
 
 /// Makes the check value for the key `key_id`, which the key file must hold. Only key
-/// generation calls this: the installer, and the rotation step for the key it adds.
+/// generation calls this: the startup check on a fresh install's first start
+/// (check.zig), and the rotation step for the key it adds.
 pub fn sealCheck(comptime IO: type, io_instance: *IO, keys: *const Keys, key_id: u8, out: *Sealed) SealError!void {
     assert(keys.find(key_id) != null);
     try sealUnder(IO, io_instance, keys, key_id, .check, check_character_id, check_plaintext, out);

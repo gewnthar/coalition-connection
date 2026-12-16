@@ -130,7 +130,10 @@ check_app_role() {
     [ "$reply" = 'f|f|f|f|f' ] || fail "the app's role holds a right it shouldn't: $reply"
     reply=$(app_role_query coalition 'select (select max(version) from schema_migrations), (select pg_get_userbyid(relowner) from pg_class where oid = (select tableoid from schema_migrations limit 1))') ||
         true
-    [ "$reply" = '1|coalition_app' ] || fail "the app didn't migrate the schema as its role: $reply"
+    [ "$reply" = '2|coalition_app' ] || fail "the app didn't migrate the schema as its role: $reply"
+    # The token check wrote the key file's key a check value before it served.
+    reply=$(app_role_query coalition 'select key_id from token_key_checks') || true
+    [ "$reply" = 1 ] || fail "the app didn't write the token key's check value: $reply"
     reply=$(app_role_query coalition 'create role smoke') || true
     echo "$reply" | grep -q 'permission denied to create role' ||
         fail "the app's role made a role: $reply"
@@ -258,6 +261,7 @@ cat > "$config/app/config.zon" <<ZON
     .ca_bundle_file = "/etc/coalition-connection/app/ca-bundle.pem",
     .postgres_port = 5432,
     .postgres_password_file = "/run/secrets/postgres-app-password",
+    .token_key_file = "/run/secrets/token-key",
 }
 ZON
 cp "$files/nginx/nginx.conf" "$files/nginx/site-hosts.map" "$config/nginx/"
@@ -279,6 +283,7 @@ openssl rand -hex 32 > "$work/valkey-password"
 openssl rand -hex 32 > "$work/postgres-password"
 openssl rand -hex 32 > "$work/postgres-app-password"
 openssl rand -hex 32 > "$work/eve-client-secret"
+{ printf '\001'; openssl rand 32; } > "$work/token-key"
 cp "$files/app-image.tar" "$work/"
 chown -R "$user:$user" "$home/.config" "$work"
 # Readable through the pod's user namespace, where nginx's user is "other"; the app's
@@ -329,13 +334,14 @@ missing=$(echo "$checked" | grep '^check-host: FAIL: ' | sort)
 expected=$({
     for name in coalition-connection-eve-client-secret coalition-connection-origin-cert \
         coalition-connection-origin-key coalition-connection-postgres-app-password \
-        coalition-connection-postgres-password coalition-connection-valkey-password; do
+        coalition-connection-postgres-password coalition-connection-token-key \
+        coalition-connection-valkey-password; do
         echo "check-host: FAIL: $user has no Podman secret named $name"
     done
     echo "check-host: FAIL: $forward_missing (now: no, permanent: no)"
 } | sort)
 [ "$missing" = "$expected" ] ||
-    fail "the host check didn't fail on exactly the six missing secrets and the missing forward"
+    fail "the host check didn't fail on exactly the seven missing secrets and the missing forward"
 
 # The forward in the running config alone, which a reload or reboot would drop: the host
 # check must still fail on it.
@@ -385,6 +391,7 @@ as_user podman secret create coalition-connection-valkey-password "$work/valkey-
 as_user podman secret create coalition-connection-postgres-password "$work/postgres-password" > /dev/null
 as_user podman secret create coalition-connection-postgres-app-password "$work/postgres-app-password" > /dev/null
 as_user podman secret create coalition-connection-eve-client-secret "$work/eve-client-secret" > /dev/null
+as_user podman secret create coalition-connection-token-key "$work/token-key" > /dev/null
 sh "$files/check-host.sh" "$user" "$units" || fail "the host check failed with every secret and the forward made"
 
 say "starting the units"

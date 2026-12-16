@@ -137,6 +137,16 @@ pub const token_size_max: u32 = 512;
 /// until the re-encrypt sweep has moved every token row off it.
 pub const token_keys_max: u8 = 2;
 
+/// Token rows the re-encrypt sweep moves to the current key in one job. Reason: each row is
+/// one short UPDATE, so 32 finish in a few milliseconds and never hold a connection long
+/// enough to delay a login; a batch's rows are held in fixed buffers of about 20 KiB.
+pub const token_sweep_rows_max: u32 = 32;
+
+/// Time between two of the sweep's jobs, and before it tries again after a failed one.
+/// Reason: 32 rows a second moves 100,000 tokens in under an hour after a key rotation,
+/// while leaving the pool free for requests; and Postgres down costs one job a second.
+pub const token_sweep_interval_ns: u64 = 1 * std.time.ns_per_s;
+
 // ---- States, groups and permissions ------------------------------------------------
 
 /// Access states (member, blue, guest and so on). Reason: Alliance Auth installs use a

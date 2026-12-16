@@ -143,7 +143,9 @@ Zig's standard library, which is safe with random nonces.
   a token row can't be swapped. Startup requires a check value for every key in the key
   file and every key that token rows name, decrypts each one, and refuses to start when one
   is missing or doesn't match; it never skips the check. Only key generation creates a
-  check value: the installer's, and the rotation step's when it adds a new key.
+  check value: the first start of a fresh install (no check value and no token row at
+  all) writes one for each key in the file, and the rotation step writes one for the key
+  it adds (src/tokens/check.zig).
 - **Fixed sizes:** token buffers are fixed and sized by `token_size_max` in
   `src/constants.zig`; encrypt and decrypt work on one token at a time, and plaintext
   buffers are wiped with `std.crypto.secureZero` after use. The key never leaves the token

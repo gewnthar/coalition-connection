@@ -73,6 +73,8 @@
 //! over with `attachStorage` once startup has migrated the schema through it. The loop
 //! hands it its completions (their ids say so) and ticks it after its polls; a stop stops
 //! it at once, since no request waits on it yet, and `finished` waits for it to finish.
+//! What submits its jobs while serving (the token sweep, `attachStorageJobs`) is called
+//! before each of its ticks and handed every job it ended.
 //!
 //! Not yet: a 413 is sent and closed at once rather than after a moment's drain.
 
@@ -323,6 +325,8 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
         login: if (routing) ?*Routes else void,
         /// The Postgres driver, once `attachStorage` ran; void for a server without logins.
         storage: if (routing) ?*Storage else void,
+        /// What submits the driver's jobs while serving, once `attachStorageJobs` ran.
+        storage_jobs: if (routing) ?pg_driver.Jobs(IO) else void,
         counts: Counts,
 
         /// Sizes everything from the table and `buffers_count` response buffers, during
@@ -379,6 +383,7 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
                 .fallback_log = .{},
                 .login = if (routing) null else {},
                 .storage = if (routing) null else {},
+                .storage_jobs = if (routing) null else {},
                 .counts = .{},
             };
             assert(result.free[result.free_count - 1] == 0); // The first taken is buffer 0.
@@ -402,6 +407,15 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
             assert(self.storage == null and self.ticks == 0);
             assert(!storage.stopping and storage.io == self.io);
             self.storage = storage;
+        }
+
+        /// Hands the server what submits the Postgres driver's jobs while serving (the
+        /// token sweep), during startup, after `attachStorage` and before the first tick.
+        pub fn attachStorageJobs(self: *Self, jobs: pg_driver.Jobs(IO)) void {
+            comptime assert(routing);
+            assert(self.storage != null and self.storage_jobs == null);
+            assert(self.ticks == 0);
+            self.storage_jobs = jobs;
         }
 
         /// Frees what `init` took, during shutdown, once no connection is left and nothing
@@ -442,7 +456,8 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
                 // Idle: no byte of a request yet, so nothing is cut short.
                 if (self.table.get(conn.peer).state == .idle) conn.deadline = self.now;
             }
-            // No request waits on the storage's jobs yet, so it stops with the loop.
+            // No request waits on the storage's jobs, so it stops with the loop; a job still
+            // running ends with `error.ConnectionLost` and goes back to its owner.
             if (routing) {
                 if (self.storage) |storage| storage.stop(self.now);
             }
@@ -717,14 +732,25 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
             if (self.stopping and !login.driver_stopped and login.activeCount() == 0) login.stopDriver(self.now);
         }
 
-        /// Ticks the Postgres driver, and takes the jobs it ended: none is submitted while
-        /// serving yet, so only the migration's, already taken, could have been one.
+        /// Lets the jobs' owner submit, ticks the Postgres driver, and hands the owner every
+        /// job the driver ended. With no owner, nothing is submitted while serving.
         fn tickStorage(self: *Self) void {
             comptime assert(routing);
             const storage = self.storage orelse return;
+            const jobs = self.storage_jobs orelse {
+                storage.tick(self.now);
+                if (storage.nextDone()) |_| unreachable; // No job is submitted while serving.
+                assert(storage.waitingCount() == 0);
+                return;
+            };
+            assert(self.ticks > 0);
+            jobs.tick(jobs.context, storage, self.now);
             storage.tick(self.now);
-            if (storage.nextDone()) |_| unreachable; // No job is submitted while serving.
-            assert(storage.waitingCount() == 0);
+            var taken: u32 = 0;
+            while (taken < pg_driver.jobs_max) : (taken += 1) {
+                const done = storage.nextDone() orelse break;
+                jobs.done(jobs.context, done, self.now);
+            }
         }
 
         /// Writes `reply` into a buffer from the pool and sends it, or, with the pool empty

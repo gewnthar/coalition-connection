@@ -805,7 +805,8 @@ const config_rest = "    .eve_callback_url = \"https://auth.example.org/sso/call
     "    .valkey_password_file = \"/run/secrets/valkey-password\",\n" ++
     "    .ca_bundle_file = \"/etc/pki/tls/certs/ca-bundle.crt\",\n" ++
     "    .postgres_port = 5432,\n" ++
-    "    .postgres_password_file = \"/run/secrets/postgres-app-password\",\n";
+    "    .postgres_password_file = \"/run/secrets/postgres-app-password\",\n" ++
+    "    .token_key_file = \"/run/secrets/token-key\",\n";
 
 /// How a config input was made, so the result can be judged.
 const ConfigKind = enum(u8) { valid, mutated, random_bytes, random_tokens, many_fields, heavy };

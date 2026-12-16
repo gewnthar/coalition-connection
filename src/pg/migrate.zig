@@ -42,6 +42,7 @@ pub const Migration = struct { version: u32, sql: []const u8 };
 /// The schema, oldest first. The tables arrive with the slices that first use them.
 pub const schema = [_]Migration{
     .{ .version = 1, .sql = @import("../users/root.zig").schema_sql },
+    .{ .version = 2, .sql = @import("../tokens/store.zig").schema_sql },
 };
 
 /// Most bytes one migration's SQL may hold: far more than a schema change needs, and well

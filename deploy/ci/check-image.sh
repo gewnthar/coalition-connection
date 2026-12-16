@@ -37,6 +37,7 @@ cat > "$config/config.zon" <<'ZON'
     .ca_bundle_file = "/etc/coalition-connection/app/ca-bundle.pem",
     .postgres_port = 5432,
     .postgres_password_file = "/run/secrets/postgres-app-password",
+    .token_key_file = "/run/secrets/token-key",
 }
 ZON
 chown 0:0 "$config" "$config/config.zon"
@@ -48,8 +49,10 @@ chmod 0755 "$run"
 openssl rand -hex 32 > "$secrets/eve-client-secret"
 openssl rand -hex 32 > "$secrets/valkey-password"
 openssl rand -hex 32 > "$secrets/postgres-app-password"
-chown 10001:10001 "$secrets/eve-client-secret" "$secrets/valkey-password" "$secrets/postgres-app-password"
-chmod 0400 "$secrets/eve-client-secret" "$secrets/valkey-password" "$secrets/postgres-app-password"
+# The token key file: key ID 1, then 32 random bytes.
+{ printf '\001'; openssl rand 32; } > "$secrets/token-key"
+chown 10001:10001 "$secrets/eve-client-secret" "$secrets/valkey-password" "$secrets/postgres-app-password" "$secrets/token-key"
+chmod 0400 "$secrets/eve-client-secret" "$secrets/valkey-password" "$secrets/postgres-app-password" "$secrets/token-key"
 # Postgres's own: the superuser's password, the app role's, and the script that makes the
 # role, as postgres.container mounts them for the image's user, 999.
 postgres_secrets="$work/postgres-secrets"
@@ -136,10 +139,11 @@ esac
 
 # Before it said it was ready, the app brought the schema to its version, as its own role.
 # The superuser's password is read inside the container, never put on a command line here.
-schema=$(docker exec "$postgres_name" sh -c 'export PGPASSWORD=$(cat /run/secrets/postgres-password); exec psql -w -X -tA -h 127.0.0.1 -U coalition -d coalition -c "select (select max(version) from schema_migrations), (select pg_get_userbyid(relowner) from pg_class where oid = \$\$schema_migrations\$\$::regclass)"' 2>&1) ||
+# The token check wrote the key file's one key, ID 1, a check value.
+schema=$(docker exec "$postgres_name" sh -c 'export PGPASSWORD=$(cat /run/secrets/postgres-password); exec psql -w -X -tA -h 127.0.0.1 -U coalition -d coalition -c "select (select max(version) from schema_migrations), (select pg_get_userbyid(relowner) from pg_class where oid = \$\$schema_migrations\$\$::regclass), (select string_agg(key_id::text, \$\$,\$\$) from token_key_checks)"' 2>&1) ||
     true
-if [ "$schema" != '1|coalition_app' ]; then
-    echo "image check: the schema isn't at version 1, owned by the app's role: $schema" >&2
+if [ "$schema" != '2|coalition_app|1' ]; then
+    echo "image check: the schema isn't at version 2, owned by the app's role, with key 1's check value: $schema" >&2
     exit 1
 fi
 

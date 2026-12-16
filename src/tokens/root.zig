@@ -18,8 +18,11 @@
 //!   token_size_max: the longest token, and the size of every token buffer.
 //!   token_keys_max: keys in the key file, the current one and the previous one.
 //!
-//! The startup checks against stored rows (every key in use is present, every check value
-//! opens) and the bounded re-encrypt sweep use these calls once the token tables exist.
+//!   token_sweep_rows_max, token_sweep_interval_ns: the re-encrypt sweep's batches.
+//!
+//! The rows live in Postgres (store.zig, migration 2). Before serving, the server checks
+//! them against the key file (check.zig); while serving, the re-encrypt sweep moves rows
+//! off the previous key (sweep.zig).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -27,6 +30,9 @@ const linux = std.os.linux;
 
 pub const keys = @import("keys.zig");
 pub const seal = @import("seal.zig");
+pub const store = @import("store.zig");
+pub const check = @import("check.zig");
+pub const sweep = @import("sweep.zig");
 
 pub const Keys = keys.Keys;
 pub const Sealed = seal.Sealed;
@@ -69,4 +75,7 @@ test "tokens: after forbidCoreDumps, PR_GET_DUMPABLE reads 0" {
 test {
     _ = keys;
     _ = seal;
+    _ = store;
+    _ = check;
+    _ = sweep;
 }

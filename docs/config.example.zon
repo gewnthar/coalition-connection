@@ -33,4 +33,8 @@
     // deploy/postgres/app-role.sh gave the role on Postgres's first start.
     .postgres_port = 5432,
     .postgres_password_file = "/run/secrets/postgres-app-password",
+    // The token key file (a Podman secret, readable by the app's user alone): the keys
+    // pilots' stored tokens are encrypted with. Binary, 33 bytes per key: a key ID byte
+    // and 32 random bytes, the current key first, then at most one previous key.
+    .token_key_file = "/run/secrets/token-key",
 }
