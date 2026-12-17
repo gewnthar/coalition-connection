@@ -17,7 +17,7 @@ After=coalition-connection.service
 ContainerName=coalition-connection-nginx
 # The official nginx image's stable release, pinned by digest so it can't change under
 # the unit, and bumped by hand. deploy/README.md says how.
-Image=docker.io/library/nginx@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9
+Image=docker.io/library/nginx:1.30.9
 Pod=coalition-connection.pod
 
 # The image's unprivileged nginx user and group, which the app's config names as its
