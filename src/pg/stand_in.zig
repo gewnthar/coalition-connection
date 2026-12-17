@@ -64,7 +64,17 @@ pub const Options = struct {
     iterations: u32 = 4096,
     /// Appended to the client's nonce: printable, with no comma.
     server_nonce: []const u8 = "standInServerNonce",
+    /// The password salted with `salt` over `iterations` (PBKDF2), when the caller worked
+    /// it out once for every connection; otherwise each login works it out again.
+    salted: ?*const [key_size]u8 = null,
 };
+
+/// The password salted as SCRAM-SHA-256 stores it: PBKDF2-HMAC-SHA-256 over `salt`.
+pub fn saltedPassword(options: *const Options, out: *[key_size]u8) void {
+    assert(options.password.len > 0);
+    assert(options.iterations >= 4096);
+    std.crypto.pwhash.pbkdf2(out, options.password, &options.salt, options.iterations, HmacSha256) catch unreachable;
+}
 
 pub const Error = error{
     /// The client sent something Postgres would refuse outright.
@@ -462,7 +472,7 @@ pub const StandIn = struct {
         assert(auth_message.len > 0);
         assert(self.options.iterations >= 4096);
         var salted: [key_size]u8 = undefined;
-        std.crypto.pwhash.pbkdf2(&salted, self.options.password, &self.options.salt, self.options.iterations, HmacSha256) catch unreachable;
+        if (self.options.salted) |worked_out| salted = worked_out.* else saltedPassword(&self.options, &salted);
         var client_key: [key_size]u8 = undefined;
         HmacSha256.create(&client_key, "Client Key", &salted);
         var stored_key: [key_size]u8 = undefined;
@@ -896,8 +906,14 @@ fn serveProcess(listener: linux.fd_t, quit: linux.fd_t, options: Options, schema
         var conns: [process_connections_max]ProcessConn = @splat(.{});
         var schema: u32 = 0;
         var users: Users = .{};
+        var salted: [key_size]u8 = undefined;
     };
     static.schema = schema_start;
+    // Worked out once: the child answers every connection's login in turn, and a pool that
+    // opens all its connections at startup would otherwise wait for one PBKDF2 each.
+    saltedPassword(&options, &static.salted);
+    var served = options;
+    served.salted = &static.salted;
     var polls: u32 = 0;
     while (polls < process_polls_max) : (polls += 1) {
         var fds: [2 + process_connections_max]linux.pollfd = undefined;
@@ -908,7 +924,7 @@ fn serveProcess(listener: linux.fd_t, quit: linux.fd_t, options: Options, schema
         if (linux.errno(polled) == .INTR) continue;
         if (linux.errno(polled) != .SUCCESS) linux.exit_group(process_failed);
         if (fds[0].revents != 0) linux.exit_group(@intCast(@min(static.schema, process_failed - 1)));
-        if (fds[1].revents != 0) acceptProcess(listener, &static.conns, options, &static.schema, &static.users);
+        if (fds[1].revents != 0) acceptProcess(listener, &static.conns, served, &static.schema, &static.users);
         for (&static.conns, fds[2..]) |*conn, fd| {
             if (conn.fd >= 0 and fd.revents != 0) serveConn(conn);
         }
@@ -977,4 +993,20 @@ fn closeConn(conn: *ProcessConn) void {
     _ = linux.close(conn.fd);
     conn.* = .{};
     assert(conn.fd == -1);
+}
+
+test "stand-in: a salted password worked out once signs exactly as one worked out per login" {
+    var schema: u32 = 0;
+    const options: Options = .{ .user = "app", .database = "coalition", .password = "madeUpPostgresPassword0123456789" };
+    var salted: [key_size]u8 = undefined;
+    saltedPassword(&options, &salted);
+    var shared = options;
+    shared.salted = &salted;
+    const each: StandIn = .init(options, &schema);
+    const once: StandIn = .init(shared, &schema);
+    const message = "n=app,r=client,r=clientserver,s=c2FsdA==,i=4096,c=biws,r=clientserver";
+    try std.testing.expectEqualDeep(each.signatures(message), once.signatures(message));
+    // A different salted value signs differently, so the shared one is the one used.
+    salted[0] ^= 1;
+    try std.testing.expect(!std.mem.eql(u8, &each.signatures(message).proof, &once.signatures(message).proof));
 }
