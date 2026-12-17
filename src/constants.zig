@@ -15,9 +15,10 @@ const assert = std.debug.assert;
 /// the next power of two leaves headroom. Provisional.
 pub const users_max: u32 = 32_768;
 
-/// Characters one user may register, the main plus alts. Reason: covers heavy multi-boxers
-/// while bounding every per-user loop. Provisional.
-pub const characters_per_user_max: u32 = 64;
+/// Characters one user may register, the main plus alts. Reason: the heaviest multi-boxers
+/// run a few hundred characters across their accounts, and 256 still bounds every per-user
+/// loop. Provisional.
+pub const characters_per_user_max: u32 = 256;
 
 /// Characters across the whole install. Reason: eight per user on average, far below the
 /// per-user maximum, because most pilots register a handful. Provisional.
@@ -109,17 +110,29 @@ pub const sso_token_reply_size_max: u32 = 16 * 1024;
 pub const sso_exchanges_max: u32 = outgoing_workers_max - 1;
 
 /// How long a login or callback request may wait for its steps before it is answered 503.
-/// Reason: a callback waits on at most three Valkey commands, each ending by itself within
-/// the wait for a connection and the command timeout (3 s), and on the token exchange,
-/// which ends within the outgoing request timeout (30 s); 45 s covers all of them, so this
-/// only catches a step that never ends.
-pub const login_request_timeout_ns: u64 = 45 * std.time.ns_per_s;
+/// Reason: a callback waits on at most five Valkey commands, each ending by itself within
+/// the wait for a connection and the command timeout (3 s); on the token exchange, which
+/// ends within the outgoing request timeout (30 s); and on the link job, which ends within
+/// the wait for a Postgres connection and six query timeouts (32 s). 90 s covers all of
+/// them, so this only catches a step that never ends.
+pub const login_request_timeout_ns: u64 = 90 * std.time.ns_per_s;
+
+/// Link jobs the login routes hold at once (src/live/login.zig). Reason: a login holds one
+/// only while Postgres runs its few statements, milliseconds; 16 is more callbacks
+/// finishing in the same instant than a coalition makes, and one past them is answered
+/// 503 at once.
+pub const login_links_max: u32 = 16;
+
+/// The login routes' copy of one link job: the checked character, its row and the user's
+/// main's name, and the query's state. Reason: they come to under 640 bytes;
+/// src/live/login.zig checks it at compile time.
+pub const login_link_size_max: u32 = 640;
 
 /// The login routes' state for one waiting request, one per connection table entry.
-/// Reason: two tokens, a key, a code of `sso_code_size_max`, a session ID, a session's
-/// value and a character's name come to under 768 bytes; src/live/login.zig checks it at
-/// compile time.
-pub const login_wait_size_max: u32 = 768;
+/// Reason: two tokens, a key, a code of `sso_code_size_max`, two session IDs, a session's
+/// value, a main's name and the checked character come to under 1024 bytes;
+/// src/live/login.zig checks it at compile time.
+pub const login_wait_size_max: u32 = 1024;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
 /// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;
@@ -874,6 +887,11 @@ pub const memory_table = [_]MemoryRow{
         .size = login_command_size_max,
     },
     .{
+        .name = "Login routes' copy of a link job, one per job held",
+        .count = login_links_max,
+        .size = login_link_size_max,
+    },
+    .{
         .name = "Token exchange request and reply, one per exchange in flight",
         .count = sso_exchanges_max,
         .size = sso_exchange_request_size_max + sso_token_reply_size_max,
@@ -1036,11 +1054,13 @@ comptime {
     // login waits far less time than the session it starts lasts.
     assert(session_lifetime_seconds > 0 and session_lifetime_seconds <= valkey_expiry_seconds_max);
     assert(login_wait_seconds > 0 and login_wait_seconds < session_lifetime_seconds);
-    // A login request outlasts each of its steps, which end by themselves: three Valkey
-    // commands and the token exchange.
+    // A login request outlasts each of its steps, which end by themselves: five Valkey
+    // commands, the token exchange and the link job's six statements.
     assert(login_request_timeout_ns % tick_ns == 0);
-    assert(login_request_timeout_ns > 3 * (valkey_connection_wait_ns + valkey_command_timeout_ns) +
-        @as(u64, outgoing_request_timeout_ms) * std.time.ns_per_ms);
+    assert(login_request_timeout_ns > 5 * (valkey_connection_wait_ns + valkey_command_timeout_ns) +
+        @as(u64, outgoing_request_timeout_ms) * std.time.ns_per_ms +
+        postgres_connection_wait_ns + 6 * postgres_query_timeout_ns);
+    assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
     assert(sso_token_reply_size_max > sso_jwt_size_max);
@@ -1279,6 +1299,7 @@ test "constants: the real memory table counts every planned buffer" {
         outgoing_ca_bundle_bytes_max +
         connections * login_wait_size_max +
         @as(u64, valkey_commands_max) * login_command_size_max +
+        @as(u64, login_links_max) * login_link_size_max +
         @as(u64, sso_exchanges_max) * (sso_exchange_request_size_max + sso_token_reply_size_max) +
         sso_keys_reply_size_max +
         @as(u64, postgres_connections_max) * postgres_message_size_max +
@@ -1289,6 +1310,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 22), rows);
+    try std.testing.expectEqual(@as(u32, 23), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

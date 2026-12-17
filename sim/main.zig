@@ -110,8 +110,9 @@ const pinned = struct {
     const sso_keys: Pin = .{ .trace = 0x2e13576d44676af6, .counts = 0xac6a668711c4752c };
     /// Added with the Valkey loop workload.
     const valkey_loop: Pin = .{ .trace = 0x7426f3620e740470, .counts = 0x6fb78808b664131e };
-    /// Added with the login workload.
-    const login: Pin = .{ .trace = 0x12e1e15cae7daf7e, .counts = 0x86bdbc967756c65e };
+    /// Added with the login workload; moved when callbacks began linking characters in
+    /// Postgres, which restarts now and then.
+    const login: Pin = .{ .trace = 0x2046efd1f042598d, .counts = 0x6cb5586c58dc215a };
     /// Added with the Postgres loop workload.
     const pg_loop: Pin = .{ .trace = 0x2d9cd44758b52031, .counts = 0x6c81265bbaa3fae7 };
 };
@@ -588,11 +589,13 @@ fn runLogin(seed: u64) SimError!void {
         return err;
     };
     std.debug.print("sim: login pilots={d} redirects={d} sessions={d} refused={d} unavailable={d} forged={d} replays={d}\n", .{ l.pilots, l.redirects, l.sessions, l.refused, l.unavailable, l.forged, l.replays });
-    std.debug.print("sim: login sso_outages={d} valkey_crashes={d} timed_out={d} ticks={d}\n", .{ l.sso_outages, l.valkey_crashes, l.timed_out, l.ticks });
+    std.debug.print("sim: login sso_outages={d} valkey_crashes={d} postgres_restarts={d} timed_out={d} ticks={d}\n", .{
+        l.sso_outages, l.valkey_crashes, l.postgres_restarts, l.timed_out, l.ticks,
+    });
     assert(l.sessions <= l.redirects and l.redirects <= l.pilots);
     if (seed == pinned_seed) {
         // The pinned run reaches every outcome.
-        const reached = [_]u64{ l.sessions, l.refused, l.unavailable, l.forged, l.replays, l.sso_outages, l.valkey_crashes };
+        const reached = [_]u64{ l.sessions, l.refused, l.unavailable, l.forged, l.replays, l.sso_outages, l.valkey_crashes, l.postgres_restarts };
         for (reached) |count| if (count == 0) return error.InvariantBroken;
     }
     try checkPinned(seed, "login", "trace", l.trace, pinned.login.trace);

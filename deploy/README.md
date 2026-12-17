@@ -189,11 +189,11 @@ EVE's certificates; `check-host.sh` checks the host has one.
 
 The unit keeps Podman's default seccomp profile, and the host keeps its io_uring setting.
 Where either refuses io_uring (AlmaLinux 10 does by default), the server logs one line
-saying so and serves on epoll. A stop drains every connection, which takes up to 236 s
-with the default timeouts and the login's 45 s waits, so Podman waits 250 s before killing
+saying so and serves on epoll. A stop drains every connection, which takes up to 281 s
+with the default timeouts and the login's 90 s waits, so Podman waits 300 s before killing
 it and systemd waits longer. On a shutdown, though, the service user's whole systemd instance
 (`user@<uid>.service`) is stopped within its own timeout, 120 s by default, which cuts a
-long drain short; a root drop-in raising that unit's `TimeoutStopSec=` above 280 s keeps
+long drain short; a root drop-in raising that unit's `TimeoutStopSec=` above 330 s keeps
 it whole. nginx starts after the app, so when both stop together, as on a shutdown,
 systemd stops nginx first and nothing new arrives while the app drains; stopping or
 restarting the app alone leaves nginx running, answering with errors until it is back.
@@ -226,7 +226,7 @@ change under the unit. To move to a newer stable release, put the digest of the 
 `docker.io/library/nginx:stable` in its `Image=` line (`podman image inspect` or
 `docker buildx imagetools inspect` shows it) and open a pull request. CI's `deploy-check`
 job pulls the pinned image and checks that it is a stable release (an even minor version)
-at 1.30.8 or later; runs `nginx -t` in it with the unit's user, groups, capabilities,
+at 1.30.9 or later; runs `nginx -t` in it with the unit's user, groups, capabilities,
 read-only root and file modes; checks the config's rules (`ci/check-nginx.sh`); and runs
 Quadlet's dry run on the units. It also prints the digest the stable tag names that day.
 
@@ -237,7 +237,15 @@ Quadlet's dry run on the units. It also prints the digest the stable tag names t
 newer patch release, put the digest of the new `docker.io/library/postgres:18` or
 `docker.io/valkey/valkey:9` in the unit's `Image=` line and open a pull request. CI's
 `deploy-check` job pulls each pinned image, checks its major release and that its user is
-999, and prints the digest each tag names that day. A new major release of Postgres needs
+999, checks that Valkey is release 9.1.5 or later, and prints the digest each tag names
+that day.
+
+## Bumping by tag first
+
+Without a registry at hand, a bump to any of the three images can set the new release's
+tag in the unit's `Image=` line first (`docker.io/valkey/valkey:9.1.5`, say). CI's
+`deploy-check` job prints what each unit's own `Image=` names, then fails, since the pin
+isn't a digest yet; a second commit on the same pull request pins the digest it printed. A new major release of Postgres needs
 its data upgraded first, so it is a change of its own, never a bump.
 
 ## The Cloudflare ranges

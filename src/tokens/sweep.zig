@@ -43,7 +43,8 @@ const Keys = keys_file.Keys;
 const rows_max = store.sweep_rows_max;
 const interval_ns = constants.token_sweep_interval_ns;
 
-/// The tag the sweep's jobs carry; the only jobs submitted while serving.
+/// The tag the sweep's jobs carry: below 16 bits, so it is never one of the login's
+/// (src/live/login.zig), the only other jobs submitted while serving.
 pub const job_tag: u64 = 0x5eeb;
 
 pub const Error = store.RowError || query.Error || io.RandomError || error{

@@ -252,6 +252,9 @@ jobs:
           # failed check below shows it. Informational: a registry hiccup here fails nothing.
           docker buildx imagetools inspect docker.io/library/nginx:stable | sed -n '1,3p' || true
           image=$(sed -n 's/^Image=//p' deploy/nginx.container)
+          # And what the unit's own pin names, so a bump can set a release's tag first and
+          # pin the digest printed here.
+          docker buildx imagetools inspect "$image" | sed -n '1,3p' || true
           case "$image" in
             docker.io/library/nginx@sha256:????????????????????????????????????????????????????????????????) ;;
             *) echo "nginx.container must pin the official image by digest, found: $image" >&2; exit 1 ;;
@@ -262,7 +265,7 @@ jobs:
           cat "$RUNNER_TEMP/version"
           version=$(sed -n 's|^nginx version: nginx/||p' "$RUNNER_TEMP/version")
           echo "pinned: $image, nginx $version"
-          # A stable branch (an even minor version), at 1.30.8 or later.
+          # A stable branch (an even minor version), at 1.30.9 or later.
           if ! [[ $version =~ ^1\.([0-9]+)\.([0-9]+)$ ]]; then
             echo "can't read nginx's version: $version" >&2
             exit 1
@@ -273,8 +276,8 @@ jobs:
             echo "nginx $version is a mainline release, not a stable one" >&2
             exit 1
           fi
-          if [ "$minor" -lt 30 ] || { [ "$minor" -eq 30 ] && [ "$patch" -lt 8 ]; }; then
-            echo "nginx $version is older than 1.30.8" >&2
+          if [ "$minor" -lt 30 ] || { [ "$minor" -eq 30 ] && [ "$patch" -lt 9 ]; }; then
+            echo "nginx $version is older than 1.30.9" >&2
             exit 1
           fi
 
@@ -283,13 +286,16 @@ jobs:
           set -euo pipefail
           # $1 the unit, $2 the repository, $3 the tag its pin follows, $4 the version
           # command, $5 the version line's pattern, $6 the image's user, which the unit runs
-          # as 999.
+          # as 999, and optionally $7 and $8, the lowest minor and patch release taken.
           # For bumping the pins by hand: what each tag names today, printed first so a
           # failed check below shows both. Informational: a registry hiccup here fails nothing.
           docker buildx imagetools inspect docker.io/library/postgres:18 | sed -n '1,3p' || true
           docker buildx imagetools inspect docker.io/valkey/valkey:9 | sed -n '1,3p' || true
           check_image() {
             image=$(sed -n 's/^Image=//p' "deploy/$1")
+            # What the unit's own pin names, so a bump can set a release's tag first and pin
+            # the digest printed here.
+            docker buildx imagetools inspect "$image" | sed -n '1,3p' || true
             case "$image" in
               "$2"@sha256:????????????????????????????????????????????????????????????????) ;;
               *) echo "$1 must pin $2 by digest, found: $image" >&2; exit 1 ;;
@@ -301,6 +307,13 @@ jobs:
               echo "$1's image isn't release $3: $version" >&2
               exit 1
             fi
+            # $7 and $8, when given, the floor's minor and patch release, which $5 captures.
+            if [ $# -eq 8 ]; then
+              if [ "${BASH_REMATCH[1]}" -lt "$7" ] || { [ "${BASH_REMATCH[1]}" -eq "$7" ] && [ "${BASH_REMATCH[2]}" -lt "$8" ]; }; then
+                echo "$1's image is older than $3.$7.$8: $version" >&2
+                exit 1
+              fi
+            fi
             ids=$(docker run --rm --entrypoint id "$image" -u "$6"):$(docker run --rm --entrypoint id "$image" -g "$6")
             if [ "$ids" != 999:999 ]; then
               echo "$1 runs as 999:999, but the image's $6 user is $ids" >&2
@@ -308,7 +321,7 @@ jobs:
             fi
           }
           check_image postgres.container docker.io/library/postgres 18 postgres '^postgres \(PostgreSQL\) 18\.[0-9]+' postgres
-          check_image valkey.container docker.io/valkey/valkey 9 valkey-server '^Valkey server v=9\.[0-9]+\.[0-9]+ ' valkey
+          check_image valkey.container docker.io/valkey/valkey 9 valkey-server '^Valkey server v=9\.([0-9]+)\.([0-9]+) ' valkey 1 5
 
       - name: Valkey's ACL gives the app's user only what the app sends
         run: |
@@ -469,18 +482,18 @@ jobs:
           app_has '^Requires=.*valkey\.service' "a start that requires Valkey"
           app_has '^After=.*postgres\.service' "a start after Postgres"
           app_has '^After=.*valkey\.service' "a start after Valkey"
-          app_has '(^| )--stop-timeout[= ]250( |$)' "Podman's 250 s wait for a graceful stop"
+          app_has '(^| )--stop-timeout[= ]300( |$)' "Podman's 300 s wait for a graceful stop"
           app_has '^ExecStartPre=/usr/bin/install -m 0644 /etc/pki/ca-trust/extracted/pem/tls-ca-bundle\.pem %h/\.config/coalition-connection/app/ca-bundle\.pem$' "the host's CA bundle copied beside the config"
           app_has ' /etc/coalition-connection/app/config\.zon$' "the config file as its argument"
-          # A graceful stop takes up to 236 s with the default timeouts and the login's wait;
-          # Podman waits 250 s and systemd must wait longer than Podman.
+          # A graceful stop takes up to 281 s with the default timeouts and the login's wait;
+          # Podman waits 300 s and systemd must wait longer than Podman.
           # systemd takes the last TimeoutStopSec= line.
           stop=$(sed -n 's/^TimeoutStopSec=//p' "$RUNNER_TEMP/app.service" | tail -n 1)
           case "$stop" in
             '' | *[!0-9]*) echo "coalition-connection.service's TimeoutStopSec isn't plain seconds: '$stop'" >&2; exit 1 ;;
           esac
-          if [ "$stop" -le 250 ]; then
-            echo "coalition-connection.service's TimeoutStopSec ($stop) must be above its 250 s stop timeout" >&2
+          if [ "$stop" -le 300 ]; then
+            echo "coalition-connection.service's TimeoutStopSec ($stop) must be above its 300 s stop timeout" >&2
             exit 1
           fi
           # Never privileged, never unlabeled, never a port of its own, never a changed seccomp
