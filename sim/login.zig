@@ -1,15 +1,16 @@
 //! Login workload for the simulation run.
 //!
 //! The server loop with the login routes (src/live/server.zig, `LoginServer`) runs over the
-//! scripted Valkey and SSO in src/live/login_world.zig, every operation delayed by a drawn
+//! scripted Valkey, Postgres and SSO in src/live/login_world.zig, every operation delayed by a drawn
 //! number of ticks. Pilots come one after another: each asks for /login on a connection of
 //! its own, then brings EVE's callback back with the state from its login cookie, a code
 //! and that cookie, on another. Some pilots dawdle on EVE's page before the callback, and
 //! some bring it without the cookie, or twice.
 //!
 //! The script: SSO goes down in spells (every exchange and key fetch fails as a timeout
-//! would), and Valkey crashes (losing its store, resetting every connection) and refuses
-//! connects for a while. No outage starts after `calm_from`.
+//! would), Valkey crashes (losing its store, resetting every connection) and refuses
+//! connects for a while, and Postgres restarts (resetting every connection, keeping its
+//! rows) and refuses connects for a while. No outage starts after `calm_from`.
 //!
 //! Checked as the run goes:
 //!   - every request is answered, within the login's timeout and a write deadline;
@@ -17,10 +18,13 @@
 //!     these;
 //!   - a callback without its cookie, or a second one with the same state, is 400;
 //!   - a callback answered 302 home saw SSO up after it arrived, and its session is in
-//!     Valkey, naming the character, unless Valkey crashed since;
+//!     Valkey, naming the user the character is linked to in Postgres (the first, since
+//!     every pilot logs in as the same character) and its name, unless Valkey crashed
+//!     since;
 //!   - a callback is refused 400 only after a crash lost its login;
 //!   - once every outage is over and the keys have had time to load, every pilot logs in;
-//!   - at the end, the stop ends every connection and the driver, and the table is empty.
+//!   - at the end, the stop ends every connection and both drivers, the table is empty,
+//!     and Postgres holds the one character, the main of user 1.
 //! Each answer folds into a trace hash, and the workload runs twice per seed: both runs
 //! must match, count for count.
 
@@ -46,6 +50,7 @@ const Login = Server.Login;
 
 const clients: u32 = 4;
 const slots: u32 = 2;
+const pg_slots: u32 = 1;
 const ticks_total: u32 = 40_000;
 /// No outage starts from here on.
 const calm_from: u32 = 24_000;
@@ -70,6 +75,7 @@ pub const Counts = struct {
     replays: u64 = 0,
     sso_outages: u64 = 0,
     valkey_crashes: u64 = 0,
+    postgres_restarts: u64 = 0,
     timed_out: u64 = 0,
     trace: u64 = fnv_offset,
 };
@@ -86,6 +92,7 @@ const Workload = struct {
     cache: keys.Cache,
     outgoing: Login.Outgoing,
     driver: Login.Driver,
+    storage: Server.Storage,
     login: Login,
     server: Server,
     counts: Counts,
@@ -99,6 +106,7 @@ const Workload = struct {
     /// When the current outage ends.
     sso_back_at: u64,
     valkey_back_at: u64,
+    postgres_back_at: u64,
     releases: u64,
     /// A pilot may dawdle on EVE's login page: its callback comes no sooner than this.
     callback_at: u64,
@@ -115,7 +123,7 @@ fn fold(w: *Workload, value: u64) void {
 fn setUp(w: *Workload, seed: u64) Error!void {
     w.startup = .init(std.heap.page_allocator, 64 * 1024 * 1024);
     w.gpa = w.startup.allocator();
-    w.table = connections.Table.initReserved(w.gpa, clients + slots, slots) catch return error.InvariantBroken;
+    w.table = connections.Table.initReserved(w.gpa, clients + slots + pg_slots, slots + pg_slots) catch return error.InvariantBroken;
     w.world = .init(&w.table, seed);
     w.world.delay_max = delay_max;
     w.pool = .{ .world = &w.world };
@@ -123,15 +131,26 @@ fn setUp(w: *Workload, seed: u64) Error!void {
     w.outgoing = .{ .pool = &w.pool, .cache = &w.cache };
     const valkey: cc.valkey.driver.Settings = .{ .address = io.Address.ipv4(.{ 127, 0, 0, 1 }, 6379), .username = "app", .password = "pw", .size = slots };
     w.driver = Login.Driver.init(&w.startup, &w.world, &w.table, valkey) catch return error.InvariantBroken;
+    const postgres: cc.pg.driver.Settings = .{
+        .address = io.Address.ipv4(.{ 127, 0, 0, 1 }, world_type.postgres_port),
+        .user = world_type.postgres_options.user,
+        .database = world_type.postgres_options.database,
+        .password = world_type.postgres_password,
+        .size = pg_slots,
+    };
+    w.storage = Server.Storage.init(&w.startup, &w.world, &w.table, postgres) catch return error.InvariantBroken;
     const settings = login_type.Settings.init(vectors.client_id, "s", callback_url, vectors.now, 0) catch return error.InvariantBroken;
-    w.login = Login.init(&w.startup, &w.world, &w.driver, &w.outgoing, &w.cache, clients + slots, settings) catch return error.InvariantBroken;
+    w.login = Login.init(&w.startup, &w.world, &w.driver, &w.outgoing, &w.cache, w.table.capacity(), settings) catch return error.InvariantBroken;
     w.server = Server.init(&w.startup, &w.world, &w.table, 3, 2, .{ .login_ns = settings.timeout_ns }) catch return error.InvariantBroken;
     w.server.attachLogin(&w.login);
+    w.server.attachStorage(&w.storage);
+    w.login.attachStorage(&w.storage);
     w.startup.finishStartup();
     w.counts = .{};
     w.phase = .idle;
     w.sso_back_at = 0;
     w.valkey_back_at = 0;
+    w.postgres_back_at = 0;
     w.releases = 0;
     w.callback_at = 0;
     w.forged = false;
@@ -142,6 +161,7 @@ fn tearDown(w: *Workload) void {
     w.startup.beginShutdown();
     w.server.deinit(w.gpa);
     w.login.deinit(w.gpa);
+    w.storage.deinit(w.gpa);
     w.driver.deinit(w.gpa);
     w.table.deinit(w.gpa);
 }
@@ -152,7 +172,14 @@ fn script(w: *Workload) void {
     assert(tick <= ticks_total);
     if (w.pool.sso_down and tick >= w.sso_back_at) w.pool.sso_down = false;
     if (w.world.valkey_down and tick >= w.valkey_back_at) w.world.valkey_down = false;
+    if (w.world.postgres_down and tick >= w.postgres_back_at) w.world.postgres_down = false;
     if (tick >= calm_from) return;
+    if (!w.world.postgres_down and w.world.draw(3_000) == 0) {
+        w.world.restartPostgres();
+        w.world.postgres_down = true;
+        w.postgres_back_at = tick + 50 + w.world.draw(400);
+        w.counts.postgres_restarts += 1;
+    }
     if (!w.pool.sso_down and w.world.draw(2_000) == 0) {
         w.pool.sso_down = true;
         w.sso_back_at = tick + 100 + w.world.draw(3_000);
@@ -241,8 +268,7 @@ fn answeredCallback(w: *Workload, sent: []const u8, status: u16, calm: bool) Err
             const id: session.Id = cookie[0..session.id_len].*;
             const stored = w.world.valueOf(&session.keyFor(&id));
             if (!w.crashed_since) {
-                var value: [session.value_size_max]u8 = undefined;
-                const want = std.fmt.bufPrint(&value, "{d} {s}", .{ world_type.character_id, world_type.character_name }) catch unreachable;
+                const want = "1 " ++ world_type.character_name;
                 if (stored == null or !std.mem.eql(u8, stored.?, want)) return error.InvariantBroken;
             }
             // Now and then the pilot's browser sends the same callback again.
@@ -295,7 +321,7 @@ fn runOnce(seed: u64, w: *Workload) Error!Counts {
     try setUp(w, seed);
     while (w.world.tick < ticks_total) try step(w);
     // Everything is calm by now, so the last pilots logged in.
-    if (w.pool.sso_down or w.world.valkey_down) return error.InvariantBroken;
+    if (w.pool.sso_down or w.world.valkey_down or w.world.postgres_down) return error.InvariantBroken;
     w.server.stop();
     w.world.arrive("", true);
     var tick: u32 = 0;
@@ -305,7 +331,9 @@ fn runOnce(seed: u64, w: *Workload) Error!Counts {
         _ = w.server.tick();
         w.server.checkInvariants();
     }
-    if (w.table.count() != 0 or !w.driver.finished()) return error.InvariantBroken;
+    if (w.table.count() != 0 or !w.driver.finished() or !w.storage.finished()) return error.InvariantBroken;
+    const linked = w.world.users.characterRow(world_type.character_id) orelse return error.InvariantBroken;
+    if (linked.user != 1 or w.world.users.userRow(1).?.main != world_type.character_id) return error.InvariantBroken;
     w.counts.ticks = w.world.tick;
     w.counts.timed_out = w.login.counts.timed_out;
     const counts = w.counts;

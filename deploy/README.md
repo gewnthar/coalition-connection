@@ -189,11 +189,11 @@ EVE's certificates; `check-host.sh` checks the host has one.
 
 The unit keeps Podman's default seccomp profile, and the host keeps its io_uring setting.
 Where either refuses io_uring (AlmaLinux 10 does by default), the server logs one line
-saying so and serves on epoll. A stop drains every connection, which takes up to 236 s
-with the default timeouts and the login's 45 s waits, so Podman waits 250 s before killing
+saying so and serves on epoll. A stop drains every connection, which takes up to 281 s
+with the default timeouts and the login's 90 s waits, so Podman waits 300 s before killing
 it and systemd waits longer. On a shutdown, though, the service user's whole systemd instance
 (`user@<uid>.service`) is stopped within its own timeout, 120 s by default, which cuts a
-long drain short; a root drop-in raising that unit's `TimeoutStopSec=` above 280 s keeps
+long drain short; a root drop-in raising that unit's `TimeoutStopSec=` above 330 s keeps
 it whole. nginx starts after the app, so when both stop together, as on a shutdown,
 systemd stops nginx first and nothing new arrives while the app drains; stopping or
 restarting the app alone leaves nginx running, answering with errors until it is back.

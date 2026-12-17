@@ -152,7 +152,7 @@ const serve_ticks_max: u64 = std.math.maxInt(u64);
 const stop_margin_ns: u64 = std.time.ns_per_s;
 
 /// The stop's whole bound: `Settings.stopNs` and `stop_margin_ns`. With the default
-/// timeouts and the login's 45 s waits it is 236 s, which the app's Quadlet unit waits out
+/// timeouts and the login's 90 s waits it is 281 s, which the app's Quadlet unit waits out
 /// before it kills the server (deploy/coalition-connection.container; a test below checks
 /// the unit against it). The login's exchanges and its signing key fetch end within the
 /// outgoing request timeout, well inside the write deadlines' drops that follow a wait.
@@ -739,7 +739,7 @@ fn Serving(comptime IO: type) type {
         migration: cc.pg.driver.MigrationExchange(Migrator),
         /// The token rows' check against the key file, run once the schema is migrated.
         token_check: cc.tokens.check.Job,
-        /// The re-encrypt sweep, which submits the only jobs while serving.
+        /// The re-encrypt sweep, which submits jobs while serving beside the login's.
         sweep: Sweep,
 
         /// Sets up the components (`open`), ends startup, checks the listener and says the
@@ -770,6 +770,8 @@ fn Serving(comptime IO: type) type {
             };
             if (stopped_checking) return self.closeUnserved(startup, stop);
             self.server.attachStorage(&self.storage);
+            // The schema is migrated: the login links characters through the same driver.
+            self.login.attachStorage(&self.storage);
             self.sweep = .init(&self.io, &outbound.token_keys, self.io.now());
             self.server.attachStorageJobs(self.sweep.jobs());
             announceReady(self.listener.socket, self.listener.path()) catch |err| {

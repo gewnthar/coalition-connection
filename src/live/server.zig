@@ -72,9 +72,10 @@
 //! Storage: a login server may also hold the Postgres driver (src/pg/driver.zig), handed
 //! over with `attachStorage` once startup has migrated the schema through it. The loop
 //! hands it its completions (their ids say so) and ticks it after its polls; a stop stops
-//! it at once, since no request waits on it yet, and `finished` waits for it to finish.
-//! What submits its jobs while serving (the token sweep, `attachStorageJobs`) is called
-//! before each of its ticks and handed every job it ended.
+//! it beside the Valkey driver, once no wait is left, and `finished` waits for it to
+//! finish. The login submits its own jobs, and each that ends goes back to it; what
+//! else submits jobs while serving (the token sweep, `attachStorageJobs`) is called before
+//! each of the driver's ticks and handed every other job it ended.
 //!
 //! Not yet: a 413 is sent and closed at once rather than after a moment's drain.
 
@@ -456,11 +457,6 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
                 // Idle: no byte of a request yet, so nothing is cut short.
                 if (self.table.get(conn.peer).state == .idle) conn.deadline = self.now;
             }
-            // No request waits on the storage's jobs, so it stops with the loop; a job still
-            // running ends with `error.ConnectionLost` and goes back to its owner.
-            if (routing) {
-                if (self.storage) |storage| storage.stop(self.now);
-            }
             // The accept in flight, if any, is the only operation the stop leaves to finish
             // on its own; the caller ends it.
             assert(self.accept == null or (self.accept.? & index_mask) == accept_index);
@@ -730,26 +726,32 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
                 self.startReply(index, .{ .login = after });
             }
             if (self.stopping and !login.driver_stopped and login.activeCount() == 0) login.stopDriver(self.now);
+            // The storage stops beside the Valkey driver, once no callback can still link; a
+            // sweep job still running ends with `error.ConnectionLost` and goes back to it.
+            if (self.storage) |storage| {
+                if (login.driver_stopped and !storage.stopping) storage.stop(self.now);
+            }
         }
 
-        /// Lets the jobs' owner submit, ticks the Postgres driver, and hands the owner every
-        /// job the driver ended. With no owner, nothing is submitted while serving.
+        /// Lets the jobs' owner submit, ticks the Postgres driver, and hands every job the
+        /// driver ended to the login when it is the login's, or else to the jobs' owner.
         fn tickStorage(self: *Self) void {
             comptime assert(routing);
             const storage = self.storage orelse return;
-            const jobs = self.storage_jobs orelse {
-                storage.tick(self.now);
-                if (storage.nextDone()) |_| unreachable; // No job is submitted while serving.
-                assert(storage.waitingCount() == 0);
-                return;
-            };
+            const login = self.login.?;
             assert(self.ticks > 0);
-            jobs.tick(jobs.context, storage, self.now);
+            if (self.storage_jobs) |jobs| jobs.tick(jobs.context, storage, self.now);
             storage.tick(self.now);
             var taken: u32 = 0;
             while (taken < pg_driver.jobs_max) : (taken += 1) {
                 const done = storage.nextDone() orelse break;
-                jobs.done(jobs.context, done, self.now);
+                if (login.holdsJob(done.tag)) {
+                    login.onStored(done);
+                } else {
+                    // Only the login and the jobs' owner submit while serving.
+                    const jobs = self.storage_jobs.?;
+                    jobs.done(jobs.context, done, self.now);
+                }
             }
         }
 

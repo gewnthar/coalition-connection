@@ -1,11 +1,13 @@
-//! A scripted world for the login routes' tests and simulation: one Valkey host and EVE's
-//! SSO, behind the calls the login makes. Not used by the server.
+//! A scripted world for the login routes' tests and simulation: one Valkey host, one
+//! Postgres and EVE's SSO, behind the calls the login makes. Not used by the server.
 //!
 //! `World` is an I/O type for the Valkey driver: it takes connects, sends, receives,
 //! drops, cancels and releases, counted on a real connection table with the calls the
 //! real I/O types make, and completes each after a delay drawn from a seeded stream. The
 //! scripted Valkey reads each command from the bytes sent, keeps a small store and
-//! answers it. `Pool` is the outgoing pool: it answers EVE's signing key request with the
+//! answers it. A connect to `postgres_port` reaches a stand-in Postgres
+//! (src/pg/stand_in.zig) whose users and characters every connection shares, so the
+//! login's links run against it. `Pool` is the outgoing pool: it answers EVE's signing key request with the
 //! test key (sso/jwt_vectors.zig) and a token exchange with a token that key signed, after
 //! a drawn delay. Either side can be taken down: Valkey refuses connects and resets every
 //! connection; SSO fails every request as a timeout would.
@@ -26,6 +28,12 @@ const pool_type = @import("../net/pool.zig");
 const tls = @import("../net/tls.zig");
 const keys = @import("../sso/keys.zig");
 const vectors = @import("../sso/jwt_vectors.zig");
+const stand_in = @import("../pg/stand_in.zig");
+
+/// Where the world's Postgres listens, and what it takes to log in there.
+pub const postgres_port: u16 = 5432;
+pub const postgres_password = "madeUpPostgresPassword0123456789";
+pub const postgres_options: stand_in.Options = .{ .user = "app", .database = "coalition", .password = postgres_password };
 
 /// The character the vectors' token names.
 pub const character_id: u64 = 2112625428;
@@ -54,6 +62,8 @@ const Conn = struct {
     broken: bool = false,
     /// A cancel reached it: its operations end with Canceled, as on the real types.
     canceled: bool = false,
+    /// A connection to the world's Postgres: what it sends goes to this stand-in.
+    postgres: ?stand_in.StandIn = null,
     /// Bytes sent and not yet read as a command, and the answers not yet received.
     input: [output_max]u8 = undefined,
     input_len: u32 = 0,
@@ -75,6 +85,10 @@ pub const World = struct {
     /// Completions come 0 to this many ticks after their submission.
     delay_max: u32 = 0,
     valkey_down: bool = false,
+    postgres_down: bool = false,
+    /// The stand-in Postgres's schema version and its users and characters.
+    schema: u32 = 0,
+    users: stand_in.Users = .{},
     pending: [pending_max]Pending = undefined,
     pending_count: u32 = 0,
     conns: [conns_max]Conn = @splat(.{}),
@@ -181,10 +195,19 @@ pub const World = struct {
     pub fn crash(self: *World) void {
         assert(self.pending_count <= pending_max);
         for (&self.conns) |*conn| {
-            if (conn.peer != null and !conn.client) conn.broken = true;
+            if (conn.peer != null and !conn.client and conn.postgres == null) conn.broken = true;
         }
         self.store = @splat(.{});
         assert(self.storeCount() == 0);
+    }
+
+    /// Postgres restarts: every connection to it resets; its rows stay.
+    pub fn restartPostgres(self: *World) void {
+        assert(self.pending_count <= pending_max);
+        for (&self.conns) |*conn| {
+            if (conn.peer != null and conn.postgres != null) conn.broken = true;
+        }
+        for (self.conns) |conn| assert(conn.peer == null or conn.postgres == null or conn.broken);
     }
 
     pub fn storeCount(self: *const World) u32 {
@@ -238,11 +261,15 @@ pub const World = struct {
     fn resultOf(self: *World, pending: *const Pending) ?io.Result {
         if (pending.due > self.tick) return null;
         switch (pending.submission.operation) {
-            .connect => return .{ .connect = self.connected() },
+            .connect => |connect| return .{ .connect = self.connected(connect.address) },
             .send => |send| {
                 const conn = self.connOf(send.peer);
                 if (conn.canceled) return .{ .send = error.Canceled };
                 if (conn.broken) return .{ .send = error.PeerDown };
+                if (conn.postgres != null) {
+                    takePostgres(conn, send.bytes);
+                    return .{ .send = @intCast(send.bytes.len) };
+                }
                 if (conn.client) {
                     assert(conn.input_len + send.bytes.len <= output_max);
                     @memcpy(conn.input[conn.input_len..][0..send.bytes.len], send.bytes);
@@ -291,16 +318,35 @@ pub const World = struct {
         return peer;
     }
 
-    fn connected(self: *World) io.ConnectError!io.PeerId {
+    fn connected(self: *World, address: io.Address) io.ConnectError!io.PeerId {
         assert(self.table.count() <= self.table.capacity());
-        if (self.valkey_down) return error.Refused;
+        const postgres = address.port == postgres_port;
+        if (if (postgres) self.postgres_down else self.valkey_down) return error.Refused;
         const conn = for (&self.conns) |*conn| {
             if (conn.peer == null) break conn;
         } else unreachable; // One per table entry.
         self.sockets += 1;
         const peer = try self.table.acquireConnected(self.sockets);
         conn.* = .{ .peer = peer };
+        if (postgres) {
+            conn.postgres = .init(postgres_options, &self.schema);
+            conn.postgres.?.users = &self.users;
+        }
         return peer;
+    }
+
+    /// Takes bytes sent to Postgres, and answers every whole message in them.
+    fn takePostgres(conn: *Conn, bytes: []const u8) void {
+        assert(conn.postgres != null and !conn.client);
+        assert(conn.input_len + bytes.len <= output_max);
+        @memcpy(conn.input[conn.input_len..][0..bytes.len], bytes);
+        conn.input_len += @intCast(bytes.len);
+        var output: stand_in.Output = .{ .buffer = conn.output[conn.output_len..] };
+        // The driver sends only what Postgres takes, and the answers fit the buffer.
+        const taken = conn.postgres.?.feed(conn.input[0..conn.input_len], &output) catch unreachable;
+        conn.output_len += output.length;
+        @memmove(conn.input[0 .. conn.input_len - taken], conn.input[taken..conn.input_len]);
+        conn.input_len -= taken;
     }
 
     /// Takes bytes sent, and answers every whole command in them.

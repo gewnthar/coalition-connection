@@ -8,10 +8,13 @@
 //!   EVE sent back against that cookie, takes the verifier out of Valkey once (GET, then
 //!   DEL), exchanges the code and the verifier for tokens at EVE's token endpoint over the
 //!   outgoing pool, checks the access token against EVE's signing keys (sso/keys.zig),
-//!   starts a session in Valkey (sessions/session.zig) and redirects home with the session's
-//!   cookie. A session the callback's own cookie already named is deleted first, so a login
-//!   never leaves an older one alive beside it. The tokens aren't kept yet: storing them
-//!   comes with the token refresh. The exchange's request (the code, the verifier and the
+//!   links the character to its user in Postgres (src/users/link.zig), starts a session
+//!   in Valkey (sessions/session.zig) that names that user and their main, and redirects
+//!   home with the session's cookie. When the callback's own cookie names a session, the
+//!   callback reads it first: the character is added as an alt of the user it names. That
+//!   session is deleted before the new one starts, so a login never leaves an older one
+//!   alive beside it. A character another user holds is refused (400), and the session
+//!   that was there stays. The tokens aren't kept yet: storing them comes later. The exchange's request (the code, the verifier and the
 //!   client secret) and its reply (the tokens) are wiped once the reply is read, on every
 //!   path, a reply that came after its wait ended included.
 //!
@@ -22,26 +25,30 @@
 //!   refused 403 unless its Origin header is the site's (the callback URL's scheme and
 //!   host), so another site can't log a pilot out; then it deletes the session (DEL) and
 //!   sends the browser home (303) with the cookie cleared. A session's value holds the
-//!   character's ID and name (sessions/session.zig), so the page needs no other lookup.
+//!   user's ID and their main's name at login (sessions/session.zig), so the page needs no
+//!   other lookup.
 //!
 //! Each waiting request is a small step machine in a fixed table: one wait per connection
 //! table entry, by the entry's index, so the server never runs out of them. A step sends one
-//! Valkey command or one exchange and waits for its result under a tag that names the wait
-//! and its turn, so a result for a wait that has since ended is told apart and dropped. The
-//! command goes out from a copy the login holds until its result, and an exchange from
-//! buffers held the same way, so a wait may end at any time. A step that fails answers at
+//! Valkey command, one exchange or one Postgres job and waits for its result under a tag
+//! that names the wait and its turn, so a result for a wait that has since ended is told
+//! apart and dropped. The command goes out from a copy the login holds until its result,
+//! and an exchange and a job from buffers held the same way, so a wait may end at any time. A step that fails answers at
 //! once: 400 for a callback that can't be this browser's login
 //! (no or another state, a code that can't be EVE's, a login unknown, claimed or refused by
-//! EVE), 503 for anything that may work on a retry (Valkey or SSO down or slow, the signing
-//! keys not loaded, every exchange in use), 405 for a method the route doesn't take, and
+//! EVE, a character another user holds), 503 for anything that may work on a retry (Valkey,
+//! SSO or Postgres down or slow, the signing keys not loaded, every exchange or job in use,
+//! a link that lost a race), 405 for a method the route doesn't take, and
 //! 403 for a logout from another site. A wait still running `Settings.timeout_ns` after
 //! its request is answered 503; every step ends by itself well before (constants.zig), so
 //! this only catches a step that never ends. Every answer says Cache-Control: no-store, and
 //! every callback answer clears the login cookie but a 503 before the login was claimed,
 //! which the same callback may retry.
 //!
-//! Until users exist (roadmap core 20), a session names the character that logged in: the
-//! session's user ID is the character's ID.
+//! Postgres: the server hands over its driver with `attachStorage` and hands back each job
+//! this login submitted (`holdsJob`, `onStored`); the login takes their results on its next
+//! tick. With no driver attached, or once it is stopping, a callback is answered 503 where
+//! it would link.
 //!
 //! Generic over the I/O type (`comptime IO: type`, for the Valkey driver and random bytes)
 //! and the outgoing pool (`comptime Pool: type`, see live/outgoing.zig), so the simulator
@@ -68,7 +75,7 @@
 //!
 //! Limits (src/constants.zig):
 //!   sso_code_size_max, sso_client_secret_size_max, sso_exchange_request_size_max,
-//!   sso_token_reply_size_max, sso_exchanges_max, login_request_timeout_ns,
+//!   sso_token_reply_size_max, sso_exchanges_max, login_links_max, login_request_timeout_ns,
 //!   login_wait_size_max, login_command_size_max, sso_character_name_size_max; the page's
 //!   own bound, `page_size_max`, is checked against http_response_size_max.
 
@@ -89,6 +96,8 @@ const driver_type = @import("../valkey/driver.zig");
 const commands = @import("../valkey/commands.zig");
 const login_wait = @import("../sessions/login_wait.zig");
 const session = @import("../sessions/session.zig");
+const pg_driver = @import("../pg/driver.zig");
+const link_type = @import("../users/link.zig");
 const html = @import("../html/root.zig");
 const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
 
@@ -99,6 +108,10 @@ const secret_size_max = constants.sso_client_secret_size_max;
 const request_size = constants.sso_exchange_request_size_max;
 const reply_size = constants.sso_token_reply_size_max;
 pub const exchanges_max = constants.sso_exchanges_max;
+pub const links_max = constants.login_links_max;
+/// How long a link job may run on its connection: every statement it may send, each
+/// within the query timeout.
+const link_timeout_ns = link_type.statements_max * constants.postgres_query_timeout_ns;
 
 /// The page that says who is logged in.
 pub const home_path = "/";
@@ -142,6 +155,9 @@ comptime {
     // on the stack.
     assert(reply_size > jwt.token_size_max);
     assert(constants.login_request_timeout_ns > 0);
+    assert(@sizeOf(Held) <= constants.login_link_size_max);
+    assert(links_max > 0 and links_max <= constants.postgres_jobs_max);
+    assert(link_timeout_ns <= constants.postgres_migration_timeout_ns);
 }
 
 pub const Route = enum(u8) { login, callback, home, logout };
@@ -249,6 +265,10 @@ pub const Step = enum(u8) {
     claiming,
     /// The callback: the token exchange in the outgoing pool.
     exchanging,
+    /// The callback: the session its cookie named being read, for its user.
+    reading,
+    /// The callback: the character being linked to its user in Postgres.
+    linking,
     /// The callback: the session its cookie named being deleted, before the new one.
     replacing,
     /// The callback: the session going into Valkey.
@@ -294,11 +314,13 @@ const Wait = struct {
     clear_session: bool = false,
     /// The callback's request named a session (`old_session`) to delete before the new one.
     replaces: bool = false,
-    /// The name of the session's character, for the page; 0 when there is no session. A
-    /// callback keeps the checked character's name here for its new session.
+    /// The name of the session's main, for the page; 0 when there is no session. A
+    /// callback keeps the user's main's name here for its new session.
     name_len: u8 = 0,
-    /// The callback: the checked character's ID, for its new session.
-    character_id: u64 = 0,
+    /// The callback: the user its new session names, once linked.
+    user: session.UserId = 0,
+    /// The callback: the checked character, until it is linked.
+    character: jwt.Character = undefined,
     code_len: u16 = 0,
     /// The current step's tag; 0 when no step waits for a result.
     tag: u64 = 0,
@@ -353,6 +375,15 @@ const Exchange = struct {
     reply: [reply_size]u8 = @splat(0),
 };
 
+/// One link job, held from its submission until the driver hands its end back and the
+/// login's next tick takes it, even when its wait has ended since.
+const Held = struct {
+    tag: ?u64 = null,
+    /// The driver's end of the job, until the next tick takes it.
+    ended: ?pg_driver.JobError!void = null,
+    job: link_type.Link = undefined,
+};
+
 pub const Counts = struct {
     logins: u64 = 0,
     callbacks: u64 = 0,
@@ -372,6 +403,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         const Self = @This();
         pub const Driver = driver_type.Driver(IO);
         pub const Outgoing = outgoing_type.Outgoing(Pool);
+        pub const Storage = pg_driver.Driver(IO);
 
         io: *IO,
         driver: *Driver,
@@ -382,6 +414,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         basic_len: u32,
         waits: []Wait,
         exchanges: []Exchange,
+        links: []Held,
+        /// The Postgres driver, once `attachStorage` ran.
+        storage: ?*Storage = null,
         /// One per command the driver holds at most.
         sent: []Sent,
         /// Waits answered during `tick`, by index, for the server to take.
@@ -418,11 +453,14 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             errdefer gpa.free(waits);
             const exchanges = try gpa.alloc(Exchange, exchanges_max);
             errdefer gpa.free(exchanges);
+            const links = try gpa.alloc(Held, links_max);
+            errdefer gpa.free(links);
             const sent = try gpa.alloc(Sent, driver_type.commands_max);
             errdefer gpa.free(sent);
             const answered = try gpa.alloc(u16, capacity);
             @memset(waits, .{});
             @memset(sent, .{});
+            @memset(links, .{});
             // Zeroed, so a buffer never used holds nothing either.
             for (exchanges) |*exchange| exchange.* = .{};
             var result: Self = .{
@@ -435,6 +473,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .basic_len = 0,
                 .waits = waits,
                 .exchanges = exchanges,
+                .links = links,
                 .sent = sent,
                 .answered = answered,
             };
@@ -452,11 +491,43 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(self.active == 0 and self.answered_count == 0);
             for (self.exchanges) |exchange| assert(exchange.tag == null);
             for (self.sent) |held| assert(held.tag == null);
+            for (self.links) |held| assert(held.tag == null);
             gpa.free(self.answered);
             gpa.free(self.sent);
+            gpa.free(self.links);
             gpa.free(self.exchanges);
             gpa.free(self.waits);
             self.* = undefined;
+        }
+
+        /// Hands the login the Postgres driver it links characters through, during startup.
+        pub fn attachStorage(self: *Self, storage: *Storage) void {
+            assert(self.storage == null and self.active == 0);
+            assert(!storage.stopping and storage.io == self.io);
+            self.storage = storage;
+        }
+
+        /// Whether the job the driver ended under `tag` is this login's.
+        pub fn holdsJob(self: *const Self, tag: u64) bool {
+            assert(tag != 0);
+            // Every tag of the login's carries a turn above its index's 16 bits, so a job
+            // tag below them (the token sweep's) is never one of these.
+            if (tag >> index_bits == 0) return false;
+            assert(tag >> index_bits <= self.serial);
+            for (self.links) |held| {
+                if (held.tag == tag) return held.ended == null;
+            }
+            return false;
+        }
+
+        /// Takes the end of a job `holdsJob` named; the next `tick` hands it to its wait.
+        pub fn onStored(self: *Self, done: pg_driver.Done) void {
+            assert(done.tag != 0);
+            const held = for (self.links) |*held| {
+                if (held.tag == done.tag) break held;
+            } else unreachable; // `holdsJob` said so.
+            assert(held.ended == null);
+            held.ended = done.result;
         }
 
         /// The login route `target` names, if any: its path, up to a '?', matched exactly.
@@ -576,7 +647,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         /// Sends `command` for the wait at `index`, which moves to `step` until its result.
         fn send(self: *Self, index: u32, step: Step, command: commands.Command, now: u64) void {
             const wait = &self.waits[index];
-            assert(step != .free and step != .exchanging and step != .answered);
+            assert(step != .free and step != .exchanging and step != .linking and step != .answered);
             assert(wait.step != .answered and wait.tag == 0);
             // Stopped: anything that needs Valkey is answered at once.
             if (self.driver_stopped) return self.settle(wait, .unavailable);
@@ -647,6 +718,10 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         pub fn tick(self: *Self, now: u64) void {
             assert(self.answered_count == 0); // The server took last tick's.
             assert(self.active <= self.waits.len);
+            // Jobs ended since the last tick free their slots before any step takes one.
+            for (self.links, 0..) |*held, slot| {
+                if (held.ended != null) self.onLinked(slot, now);
+            }
             // Strings in the driver's results stay valid until its next tick.
             var taken: u32 = 0;
             while (self.driver.nextDone()) |done| : (taken += 1) {
@@ -702,7 +777,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             self.unhold(done.tag);
             const index = self.waitOf(done.tag) orelse return;
             const wait = &self.waits[index];
-            assert(wait.step != .exchanging);
+            assert(wait.step != .exchanging and wait.step != .linking);
             assert(wait.exchange == null);
             wait.tag = 0;
             // Valkey down, slow or refusing: any step may work on a retry.
@@ -723,6 +798,14 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     wait.spent = true;
                     self.startExchange(index);
                 },
+                .reading => {
+                    // A garbled value names no user: the login makes or finds its own.
+                    const holder = session.holderOf(result) catch |err| switch (err) {
+                        error.StoreRefused => return self.finish(index, .unavailable),
+                        error.StoredValueInvalid => null,
+                    };
+                    self.startLink(index, if (holder) |found| found.user else null, now);
+                },
                 .replacing => {
                     // Whether or not the old session was still there, none is now.
                     _ = session.loggedOut(result) catch return self.finish(index, .unavailable);
@@ -738,7 +821,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     _ = session.loggedOut(result) catch return self.finish(index, .unavailable);
                     self.finish(index, .redirect_out);
                 },
-                .free, .exchanging, .answered => unreachable, // `waitOf` and the assert above.
+                .free, .exchanging, .linking, .answered => unreachable, // `waitOf` and the assert above.
             }
         }
 
@@ -888,17 +971,66 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             return character;
         }
 
-        /// Keeps the checked character for the new session, then deletes the session the
-        /// request named, if any, before making the new one.
+        /// Keeps the checked character, then reads the session the request named, if any,
+        /// for the user it names, before linking.
         fn startSession(self: *Self, index: u32, character: *const jwt.Character, now: u64) void {
             const wait = &self.waits[index];
             assert(wait.step == .exchanging and wait.tag == 0);
             assert(character.id != 0);
-            // Kept in the page's fields, which a callback doesn't use otherwise.
-            const name = character.nameSlice();
+            wait.character = character.*;
+            if (!wait.replaces) return self.startLink(index, null, now);
+            const key = session.keyFor(&wait.old_session);
+            wait.key[0..key.len].* = key;
+            self.send(index, .reading, session.lookup(wait.key[0..session.key_len]), now);
+            if (wait.step == .answered) self.queue(index);
+        }
+
+        /// Submits the job that links the wait's character to `session_user`'s user, or to
+        /// one of its own.
+        fn startLink(self: *Self, index: u32, session_user: ?session.UserId, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.step == .exchanging or wait.step == .reading);
+            assert(wait.tag == 0 and wait.character.id != 0);
+            const storage = self.storage orelse return self.finish(index, .unavailable);
+            if (storage.stopping) return self.finish(index, .unavailable);
+            const slot = for (self.links, 0..) |held, at| {
+                if (held.tag == null) break at;
+            } else return self.finish(index, .unavailable);
+            const held = &self.links[slot];
+            held.job = .init(&wait.character, session_user);
+            const tag = self.nextTag(index);
+            storage.submitTimed(tag, held.job.exchange(), now, link_timeout_ns) catch |err| switch (err) {
+                error.QueueFull => return self.finish(index, .unavailable),
+            };
+            held.tag = tag;
+            wait.step = .linking;
+            wait.tag = tag;
+            assert(held.ended == null);
+        }
+
+        /// Hands the end of the link job in `slot` to its wait, if it still waits: the
+        /// user and their main for the new session, a refusal, or a retry.
+        fn onLinked(self: *Self, slot: usize, now: u64) void {
+            const held = &self.links[slot];
+            const tag = held.tag.?;
+            // A job that ended well holds its result; one that didn't, why not.
+            // A job that ended at a refusal or a lost race holds its failure, not a result.
+            const result: ?link_type.Result = if (held.ended.?) |_| held.job.result else |_| null;
+            if (held.ended.?) |_| assert((result == null) == (held.job.failure != null)) else |_| {}
+            held.* = .{};
+            const index = self.waitOf(tag) orelse return;
+            const wait = &self.waits[index];
+            assert(wait.step == .linking and wait.exchange == null);
+            wait.tag = 0;
+            // Postgres down, slow or refusing, or a race lost: a retry may work.
+            const linked = switch (result orelse return self.finish(index, .unavailable)) {
+                .elsewhere => return self.finish(index, .refused),
+                .linked => |linked| linked,
+            };
+            const name = linked.nameSlice();
             @memcpy(wait.name[0..name.len], name);
-            wait.name_len = character.name_len;
-            wait.character_id = character.id;
+            wait.name_len = linked.name_len;
+            wait.user = linked.user;
             if (!wait.replaces) return self.createSession(index, now);
             const key = session.keyFor(&wait.old_session);
             wait.key[0..key.len].* = key;
@@ -908,14 +1040,14 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
 
         fn createSession(self: *Self, index: u32, now: u64) void {
             const wait = &self.waits[index];
-            assert(wait.step == .exchanging or wait.step == .replacing);
+            assert(wait.step == .linking or wait.step == .replacing);
             assert(wait.tag == 0);
-            assert(wait.character_id != 0 and wait.name_len > 0);
+            assert(wait.user != 0 and wait.name_len > 0);
             wait.session_id = session.newId(IO, self.io) catch return self.finish(index, .unavailable);
             const key = session.keyFor(&wait.session_id);
             wait.key[0..key.len].* = key;
-            // The verified token's ID and name: the page reads both back from the session.
-            const command = session.create(wait.key[0..session.key_len], wait.character_id, wait.name[0..wait.name_len], &wait.value_text);
+            // The user and their main's name: the page reads both back from the session.
+            const command = session.create(wait.key[0..session.key_len], wait.user, wait.name[0..wait.name_len], &wait.value_text);
             self.send(index, .creating, command, now);
             if (wait.step == .answered) self.queue(index);
         }
@@ -1051,6 +1183,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(self.answered_count <= self.active);
             if (!self.driver_stopped or self.active > 0) return false;
             for (self.exchanges) |exchange| if (exchange.tag != null) return false;
+            for (self.links) |held| if (held.tag != null) return false;
             // A signing key fetch still out writes into the cache's buffer.
             if (self.cache.fetching) return false;
             return self.driver.finished();
