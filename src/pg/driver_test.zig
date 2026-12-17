@@ -256,6 +256,29 @@ test "postgres driver: the migrator runs as a job and brings the schema to the b
     try testing.expectEqual(Migrator.version_latest, f.schema);
 }
 
+test "postgres driver: a migration that finds an applied step changed fails, naming the step" {
+    const Migrator = migrate.Migrator(&migrate.schema);
+    var f: Fixture = undefined;
+    try f.setUp(1);
+    defer f.tearDown();
+    try f.logIn(0);
+    f.schema = Migrator.version_latest;
+    f.server.options.changed = 1;
+    var job: driver_type.MigrationExchange(Migrator) = .{};
+    try f.driver.submitTimed(1, job.exchange(), 0, 40);
+    f.driver.tick(0);
+    // The table's creation, then the read, which names the changed step.
+    _ = try f.serve(1);
+    _ = try f.serve(1);
+    try testing.expectError(error.ExchangeFailed, (f.driver.nextDone().?).result);
+    try testing.expectEqual(@as(?migrate.Error, error.StepChanged), job.failure);
+    try testing.expectEqual(@as(?u32, 1), job.changed);
+    try testing.expectEqual(@as(?u32, null), job.version);
+    try testing.expectEqual(@as(?[5]u8, null), job.sqlstate);
+    // Nothing was applied.
+    try testing.expectEqual(Migrator.version_latest, f.schema);
+}
+
 test "postgres driver: a refused login closes the slot, which connects again a retry wait later" {
     var f: Fixture = undefined;
     try f.setUp(1);

@@ -3,7 +3,9 @@
 //!
 //! Job:
 //!   Bring the database's schema up to the version this binary was built for, before the
-//!   server takes any request. The table `schema_migrations` records each version applied.
+//!   server takes any request. The table `schema_migrations` records each version applied
+//!   and the SHA-256 of the SQL that applied it; a step whose SQL has changed since it ran
+//!   stops the start, naming the step, since the database no longer matches the source.
 //!   Migration n is compile-time SQL that takes the schema from version n - 1 to n; it runs
 //!   with the INSERT that records it as one simple query, which Postgres runs as one
 //!   implicit transaction: either both happen or neither does, so any failure, a lost
@@ -21,8 +23,9 @@
 //! Outputs:
 //!   `.done` with the schema's version, which then equals the binary's; or an error that
 //!   names why startup stops: a newer schema, recorded versions that aren't exactly 1 to
-//!   some n, a step the server refused (its SQLSTATE in `failed`), or a step that left a
-//!   transaction open. An error from query.zig means the connection broke the protocol.
+//!   some n, an applied step whose SQL changed (its version in `changed`), a step the
+//!   server refused (its SQLSTATE in `failed`), or a step that left a transaction open.
+//!   An error from query.zig means the connection broke the protocol.
 //!
 //! One instance migrates at a time: the read and the steps run in separate transactions,
 //! so a second instance booting at the same moment finds its step refused (the version's
@@ -63,6 +66,9 @@ pub const Error = query.Error || error{
     MigrationFailed,
     /// A step ended inside a transaction, which no step may leave open.
     TransactionLeftOpen,
+    /// An applied step's recorded hash differs from this binary's SQL for that version:
+    /// the step changed after it ran. `changed` names the version.
+    StepChanged,
 };
 
 pub const Phase = enum { creating, reading, applying, done };
@@ -73,28 +79,84 @@ pub const Step = union(enum) {
     done: u32,
 };
 
-/// The table that records each version applied. A version is never 0 and never repeats.
+/// The table that records each version applied and the SHA-256 of the SQL that applied it.
+/// A version is never 0 and never repeats. A table made before hashes were recorded gains
+/// the column here, and the first start that sees its rows records their hashes then: a
+/// step edited before that start can't be told apart. The column is added only when it is
+/// missing, since ALTER TABLE locks the whole table even when the column is there, and
+/// would make a second instance wait out the first one's step instead of failing it.
 pub const create_text =
     "CREATE TABLE IF NOT EXISTS schema_migrations (" ++
     "version int4 PRIMARY KEY CHECK (version > 0), " ++
-    "applied_at timestamptz NOT NULL DEFAULT now())";
+    "sha256 bytea CHECK (octet_length(sha256) = 32), " ++
+    "applied_at timestamptz NOT NULL DEFAULT now());\n" ++
+    "DO $add$ BEGIN IF NOT EXISTS (SELECT FROM pg_attribute " ++
+    "WHERE attrelid = 'schema_migrations'::regclass AND attname = 'sha256' AND NOT attisdropped) " ++
+    "THEN ALTER TABLE schema_migrations ADD COLUMN sha256 bytea CHECK (octet_length(sha256) = 32); " ++
+    "END IF; END $add$";
 
-/// The highest version recorded and how many are, as one row.
-pub const Read = query.Statement(
-    "SELECT coalesce(max(version), 0)::int4, count(*)::int8 FROM schema_migrations",
-    &.{},
-    &.{ .int4, .int8 },
-);
+/// The SHA-256 of `sql` as lowercase hex, worked out at compile time.
+pub fn stepHash(comptime sql: []const u8) [64]u8 {
+    comptime {
+        @setEvalBranchQuota(100_000 + 2_000 * sql.len);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(sql, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        for (hex) |digit| assert(std.ascii.isDigit(digit) or (digit >= 'a' and digit <= 'f'));
+        return hex;
+    }
+}
 
-/// The query text of each step: a migration's SQL, then the INSERT that records it. The
-/// newline before the semicolon ends a trailing line comment in the migration.
+/// Each migration's version and hash as SQL rows: "(1, '\\x...'::bytea), (2, ...)".
+fn hashRows(comptime list: []const Migration) []const u8 {
+    comptime {
+        assert(list.len > 0);
+        var rows: []const u8 = "";
+        for (list, 0..) |migration, index| {
+            const separator = if (index == 0) "" else ", ";
+            rows = rows ++ separator ++ std.fmt.comptimePrint("({d}, '\\x", .{migration.version}) ++
+                &stepHash(migration.sql) ++ "'::bytea)";
+        }
+        assert(std.mem.count(u8, rows, "'::bytea)") == list.len);
+        return rows;
+    }
+}
+
+/// The first query: the table, then the hash of each version recorded without one.
+pub fn createText(comptime list: []const Migration) []const u8 {
+    comptime {
+        const text = create_text ++ ";\nUPDATE schema_migrations SET sha256 = s.h FROM (VALUES " ++
+            hashRows(list) ++ ") AS s(v, h) WHERE version = s.v AND sha256 IS NULL";
+        assert(std.mem.count(u8, text, "'::bytea)") == list.len);
+        assert(std.mem.count(u8, text, ";\n") == 2);
+        return text;
+    }
+}
+
+/// The read, as one row: the highest version recorded, how many are, and the lowest
+/// version whose recorded hash differs from this binary's SQL for it (null when none does).
+pub fn readText(comptime list: []const Migration) []const u8 {
+    comptime {
+        const text = "SELECT coalesce(max(version), 0)::int4, count(*)::int8, " ++
+            "(SELECT min(m.version) FROM schema_migrations m JOIN (VALUES " ++ hashRows(list) ++
+            ") AS s(v, h) ON m.version = s.v WHERE m.sha256 IS DISTINCT FROM s.h)::int4 " ++
+            "FROM schema_migrations";
+        assert(std.mem.count(u8, text, "'::bytea)") == list.len);
+        assert(std.mem.findScalar(u8, text, ';') == null);
+        return text;
+    }
+}
+
+/// The query text of each step: a migration's SQL, then the INSERT that records it with
+/// the SQL's hash. The newline before the semicolon ends a trailing line comment in the
+/// migration.
 pub fn stepTexts(comptime list: []const Migration) [list.len][]const u8 {
     comptime {
         var texts: [list.len][]const u8 = undefined;
         for (list, 0..) |migration, index| {
             assert(migration.version == index + 1);
-            texts[index] = migration.sql ++ "\n;\nINSERT INTO schema_migrations (version) VALUES (" ++
-                std.fmt.comptimePrint("{d}", .{migration.version}) ++ ")";
+            texts[index] = migration.sql ++ "\n;\nINSERT INTO schema_migrations (version, sha256) VALUES (" ++
+                std.fmt.comptimePrint("{d}", .{migration.version}) ++ ", '\\x" ++ &stepHash(migration.sql) ++ "')";
         }
         for (texts, list) |text, migration| assert(text.len > migration.sql.len);
         return texts;
@@ -108,15 +170,23 @@ pub fn Migrator(comptime list: []const Migration) type {
         for (list) |migration| size += @intCast(migration.sql.len);
         @setEvalBranchQuota(10_000 + 50 * size);
         if (listProblem(list)) |problem| @compileError("migrations: " ++ problem);
+        if (list.len == 0) @compileError("migrations: a migrator needs at least one migration");
+        // The first query and the read grow with the list; each must fit one message, as
+        // a step does.
+        if (createText(list).len > migration_size_max or readText(list).len > migration_size_max)
+            @compileError("migrations: too many for the first query or the read to fit migration_size_max");
         assert(list.len < std.math.maxInt(i32));
     }
     const texts = comptime stepTexts(list);
+    const create = comptime createText(list);
     return struct {
         const Self = @This();
 
         /// The version this binary brings the schema to.
         pub const version_latest: u32 = list.len;
         pub const step_texts = texts;
+        pub const create_query = create;
+        pub const Read = query.Statement(readText(list), &.{}, &.{ .int4, .int8, .int4 });
 
         phase: Phase,
         query: query.Query,
@@ -126,11 +196,13 @@ pub fn Migrator(comptime list: []const Migration) type {
         rows: u32 = 0,
         /// The SQLSTATE of the query the server refused.
         failed: ?[5]u8 = null,
+        /// The applied version whose recorded hash differs from this binary's SQL for it.
+        changed: ?u32 = null,
 
         /// Writes the first query: the table that records the versions.
         pub fn start(writer: *wire.Writer) Error!Self {
             const before = writer.written().len;
-            const self: Self = .{ .phase = .creating, .query = try query.startSimple(writer, create_text) };
+            const self: Self = .{ .phase = .creating, .query = try query.startSimple(writer, create) };
             assert(writer.written().len > before);
             assert(self.version == 0);
             return self;
@@ -154,7 +226,8 @@ pub fn Migrator(comptime list: []const Migration) type {
             }
         }
 
-        /// The read's one row: the highest version and the count of versions.
+        /// The read's one row: the highest version, the count of versions, and the lowest
+        /// version whose hash differs, if any.
         fn take(self: *Self, row: *query.Row) Error!void {
             assert(self.phase != .done);
             // A step may return rows (a backfill's SELECT, say), which change nothing here.
@@ -163,18 +236,26 @@ pub fn Migrator(comptime list: []const Migration) type {
             if (self.phase != .reading) return error.UnexpectedMessage;
             self.rows += 1;
             if (self.rows > 1) return error.SchemaInvalid;
-            // The read's row description matched Read's two columns, or receive refused it;
-            // and only the first row sets the version.
-            assert(row.columns == 2);
-            assert(self.version == 0);
+            // The read's row description matched Read's three columns, or receive refused
+            // it; and only the first row sets the version.
+            assert(row.columns == 3);
+            assert(self.version == 0 and self.changed == null);
             const highest_bytes = try row.field() orelse return error.SchemaInvalid;
             const count_bytes = try row.field() orelse return error.SchemaInvalid;
+            const changed_bytes = try row.field();
             const highest = query.decodeInt(i32, highest_bytes) catch return error.SchemaInvalid;
             const count = query.decodeInt(i64, count_bytes) catch return error.SchemaInvalid;
             // Versions are 1, 2, ... n with none missing exactly when the count is the
             // highest: the table refuses 0, negatives and repeats.
             if (highest < 0 or count != highest) return error.SchemaInvalid;
             if (highest > version_latest) return error.SchemaNewer;
+            if (changed_bytes) |bytes| {
+                const changed = query.decodeInt(i32, bytes) catch return error.SchemaInvalid;
+                // Only a recorded version can differ.
+                if (changed < 1 or changed > highest) return error.SchemaInvalid;
+                self.changed = @intCast(changed);
+                return error.StepChanged;
+            }
             self.version = @intCast(highest);
         }
 
@@ -449,16 +530,33 @@ const Backend = struct {
         assert(self.length > before);
     }
 
-    /// The read's answer: one row with `highest` and `count`, or the fields given raw.
+    /// The read's answer: one row with `highest`, `count` and no changed step.
     fn read(self: *Backend, highest: i32, count: i64) void {
-        var row: [2 + 4 + 4 + 4 + 8]u8 = undefined;
-        std.mem.writeInt(i16, row[0..2], 2, .big);
+        const before = self.length;
+        self.readChanged(highest, count, null);
+        assert(self.length > before);
+        assert(self.buffer[self.length - 6] == 'Z');
+    }
+
+    /// The read's answer: one row with `highest`, `count` and `changed`, null or not.
+    fn readChanged(self: *Backend, highest: i32, count: i64, changed: ?i32) void {
+        var row: [2 + 4 + 4 + 4 + 8 + 4 + 4]u8 = undefined;
+        std.mem.writeInt(i16, row[0..2], 3, .big);
         std.mem.writeInt(i32, row[2..6], 4, .big);
         std.mem.writeInt(i32, row[6..10], highest, .big);
         std.mem.writeInt(i32, row[10..14], 8, .big);
         std.mem.writeInt(i64, row[14..22], count, .big);
+        var length: usize = 26;
+        if (changed) |version| {
+            std.mem.writeInt(i32, row[22..26], 4, .big);
+            std.mem.writeInt(i32, row[26..30], version, .big);
+            length = 30;
+        } else {
+            std.mem.writeInt(i32, row[22..26], -1, .big);
+        }
+        assert(length == 26 or length == 30);
         self.readHead();
-        self.message('D', &row);
+        self.message('D', row[0..length]);
         self.message('C', "SELECT 1\x00");
         self.message('Z', "I");
         assert(self.length > row.len);
@@ -468,9 +566,10 @@ const Backend = struct {
         const column = "\x00" ++ "\x00\x00\x00\x00" ++ "\x00\x00";
         const first = "max" ++ column ++ "\x00\x00\x00\x17" ++ "\x00\x04" ++ "\xff\xff\xff\xff" ++ "\x00\x01";
         const second = "count" ++ column ++ "\x00\x00\x00\x14" ++ "\x00\x08" ++ "\xff\xff\xff\xff" ++ "\x00\x01";
+        const third = "min" ++ column ++ "\x00\x00\x00\x17" ++ "\x00\x04" ++ "\xff\xff\xff\xff" ++ "\x00\x01";
         self.message('1', "");
         self.message('2', "");
-        self.message('T', "\x00\x02" ++ first ++ second);
+        self.message('T', "\x00\x03" ++ first ++ second ++ third);
         assert(self.length >= 15);
     }
 };
@@ -492,10 +591,15 @@ fn feed(m: anytype, backend: *const Backend, writer: *wire.Writer) Error!Step {
 /// Starts a migrator for `M` and answers its creating query.
 fn created(comptime M: type, writer: *wire.Writer) !M {
     var m = try M.start(writer);
-    try testing.expectEqualStrings(create_text, simpleText(writer.written()));
+    try testing.expectEqualStrings(M.create_query, simpleText(writer.written()));
     writer.* = .init(writer.buffer);
+    // What Postgres answers on a database that has the table: a notice, then a tag for
+    // each of the three statements.
     var backend: Backend = .{};
-    backend.command("CREATE TABLE\x00", 'I');
+    backend.message('N', "SNOTICE\x00C42P07\x00Mrelation already exists, skipping\x00\x00");
+    backend.message('C', "CREATE TABLE\x00");
+    backend.message('C', "DO\x00");
+    backend.command("UPDATE 0\x00", 'I');
     try testing.expectEqual(Step.pending, try feed(&m, &backend, writer));
     try testing.expectEqual(Phase.reading, m.phase);
     return m;
@@ -511,7 +615,7 @@ fn simpleText(written: []const u8) []const u8 {
 }
 
 test "a fresh database gets every step, each recording its version" {
-    var buffer: [512]u8 = undefined;
+    var buffer: [1024]u8 = undefined;
     var writer: wire.Writer = .init(&buffer);
     var m = try created(Two, &writer);
     try testing.expectEqual(@as(u8, 'P'), writer.written()[0]);
@@ -520,7 +624,8 @@ test "a fresh database gets every step, each recording its version" {
     backend.read(0, 0);
     try testing.expectEqual(Step.pending, try feed(&m, &backend, &writer));
     try testing.expectEqualStrings(Two.step_texts[0], simpleText(writer.written()));
-    try testing.expect(std.mem.endsWith(u8, Two.step_texts[0], "\n;\nINSERT INTO schema_migrations (version) VALUES (1)"));
+    const recorded = "\n;\nINSERT INTO schema_migrations (version, sha256) VALUES (1, '\\x" ++ comptime stepHash(two[0].sql) ++ "')";
+    try testing.expect(std.mem.endsWith(u8, Two.step_texts[0], recorded));
     writer = .init(&buffer);
     backend = .{};
     backend.command("INSERT 0 1\x00", 'I');
@@ -535,7 +640,7 @@ test "a fresh database gets every step, each recording its version" {
 }
 
 test "a database part way applies only the steps after its version" {
-    var buffer: [512]u8 = undefined;
+    var buffer: [1024]u8 = undefined;
     var writer: wire.Writer = .init(&buffer);
     var m = try created(Two, &writer);
     writer = .init(&buffer);
@@ -547,7 +652,7 @@ test "a database part way applies only the steps after its version" {
 }
 
 test "a database at the binary's version is left alone" {
-    var buffer: [512]u8 = undefined;
+    var buffer: [1024]u8 = undefined;
     var writer: wire.Writer = .init(&buffer);
     var m = try created(Two, &writer);
     writer = .init(&buffer);
@@ -567,7 +672,7 @@ test "the read back is refused unless it is versions 1 to n, no newer than the b
         .{ .highest = 9, .count = 4, .err = error.SchemaInvalid },
     };
     for (cases) |case| {
-        var buffer: [512]u8 = undefined;
+        var buffer: [1024]u8 = undefined;
         var writer: wire.Writer = .init(&buffer);
         var m = try created(Two, &writer);
         writer = .init(&buffer);
@@ -580,14 +685,14 @@ test "the read back is refused unless it is versions 1 to n, no newer than the b
 }
 
 test "a read of two rows, no row or a null field is refused" {
-    var buffer: [512]u8 = undefined;
+    var buffer: [1024]u8 = undefined;
     var writer: wire.Writer = .init(&buffer);
     var m = try created(Two, &writer);
     writer = .init(&buffer);
     var backend: Backend = .{};
     backend.readHead();
     // Two rows that each read as a valid version: the second must still be refused.
-    const row = "\x00\x02" ++ "\x00\x00\x00\x04" ++ "\x00\x00\x00\x01" ++ "\x00\x00\x00\x08" ++ "\x00\x00\x00\x00\x00\x00\x00\x01";
+    const row = "\x00\x03" ++ "\x00\x00\x00\x04" ++ "\x00\x00\x00\x01" ++ "\x00\x00\x00\x08" ++ "\x00\x00\x00\x00\x00\x00\x00\x01" ++ "\xff\xff\xff\xff";
     backend.message('D', row);
     backend.message('D', row);
     try testing.expectError(error.SchemaInvalid, feed(&m, &backend, &writer));
@@ -605,13 +710,13 @@ test "a read of two rows, no row or a null field is refused" {
     writer = .init(&buffer);
     backend = .{};
     backend.readHead();
-    backend.message('D', "\x00\x02" ++ "\xff\xff\xff\xff" ++ "\x00\x00\x00\x08" ++ "\x00\x00\x00\x00\x00\x00\x00\x00");
+    backend.message('D', "\x00\x03" ++ "\xff\xff\xff\xff" ++ "\x00\x00\x00\x08" ++ "\x00\x00\x00\x00\x00\x00\x00\x00" ++ "\xff\xff\xff\xff");
     try testing.expectError(error.SchemaInvalid, feed(&m, &backend, &writer));
     try testing.expectEqual(@as(usize, 0), writer.written().len);
 }
 
 test "a refused step stops with its SQLSTATE and the version before it" {
-    var buffer: [512]u8 = undefined;
+    var buffer: [1024]u8 = undefined;
     var writer: wire.Writer = .init(&buffer);
     var m = try created(Two, &writer);
     writer = .init(&buffer);
@@ -629,7 +734,7 @@ test "a refused step stops with its SQLSTATE and the version before it" {
 }
 
 test "a step that ends inside a transaction stops, and so does a refused table" {
-    var buffer: [512]u8 = undefined;
+    var buffer: [1024]u8 = undefined;
     var writer: wire.Writer = .init(&buffer);
     var m = try created(Two, &writer);
     writer = .init(&buffer);
@@ -653,7 +758,7 @@ test "a step that ends inside a transaction stops, and so does a refused table" 
 }
 
 test "rows a step returns change nothing, and nothing may follow the end" {
-    var buffer: [512]u8 = undefined;
+    var buffer: [1024]u8 = undefined;
     var writer: wire.Writer = .init(&buffer);
     var m = try created(Two, &writer);
     writer = .init(&buffer);
@@ -673,7 +778,7 @@ test "rows a step returns change nothing, and nothing may follow the end" {
 }
 
 test "rows outside the read are refused" {
-    var buffer: [512]u8 = undefined;
+    var buffer: [1024]u8 = undefined;
     var writer: wire.Writer = .init(&buffer);
     var m = try Two.start(&writer);
     writer = .init(&buffer);
@@ -701,6 +806,65 @@ test "the shipped schema migrates an empty database, one step per migration" {
         try testing.expectEqual(want, try feed(&m, &backend, &writer));
     }
     try testing.expectEqual(@as(u32, schema.len), m.version);
+}
+
+test "an applied step whose hash differs stops the start, naming the step" {
+    const cases = [_]struct { highest: i32, count: i64, changed: i32, err: Error }{
+        .{ .highest = 2, .count = 2, .changed = 1, .err = error.StepChanged },
+        .{ .highest = 2, .count = 2, .changed = 2, .err = error.StepChanged },
+        .{ .highest = 1, .count = 1, .changed = 1, .err = error.StepChanged },
+        // Only a recorded version can differ.
+        .{ .highest = 1, .count = 1, .changed = 2, .err = error.SchemaInvalid },
+        .{ .highest = 2, .count = 2, .changed = 0, .err = error.SchemaInvalid },
+        // A newer schema, or versions with a gap, is the first thing wrong.
+        .{ .highest = 3, .count = 3, .changed = 1, .err = error.SchemaNewer },
+        .{ .highest = 2, .count = 1, .changed = 1, .err = error.SchemaInvalid },
+    };
+    for (cases) |case| {
+        var buffer: [1024]u8 = undefined;
+        var writer: wire.Writer = .init(&buffer);
+        var m = try created(Two, &writer);
+        writer = .init(&buffer);
+        var backend: Backend = .{};
+        backend.readChanged(case.highest, case.count, case.changed);
+        try testing.expectError(case.err, feed(&m, &backend, &writer));
+        // Nothing is applied, and the version stays unread.
+        try testing.expectEqual(@as(usize, 0), writer.written().len);
+        try testing.expectEqual(@as(u32, 0), m.version);
+        const named: ?u32 = if (case.err == error.StepChanged) @intCast(case.changed) else null;
+        try testing.expectEqual(named, m.changed);
+    }
+}
+
+test "a changed-step field that isn't four bytes is refused" {
+    var buffer: [1024]u8 = undefined;
+    var writer: wire.Writer = .init(&buffer);
+    var m = try created(Two, &writer);
+    writer = .init(&buffer);
+    var backend: Backend = .{};
+    backend.readHead();
+    backend.message('D', "\x00\x03" ++ "\x00\x00\x00\x04" ++ "\x00\x00\x00\x02" ++ "\x00\x00\x00\x08" ++
+        "\x00\x00\x00\x00\x00\x00\x00\x02" ++ "\x00\x00\x00\x02" ++ "\x00\x01");
+    try testing.expectError(error.SchemaInvalid, feed(&m, &backend, &writer));
+    try testing.expectEqual(@as(?u32, null), m.changed);
+    try testing.expectEqual(@as(u32, 0), m.version);
+}
+
+test "a step's recorded hash is the SHA-256 of its SQL, in the steps, the read and the backfill" {
+    inline for (two, 0..) |migration, index| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(migration.sql, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        try testing.expectEqualStrings(&hex, &(comptime stepHash(migration.sql)));
+        const row = std.fmt.comptimePrint("({d}, '\\x", .{migration.version}) ++ hex ++ "'::bytea)";
+        try testing.expect(std.mem.find(u8, Two.Read.text, row) != null);
+        try testing.expect(std.mem.find(u8, Two.create_query, row) != null);
+        try testing.expect(std.mem.find(u8, Two.step_texts[index], "'\\x" ++ hex ++ "')") != null);
+    }
+    // Different SQL, different hash: a changed step can't match the one recorded.
+    try testing.expect(!std.mem.eql(u8, &(comptime stepHash(two[0].sql)), &(comptime stepHash(two[1].sql))));
+    try testing.expect(std.mem.startsWith(u8, Two.create_query, create_text));
+    try testing.expect(std.mem.endsWith(u8, Two.create_query, "WHERE version = s.v AND sha256 IS NULL"));
 }
 
 test "transaction control at a statement's start is refused, anywhere else it isn't" {

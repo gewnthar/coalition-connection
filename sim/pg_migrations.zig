@@ -10,15 +10,18 @@
 //! and the next boot must find out from the database what happened. The table's creation
 //! and the read may be lost too, or refused. Some boots run an older binary, which knows only the
 //! first two migrations: on a database already past them it must stop with SchemaNewer
-//! and send no step at all. Answers arrive a drawn number of bytes at a time, so messages
-//! split at every byte.
+//! and send no step at all. Some boots on a database past the second migration run an
+//! edited binary, whose second migration's SQL differs from the one applied: the read
+//! reports it, and the boot must stop with StepChanged, naming it, and send no step.
+//! Answers arrive a drawn number of bytes at a time, so messages split at every byte.
 //!
 //! Checked as the run goes:
 //!   - each boot sends the table's creation, then the read, then steps, in that order;
 //!   - no step is ever sent twice for one database, and none is skipped;
 //!   - a refused step reports the server's SQLSTATE and the version before it;
 //!   - a finished migration reports the version the database holds, the binary's own;
-//!   - an older binary on a newer database stops at the read, and touches nothing.
+//!   - an older binary on a newer database stops at the read, and touches nothing;
+//!   - an edited binary stops at the read, naming the changed step, and touches nothing.
 //! At the end every database is at the newest version with each step committed exactly
 //! once, and a boot that started from that state sent no step.
 //!
@@ -42,6 +45,15 @@ const list = [_]migrate.Migration{
 };
 const Newest = migrate.Migrator(&list);
 const Older = migrate.Migrator(list[0..2]);
+/// The newest list with the second migration's SQL changed after it was applied.
+const edited_version: u32 = 2;
+const edited = [_]migrate.Migration{
+    list[0],
+    .{ .version = edited_version, .sql = list[1].sql ++ " -- edited" },
+    list[2],
+    list[3],
+};
+const Edited = migrate.Migrator(&edited);
 
 /// Databases the run migrates, and the most boots one may take.
 const databases: u32 = 300;
@@ -52,6 +64,9 @@ const queries_max: u32 = 2 + list.len;
 const chunk_max: u32 = 24;
 /// Percent of boots that run the older binary.
 const older_percent: u32 = 20;
+/// Percent of the other boots, on a database past the edited step, that run the edited
+/// binary.
+const edited_percent: u32 = 10;
 /// Percent of the table's creation or the read lost with no answer.
 const lost_percent: u32 = 4;
 /// Percent of steps refused, lost before their commit, and lost just after it.
@@ -68,8 +83,10 @@ const fnv_prime: u64 = 0x100000001b3;
 pub const Counts = struct {
     boots: u64 = 0,
     older_boots: u64 = 0,
+    edited_boots: u64 = 0,
     migrated: u64 = 0,
     newer_refused: u64 = 0,
+    changed_refused: u64 = 0,
     steps_sent: u64 = 0,
     committed: u64 = 0,
     refused: u64 = 0,
@@ -82,7 +99,7 @@ pub const Counts = struct {
 };
 
 /// How one boot ended.
-const End = enum(u8) { migrated, refused, newer, lost };
+const End = enum(u8) { migrated, refused, newer, changed, lost };
 
 /// One database, as the scripted server holds it.
 const Database = struct {
@@ -132,22 +149,33 @@ const Answer = struct {
         self.length += @intCast(5 + body.len);
     }
 
-    /// The read's answer: one row, the version as both the highest and the count.
-    fn read(self: *Answer, version: u32) void {
+    /// The read's answer: one row, the version as both the highest and the count, and the
+    /// step whose recorded hash differs, if any.
+    fn read(self: *Answer, version: u32, changed: ?u32) void {
         assert(version <= list.len);
+        assert(changed == null or changed.? <= version);
         const column = "\x00" ++ "\x00\x00\x00\x00" ++ "\x00\x00";
         const first = "max" ++ column ++ "\x00\x00\x00\x17" ++ "\x00\x04" ++ "\xff\xff\xff\xff" ++ "\x00\x01";
         const second = "count" ++ column ++ "\x00\x00\x00\x14" ++ "\x00\x08" ++ "\xff\xff\xff\xff" ++ "\x00\x01";
-        var row: [2 + 4 + 4 + 4 + 8]u8 = undefined;
-        std.mem.writeInt(i16, row[0..2], 2, .big);
+        const third = "min" ++ column ++ "\x00\x00\x00\x17" ++ "\x00\x04" ++ "\xff\xff\xff\xff" ++ "\x00\x01";
+        var row: [2 + 4 + 4 + 4 + 8 + 4 + 4]u8 = undefined;
+        std.mem.writeInt(i16, row[0..2], 3, .big);
         std.mem.writeInt(i32, row[2..6], 4, .big);
         std.mem.writeInt(i32, row[6..10], @intCast(version), .big);
         std.mem.writeInt(i32, row[10..14], 8, .big);
         std.mem.writeInt(i64, row[14..22], version, .big);
+        var length: u32 = 26;
+        if (changed) |step_version| {
+            std.mem.writeInt(i32, row[22..26], 4, .big);
+            std.mem.writeInt(i32, row[26..30], @intCast(step_version), .big);
+            length = 30;
+        } else {
+            std.mem.writeInt(i32, row[22..26], -1, .big);
+        }
         self.message('1', "");
         self.message('2', "");
-        self.message('T', "\x00\x02" ++ first ++ second);
-        self.message('D', &row);
+        self.message('T', "\x00\x03" ++ first ++ second ++ third);
+        self.message('D', row[0..length]);
         self.message('C', "SELECT 1\x00");
         self.message('Z', "I");
         assert(self.length > row.len);
@@ -168,8 +196,9 @@ fn queryText(request: []const u8) Error!?[]const u8 {
     return text;
 }
 
-/// The read is Parse (with the read's text), Bind, Describe, Execute and Sync, nothing else.
-fn isRead(request: []const u8) Error!bool {
+/// The read is Parse (with the booting binary's read text), Bind, Describe, Execute and
+/// Sync, nothing else.
+fn isRead(comptime M: type, request: []const u8) Error!bool {
     assert(request.len > 0);
     if (request[0] != 'P') return false;
     var rest = request;
@@ -178,7 +207,7 @@ fn isRead(request: []const u8) Error!bool {
         const word = std.mem.readInt(i32, rest[1..5], .big);
         if (word < 4 or rest.len < 1 + @as(u32, @intCast(word))) return error.InvariantBroken;
         const length: u32 = @intCast(word);
-        if (kind == 'P' and std.mem.find(u8, rest[5 .. 1 + length], migrate.Read.text) == null) return error.InvariantBroken;
+        if (kind == 'P' and std.mem.find(u8, rest[5 .. 1 + length], M.Read.text) == null) return error.InvariantBroken;
         rest = rest[1 + length ..];
     }
     if (rest.len != 0) return error.InvariantBroken;
@@ -187,28 +216,33 @@ fn isRead(request: []const u8) Error!bool {
 
 /// The server's side of one query: checks it, draws what happens, and writes the answer.
 /// Returns the answer's length, or null when the connection is lost with no answer.
-fn serve(w: *Workload, db: *Database, request: []const u8) Error!?u32 {
+fn serve(comptime M: type, w: *Workload, db: *Database, request: []const u8) Error!?u32 {
     assert(request.len > 0);
     assert(db.version <= list.len);
     var answer: Answer = .{ .buffer = &w.answer };
     const order = w.sent;
     w.sent += 1;
     w.refusal = null;
-    if (try isRead(request)) {
+    if (try isRead(M, request)) {
         if (!db.table or order != 1) return error.InvariantBroken;
         if (percent(w, lost_percent)) return lost(w);
         if (percent(w, lost_percent)) return deny(w, &answer);
-        answer.read(db.version);
+        // Only the edited binary's hash differs, and only once its step was applied.
+        const changed: ?u32 = if (M == Edited and db.version >= edited_version) edited_version else null;
+        answer.read(db.version, changed);
         return answer.length;
     }
     const text = try queryText(request) orelse return error.InvariantBroken;
-    if (std.mem.eql(u8, text, migrate.create_text)) {
+    if (std.mem.eql(u8, text, M.create_query)) {
         if (order != 0) return error.InvariantBroken;
         if (percent(w, lost_percent)) return lost(w);
         if (percent(w, lost_percent)) return deny(w, &answer);
         if (db.table) answer.message('N', "SNOTICE\x00C42P07\x00Mrelation already exists, skipping\x00\x00");
         db.table = true;
+        // The table, the hash column's check and the backfill, each tagged.
         answer.message('C', "CREATE TABLE\x00");
+        answer.message('C', "DO\x00");
+        answer.message('C', "UPDATE 0\x00");
         answer.message('Z', "I");
         return answer.length;
     }
@@ -278,7 +312,7 @@ fn boot(comptime M: type, w: *Workload, db: *Database) Error!End {
         const request = writer.written();
         if (request.len == 0) return error.InvariantBroken;
         const before = db.version;
-        const length = try serve(w, db, request) orelse return .lost;
+        const length = try serve(M, w, db, request) orelse return .lost;
         writer = .init(&w.request);
         const result = deliver(M, w, &m, &writer, length) catch |err| switch (err) {
             error.MigrationFailed => {
@@ -295,6 +329,11 @@ fn boot(comptime M: type, w: *Workload, db: *Database) Error!End {
             error.SchemaNewer => {
                 if (db.version <= M.version_latest or m.phase != .reading) return error.InvariantBroken;
                 return .newer;
+            },
+            error.StepChanged => {
+                if (M != Edited or db.version != before or db.version < edited_version) return error.InvariantBroken;
+                if (m.changed != edited_version or m.version != 0 or m.phase != .reading) return error.InvariantBroken;
+                return .changed;
             },
             else => return error.InvariantBroken,
         };
@@ -342,10 +381,16 @@ fn migrateOne(w: *Workload, index: u32) Error!void {
     for (0..boots_max) |_| {
         w.counts.boots += 1;
         const older = percent(w, older_percent);
-        const end = if (older) try boot(Older, w, &db) else try boot(Newest, w, &db);
+        const edit = !older and db.version >= edited_version and percent(w, edited_percent);
+        const end = if (older) try boot(Older, w, &db) else if (edit) try boot(Edited, w, &db) else try boot(Newest, w, &db);
         if (older) w.counts.older_boots += 1;
+        if (edit) w.counts.edited_boots += 1;
         if (end == .newer) w.counts.newer_refused += 1;
-        fold(w, (@as(u64, index) << 16) | (@as(u64, db.version) << 8) | (@as(u64, @intFromBool(older)) << 4) | @backingInt(end));
+        if (end == .changed) w.counts.changed_refused += 1;
+        // The edited binary never gets past the read.
+        if (edit and (end == .migrated or end == .newer)) return error.InvariantBroken;
+        fold(w, (@as(u64, index) << 16) | (@as(u64, db.version) << 8) | (@as(u64, @intFromBool(edit)) << 5) |
+            (@as(u64, @intFromBool(older)) << 4) | @backingInt(end));
         if (end == .migrated and !older) break;
     } else return error.InvariantBroken;
     w.counts.migrated += 1;
@@ -358,7 +403,7 @@ fn migrateOne(w: *Workload, index: u32) Error!void {
             .lost => {},
             // Only the creation or the read may be refused now: no step is sent.
             .refused => if (w.refusal != denied_sqlstate) return error.InvariantBroken,
-            .newer => return error.InvariantBroken,
+            .newer, .changed => return error.InvariantBroken,
         }
     } else return error.InvariantBroken;
     if (w.counts.steps_sent != sent or db.version != list.len) return error.InvariantBroken;
@@ -372,6 +417,8 @@ fn runOnce(seed: u64, w: *Workload) Error!Counts {
     for (0..databases) |index| try migrateOne(w, @intCast(index));
     const c = w.counts;
     if (c.migrated != databases or c.committed != databases * list.len) return error.InvariantBroken;
+    // The run must reach the changed-step refusal, and only edited boots may.
+    if (c.changed_refused == 0 or c.changed_refused > c.edited_boots) return error.InvariantBroken;
     assert(c.boots >= 2 * databases);
     assert(c.steps_sent >= c.committed);
     return c;
