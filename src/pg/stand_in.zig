@@ -61,6 +61,8 @@ pub const Options = struct {
     iterations: u32 = 4096,
     /// Appended to the client's nonce: printable, with no comma.
     server_nonce: []const u8 = "standInServerNonce",
+    /// The applied version the migrator's read reports as changed since it ran, if any.
+    changed: ?u32 = null,
 };
 
 pub const Error = error{
@@ -135,7 +137,7 @@ const Extended = enum(u8) { migration_read, keys_in_use, checks, insert_check, s
 /// What the Parse with SQL `text` asks, by the statement's opening words.
 fn extendedOf(text: []const u8) Extended {
     const known = [_]struct { start: []const u8, kind: Extended }{
-        .{ .start = "SELECT coalesce(max(version), 0)::int4, count(*)::int8 FROM schema_migrations", .kind = .migration_read },
+        .{ .start = "SELECT coalesce(max(version), 0)::int4, count(*)::int8, (SELECT min(m.version) FROM schema_migrations", .kind = .migration_read },
         .{ .start = "SELECT DISTINCT key_id FROM esi_tokens", .kind = .keys_in_use },
         .{ .start = "SELECT version, key_id, nonce, tag, ciphertext FROM token_key_checks", .kind = .checks },
         .{ .start = "INSERT INTO token_key_checks", .kind = .insert_check },
@@ -378,20 +380,28 @@ pub const StandIn = struct {
         assert(out.length >= 6);
     }
 
-    /// The migrator's read: the highest version and the count, both the schema's version.
+    /// The migrator's read: the highest version and the count, both the schema's version,
+    /// and the changed step the options name, if any.
     fn read(self: *StandIn, out: *Output) Error!void {
         assert(self.state == .ready);
         const version = self.schema.*;
         try out.message('1', "");
         try out.message('2', "");
-        try out.message('T', "\x00\x02max\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x01" ++
-            "count\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01");
+        try out.message('T', "\x00\x03max\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x01" ++
+            "count\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01" ++
+            "min\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x01");
         try out.begin('D');
-        try out.int(i16, 2);
+        try out.int(i16, 3);
         try out.int(i32, 4);
         try out.int(i32, @intCast(version));
         try out.int(i32, 8);
         try out.int(i64, version);
+        if (self.options.changed) |changed| {
+            try out.int(i32, 4);
+            try out.int(i32, @intCast(changed));
+        } else {
+            try out.int(i32, -1);
+        }
         out.finish();
         try out.message('C', "SELECT 1\x00");
         try out.ready();

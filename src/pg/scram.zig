@@ -187,7 +187,7 @@ pub const Client = struct {
         const message = self.out[0 .. without_proof.len + proof.len];
         self.state = .final_sent;
         assert(std.mem.endsWith(u8, message, &proof_text));
-        assert(std.mem.indexOf(u8, message, challenge.nonce) == "c=biws,r=".len);
+        assert(std.mem.find(u8, message, challenge.nonce) == "c=biws,r=".len);
         return message;
     }
 

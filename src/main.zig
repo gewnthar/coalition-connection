@@ -983,6 +983,8 @@ fn Serving(comptime IO: type) type {
             assert(self.migration.version == null);
             if (self.migration.sqlstate) |sqlstate| {
                 std.log.err("Postgres: migration refused with SQLSTATE {s}: {t}", .{ &sqlstate, err });
+            } else if (self.migration.changed) |version| {
+                std.log.err("Postgres: migration {d} differs from the one applied: {t}", .{ version, err });
             } else {
                 std.log.err("Postgres: migration: {t}", .{err});
             }

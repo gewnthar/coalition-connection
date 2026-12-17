@@ -99,8 +99,9 @@ const pinned = struct {
     const receives: Pin = .{ .trace = 0xb02bb48413142ef7, .counts = 0xad2a1731be61b9d9 };
     /// Added with the Postgres query workload.
     const pg_queries: Pin = .{ .trace = 0x0ae31a47222c8cd8, .counts = 0x695631fcb56ce995 };
-    /// Added with the Postgres migration workload.
-    const pg_migrations: Pin = .{ .trace = 0x1bd2035168200270, .counts = 0x936b55b76967eee5 };
+    /// Added with the Postgres migration workload; moved when the read's
+    /// answer gained a third column, the first step whose hash differs, so its chunks moved.
+    const pg_migrations: Pin = .{ .trace = 0x891cd42d6ab0374b, .counts = 0xc9b15ea808566116 };
     /// Added with the Valkey command workload; moved when push answers began naming lists
     /// as long as the values pushed, longer or shorter, and short ones got their own count.
     const valkey_commands: Pin = .{ .trace = 0x8563d03db6811040, .counts = 0x9ad6e103077de8ed };

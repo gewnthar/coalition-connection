@@ -862,6 +862,8 @@ pub fn MigrationExchange(comptime Migrator: type) type {
         failure: ?migrate.Error = null,
         /// The SQLSTATE of the query Postgres refused, when that was the failure.
         sqlstate: ?[5]u8 = null,
+        /// The applied version whose SQL changed, when that was the failure.
+        changed: ?u32 = null,
 
         pub fn exchange(self: *Self) Exchange {
             assert(self.version == null);
@@ -885,6 +887,7 @@ pub fn MigrationExchange(comptime Migrator: type) type {
             const step = self.migrator.receive(frame, writer) catch |err| {
                 self.failure = err;
                 self.sqlstate = self.migrator.failed;
+                self.changed = self.migrator.changed;
                 return error.ExchangeFailed;
             };
             switch (step) {

@@ -132,21 +132,24 @@ const Answer = struct {
         self.length += @intCast(5 + body.len);
     }
 
-    /// The read's answer: one row, the version as both the highest and the count.
+    /// The read's answer: one row, the version as both the highest and the count, and no
+    /// step whose recorded hash differs.
     fn read(self: *Answer, version: u32) void {
         assert(version <= list.len);
         const column = "\x00" ++ "\x00\x00\x00\x00" ++ "\x00\x00";
         const first = "max" ++ column ++ "\x00\x00\x00\x17" ++ "\x00\x04" ++ "\xff\xff\xff\xff" ++ "\x00\x01";
         const second = "count" ++ column ++ "\x00\x00\x00\x14" ++ "\x00\x08" ++ "\xff\xff\xff\xff" ++ "\x00\x01";
-        var row: [2 + 4 + 4 + 4 + 8]u8 = undefined;
-        std.mem.writeInt(i16, row[0..2], 2, .big);
+        const third = "min" ++ column ++ "\x00\x00\x00\x17" ++ "\x00\x04" ++ "\xff\xff\xff\xff" ++ "\x00\x01";
+        var row: [2 + 4 + 4 + 4 + 8 + 4]u8 = undefined;
+        std.mem.writeInt(i16, row[0..2], 3, .big);
         std.mem.writeInt(i32, row[2..6], 4, .big);
         std.mem.writeInt(i32, row[6..10], @intCast(version), .big);
         std.mem.writeInt(i32, row[10..14], 8, .big);
         std.mem.writeInt(i64, row[14..22], version, .big);
+        std.mem.writeInt(i32, row[22..26], -1, .big);
         self.message('1', "");
         self.message('2', "");
-        self.message('T', "\x00\x02" ++ first ++ second);
+        self.message('T', "\x00\x03" ++ first ++ second ++ third);
         self.message('D', &row);
         self.message('C', "SELECT 1\x00");
         self.message('Z', "I");
@@ -168,8 +171,9 @@ fn queryText(request: []const u8) Error!?[]const u8 {
     return text;
 }
 
-/// The read is Parse (with the read's text), Bind, Describe, Execute and Sync, nothing else.
-fn isRead(request: []const u8) Error!bool {
+/// The read is Parse (with the booting binary's read text), Bind, Describe, Execute and
+/// Sync, nothing else.
+fn isRead(comptime M: type, request: []const u8) Error!bool {
     assert(request.len > 0);
     if (request[0] != 'P') return false;
     var rest = request;
@@ -178,7 +182,7 @@ fn isRead(request: []const u8) Error!bool {
         const word = std.mem.readInt(i32, rest[1..5], .big);
         if (word < 4 or rest.len < 1 + @as(u32, @intCast(word))) return error.InvariantBroken;
         const length: u32 = @intCast(word);
-        if (kind == 'P' and std.mem.find(u8, rest[5 .. 1 + length], migrate.Read.text) == null) return error.InvariantBroken;
+        if (kind == 'P' and std.mem.find(u8, rest[5 .. 1 + length], M.Read.text) == null) return error.InvariantBroken;
         rest = rest[1 + length ..];
     }
     if (rest.len != 0) return error.InvariantBroken;
@@ -187,14 +191,14 @@ fn isRead(request: []const u8) Error!bool {
 
 /// The server's side of one query: checks it, draws what happens, and writes the answer.
 /// Returns the answer's length, or null when the connection is lost with no answer.
-fn serve(w: *Workload, db: *Database, request: []const u8) Error!?u32 {
+fn serve(comptime M: type, w: *Workload, db: *Database, request: []const u8) Error!?u32 {
     assert(request.len > 0);
     assert(db.version <= list.len);
     var answer: Answer = .{ .buffer = &w.answer };
     const order = w.sent;
     w.sent += 1;
     w.refusal = null;
-    if (try isRead(request)) {
+    if (try isRead(M, request)) {
         if (!db.table or order != 1) return error.InvariantBroken;
         if (percent(w, lost_percent)) return lost(w);
         if (percent(w, lost_percent)) return deny(w, &answer);
@@ -202,7 +206,7 @@ fn serve(w: *Workload, db: *Database, request: []const u8) Error!?u32 {
         return answer.length;
     }
     const text = try queryText(request) orelse return error.InvariantBroken;
-    if (std.mem.eql(u8, text, migrate.create_text)) {
+    if (std.mem.eql(u8, text, M.create_query)) {
         if (order != 0) return error.InvariantBroken;
         if (percent(w, lost_percent)) return lost(w);
         if (percent(w, lost_percent)) return deny(w, &answer);
@@ -278,7 +282,7 @@ fn boot(comptime M: type, w: *Workload, db: *Database) Error!End {
         const request = writer.written();
         if (request.len == 0) return error.InvariantBroken;
         const before = db.version;
-        const length = try serve(w, db, request) orelse return .lost;
+        const length = try serve(M, w, db, request) orelse return .lost;
         writer = .init(&w.request);
         const result = deliver(M, w, &m, &writer, length) catch |err| switch (err) {
             error.MigrationFailed => {
