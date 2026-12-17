@@ -64,6 +64,13 @@
 //!                  edge or of the wrong length, owner hashes at, past and under the limit
 //!                  or with any byte, checked against a model, with every refusal required
 //!                  to come up (see fuzz/users.zig).
+//!   net_reply      outgoing HTTP replies framed by the close, a length or chunks, each with
+//!                  at most one fault, checked against a model for the body or the exact
+//!                  error; cut at every byte and mutated by one (see fuzz/net_reply.zig).
+//!   sso_keys       EVE's key sets with usable and skipped keys and each set-level fault,
+//!                  through a reply and the cache's fetch, checked against a model walking
+//!                  the keys in order; the test token checked against what loaded (see
+//!                  fuzz/sso_keys.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -83,6 +90,8 @@ const pg_wire_fuzz = @import("pg_wire.zig");
 const html_fuzz = @import("html.zig");
 const jwt_fuzz = @import("jwt.zig");
 const users_fuzz = @import("users.zig");
+const net_reply_fuzz = @import("net_reply.zig");
+const sso_keys_fuzz = @import("sso_keys.zig");
 
 const capacity: u32 = 16;
 const Queue = cc.BoundedQueue(u32, capacity);
@@ -1138,6 +1147,8 @@ pub fn main() FuzzError!void {
     try html_fuzz.run(seed);
     try jwt_fuzz.run(seed);
     try users_fuzz.run(seed);
+    try net_reply_fuzz.run(seed);
+    try sso_keys_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };
