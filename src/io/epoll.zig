@@ -2027,6 +2027,69 @@ test "both types: a connect into a full table closes its connection with TableFu
     }
 }
 
+/// A classic BPF instruction, as seccomp filters take them (`struct sock_filter`).
+const SockFilter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
+/// A filter program (`struct sock_fprog`).
+const SockFprog = extern struct { len: u16, filter: [*]const SockFilter };
+
+/// Makes every socket(2) call on the calling thread fail with `err`, as a container's
+/// profile or an LSM would, and lets every other call through. The filter binds this thread
+/// alone (no TSYNC) and ends with it, so a test runs it on a thread of its own.
+fn refuseSockets(err: linux.E) !void {
+    assert(err != .SUCCESS);
+    assert(@backingInt(err) <= 0xffff); // SECCOMP_RET_DATA holds 16 bits.
+    const bpf = linux.BPF;
+    const load: u16 = bpf.LD | bpf.W | bpf.ABS;
+    const equal: u16 = bpf.JMP | bpf.JEQ | bpf.K;
+    const filter = [_]SockFilter{
+        .{ .code = load, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "nr") },
+        .{ .code = equal, .jt = 0, .jf = 1, .k = @intCast(@backingInt(linux.SYS.socket)) },
+        .{ .code = bpf.RET | bpf.K, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(err)) },
+        .{ .code = bpf.RET | bpf.K, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ALLOW },
+    };
+    const program: SockFprog = .{ .len = filter.len, .filter = &filter };
+    // Without it an unprivileged thread may not install a filter.
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program)));
+}
+
+test "both types: a connect whose socket is refused completes untried with its error" {
+    const Case = struct { err: linux.E, result: io.ConnectError, counted: u64 };
+    const cases = [_]Case{
+        .{ .err = .ACCES, .result = error.Unreachable, .counted = 0 },
+        .{ .err = .PERM, .result = error.Unreachable, .counted = 0 },
+        .{ .err = .NOENT, .result = error.Backpressure, .counted = 1 },
+    };
+    inline for (both) |IO| {
+        const Submitter = struct {
+            /// Submits one connect from a thread whose socket(2) fails with `err`.
+            fn run(fixture: *Fixture(IO), err: linux.E, result: *anyerror!void) void {
+                result.* = refuseSockets(err);
+                if (result.*) |_| {
+                    const address = io.Address.ipv4(.{ 127, 0, 0, 1 }, 9);
+                    result.* = fixture.submit(1, connectTo(address, std.time.ns_per_s));
+                } else |_| {}
+            }
+        };
+        for (cases) |case| {
+            const fixture = try Fixture(IO).create();
+            defer fixture.destroy();
+            var submitted: anyerror!void = error.NotRun;
+            const thread = try std.Thread.spawn(.{}, Submitter.run, .{ fixture, case.err, &submitted });
+            thread.join();
+            try submitted;
+            var completions: [1]io.Completion = undefined;
+            try pollUntil(&fixture.io, &completions, 1);
+            try testing.expectError(case.result, completions[0].result.connect);
+            try testing.expectEqual(@as(u32, 1), fixture.table.count());
+            try testing.expectEqual(@as(u32, 0), fixture.io.connects.in_use);
+            try testing.expectEqual(case.counted, fixture.io.connects.errno_undocumented_count);
+            const last: linux.E = if (case.counted == 0) .SUCCESS else case.err;
+            try testing.expectEqual(last, fixture.io.connects.errno_undocumented_last);
+        }
+    }
+}
+
 /// A blocking TCP socket for a test's own client end.
 fn socketTcp() !linux.fd_t {
     const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);

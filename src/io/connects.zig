@@ -7,9 +7,10 @@
 //!
 //! A connect's socket is opened at submit, non-blocking and close-on-exec. When the process
 //! or the system is out of descriptors or memory, nothing is opened and the connect
-//! completes with `error.Backpressure` without trying; with IPv6 switched off, an IPv6
-//! connect completes with `error.Unreachable`. The kernel copies the address only when it
-//! starts the connect, which on io_uring may be after `submit` returns, so the address lives
+//! completes with `error.Backpressure` without trying; with IPv6 switched off, or a security
+//! policy refusing the socket, it completes with `error.Unreachable`. Any other errno from
+//! socket(2) completes as `error.Backpressure` and is counted, never stopping the process.
+//! The kernel copies the address only when it starts the connect, which on io_uring may be after `submit` returns, so the address lives
 //! here, in a fixed record, until the connect completes.
 //!
 //! Deadlines: `expire` marks every connect whose deadline has passed. The io_uring type then
@@ -84,14 +85,39 @@ pub fn connectErrno(err: linux.E) ErrnoMeaning {
     return meaning;
 }
 
+/// What an errno from socket(2), opening a connect's socket, means. The call's arguments are
+/// constants, so no errno can point at a caller: `unexpected` completes as `Backpressure` and
+/// is counted, never a stop. EINVAL lands there too: with constant arguments it can only mean
+/// a kernel without SOCK_NONBLOCK or SOCK_CLOEXEC.
+pub const SocketMeaning = union(enum) {
+    failed: io.ConnectError,
+    unexpected,
+};
+
+pub fn socketErrno(err: linux.E) SocketMeaning {
+    assert(@backingInt(err) < 4096); // A kernel errno, from a negated result.
+    assert(err != .SUCCESS);
+    const meaning: SocketMeaning = switch (err) {
+        .MFILE, .NFILE, .NOBUFS, .NOMEM => .{ .failed = error.Backpressure },
+        // No such family, type or protocol here (IPv6 switched off), or a security policy
+        // (seccomp, an LSM, a sandbox) refuses the socket: no connect can get out.
+        .AFNOSUPPORT, .PROTONOSUPPORT, .SOCKTNOSUPPORT, .ACCES, .PERM => .{
+            .failed = error.Unreachable,
+        },
+        else => .unexpected,
+    };
+    return meaning;
+}
+
 pub const Connects = struct {
     records: [records_max]Record,
     in_use: u32,
     /// Connects whose deadline passed, and connects a full table closed. For metrics.
     expired_count: u64,
     table_full_count: u64,
-    /// Connects that failed with an errno connect(2) doesn't document, each completed as
-    /// `Backpressure`, and the latest such errno. For metrics.
+    /// Connects that failed with an errno connect(2) doesn't document, or one from socket(2)
+    /// that `socketErrno` calls unexpected, each completed as `Backpressure`, and the latest such
+    /// errno. For metrics.
     errno_undocumented_count: u64,
     errno_undocumented_last: linux.E,
 
@@ -139,8 +165,7 @@ pub const Connects = struct {
             .in_use = true,
         };
         record.address_len = fillSockaddr(&record.address, connect.address);
-        const opened = openSocket(connect.address.family);
-        if (opened) |socket| record.socket = socket else |err| record.early = err;
+        self.opened(record, openSocket(connect.address.family));
         self.in_use += 1;
         assert((record.socket >= 0) != (record.early != null));
         return index;
@@ -177,6 +202,30 @@ pub const Connects = struct {
         self.expired_count += count;
         assert(self.expired_count == expired_before + count);
         return count;
+    }
+
+    /// Records what socket(2) returned for `record`: its socket, or the error its connect
+    /// completes with untried. Counts an errno `socketErrno` calls unexpected.
+    fn opened(self: *Connects, record: *Record, rc: usize) void {
+        assert(record.in_use);
+        assert(record.socket == -1 and record.early == null);
+        const undocumented_before = self.errno_undocumented_count;
+        const err = linux.errno(rc);
+        if (err == .SUCCESS) {
+            const socket: io.Socket = @intCast(rc);
+            // A new descriptor: never one of the three standard streams startup keeps.
+            assert(socket > 2);
+            record.socket = socket;
+        } else switch (socketErrno(err)) {
+            .failed => |result| record.early = result,
+            .unexpected => {
+                self.errno_undocumented_count += 1;
+                self.errno_undocumented_last = err;
+                record.early = error.Backpressure;
+            },
+        }
+        assert((record.socket >= 0) != (record.early != null));
+        assert(self.errno_undocumented_count - undocumented_before <= 1);
     }
 
     /// The error a failed connect's errno means; stops the process on a bug, and counts an
@@ -223,8 +272,8 @@ fn fillSockaddr(target: *Sockaddr, address: io.Address) linux.socklen_t {
     return length;
 }
 
-/// Opens a non-blocking TCP socket for `family`, or says why none could be opened.
-fn openSocket(family: io.Address.Family) io.ConnectError!io.Socket {
+/// Opens a non-blocking TCP socket for `family`, and returns socket(2)'s raw result.
+fn openSocket(family: io.Address.Family) usize {
     comptime assert(linux.AF.INET != linux.AF.INET6);
     const domain: u32 = switch (family) {
         .ipv4 => linux.AF.INET,
@@ -232,17 +281,10 @@ fn openSocket(family: io.Address.Family) io.ConnectError!io.Socket {
     };
     const flags = linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
     const rc = linux.socket(domain, flags, linux.IPPROTO.TCP);
-    const err = linux.errno(rc);
-    switch (err) {
-        .SUCCESS => {},
-        .MFILE, .NFILE, .NOBUFS, .NOMEM => return error.Backpressure,
-        .AFNOSUPPORT => return error.Unreachable,
-        else => std.debug.panic("socket for a connect: errno {d}", .{@backingInt(err)}),
-    }
-    const socket: io.Socket = @intCast(rc);
-    // A new descriptor: never one of the three standard streams startup keeps.
-    assert(socket > 2);
-    return socket;
+    // A descriptor fits an i32, or the result is a negated errno.
+    assert(linux.errno(rc) != .SUCCESS or rc <= std.math.maxInt(i32));
+    assert(linux.errno(rc) == .SUCCESS or -%rc < 4096);
+    return rc;
 }
 
 const testing = std.testing;
@@ -252,6 +294,7 @@ test "connects: every errno connect(2) documents maps to an error, a bug or undo
     try testing.expectEqual(ErrnoMeaning{ .failed = error.TimedOut }, connectErrno(.TIMEDOUT));
     try testing.expectEqual(ErrnoMeaning{ .failed = error.Unreachable }, connectErrno(.NETUNREACH));
     try testing.expectEqual(ErrnoMeaning{ .failed = error.Unreachable }, connectErrno(.ACCES));
+    try testing.expectEqual(ErrnoMeaning{ .failed = error.Unreachable }, connectErrno(.PERM));
     try testing.expectEqual(ErrnoMeaning{ .failed = error.Backpressure }, connectErrno(.ADDRNOTAVAIL));
     try testing.expectEqual(ErrnoMeaning{ .failed = error.Backpressure }, connectErrno(.CANCELED));
     try testing.expectEqual(ErrnoMeaning.bug, connectErrno(.BADF));
@@ -265,6 +308,62 @@ test "connects: an undocumented errno completes as Backpressure and is counted" 
     try testing.expectEqual(error.Refused, connects.failed(.CONNREFUSED));
     try testing.expectEqual(@as(u64, 1), connects.errno_undocumented_count);
     try testing.expectEqual(linux.E.NOENT, connects.errno_undocumented_last);
+}
+
+test "connects: every errno socket(2) can give maps to an error or unexpected, never a stop" {
+    const backpressure = [_]linux.E{ .MFILE, .NFILE, .NOBUFS, .NOMEM };
+    for (backpressure) |err| {
+        try testing.expectEqual(SocketMeaning{ .failed = error.Backpressure }, socketErrno(err));
+    }
+    const unreachable_errnos = [_]linux.E{ .AFNOSUPPORT, .PROTONOSUPPORT, .SOCKTNOSUPPORT, .ACCES, .PERM };
+    for (unreachable_errnos) |err| {
+        try testing.expectEqual(SocketMeaning{ .failed = error.Unreachable }, socketErrno(err));
+    }
+    try testing.expectEqual(SocketMeaning.unexpected, socketErrno(.INVAL));
+    try testing.expectEqual(SocketMeaning.unexpected, socketErrno(.NOENT));
+}
+
+/// socket(2)'s raw result for `err`, as the kernel returns it.
+fn negated(err: linux.E) usize {
+    return @bitCast(-@as(isize, @backingInt(err)));
+}
+
+/// What `opened` records for socket(2)'s result `rc` in a fresh record of `connects`.
+fn openedWith(connects: *Connects, rc: usize) Record {
+    const record = &connects.records[0];
+    record.* = Connects.empty.records[0];
+    record.in_use = true;
+    connects.opened(record, rc);
+    return record.*;
+}
+
+test "connects: a socket that can't be opened completes untried with its error, uncounted" {
+    var connects: Connects = .empty;
+    const cases = [_]struct { err: linux.E, early: io.ConnectError }{
+        .{ .err = .ACCES, .early = error.Unreachable },
+        .{ .err = .PERM, .early = error.Unreachable },
+        .{ .err = .AFNOSUPPORT, .early = error.Unreachable },
+        .{ .err = .PROTONOSUPPORT, .early = error.Unreachable },
+        .{ .err = .MFILE, .early = error.Backpressure },
+        .{ .err = .NOBUFS, .early = error.Backpressure },
+    };
+    for (cases) |case| {
+        const record = openedWith(&connects, negated(case.err));
+        try testing.expectEqual(@as(io.Socket, -1), record.socket);
+        try testing.expectEqual(@as(?io.ConnectError, case.early), record.early);
+    }
+    try testing.expectEqual(@as(u64, 0), connects.errno_undocumented_count);
+}
+
+test "connects: an unexpected socket errno completes as Backpressure and is counted" {
+    var connects: Connects = .empty;
+    const first = openedWith(&connects, negated(.NOENT));
+    try testing.expectEqual(@as(io.Socket, -1), first.socket);
+    try testing.expectEqual(@as(?io.ConnectError, error.Backpressure), first.early);
+    const second = openedWith(&connects, negated(.INVAL));
+    try testing.expectEqual(@as(?io.ConnectError, error.Backpressure), second.early);
+    try testing.expectEqual(@as(u64, 2), connects.errno_undocumented_count);
+    try testing.expectEqual(linux.E.INVAL, connects.errno_undocumented_last);
 }
 
 test "connects: a record keeps its address and deadline, expires once, and is freed" {
