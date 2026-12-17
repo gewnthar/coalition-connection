@@ -99,9 +99,9 @@ const pinned = struct {
     const receives: Pin = .{ .trace = 0xb02bb48413142ef7, .counts = 0xad2a1731be61b9d9 };
     /// Added with the Postgres query workload.
     const pg_queries: Pin = .{ .trace = 0x0ae31a47222c8cd8, .counts = 0x695631fcb56ce995 };
-    /// Added with the Postgres migration workload; moved when the read's
-    /// answer gained a third column, the first step whose hash differs, so its chunks moved.
-    const pg_migrations: Pin = .{ .trace = 0x891cd42d6ab0374b, .counts = 0xc9b15ea808566116 };
+    /// Added with the Postgres migration workload; moved when steps began
+    /// carrying their hashes and some boots began running an edited binary.
+    const pg_migrations: Pin = .{ .trace = 0xb3d015d43f5b6469, .counts = 0x16199c672e937015 };
     /// Added with the Valkey command workload; moved when push answers began naming lists
     /// as long as the values pushed, longer or shorter, and short ones got their own count.
     const valkey_commands: Pin = .{ .trace = 0x8563d03db6811040, .counts = 0x9ad6e103077de8ed };
@@ -470,13 +470,15 @@ fn runPgMigrations(seed: u64) SimError!void {
         std.debug.print("sim: seed={d} failed in the Postgres migration workload\n", .{seed});
         return err;
     };
-    std.debug.print("sim: migrations boots={d} older_boots={d} migrated={d} newer_refused={d}\n", .{ m.boots, m.older_boots, m.migrated, m.newer_refused });
+    std.debug.print("sim: migrations boots={d} older_boots={d} edited_boots={d} migrated={d} newer_refused={d} changed_refused={d}\n", .{
+        m.boots, m.older_boots, m.edited_boots, m.migrated, m.newer_refused, m.changed_refused,
+    });
     std.debug.print("sim: migrations steps_sent={d} committed={d} refused={d} lost_before={d} lost_after={d} lost_other={d} denied={d} bytes={d}\n", .{ m.steps_sent, m.committed, m.refused, m.lost_before, m.lost_after, m.lost_other, m.denied, m.bytes });
     assert(m.committed + m.refused + m.lost_before == m.steps_sent);
     assert(m.older_boots < m.boots);
     // The pinned seed must reach every way a boot can end.
     if (seed == pinned_seed) {
-        const reached = [_]u64{ m.older_boots, m.newer_refused, m.refused, m.lost_before, m.lost_after, m.lost_other, m.denied };
+        const reached = [_]u64{ m.older_boots, m.edited_boots, m.newer_refused, m.changed_refused, m.refused, m.lost_before, m.lost_after, m.lost_other, m.denied };
         for (reached) |count| if (count == 0) return error.InvariantBroken;
     }
     try checkPinned(seed, "migrations", "trace", m.trace, pinned.pg_migrations.trace);

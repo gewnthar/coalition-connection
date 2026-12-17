@@ -365,7 +365,10 @@ pub const StandIn = struct {
     fn simple(self: *StandIn, text: []const u8, out: *Output) Error!void {
         assert(self.state == .ready);
         if (std.mem.startsWith(u8, text, "CREATE TABLE IF NOT EXISTS schema_migrations")) {
+            // The table, the hash column's check and the hashes' backfill, as Postgres tags them.
             try out.message('C', "CREATE TABLE\x00");
+            try out.message('C', "DO\x00");
+            try out.message('C', "UPDATE 0\x00");
         } else if (std.mem.find(u8, text, "INSERT INTO schema_migrations") != null) {
             self.schema.* += 1;
             try out.message('C', "INSERT 0 1\x00");

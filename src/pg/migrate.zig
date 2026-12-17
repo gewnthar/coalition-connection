@@ -24,7 +24,8 @@
 //!   `.done` with the schema's version, which then equals the binary's; or an error that
 //!   names why startup stops: a newer schema, recorded versions that aren't exactly 1 to
 //!   some n, an applied step whose SQL changed (its version in `changed`), a step the
-//!   server refused (its SQLSTATE in `failed`), or a step that left a transaction open. An error from query.zig means the connection broke the protocol.
+//!   server refused (its SQLSTATE in `failed`), or a step that left a transaction open.
+//!   An error from query.zig means the connection broke the protocol.
 //!
 //! One instance migrates at a time: the read and the steps run in separate transactions,
 //! so a second instance booting at the same moment finds its step refused (the version's
@@ -80,13 +81,19 @@ pub const Step = union(enum) {
 
 /// The table that records each version applied and the SHA-256 of the SQL that applied it.
 /// A version is never 0 and never repeats. A table made before hashes were recorded gains
-/// the column here, and the first start that sees its rows records their hashes then.
+/// the column here, and the first start that sees its rows records their hashes then: a
+/// step edited before that start can't be told apart. The column is added only when it is
+/// missing, since ALTER TABLE locks the whole table even when the column is there, and
+/// would make a second instance wait out the first one's step instead of failing it.
 pub const create_text =
     "CREATE TABLE IF NOT EXISTS schema_migrations (" ++
     "version int4 PRIMARY KEY CHECK (version > 0), " ++
+    "sha256 bytea CHECK (octet_length(sha256) = 32), " ++
     "applied_at timestamptz NOT NULL DEFAULT now());\n" ++
-    "ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS " ++
-    "sha256 bytea CHECK (octet_length(sha256) = 32)";
+    "DO $add$ BEGIN IF NOT EXISTS (SELECT FROM pg_attribute " ++
+    "WHERE attrelid = 'schema_migrations'::regclass AND attname = 'sha256' AND NOT attisdropped) " ++
+    "THEN ALTER TABLE schema_migrations ADD COLUMN sha256 bytea CHECK (octet_length(sha256) = 32); " ++
+    "END IF; END $add$";
 
 /// The SHA-256 of `sql` as lowercase hex, worked out at compile time.
 pub fn stepHash(comptime sql: []const u8) [64]u8 {
@@ -95,7 +102,7 @@ pub fn stepHash(comptime sql: []const u8) [64]u8 {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(sql, &digest, .{});
         const hex = std.fmt.bytesToHex(digest, .lower);
-        assert(hex.len == 2 * digest.len);
+        for (hex) |digit| assert(std.ascii.isDigit(digit) or (digit >= 'a' and digit <= 'f'));
         return hex;
     }
 }
@@ -110,7 +117,7 @@ fn hashRows(comptime list: []const Migration) []const u8 {
             rows = rows ++ separator ++ std.fmt.comptimePrint("({d}, '\\x", .{migration.version}) ++
                 &stepHash(migration.sql) ++ "'::bytea)";
         }
-        assert(rows.len > 64 * list.len);
+        assert(std.mem.count(u8, rows, "'::bytea)") == list.len);
         return rows;
     }
 }
@@ -120,8 +127,8 @@ pub fn createText(comptime list: []const Migration) []const u8 {
     comptime {
         const text = create_text ++ ";\nUPDATE schema_migrations SET sha256 = s.h FROM (VALUES " ++
             hashRows(list) ++ ") AS s(v, h) WHERE version = s.v AND sha256 IS NULL";
-        assert(std.mem.startsWith(u8, text, create_text));
-        assert(text.len > create_text.len);
+        assert(std.mem.count(u8, text, "'::bytea)") == list.len);
+        assert(std.mem.count(u8, text, ";\n") == 2);
         return text;
     }
 }
@@ -134,8 +141,8 @@ pub fn readText(comptime list: []const Migration) []const u8 {
             "(SELECT min(m.version) FROM schema_migrations m JOIN (VALUES " ++ hashRows(list) ++
             ") AS s(v, h) ON m.version = s.v WHERE m.sha256 IS DISTINCT FROM s.h)::int4 " ++
             "FROM schema_migrations";
-        assert(std.mem.endsWith(u8, text, "FROM schema_migrations"));
-        assert(text.len > 64 * list.len);
+        assert(std.mem.count(u8, text, "'::bytea)") == list.len);
+        assert(std.mem.findScalar(u8, text, ';') == null);
         return text;
     }
 }
@@ -164,6 +171,10 @@ pub fn Migrator(comptime list: []const Migration) type {
         @setEvalBranchQuota(10_000 + 50 * size);
         if (listProblem(list)) |problem| @compileError("migrations: " ++ problem);
         if (list.len == 0) @compileError("migrations: a migrator needs at least one migration");
+        // The first query and the read grow with the list; each must fit one message, as
+        // a step does.
+        if (createText(list).len > migration_size_max or readText(list).len > migration_size_max)
+            @compileError("migrations: too many for the first query or the read to fit migration_size_max");
         assert(list.len < std.math.maxInt(i32));
     }
     const texts = comptime stepTexts(list);
@@ -521,7 +532,10 @@ const Backend = struct {
 
     /// The read's answer: one row with `highest`, `count` and no changed step.
     fn read(self: *Backend, highest: i32, count: i64) void {
+        const before = self.length;
         self.readChanged(highest, count, null);
+        assert(self.length > before);
+        assert(self.buffer[self.length - 6] == 'Z');
     }
 
     /// The read's answer: one row with `highest`, `count` and `changed`, null or not.
@@ -540,6 +554,7 @@ const Backend = struct {
         } else {
             std.mem.writeInt(i32, row[22..26], -1, .big);
         }
+        assert(length == 26 or length == 30);
         self.readHead();
         self.message('D', row[0..length]);
         self.message('C', "SELECT 1\x00");
@@ -578,8 +593,13 @@ fn created(comptime M: type, writer: *wire.Writer) !M {
     var m = try M.start(writer);
     try testing.expectEqualStrings(M.create_query, simpleText(writer.written()));
     writer.* = .init(writer.buffer);
+    // What Postgres answers on a database that has the table: a notice, then a tag for
+    // each of the three statements.
     var backend: Backend = .{};
-    backend.command("CREATE TABLE\x00", 'I');
+    backend.message('N', "SNOTICE\x00C42P07\x00Mrelation already exists, skipping\x00\x00");
+    backend.message('C', "CREATE TABLE\x00");
+    backend.message('C', "DO\x00");
+    backend.command("UPDATE 0\x00", 'I');
     try testing.expectEqual(Step.pending, try feed(&m, &backend, writer));
     try testing.expectEqual(Phase.reading, m.phase);
     return m;
@@ -796,8 +816,9 @@ test "an applied step whose hash differs stops the start, naming the step" {
         // Only a recorded version can differ.
         .{ .highest = 1, .count = 1, .changed = 2, .err = error.SchemaInvalid },
         .{ .highest = 2, .count = 2, .changed = 0, .err = error.SchemaInvalid },
-        // A newer schema is the first thing wrong.
+        // A newer schema, or versions with a gap, is the first thing wrong.
         .{ .highest = 3, .count = 3, .changed = 1, .err = error.SchemaNewer },
+        .{ .highest = 2, .count = 1, .changed = 1, .err = error.SchemaInvalid },
     };
     for (cases) |case| {
         var buffer: [1024]u8 = undefined;
@@ -813,6 +834,20 @@ test "an applied step whose hash differs stops the start, naming the step" {
         const named: ?u32 = if (case.err == error.StepChanged) @intCast(case.changed) else null;
         try testing.expectEqual(named, m.changed);
     }
+}
+
+test "a changed-step field that isn't four bytes is refused" {
+    var buffer: [1024]u8 = undefined;
+    var writer: wire.Writer = .init(&buffer);
+    var m = try created(Two, &writer);
+    writer = .init(&buffer);
+    var backend: Backend = .{};
+    backend.readHead();
+    backend.message('D', "\x00\x03" ++ "\x00\x00\x00\x04" ++ "\x00\x00\x00\x02" ++ "\x00\x00\x00\x08" ++
+        "\x00\x00\x00\x00\x00\x00\x00\x02" ++ "\x00\x00\x00\x02" ++ "\x00\x01");
+    try testing.expectError(error.SchemaInvalid, feed(&m, &backend, &writer));
+    try testing.expectEqual(@as(?u32, null), m.changed);
+    try testing.expectEqual(@as(u32, 0), m.version);
 }
 
 test "a step's recorded hash is the SHA-256 of its SQL, in the steps, the read and the backfill" {
