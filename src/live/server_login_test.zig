@@ -1,6 +1,7 @@
 //! The server loop with the login routes (`LoginServer`), over the scripted world in
 //! login_world.zig: clients reach /login and the callback through the loop, the Valkey
-//! driver's completions come back through it, and a stop ends the driver too.
+//! and Postgres drivers' completions come back through it, the callback's link job goes
+//! back to the login, and a stop ends both drivers too.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -22,6 +23,7 @@ const Server = server_type.LoginServer(World, world_type.Pool);
 const Login = Server.Login;
 const clients: u32 = 4;
 const slots: u32 = 2;
+const pg_slots: u32 = 1;
 const ticks_max: u32 = 400;
 
 const Run = struct {
@@ -33,13 +35,14 @@ const Run = struct {
     cache: keys.Cache,
     outgoing: Login.Outgoing,
     driver: Login.Driver,
+    storage: Server.Storage,
     login: Login,
     server: Server,
 
     fn setUp(run: *Run) !void {
         run.startup = .init(testing.allocator, 32 * 1024 * 1024);
         run.gpa = run.startup.allocator();
-        run.table = try connections.Table.initReserved(run.gpa, clients + slots, slots);
+        run.table = try connections.Table.initReserved(run.gpa, clients + slots + pg_slots, slots + pg_slots);
         run.world = .init(&run.table, 11);
         run.pool = .{ .world = &run.world };
         run.cache = .{};
@@ -50,10 +53,19 @@ const Run = struct {
             .password = "pw",
             .size = slots,
         });
+        run.storage = try Server.Storage.init(&run.startup, &run.world, &run.table, .{
+            .address = io.Address.ipv4(.{ 127, 0, 0, 1 }, world_type.postgres_port),
+            .user = world_type.postgres_options.user,
+            .database = world_type.postgres_options.database,
+            .password = world_type.postgres_password,
+            .size = pg_slots,
+        });
         const settings = try login_type.Settings.init(vectors.client_id, "s", "https://a.example/sso/callback", vectors.now, 0);
-        run.login = try Login.init(&run.startup, &run.world, &run.driver, &run.outgoing, &run.cache, clients + slots, settings);
+        run.login = try Login.init(&run.startup, &run.world, &run.driver, &run.outgoing, &run.cache, run.table.capacity(), settings);
         run.server = try .init(&run.startup, &run.world, &run.table, 3, 2, .{ .login_ns = settings.timeout_ns });
         run.server.attachLogin(&run.login);
+        run.server.attachStorage(&run.storage);
+        run.login.attachStorage(&run.storage);
         run.startup.finishStartup();
     }
 
@@ -61,6 +73,7 @@ const Run = struct {
         run.startup.beginShutdown();
         run.server.deinit(run.gpa);
         run.login.deinit(run.gpa);
+        run.storage.deinit(run.gpa);
         run.driver.deinit(run.gpa);
         run.table.deinit(run.gpa);
     }
@@ -140,8 +153,10 @@ test "server with login: a client logs in through the loop, and a stop ends the 
         try testing.expect(tick < ticks_max);
         run.step();
     }
-    try testing.expect(run.driver.finished());
+    try testing.expect(run.driver.finished() and run.storage.finished());
     try testing.expectEqual(@as(u32, 0), run.table.count());
+    // The callback's link made the character a user's main in Postgres.
+    try testing.expectEqual(@as(i64, 1), run.world.users.characterRow(world_type.character_id).?.user);
 }
 
 test "server with login: a stop waits for a stalled callback's 503 at the timeout, then for its exchange" {

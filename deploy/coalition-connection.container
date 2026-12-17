@@ -52,10 +52,10 @@ Secret=coalition-connection-eve-client-secret,type=mount,target=/run/secrets/eve
 # never beside the database's dumps.
 Secret=coalition-connection-token-key,type=mount,target=/run/secrets/token-key,uid=10001,gid=10001,mode=0400
 
-# A graceful stop drains every connection, which takes up to 236 s with the default
-# timeouts and the login's 45 s waits. Podman would kill it 10 s after SIGTERM by default,
-# so it waits 250 s.
-StopTimeout=250
+# A graceful stop drains every connection, which takes up to 281 s with the default
+# timeouts and the login's 90 s waits. Podman would kill it 10 s after SIGTERM by default,
+# so it waits 300 s.
+StopTimeout=300
 
 [Service]
 # The image has no CA bundle, and SELinux refuses containers the host's own (cert_t), which
@@ -65,7 +65,7 @@ ExecStartPre=/usr/bin/install -m 0644 /etc/pki/ca-trust/extracted/pem/tls-ca-bun
 Restart=always
 LimitCORE=0
 # Above StopTimeout, so systemd never kills the stop Podman is still waiting on.
-TimeoutStopSec=280
+TimeoutStopSec=330
 
 [Install]
 WantedBy=default.target

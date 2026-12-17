@@ -1,4 +1,4 @@
-//! Tests for login.zig, over the scripted Valkey and SSO in login_world.zig.
+//! Tests for login.zig, over the scripted Valkey, Postgres and SSO in login_world.zig.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -24,8 +24,11 @@ const callback_url = "https://auth.example.org/sso/callback";
 const secret = "s3cr3t";
 const capacity: u32 = 4;
 const slots: u32 = 2;
-/// Ticks a step may take here: the world answers at once, so a few cover any step.
-const ticks_max: u32 = 64;
+/// The Postgres driver's connections.
+const pg_slots: u32 = 1;
+/// Ticks a step may take here: the world answers at once, so a few cover any step but a
+/// Postgres job with Postgres down, which waits 2 s (200 ticks) for a connection.
+const ticks_max: u32 = 256;
 
 const Fixture = struct {
     startup: StartupAllocator,
@@ -36,6 +39,7 @@ const Fixture = struct {
     cache: keys.Cache,
     outgoing: Login.Outgoing,
     driver: Login.Driver,
+    storage: Login.Storage,
     login: Login,
     now: u64,
     /// The last answer taken, written whole.
@@ -46,7 +50,7 @@ const Fixture = struct {
         const bytes: u64 = 4 * 1024 * 1024;
         self.startup = .init(testing.allocator, bytes);
         self.gpa = self.startup.allocator();
-        self.table = try connections.Table.initReserved(self.gpa, capacity + slots, slots);
+        self.table = try connections.Table.initReserved(self.gpa, capacity + slots + pg_slots, slots + pg_slots);
         self.world = .init(&self.table, 7);
         self.pool = .{ .world = &self.world };
         self.cache = .{};
@@ -57,8 +61,16 @@ const Fixture = struct {
             .password = "pw",
             .size = slots,
         });
+        self.storage = try Login.Storage.init(&self.startup, &self.world, &self.table, .{
+            .address = io.Address.ipv4(.{ 127, 0, 0, 1 }, world_type.postgres_port),
+            .user = world_type.postgres_options.user,
+            .database = world_type.postgres_options.database,
+            .password = world_type.postgres_password,
+            .size = pg_slots,
+        });
         const settings = try login_type.Settings.init(vectors.client_id, secret, callback_url, vectors.now, 0);
         self.login = try Login.init(&self.startup, &self.world, &self.driver, &self.outgoing, &self.cache, capacity, settings);
+        self.login.attachStorage(&self.storage);
         self.startup.finishStartup();
         self.now = 0;
         self.text_len = 0;
@@ -70,11 +82,13 @@ const Fixture = struct {
 
     fn tearDown(self: *Fixture) void {
         if (!self.login.driver_stopped) self.login.stopDriver(self.now);
+        if (!self.storage.stopping) self.storage.stop(self.now);
         var tick: u32 = 0;
-        while (!self.login.finished() and tick < ticks_max) : (tick += 1) _ = self.step();
-        assert(self.login.finished());
+        while (!(self.login.finished() and self.storage.finished()) and tick < ticks_max) : (tick += 1) _ = self.step();
+        assert(self.login.finished() and self.storage.finished());
         self.startup.beginShutdown();
         self.login.deinit(self.gpa);
+        self.storage.deinit(self.gpa);
         self.driver.deinit(self.gpa);
         self.table.deinit(self.gpa);
     }
@@ -87,10 +101,23 @@ const Fixture = struct {
         var polls: u32 = 0;
         while (polls < 8) : (polls += 1) {
             const count = self.world.poll(&completions);
-            for (completions[0..count]) |completion| self.driver.onCompletion(completion, self.now);
+            for (completions[0..count]) |completion| {
+                if (Login.Storage.owns(completion.id)) {
+                    self.storage.onCompletion(completion, self.now);
+                } else {
+                    self.driver.onCompletion(completion, self.now);
+                }
+            }
             if (count < completions.len) break;
         }
         self.login.tick(self.now);
+        // As the server does: the driver's tick after the login's, its ends to the login.
+        self.storage.tick(self.now);
+        var taken: u32 = 0;
+        while (self.storage.nextDone()) |done| : (taken += 1) {
+            assert(taken < constants.postgres_jobs_max);
+            self.login.onStored(done);
+        }
         var answered: u32 = 0;
         while (self.login.nextAnswered()) |index| answered |= @as(u32, 1) << @intCast(index);
         return answered;
@@ -177,12 +204,12 @@ test "login: /login redirects to EVE and the callback starts a session for the c
     try testing.expectEqual(http_response.Status.found, try f.ask(1, callback));
     try testing.expectEqualStrings("/", f.field("Location: ").?);
     try testing.expect(std.mem.find(u8, f.answer(), "Set-Cookie: " ++ login_wait.clear_cookie ++ "\r\n") != null);
-    // The login is claimed, and the session names the character.
+    // The login is claimed, the character is a new user's main, and the session names
+    // that user and their main.
     try testing.expectEqual(@as(?[]const u8, null), f.world.valueOf(&login_wait.keyFor(&state)));
     const id = f.field("Set-Cookie: __Host-session=").?[0..session.id_len].*;
-    var digits: [session.value_size_max]u8 = undefined;
-    const want = try std.fmt.bufPrint(&digits, "{d} {s}", .{ world_type.character_id, world_type.character_name });
-    try testing.expectEqualStrings(want, f.world.valueOf(&session.keyFor(&id)).?);
+    try testing.expectEqualStrings("1 " ++ world_type.character_name, f.world.valueOf(&session.keyFor(&id)).?);
+    try testing.expectEqual(@as(i64, world_type.character_id), f.world.users.userRow(1).?.main);
     // The exchange sent the code and the verifier, under the app's Basic authorization.
     const sent = f.pool.last_request[0..f.pool.last_request_len];
     try testing.expect(std.mem.startsWith(u8, sent, "POST /v2/oauth/token HTTP/1.1\r\nHost: login.eveonline.com\r\n"));
@@ -440,7 +467,7 @@ test "login: a callback finding every exchange in use is answered 503" {
     // The stalled ones end at their timeout; then the pool gives every exchange back.
     var tick: u32 = 0;
     while (f.login.activeCount() > f.login.answered_count) : (tick += 1) {
-        try testing.expect(tick < 5_000);
+        try testing.expect(tick < f.login.settings.timeout_ns / constants.tick_ns + ticks_max);
         const answered = f.step();
         var bit: u32 = 0;
         while (bit < capacity) : (bit += 1) {
@@ -690,4 +717,118 @@ test "login: a login over an existing session deletes it, leaving one session" {
     try testing.expect(f.world.valueOf(&session.keyFor(&new)) != null);
     try testing.expectEqual(sessions_before + 2, f.world.storeCount());
     try testing.expectEqual(@as(u64, 4), f.login.counts.sessions);
+}
+
+/// A session ID no login drew, for a test to plant a session under.
+const planted_id: session.Id = @splat('Q');
+
+/// Plants a user in Postgres whose main is another character, "Ann Bee", and a session
+/// naming them under `planted_id`. Returns the user's ID.
+fn plantUser(f: *Fixture) !i64 {
+    const ann: i64 = 90000001;
+    const user = f.world.users.newUser(ann).?;
+    try testing.expect(f.world.users.link(ann, user, "hashA", "Ann Bee"));
+    var value: [32]u8 = undefined;
+    f.world.put(&session.keyFor(&planted_id), try std.fmt.bufPrint(&value, "{d} Ann Bee", .{user}));
+    return user;
+}
+
+test "login: a login over a user's session links the character as their alt, named for their main" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expectEqual(http_response.Status.found, try f.logInWith(0, "c", "; __Host-session=" ++ planted_id));
+    const id = f.field("Set-Cookie: __Host-session=").?[0..session.id_len].*;
+    var want: [32]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{d} Ann Bee", .{user}), f.world.valueOf(&session.keyFor(&id)).?);
+    try testing.expectEqual(user, f.world.users.characterRow(world_type.character_id).?.user);
+    try testing.expectEqual(@as(i64, 90000001), f.world.users.userRow(user).?.main);
+    // The old session is gone, and a later login with no session finds the same user.
+    try testing.expectEqual(@as(?[]const u8, null), f.world.valueOf(&session.keyFor(&planted_id)));
+    try testing.expectEqual(http_response.Status.found, try f.logIn(1, "c"));
+    const again = f.field("Set-Cookie: __Host-session=").?[0..session.id_len].*;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{d} Ann Bee", .{user}), f.world.valueOf(&session.keyFor(&again)).?);
+}
+
+test "login: a character another user holds is refused 400, and the session that was there stays" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    // The character is already its own user's.
+    try testing.expectEqual(http_response.Status.found, try f.logIn(0, "c"));
+    const user = try plantUser(&f);
+    try testing.expect(user != 1);
+    try testing.expectEqual(http_response.Status.bad_request, try f.logInWith(1, "c", "; __Host-session=" ++ planted_id));
+    try testing.expect(std.mem.find(u8, f.answer(), "Set-Cookie: " ++ login_wait.clear_cookie ++ "\r\n") != null);
+    try testing.expect(f.field("Set-Cookie: __Host-session=") == null);
+    try testing.expect(f.world.valueOf(&session.keyFor(&planted_id)) != null);
+    try testing.expectEqual(@as(i64, 1), f.world.users.characterRow(world_type.character_id).?.user);
+    try testing.expectEqual(@as(u32, 1), f.world.users.countOf(user));
+}
+
+test "login: a session value that names no user links the character to a user of its own" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    f.world.put(&session.keyFor(&planted_id), "garbled");
+    try testing.expectEqual(http_response.Status.found, try f.logInWith(0, "c", "; __Host-session=" ++ planted_id));
+    try testing.expectEqual(@as(i64, 1), f.world.users.characterRow(world_type.character_id).?.user);
+    try testing.expectEqual(@as(?[]const u8, null), f.world.valueOf(&session.keyFor(&planted_id)));
+}
+
+test "login: with Postgres down, or its driver stopping, the callback is answered 503 and its login is spent" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    f.world.postgres_down = true;
+    f.world.restartPostgres();
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.logIn(0, "c"));
+    try testing.expect(std.mem.find(u8, f.answer(), "Set-Cookie: " ++ login_wait.clear_cookie ++ "\r\n") != null);
+    try testing.expect(f.field("Set-Cookie: __Host-session=") == null);
+    try testing.expect(f.world.users.characterRow(world_type.character_id) == null);
+    // Back up: the next login links.
+    f.world.postgres_down = false;
+    var tick: u32 = 0;
+    while (tick < constants.postgres_retry_wait_ns / constants.tick_ns + ticks_max) : (tick += 1) _ = f.step();
+    try testing.expectEqual(http_response.Status.found, try f.logIn(1, "c"));
+    try testing.expectEqual(@as(i64, 1), f.world.users.characterRow(world_type.character_id).?.user);
+    // Stopping: a callback that reaches its link is answered 503 at once.
+    f.storage.stop(f.now);
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.logIn(2, "c"));
+    try testing.expect(f.field("Set-Cookie: __Host-session=") == null);
+}
+
+test "login: a wait abandoned while its link is out drops the job's end, and the slot is used again" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    try testing.expectEqual(http_response.Status.found, try f.ask(0, "GET /login HTTP/1.1\r\nHost: a\r\n\r\n"));
+    const state = f.field("Set-Cookie: __Host-login=").?[0..login_wait.token_len].*;
+    var buffer: [512]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buffer, "GET /sso/callback?code=c&state={s} HTTP/1.1\r\nHost: a\r\n" ++
+        "Cookie: __Host-login={s}\r\n\r\n", .{ &state, &state });
+    var scan: http_request.HeadScan = .{};
+    const request = try http_request.parse(text, &scan);
+    try testing.expect(!f.login.begin(1, .callback, &request, f.now));
+    var tick: u32 = 0;
+    while (f.login.waits[1].step != .linking) : (tick += 1) {
+        try testing.expect(tick < ticks_max);
+        try testing.expectEqual(@as(u32, 0), f.step());
+    }
+    f.login.abandon(1);
+    const stale_before = f.login.counts.stale;
+    tick = 0;
+    while (f.login.links[0].tag != null) : (tick += 1) {
+        try testing.expect(tick < ticks_max);
+        try testing.expectEqual(@as(u32, 0), f.step());
+    }
+    try testing.expectEqual(stale_before + 1, f.login.counts.stale);
+    // The job ran to its end: the character is linked, though no session was made.
+    try testing.expectEqual(@as(i64, 1), f.world.users.characterRow(world_type.character_id).?.user);
+    try testing.expectEqual(@as(u64, 0), f.login.counts.sessions);
+    // The entry and the slot start afresh: the next login links and logs in as that user.
+    try testing.expectEqual(http_response.Status.found, try f.logIn(1, "c"));
+    const id = f.field("Set-Cookie: __Host-session=").?[0..session.id_len].*;
+    try testing.expectEqualStrings("1 " ++ world_type.character_name, f.world.valueOf(&session.keyFor(&id)).?);
 }

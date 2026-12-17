@@ -12,7 +12,10 @@
 //!   token check's reads (tokens/check.zig) and the token sweep's (tokens/sweep.zig), which
 //!   find no rows, as on a database with no tokens and no check values yet; and the token
 //!   check's insert, which returns the key ID its Bind named and is then forgotten, so
-//!   every start finds a fresh install. Any other extended query is a syntax error.
+//!   every start finds a fresh install. With a `Users` store, it also answers the login's
+//!   statements (src/users/root.zig) against that store, as Postgres would against the
+//!   users and characters tables, unique key and foreign keys included. Any other extended
+//!   query is a syntax error.
 //!
 //!   It does no I/O and imports nothing but std, so a build tool can take this file alone.
 //!   The schema's version is the caller's, so every connection to one stand-in database
@@ -130,7 +133,19 @@ pub const Output = struct {
 };
 
 /// The extended queries the stand-in tells apart, by their Parse's text.
-const Extended = enum(u8) { migration_read, keys_in_use, checks, insert_check, sweep_batch, unknown };
+const Extended = enum(u8) {
+    migration_read,
+    keys_in_use,
+    checks,
+    insert_check,
+    sweep_batch,
+    find_character,
+    create_user,
+    link_alt,
+    unlink,
+    name_main,
+    unknown,
+};
 
 /// What the Parse with SQL `text` asks, by the statement's opening words.
 fn extendedOf(text: []const u8) Extended {
@@ -140,6 +155,11 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "SELECT version, key_id, nonce, tag, ciphertext FROM token_key_checks", .kind = .checks },
         .{ .start = "INSERT INTO token_key_checks", .kind = .insert_check },
         .{ .start = "SELECT character_id, version, key_id, nonce, tag, ciphertext FROM esi_tokens", .kind = .sweep_batch },
+        .{ .start = "SELECT user_id, owner_hash FROM characters WHERE character_id = $1", .kind = .find_character },
+        .{ .start = "WITH created AS (INSERT INTO users", .kind = .create_user },
+        .{ .start = "WITH linked AS (INSERT INTO characters", .kind = .link_alt },
+        .{ .start = "DELETE FROM characters WHERE character_id = $1 AND owner_hash = $2 AND user_id = $3", .kind = .unlink },
+        .{ .start = "WITH named AS (UPDATE users SET main_character_id = $2", .kind = .name_main },
     };
     for (known) |each| {
         if (std.mem.startsWith(u8, text, each.start)) return each.kind;
@@ -163,6 +183,135 @@ fn bindFirstInt2(body: []const u8) Error!i16 {
     return value;
 }
 
+/// A Bind's parameter values, each its bytes or null for NULL, up to `bound_max`; returns
+/// how many it holds.
+fn bindValues(body: []const u8, values: *[bound_max]?[]const u8) Error!u32 {
+    var reader: Reader = .{ .body = body };
+    _ = try reader.string(); // The portal.
+    _ = try reader.string(); // The statement.
+    const formats = std.mem.readInt(i16, (try reader.take(2))[0..2], .big);
+    if (formats < 0 or formats > 64) return error.Malformed;
+    _ = try reader.take(@as(u32, @intCast(formats)) * 2);
+    const count = std.mem.readInt(i16, (try reader.take(2))[0..2], .big);
+    if (count < 0 or count > bound_max) return error.Malformed;
+    for (values[0..@intCast(count)]) |*value| {
+        const length = std.mem.readInt(i32, (try reader.take(4))[0..4], .big);
+        value.* = if (length < 0) null else try reader.take(@intCast(length));
+    }
+    assert(reader.position <= body.len);
+    return @intCast(count);
+}
+
+/// Parameters a login statement binds at most, and the bytes each may hold.
+const bound_max: u32 = 4;
+const bound_size_max: u32 = 64;
+
+/// The users and characters the login's statements read and write, shared by every
+/// connection to one stand-in database. A user's main of 0 is NULL; an ID of 0 is a free
+/// row.
+pub const Users = struct {
+    pub const users_max: u32 = 16;
+    pub const characters_max: u32 = 32;
+
+    pub const User = struct { id: i64 = 0, main: i64 = 0 };
+    pub const Character = struct {
+        id: i64 = 0,
+        user: i64 = 0,
+        owner: [bound_size_max]u8 = undefined,
+        owner_len: u8 = 0,
+        name: [bound_size_max]u8 = undefined,
+        name_len: u8 = 0,
+
+        pub fn ownerSlice(character: *const Character) []const u8 {
+            assert(character.id > 0);
+            return character.owner[0..character.owner_len];
+        }
+
+        pub fn nameSlice(character: *const Character) []const u8 {
+            assert(character.id > 0);
+            return character.name[0..character.name_len];
+        }
+    };
+
+    next_user: i64 = 1,
+    users: [users_max]User = @splat(.{}),
+    characters: [characters_max]Character = @splat(.{}),
+
+    pub fn userRow(self: *Users, id: i64) ?*User {
+        assert(id > 0);
+        for (&self.users) |*row| if (row.id == id) return row;
+        return null;
+    }
+
+    fn userRowConst(self: *const Users, id: i64) ?*const User {
+        assert(id > 0);
+        for (&self.users) |*row| if (row.id == id) return row;
+        return null;
+    }
+
+    pub fn characterRow(self: *Users, id: i64) ?*Character {
+        assert(id > 0);
+        for (&self.characters) |*row| if (row.id == id) return row;
+        return null;
+    }
+
+    /// Characters linked to `id`.
+    pub fn countOf(self: *const Users, id: i64) u32 {
+        assert(id > 0);
+        var count: u32 = 0;
+        for (self.characters) |row| count += @intFromBool(row.id > 0 and row.user == id);
+        // A user with characters exists: the foreign key.
+        assert(count == 0 or self.userRowConst(id) != null);
+        return count;
+    }
+
+    /// Whether a free user row and a free character row are both left.
+    fn hasRoom(self: *const Users) bool {
+        var users_free: u32 = 0;
+        for (self.users) |row| users_free += @intFromBool(row.id == 0);
+        var characters_free: u32 = 0;
+        for (self.characters) |row| characters_free += @intFromBool(row.id == 0);
+        assert(users_free <= users_max and characters_free <= characters_max);
+        return users_free > 0 and characters_free > 0;
+    }
+
+    pub fn newUser(self: *Users, main: i64) ?i64 {
+        assert(main > 0);
+        const row = for (&self.users) |*row| {
+            if (row.id == 0) break row;
+        } else return null;
+        row.* = .{ .id = self.next_user, .main = main };
+        self.next_user += 1;
+        assert(self.next_user > row.id);
+        return row.id;
+    }
+
+    pub fn link(self: *Users, id: i64, owner_of: i64, owner: []const u8, name: []const u8) bool {
+        assert(id > 0 and owner_of > 0);
+        assert(owner.len <= bound_size_max and name.len <= bound_size_max);
+        const row = for (&self.characters) |*row| {
+            if (row.id == 0) break row;
+        } else return false;
+        row.* = .{ .id = id, .user = owner_of, .owner_len = @intCast(owner.len), .name_len = @intCast(name.len) };
+        @memcpy(row.owner[0..owner.len], owner);
+        @memcpy(row.name[0..name.len], name);
+        return true;
+    }
+
+    /// Deletes a character, and names its user's main NULL if it was that, as the
+    /// foreign key's ON DELETE SET NULL does.
+    fn unlink(self: *Users, row: *Character) void {
+        assert(row.id > 0);
+        const owner_of = row.user;
+        const id = row.id;
+        if (self.userRow(owner_of)) |owner| {
+            if (owner.main == id) owner.main = 0;
+        }
+        row.* = .{};
+        assert(self.characterRow(id) == null);
+    }
+};
+
 pub const StandIn = struct {
     options: Options,
     /// The schema's version, shared by every connection to the same stand-in database.
@@ -180,6 +329,11 @@ pub const StandIn = struct {
     /// token check's insert bound.
     extended: Extended = .unknown,
     bound_key_id: i16 = -1,
+    /// The login's statements' store, if this database keeps one, and the values the last
+    /// Bind of one of them named.
+    users: ?*Users = null,
+    bound: [bound_max][bound_size_max]u8 = undefined,
+    bound_len: [bound_max]?u8 = @splat(null),
 
     pub fn init(options: Options, schema: *u32) StandIn {
         assert(options.password.len > 0 and options.user.len > 0);
@@ -341,6 +495,10 @@ pub const StandIn = struct {
             },
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
+                switch (self.extended) {
+                    .find_character, .create_user, .link_alt, .unlink, .name_main => try self.bind(whole[5..]),
+                    else => {},
+                }
             },
             'D', 'E', 'H' => {},
             'S' => {
@@ -348,6 +506,7 @@ pub const StandIn = struct {
                 return switch (self.extended) {
                     .migration_read => self.read(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch => self.tokens(out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main => self.login(out),
                     .unknown => {
                         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
                         try out.ready();
@@ -423,11 +582,155 @@ pub const StandIn = struct {
                 try out.int(i16, self.bound_key_id);
                 out.finish();
             },
-            .migration_read, .unknown => unreachable,
+            else => unreachable, // `query` sends only the token statements here.
         }
         try out.message('C', if (self.extended == .insert_check) "INSERT 0 1\x00" else "SELECT 0\x00");
         try out.ready();
         self.extended = .unknown;
+    }
+
+    /// Keeps a login statement's Bind values, for its Sync.
+    fn bind(self: *StandIn, body: []const u8) Error!void {
+        assert(self.extended != .unknown);
+        var values: [bound_max]?[]const u8 = @splat(null);
+        const count = try bindValues(body, &values);
+        self.bound_len = @splat(null);
+        for (values[0..count], 0..) |value, at| {
+            const bytes = value orelse continue;
+            if (bytes.len > bound_size_max) return error.Malformed;
+            @memcpy(self.bound[at][0..bytes.len], bytes);
+            self.bound_len[at] = @intCast(bytes.len);
+        }
+        assert(count == bound_max or self.bound_len[count] == null);
+    }
+
+    /// Bound value `at`, which must be there.
+    fn boundText(self: *const StandIn, at: u32) Error![]const u8 {
+        assert(at < bound_max);
+        const len = self.bound_len[at] orelse return error.Malformed;
+        return self.bound[at][0..len];
+    }
+
+    /// Bound value `at` as an int8 above zero.
+    fn boundId(self: *const StandIn, at: u32) Error!i64 {
+        assert(at < bound_max);
+        const bytes = try self.boundText(at);
+        if (bytes.len != 8) return error.Malformed;
+        const value = std.mem.readInt(i64, bytes[0..8], .big);
+        if (value <= 0) return error.Malformed;
+        assert(self.bound_len[at].? == 8);
+        return value;
+    }
+
+    /// A login statement, against the store: refused as a syntax error without one.
+    fn login(self: *StandIn, out: *Output) Error!void {
+        assert(self.state == .ready);
+        const kind = self.extended;
+        self.extended = .unknown;
+        const store = self.users orelse {
+            try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
+            return out.ready();
+        };
+        try out.message('1', "");
+        try out.message('2', "");
+        const column = "\x00\x00\x00\x00\x00\x00\x00";
+        const int8 = "\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01";
+        const text = "\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x01";
+        try out.message('T', switch (kind) {
+            .find_character => "\x00\x02user_id" ++ column ++ int8 ++ "owner_hash" ++ column ++ text,
+            .name_main => "\x00\x01name" ++ column ++ text,
+            else => "\x00\x01user_id" ++ column ++ int8,
+        });
+        const refused: ?*const [5]u8 = switch (kind) {
+            .find_character => try self.findCharacter(store, out),
+            .create_user => try self.createUser(store, out),
+            .link_alt => try self.linkAlt(store, out),
+            .unlink => try self.unlinkCharacter(store, out),
+            .name_main => try self.nameMain(store, out),
+            else => unreachable,
+        };
+        if (refused) |code| {
+            try out.begin('E');
+            try out.string("SERROR");
+            try out.bytes("C");
+            try out.string(code);
+            try out.bytes("Mrefused\x00\x00");
+            out.finish();
+        } else try out.message('C', "DONE\x00");
+        try out.ready();
+    }
+
+    fn findCharacter(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
+        assert(self.state == .ready);
+        const row = store.characterRow(try self.boundId(0)) orelse return null;
+        assert(row.owner_len > 0);
+        try out.begin('D');
+        try out.int(i16, 2);
+        try out.int(i32, 8);
+        try out.int(i64, row.user);
+        try out.int(i32, row.owner_len);
+        try out.bytes(row.ownerSlice());
+        out.finish();
+        return null;
+    }
+
+    fn createUser(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
+        assert(self.state == .ready);
+        const id = try self.boundId(0);
+        if (store.characterRow(id) != null) return "23505";
+        // Room for both rows first: the statement makes both or neither.
+        if (!store.hasRoom()) return "53100";
+        const owner = try self.boundText(1);
+        const name = try self.boundText(2);
+        const user = store.newUser(id).?;
+        assert(store.link(id, user, owner, name));
+        try idRow(out, user);
+        return null;
+    }
+
+    fn linkAlt(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
+        assert(self.state == .ready);
+        const id = try self.boundId(0);
+        const owner_of = try self.boundId(1);
+        assert(id > 0 and owner_of > 0);
+        if (store.characterRow(id) != null) return "23505";
+        const user = store.userRow(owner_of) orelse return "23503";
+        if (!store.link(id, owner_of, try self.boundText(2), try self.boundText(3))) return "53100";
+        if (user.main == 0) user.main = id;
+        try idRow(out, owner_of);
+        return null;
+    }
+
+    fn unlinkCharacter(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
+        assert(self.state == .ready);
+        const row = store.characterRow(try self.boundId(0)) orelse return null;
+        const owner = try self.boundText(1);
+        const owner_of = try self.boundId(2);
+        assert(row.id > 0 and owner_of > 0);
+        if (row.user != owner_of or !std.mem.eql(u8, row.ownerSlice(), owner)) return null;
+        store.unlink(row);
+        try idRow(out, owner_of);
+        return null;
+    }
+
+    fn nameMain(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
+        assert(self.state == .ready);
+        const user = store.userRow(try self.boundId(0)) orelse return null;
+        const id = try self.boundId(1);
+        if (user.main == 0) {
+            const row = store.characterRow(id) orelse return "23503";
+            if (row.user != user.id) return "23503";
+            user.main = id;
+        }
+        // The main is one of the user's own characters: the two-column foreign key.
+        const main = store.characterRow(user.main) orelse return null;
+        assert(main.user == user.id);
+        try out.begin('D');
+        try out.int(i16, 1);
+        try out.int(i32, main.name_len);
+        try out.bytes(main.nameSlice());
+        out.finish();
+        return null;
     }
 
     fn fatal(self: *StandIn, out: *Output, code: *const [5]u8, text: []const u8) Error!void {
@@ -444,6 +747,16 @@ pub const StandIn = struct {
         self.state = .closed;
     }
 };
+
+/// A row of one int8.
+fn idRow(out: *Output, id: i64) Error!void {
+    assert(id > 0);
+    try out.begin('D');
+    try out.int(i16, 1);
+    try out.int(i32, 8);
+    try out.int(i64, id);
+    out.finish();
+}
 
 /// The size of the whole message at the front of `input`, or null while part of it is
 /// still to come. A startup message has no type byte.
@@ -582,6 +895,7 @@ fn serveProcess(listener: linux.fd_t, quit: linux.fd_t, options: Options, schema
     const static = struct {
         var conns: [process_connections_max]ProcessConn = @splat(.{});
         var schema: u32 = 0;
+        var users: Users = .{};
     };
     static.schema = schema_start;
     var polls: u32 = 0;
@@ -594,7 +908,7 @@ fn serveProcess(listener: linux.fd_t, quit: linux.fd_t, options: Options, schema
         if (linux.errno(polled) == .INTR) continue;
         if (linux.errno(polled) != .SUCCESS) linux.exit_group(process_failed);
         if (fds[0].revents != 0) linux.exit_group(@intCast(@min(static.schema, process_failed - 1)));
-        if (fds[1].revents != 0) acceptProcess(listener, &static.conns, options, &static.schema);
+        if (fds[1].revents != 0) acceptProcess(listener, &static.conns, options, &static.schema, &static.users);
         for (&static.conns, fds[2..]) |*conn, fd| {
             if (conn.fd >= 0 and fd.revents != 0) serveConn(conn);
         }
@@ -602,7 +916,13 @@ fn serveProcess(listener: linux.fd_t, quit: linux.fd_t, options: Options, schema
     linux.exit_group(process_failed);
 }
 
-fn acceptProcess(listener: linux.fd_t, conns: *[process_connections_max]ProcessConn, options: Options, schema: *u32) void {
+fn acceptProcess(
+    listener: linux.fd_t,
+    conns: *[process_connections_max]ProcessConn,
+    options: Options,
+    schema: *u32,
+    users: *Users,
+) void {
     assert(listener >= 0);
     assert(options.password.len > 0);
     const rc = linux.accept4(listener, null, null, linux.SOCK.CLOEXEC);
@@ -612,6 +932,7 @@ fn acceptProcess(listener: linux.fd_t, conns: *[process_connections_max]ProcessC
         if (conn.fd >= 0) continue;
         conn.* = .{ .fd = fd };
         conn.server = .init(options, schema);
+        conn.server.users = users;
         return;
     }
     _ = linux.close(fd); // Full: refused, as Postgres past max_connections.

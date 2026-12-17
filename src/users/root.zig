@@ -44,6 +44,9 @@ const constants = @import("../constants.zig");
 const query = @import("../pg/query.zig");
 const jwt = @import("../sso/jwt.zig");
 
+/// The job that runs `plan` for a login.
+pub const link = @import("link.zig");
+
 /// A user's ID, as the users table numbers them from 1.
 pub const UserId = u64;
 
@@ -109,6 +112,18 @@ pub const Unlink = query.Statement(
     &.{.int8},
 );
 
+/// Names `$2` the main of user `$1` when they have none, then returns their main's name.
+/// The outer read sees the users table as the statement began, so the coalesce takes the
+/// main just named, or else the one they had. No row means the user or their main is gone.
+pub const NameMain = query.Statement(
+    "WITH named AS (UPDATE users SET main_character_id = $2 WHERE id = $1 AND main_character_id IS NULL " ++
+        "RETURNING main_character_id) " ++
+        "SELECT name FROM characters WHERE user_id = $1 AND character_id = coalesce(" ++
+        "(SELECT main_character_id FROM named), (SELECT main_character_id FROM users WHERE id = $1))",
+    &.{ .int8, .int8 },
+    &.{.text},
+);
+
 pub const Error = error{
     /// A character ID above int8's range, which the table can't hold.
     CharacterIdInvalid,
@@ -117,6 +132,8 @@ pub const Error = error{
     /// An owner hash read back that is null, empty, too long, or holds a byte outside
     /// printable ASCII or a space.
     OwnerHashInvalid,
+    /// A name read back that is null, empty, too long, or not a name EVE allows.
+    NameInvalid,
 };
 
 /// A character's row, as `Find` read it.
@@ -241,6 +258,19 @@ pub fn unlinkParameters(character: *const jwt.Character, stored: *const Stored) 
     return parameters;
 }
 
+/// `NameMain`'s parameters: the user, and the character that logged in, which becomes
+/// their main if they have none.
+pub fn nameMainParameters(user: UserId, character: *const jwt.Character) Error!NameMain.Parameters {
+    assert(character.id > 0);
+    assert(user > 0);
+    const parameters: NameMain.Parameters = .{
+        .{ .int8 = try userIdValue(user) },
+        .{ .int8 = try characterId(character.id) },
+    };
+    assert(@as(u64, @intCast(parameters[1].?.int8)) == character.id);
+    return parameters;
+}
+
 /// A character a checked token names: an ID, and a name and owner hash within limits.
 fn assertCharacter(character: *const jwt.Character) void {
     assert(character.id > 0);
@@ -272,7 +302,22 @@ pub fn decodeStored(user_field: ?[]const u8, owner_hash_field: ?[]const u8) Erro
     return stored;
 }
 
+/// A name column read back: text EVE allows, within the token's limit. Returns the bytes,
+/// which point into `field`.
+pub fn decodeName(field: ?[]const u8) Error![]const u8 {
+    const name = field orelse return error.NameInvalid;
+    if (name.len == 0 or name.len > name_size_max) return error.NameInvalid;
+    if (!jwt.nameValid(name)) return error.NameInvalid;
+    assert(name.len <= name_size_max);
+    assert(name.ptr == field.?.ptr);
+    return name;
+}
+
 // ---- Tests -------------------------------------------------------------------------------
+
+test {
+    _ = link;
+}
 
 const testing = std.testing;
 const wire = @import("../pg/wire.zig");
@@ -391,10 +436,10 @@ test "parameters: each statement's values, written as an extended query" {
     try testing.expectEqualStrings("Test Pilot", create[2].?.text);
     _ = try query.startExtended(&writer, CreateUser, &create);
 
-    const link = try linkParameters(&character, 7);
-    try testing.expectEqual(@as(i64, 7), link[1].?.int8);
-    try testing.expectEqualStrings("hashA", link[2].?.text);
-    _ = try query.startExtended(&writer, LinkAlt, &link);
+    const link_alt = try linkParameters(&character, 7);
+    try testing.expectEqual(@as(i64, 7), link_alt[1].?.int8);
+    try testing.expectEqualStrings("hashA", link_alt[2].?.text);
+    _ = try query.startExtended(&writer, LinkAlt, &link_alt);
 
     // Unlink deletes only while the row holds the hash it was read with, not the token's.
     const unlink = try unlinkParameters(&character, &stored);
