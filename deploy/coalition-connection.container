@@ -34,7 +34,7 @@ NoNewPrivileges=true
 # Podman's default seccomp profile, unchanged. Where it or the host refuses io_uring, the
 # server logs one line saying so and serves on epoll instead.
 
-# It will hold the token key in memory, so it never dumps core.
+# It holds the token key in memory, so it never dumps core.
 Ulimit=core=0
 
 # Its config, read-only. :Z labels it for the pod alone. It also holds the CA bundle the
@@ -48,6 +48,9 @@ Volume=coalition-connection-run.volume:/run/coalition-connection:Z
 Secret=coalition-connection-postgres-app-password,type=mount,target=/run/secrets/postgres-app-password,uid=10001,gid=10001,mode=0400
 Secret=coalition-connection-valkey-password,type=mount,target=/run/secrets/valkey-password,uid=10001,gid=10001,mode=0400
 Secret=coalition-connection-eve-client-secret,type=mount,target=/run/secrets/eve-client-secret,uid=10001,gid=10001,mode=0400
+# The token key file: the keys pilots' stored tokens are encrypted with. Back it up offline,
+# never beside the database's dumps.
+Secret=coalition-connection-token-key,type=mount,target=/run/secrets/token-key,uid=10001,gid=10001,mode=0400
 
 # A graceful stop drains every connection, which takes up to 236 s with the default
 # timeouts and the login's 45 s waits. Podman would kill it 10 s after SIGTERM by default,

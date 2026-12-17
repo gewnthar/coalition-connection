@@ -27,7 +27,8 @@
 //! nginx reaches, how many client connections to accept, the user nginx connects as, the
 //! EVE application's client ID and callback URL, the files holding the EVE client secret,
 //! the Valkey password and the CA bundle, and Postgres's port on the pod's loopback and the
-//! file holding the app role's password. For example:
+//! file holding the app role's password, and the file holding the token key (tokens/keys.zig).
+//! For example:
 //!
 //!   .{
 //!       .socket_path = "/run/coalition-connection/app.sock",
@@ -40,6 +41,7 @@
 //!       .ca_bundle_file = "/etc/pki/tls/certs/ca-bundle.crt",
 //!       .postgres_port = 5432,
 //!       .postgres_password_file = "/run/secrets/postgres-app-password",
+//!       .token_key_file = "/run/secrets/token-key",
 //!   }
 //!
 //! The client ID and callback URL must be ones `sso/authorize.zig` accepts (an https URL).
@@ -164,6 +166,8 @@ pub const ParseError = error{
     PostgresPortZero,
     /// The same as the other file paths, for the Postgres password's file path.
     PostgresPasswordFileInvalid,
+    /// The same, for the token key's file path.
+    TokenKeyFileInvalid,
 } || authorize.SettingsError;
 
 pub const LoadError = ReadError || ParseError || error{OutOfMemory};
@@ -203,6 +207,8 @@ pub const Config = struct {
     /// Postgres's port on 127.0.0.1, and the file holding the app role's password.
     postgres_port: u16,
     postgres_password_file: FilePath,
+    /// The token key file (tokens/keys.zig): the keys pilots' stored tokens are sealed with.
+    token_key_file: FilePath,
 
     pub fn socketPath(self: *const Config) []const u8 {
         assert(self.socket_path_len > 0);
@@ -248,6 +254,7 @@ const FileFields = struct {
     ca_bundle_file: []const u8,
     postgres_port: u16,
     postgres_password_file: []const u8,
+    token_key_file: []const u8,
 };
 
 /// Reads and parses the config file at `path`, using `startup` for the file buffer and the
@@ -683,6 +690,7 @@ fn check(fields: FileFields) ParseError!Config {
     const bundle_file = filePath(fields.ca_bundle_file) orelse return error.CaBundleFileInvalid;
     if (fields.postgres_port == 0) return error.PostgresPortZero;
     const postgres_file = filePath(fields.postgres_password_file) orelse return error.PostgresPasswordFileInvalid;
+    const key_file = filePath(fields.token_key_file) orelse return error.TokenKeyFileInvalid;
 
     const path = fields.socket_path;
     var config: Config = .{
@@ -699,6 +707,7 @@ fn check(fields: FileFields) ParseError!Config {
         .ca_bundle_file = bundle_file,
         .postgres_port = fields.postgres_port,
         .postgres_password_file = postgres_file,
+        .token_key_file = key_file,
     };
     @memcpy(config.socket_path_bytes[0..path.len], path);
     @memcpy(config.eve_client_id_bytes[0..fields.eve_client_id.len], fields.eve_client_id);
@@ -752,6 +761,7 @@ const valid_source =
     \\    .ca_bundle_file = "/etc/pki/tls/certs/ca-bundle.crt",
     \\    .postgres_port = 5432,
     \\    .postgres_password_file = "/run/secrets/postgres-app-password",
+    \\    .token_key_file = "/run/secrets/token-key",
     \\}
 ;
 
@@ -761,7 +771,8 @@ const test_rest = ".eve_client_id = \"0123456789abcdef0123456789abcdef\", " ++
     ".eve_client_secret_file = \"/run/secrets/eve-client-secret\", " ++
     ".valkey_password_file = \"/run/secrets/valkey-password\", " ++
     ".ca_bundle_file = \"/etc/pki/tls/certs/ca-bundle.crt\", " ++
-    ".postgres_port = 5432, .postgres_password_file = \"/run/secrets/postgres-app-password\"";
+    ".postgres_port = 5432, .postgres_password_file = \"/run/secrets/postgres-app-password\", " ++
+    ".token_key_file = \"/run/secrets/token-key\"";
 
 /// The test's scratch region, as large as the server's.
 var test_scratch: [scratch_size_max]u8 = undefined;
@@ -852,7 +863,8 @@ fn eveSource(
         ".eve_client_id = \"" ++ client_id ++ "\", .eve_callback_url = \"" ++ callback_url ++ "\", " ++
         ".eve_client_secret_file = \"" ++ secret_file ++ "\", .valkey_password_file = \"" ++ password_file ++ "\", " ++
         ".ca_bundle_file = \"" ++ bundle_file ++ "\", " ++
-        ".postgres_port = 5432, .postgres_password_file = \"/run/secrets/postgres-app-password\" }";
+        ".postgres_port = 5432, .postgres_password_file = \"/run/secrets/postgres-app-password\", " ++
+        ".token_key_file = \"/run/secrets/token-key\" }";
 }
 
 test "config: the EVE fields and the file paths reach the config as written" {
@@ -864,6 +876,7 @@ test "config: the EVE fields and the file paths reach the config as written" {
     try testing.expectEqualStrings("/etc/pki/tls/certs/ca-bundle.crt", config.ca_bundle_file.path());
     try testing.expectEqual(@as(u16, 5432), config.postgres_port);
     try testing.expectEqualStrings("/run/secrets/postgres-app-password", config.postgres_password_file.path());
+    try testing.expectEqualStrings("/run/secrets/token-key", config.token_key_file.path());
     // The longest client ID and path are taken whole.
     const id: [client_id_max]u8 = @splat('a');
     const long: [file_path_max - 1]u8 = @splat('b');
@@ -904,16 +917,22 @@ test "config: Postgres's port and password file are checked after the others, in
     const head = ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 101, " ++
         ".eve_client_id = \"a\", .eve_callback_url = \"https://a.example/cb\", " ++
         ".eve_client_secret_file = \"/s\", .valkey_password_file = \"/p\", .ca_bundle_file = \"/c\", ";
-    const port_top = try parseTest(head ++ ".postgres_port = 65535, .postgres_password_file = \"/q\" }");
+    const port_top = try parseTest(head ++ ".postgres_port = 65535, .postgres_password_file = \"/q\", .token_key_file = \"/k\" }");
     try testing.expectEqual(@as(u16, 65535), port_top.postgres_port);
     try testing.expectEqualStrings("/q", port_top.postgres_password_file.path());
-    try testing.expectError(error.PostgresPortZero, parseTest(head ++ ".postgres_port = 0, .postgres_password_file = \"/q\" }"));
-    try testing.expectError(error.PostgresPasswordFileInvalid, parseTest(head ++ ".postgres_port = 1, .postgres_password_file = \"q\" }"));
-    try testing.expectError(error.PostgresPortZero, parseTest(head ++ ".postgres_port = 0, .postgres_password_file = \"q\" }"));
+    try testing.expectError(error.PostgresPortZero, parseTest(head ++ ".postgres_port = 0, .postgres_password_file = \"/q\", .token_key_file = \"/k\" }"));
+    try testing.expectError(error.PostgresPasswordFileInvalid, parseTest(head ++ ".postgres_port = 1, .postgres_password_file = \"q\", .token_key_file = \"/k\" }"));
+    try testing.expectError(error.PostgresPortZero, parseTest(head ++ ".postgres_port = 0, .postgres_password_file = \"q\", .token_key_file = \"/k\" }"));
     // A port past u16 is no port at all, and either field missing is refused as any field is.
-    try testing.expectError(error.ConfigSyntax, parseTest(head ++ ".postgres_port = 65536, .postgres_password_file = \"/q\" }"));
-    try testing.expectError(error.ConfigSyntax, parseTest(head ++ ".postgres_password_file = \"/q\" }"));
+    try testing.expectError(error.ConfigSyntax, parseTest(head ++ ".postgres_port = 65536, .postgres_password_file = \"/q\", .token_key_file = \"/k\" }"));
+    try testing.expectError(error.ConfigSyntax, parseTest(head ++ ".postgres_password_file = \"/q\", .token_key_file = \"/k\" }"));
     try testing.expectError(error.ConfigSyntax, parseTest(head ++ ".postgres_port = 5432 }"));
+    // The token key's file comes last: checked as the other paths are, after Postgres's.
+    try testing.expectEqualStrings("/k", port_top.token_key_file.path());
+    try testing.expectError(error.TokenKeyFileInvalid, parseTest(head ++ ".postgres_port = 1, .postgres_password_file = \"/q\", .token_key_file = \"k\" }"));
+    try testing.expectError(error.TokenKeyFileInvalid, parseTest(head ++ ".postgres_port = 1, .postgres_password_file = \"/q\", .token_key_file = \"/\" }"));
+    try testing.expectError(error.PostgresPasswordFileInvalid, parseTest(head ++ ".postgres_port = 1, .postgres_password_file = \"q\", .token_key_file = \"k\" }"));
+    try testing.expectError(error.ConfigSyntax, parseTest(head ++ ".postgres_port = 1, .postgres_password_file = \"/q\" }"));
 }
 
 test "config: printable ASCII and UTF-8 pass the control check; every control is found" {

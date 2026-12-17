@@ -8,7 +8,11 @@
 //!   the ones the migrator (migrate.zig) and a plain `SELECT 1` get from a real server:
 //!   the migrations table's creation, the read of its versions as one row, each step as
 //!   one INSERT, which raises the schema's version; any other simple query is a syntax
-//!   error. Every extended query is taken for the migrator's read.
+//!   error. An extended query is told apart by its Parse's text: the migrator's read; the
+//!   token check's reads (tokens/check.zig) and the token sweep's (tokens/sweep.zig), which
+//!   find no rows, as on a database with no tokens and no check values yet; and the token
+//!   check's insert, which returns the key ID its Bind named and is then forgotten, so
+//!   every start finds a fresh install. Any other extended query is a syntax error.
 //!
 //!   It does no I/O and imports nothing but std, so a build tool can take this file alone.
 //!   The schema's version is the caller's, so every connection to one stand-in database
@@ -125,6 +129,40 @@ pub const Output = struct {
     }
 };
 
+/// The extended queries the stand-in tells apart, by their Parse's text.
+const Extended = enum(u8) { migration_read, keys_in_use, checks, insert_check, sweep_batch, unknown };
+
+/// What the Parse with SQL `text` asks, by the statement's opening words.
+fn extendedOf(text: []const u8) Extended {
+    const known = [_]struct { start: []const u8, kind: Extended }{
+        .{ .start = "SELECT coalesce(max(version), 0)::int4, count(*)::int8 FROM schema_migrations", .kind = .migration_read },
+        .{ .start = "SELECT DISTINCT key_id FROM esi_tokens", .kind = .keys_in_use },
+        .{ .start = "SELECT version, key_id, nonce, tag, ciphertext FROM token_key_checks", .kind = .checks },
+        .{ .start = "INSERT INTO token_key_checks", .kind = .insert_check },
+        .{ .start = "SELECT character_id, version, key_id, nonce, tag, ciphertext FROM esi_tokens", .kind = .sweep_batch },
+    };
+    for (known) |each| {
+        if (std.mem.startsWith(u8, text, each.start)) return each.kind;
+    }
+    return .unknown;
+}
+
+/// The first parameter of a Bind, as a binary int2: the key ID of the token check's insert.
+fn bindFirstInt2(body: []const u8) Error!i16 {
+    var reader: Reader = .{ .body = body };
+    _ = try reader.string(); // The portal.
+    _ = try reader.string(); // The statement.
+    const formats = std.mem.readInt(i16, (try reader.take(2))[0..2], .big);
+    if (formats < 0 or formats > 64) return error.Malformed;
+    _ = try reader.take(@as(u32, @intCast(formats)) * 2);
+    const count = std.mem.readInt(i16, (try reader.take(2))[0..2], .big);
+    if (count < 1) return error.Malformed;
+    if (try reader.int32() != 2) return error.Malformed;
+    const value = std.mem.readInt(i16, (try reader.take(2))[0..2], .big);
+    assert(reader.position <= body.len);
+    return value;
+}
+
 pub const StandIn = struct {
     options: Options,
     /// The schema's version, shared by every connection to the same stand-in database.
@@ -138,6 +176,10 @@ pub const StandIn = struct {
     /// Logins and queries answered, for the caller's checks.
     logins: u32 = 0,
     queries: u32 = 0,
+    /// The extended query the last Parse named, answered on its Sync, and the key ID the
+    /// token check's insert bound.
+    extended: Extended = .unknown,
+    bound_key_id: i16 = -1,
 
     pub fn init(options: Options, schema: *u32) StandIn {
         assert(options.password.len > 0 and options.user.len > 0);
@@ -291,11 +333,26 @@ pub const StandIn = struct {
                 var reader: Reader = .{ .body = whole[5..] };
                 return self.simple(try reader.string(), out);
             },
-            // Parse, Bind, Describe and Execute of the migrator's read, answered on Sync.
-            'P', 'B', 'D', 'E', 'H' => {},
+            // Parse names the query; the rest of it is answered on Sync.
+            'P' => {
+                var reader: Reader = .{ .body = whole[5..] };
+                _ = try reader.string(); // The statement's name.
+                self.extended = extendedOf(try reader.string());
+            },
+            'B' => {
+                if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
+            },
+            'D', 'E', 'H' => {},
             'S' => {
                 self.queries += 1;
-                return self.read(out);
+                return switch (self.extended) {
+                    .migration_read => self.read(out),
+                    .keys_in_use, .checks, .insert_check, .sweep_batch => self.tokens(out),
+                    .unknown => {
+                        try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
+                        try out.ready();
+                    },
+                };
             },
             'X' => self.state = .closed,
             else => return error.Malformed,
@@ -339,6 +396,38 @@ pub const StandIn = struct {
         try out.message('C', "SELECT 1\x00");
         try out.ready();
         assert(self.schema.* == version);
+    }
+
+    /// The token check's and the sweep's queries: the reads find nothing, and an insert
+    /// returns the key ID it bound.
+    fn tokens(self: *StandIn, out: *Output) Error!void {
+        assert(self.state == .ready);
+        assert(self.extended != .migration_read and self.extended != .unknown);
+        const column = "\x00\x00\x00\x00\x00\x00\x00";
+        const int2 = "\x00\x00\x00\x15\x00\x02\xff\xff\xff\xff\x00\x01";
+        const int8 = "\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01";
+        const bytea = "\x00\x00\x00\x11\xff\xff\xff\xff\xff\xff\x00\x01";
+        const sealed = "version" ++ column ++ int2 ++ "key_id" ++ column ++ int2 ++
+            "nonce" ++ column ++ bytea ++ "tag" ++ column ++ bytea ++ "ciphertext" ++ column ++ bytea;
+        try out.message('1', "");
+        try out.message('2', "");
+        switch (self.extended) {
+            .keys_in_use => try out.message('T', "\x00\x01key_id" ++ column ++ int2),
+            .checks => try out.message('T', "\x00\x05" ++ sealed),
+            .sweep_batch => try out.message('T', "\x00\x06character_id" ++ column ++ int8 ++ sealed),
+            .insert_check => {
+                try out.message('T', "\x00\x01key_id" ++ column ++ int2);
+                try out.begin('D');
+                try out.int(i16, 1);
+                try out.int(i32, 2);
+                try out.int(i16, self.bound_key_id);
+                out.finish();
+            },
+            .migration_read, .unknown => unreachable,
+        }
+        try out.message('C', if (self.extended == .insert_check) "INSERT 0 1\x00" else "SELECT 0\x00");
+        try out.ready();
+        self.extended = .unknown;
     }
 
     fn fatal(self: *StandIn, out: *Output, code: *const [5]u8, text: []const u8) Error!void {

@@ -226,7 +226,7 @@ pub const OutboundError = error{
     /// The wall clock couldn't be read, so a token's expiry couldn't be checked.
     ClockUnavailable,
 } || cc.secret_file.Error || cc.valkey.driver.PasswordError || cc.pg.driver.PasswordError || tls.LoadFileError ||
-    cc.net.pool.StartError || cc.live.login.SettingsError;
+    cc.net.pool.StartError || cc.live.login.SettingsError || cc.tokens.keys.LoadError;
 
 /// Everything setting up the secrets, the outgoing pool, the connection table, the
 /// listener, the I/O type, the server loop and the login routes can fail with, and the
@@ -238,7 +238,10 @@ pub const MigrationError = error{
     /// The schema didn't reach the binary's version within `postgres_migration_wait_ns`:
     /// Postgres stayed unreachable, refused the login, or never answered in time.
     MigrationTimedOut,
-} || cc.pg.migrate.Error;
+    /// The token check didn't finish within `postgres_migration_wait_ns`, for the same
+    /// reasons.
+    TokenCheckTimedOut,
+} || cc.pg.migrate.Error || cc.tokens.check.Error || cc.tokens.seal.SealError;
 
 /// Which I/O type the server runs on: `automatic` sets up the ring and falls back to epoll
 /// only when the kernel refuses it; `epoll` (`--io=epoll`) skips the ring.
@@ -466,6 +469,8 @@ const Outbound = struct {
     valkey_password: []const u8,
     postgres_password_bytes: [cc.secret_file.size_max]u8,
     postgres_password: []const u8,
+    /// The token key file's keys, read once; wiped in `close`.
+    token_keys: cc.tokens.Keys,
     /// Checked, with the clock readings still to be set by the I/O type that serves.
     login: cc.live.login.Settings,
     trust: tls.Trust,
@@ -501,6 +506,11 @@ const Outbound = struct {
             std.log.err("Postgres password {s}: {t}", .{ config.postgres_password_file.path(), err });
             return err;
         };
+        cc.tokens.keys.load(config.token_key_file.path(), &self.token_keys) catch |err| {
+            std.log.err("token key file {s}: {t}", .{ config.token_key_file.path(), err });
+            return err;
+        };
+        errdefer self.token_keys.wipe();
         try self.loadTrust(startup, config.ca_bundle_file.path());
         errdefer self.trust.bundle.deinit(self.gpa);
         self.fetchers = self.gpa.create([cc.net.pool.workers_max]tls.Fetcher) catch |err| {
@@ -558,6 +568,7 @@ const Outbound = struct {
         self.valkey_password = &.{};
         std.crypto.secureZero(u8, &self.postgres_password_bytes);
         self.postgres_password = &.{};
+        self.token_keys.wipe();
     }
 };
 
@@ -707,6 +718,7 @@ fn Serving(comptime IO: type) type {
         const Server = cc.live.server.LoginServer(IO, Pool);
         const Login = Server.Login;
         const Migrator = cc.pg.migrate.Migrator(&cc.pg.migrate.schema);
+        const Sweep = cc.tokens.sweep.Sweep(IO);
         const name = if (IO == Real) "io_uring ring" else "epoll";
 
         /// The one instance. Each server process serves once, on one of the two types.
@@ -725,6 +737,10 @@ fn Serving(comptime IO: type) type {
         /// The Postgres driver, and the migration startup runs on it.
         storage: Server.Storage,
         migration: cc.pg.driver.MigrationExchange(Migrator),
+        /// The token rows' check against the key file, run once the schema is migrated.
+        token_check: cc.tokens.check.Job,
+        /// The re-encrypt sweep, which submits the only jobs while serving.
+        sweep: Sweep,
 
         /// Sets up the components (`open`), ends startup, checks the listener and says the
         /// server is ready, then serves until a stop and stops in order. A failed setup
@@ -748,7 +764,14 @@ fn Serving(comptime IO: type) type {
                 return err;
             };
             if (stopped) return self.closeUnserved(startup, stop);
+            const stopped_checking = self.checkTokens(stop, &outbound.token_keys) catch |err| {
+                try self.closeUnserved(startup, stop);
+                return err;
+            };
+            if (stopped_checking) return self.closeUnserved(startup, stop);
             self.server.attachStorage(&self.storage);
+            self.sweep = .init(&self.io, &outbound.token_keys, self.io.now());
+            self.server.attachStorageJobs(self.sweep.jobs());
             announceReady(self.listener.socket, self.listener.path()) catch |err| {
                 try self.closeUnserved(startup, stop);
                 return err;
@@ -897,6 +920,62 @@ fn Serving(comptime IO: type) type {
                 }
             }
             unreachable; // serve_ticks_max is never reached.
+        }
+
+        /// Runs the token check (tokens/check.zig) on the Postgres driver, trying a job the
+        /// driver couldn't run again until `postgres_migration_wait_ns` passes. Returns
+        /// whether a stop signal came first; logs a failure.
+        fn checkTokens(self: *Self, signals: *Stop, keys: *const cc.tokens.Keys) MigrationError!bool {
+            assert(self.server.ticks == 0 and self.storage.waitingCount() == 0);
+            assert(keys.count >= 1);
+            const started = self.io.now();
+            var submitted = false;
+            var ticks: u64 = 0;
+            while (ticks < serve_ticks_max) : (ticks += 1) {
+                const now = self.io.now();
+                if (now - started > cc.constants.postgres_migration_wait_ns) {
+                    const err = error.TokenCheckTimedOut;
+                    std.log.err("Postgres: the token check didn't finish within {d} s: {t}", .{
+                        cc.constants.postgres_migration_wait_ns / std.time.ns_per_s, err,
+                    });
+                    return err;
+                }
+                if (!submitted) {
+                    cc.tokens.check.Job.init(IO, &self.io, keys, &self.token_check) catch |err| {
+                        std.log.err("token check: sealing a check value: {t}", .{err});
+                        return err;
+                    };
+                    // The only job, so the line has room.
+                    self.storage.submit(0, self.token_check.exchange(), now) catch unreachable;
+                    submitted = true;
+                }
+                const handled = self.pollStorage(now);
+                self.storage.tick(self.io.now());
+                if (self.storage.nextDone()) |done| {
+                    submitted = false;
+                    if (done.result) |_| {
+                        return false;
+                    } else |err| {
+                        if (err == error.ExchangeFailed) return self.tokenCheckFailed();
+                    }
+                }
+                switch (signals.requested(if (handled == 0) idle_wait_ns else 0)) {
+                    .none => {},
+                    .signal, .broken => return true,
+                }
+            }
+            unreachable; // serve_ticks_max is never reached.
+        }
+
+        fn tokenCheckFailed(self: *Self) MigrationError {
+            const err = self.token_check.failure.?;
+            if (self.token_check.sqlstate) |sqlstate| {
+                std.log.err("Postgres: token check refused with SQLSTATE {s}: {t}", .{ &sqlstate, err });
+            } else {
+                std.log.err("token check against the key file: {t}", .{err});
+            }
+            assert(self.token_check.phase != .done);
+            return err;
         }
 
         fn migrationFailed(self: *Self) MigrationError {
@@ -1571,7 +1650,8 @@ const child_config_rest = ".eve_client_id = \"0123456789abcdef0123456789abcdef\"
     ".eve_client_secret_file = \"/run/secrets/eve-client-secret\", " ++
     ".valkey_password_file = \"/run/secrets/valkey-password\", " ++
     ".ca_bundle_file = \"/etc/pki/tls/certs/ca-bundle.crt\", " ++
-    ".postgres_port = 5432, .postgres_password_file = \"/run/secrets/postgres-app-password\"";
+    ".postgres_port = 5432, .postgres_password_file = \"/run/secrets/postgres-app-password\", " ++
+    ".token_key_file = \"/run/secrets/token-key\"";
 
 /// The config the start test hands prepare: the example config's fields.
 const child_config = ".{ .socket_path = \"/run/coalition-connection/app.sock\", .connections_max = 1024, .proxy_user = 101, " ++
@@ -1695,7 +1775,7 @@ const config_missing_path = "/nonexistent/coalition-connection.zon";
 fn childStartRefusesOverflowProxy() u8 {
     const own = linux.geteuid();
     const proxy: linux.uid_t = if (own == 0) 1 else own - 1;
-    var config_text: [512]u8 = undefined;
+    var config_text: [640]u8 = undefined;
     const config_bytes = std.fmt.bufPrint(&config_text, ".{{ .socket_path = \"/run/coalition-connection/app.sock\", " ++
         ".connections_max = 1024, .proxy_user = {d}, " ++ child_config_rest ++ " }}\n", .{proxy}) catch return child_setup_failed;
     var overflow_text: [cc.constants.overflow_uid_file_size_max]u8 = undefined;
@@ -2003,6 +2083,7 @@ const ServedChild = struct {
         _ = linux.unlink(self.config.eve_client_secret_file.path());
         _ = linux.unlink(self.config.valkey_password_file.path());
         _ = linux.unlink(self.config.postgres_password_file.path());
+        _ = linux.unlink(self.config.token_key_file.path());
         // The child is gone, so the stand-in alone holds its quit pipe: it exits now.
         self.schema = self.postgres.stop();
         const dir = std.mem.sliceTo(&self.dir, 0);
@@ -2023,10 +2104,18 @@ const served_postgres: cc.pg.stand_in.Options = .{
     .password = "madeUpPostgresPassword0123456789",
 };
 
+/// The served child's made-up token key file: key 2, the current one, then key 1, as after
+/// a rotation, so the re-encrypt sweep runs a batch through the driver while it serves.
+const served_token_key = "\x02" ++ "madeUpTokenKeyTwo123456789abcdef" ++ "\x01" ++ "madeUpTokenKey0123456789abcdefgh";
+
+comptime {
+    assert(served_token_key.len == 2 * cc.tokens.keys.record_size);
+}
+
 /// The served child's config: its socket and secrets in `dir`, made-up EVE settings, this
 /// machine's CA bundle, and Postgres at `postgres_port`. The test's own connections stand
-/// in for nginx's, so its user is the proxy's. Writes the three secret files, 0600, as the
-/// server requires.
+/// in for nginx's, so its user is the proxy's. Writes the three secret files and the token
+/// key file, 0600, as the server requires.
 fn servedConfig(config: *cc.config.Config, dir: []const u8, postgres_port: u16) !void {
     assert(dir.len > 0 and dir[0] == '/');
     assert(served_connections > 0 and postgres_port > 0);
@@ -2034,21 +2123,23 @@ fn servedConfig(config: *cc.config.Config, dir: []const u8, postgres_port: u16) 
     for (served_bundle_paths) |path| {
         if (bundle == null and linux.errno(linux.access(path, linux.R_OK)) == .SUCCESS) bundle = path;
     }
-    var paths: [3][64:0]u8 = undefined;
+    var paths: [4][64:0]u8 = undefined;
     const secret = try std.fmt.bufPrintSentinel(&paths[0], "{s}/e", .{dir}, 0);
     const password = try std.fmt.bufPrintSentinel(&paths[1], "{s}/v", .{dir}, 0);
     const postgres = try std.fmt.bufPrintSentinel(&paths[2], "{s}/p", .{dir}, 0);
+    const token_key = try std.mem.printSentinel(&paths[3], "{s}/k", .{dir}, 0);
     try writeTestFile(secret, "madeUpEveClientSecret\n");
     try writeTestFile(password, "madeUpValkeyPassword0123456789abcdef\n");
     try writeTestFile(postgres, served_postgres.password ++ "\n");
+    try writeTestFile(token_key, served_token_key);
     var text: [1024:0]u8 = undefined;
     const source = try std.fmt.bufPrintSentinel(&text, ".{{ .socket_path = \"{s}/s\", .connections_max = {d}, " ++
         ".proxy_user = {d}, .eve_client_id = \"0123456789abcdef0123456789abcdef\", " ++
         ".eve_callback_url = \"https://auth.example.org/sso/callback\", .eve_client_secret_file = \"{s}\", " ++
         ".valkey_password_file = \"{s}\", .ca_bundle_file = \"{s}\", " ++
-        ".postgres_port = {d}, .postgres_password_file = \"{s}\" }}", .{
+        ".postgres_port = {d}, .postgres_password_file = \"{s}\", .token_key_file = \"{s}\" }}", .{
         dir,           served_connections, linux.geteuid(), secret, password, bundle orelse return error.NoSystemBundle,
-        postgres_port, postgres,
+        postgres_port, postgres,           token_key,
     }, 0);
     const scratch = try testing.allocator.alloc(u8, cc.constants.config_parse_scratch_size_max);
     defer testing.allocator.free(scratch);
@@ -2057,7 +2148,7 @@ fn servedConfig(config: *cc.config.Config, dir: []const u8, postgres_port: u16) 
 }
 
 /// Ways a start refuses what the config's files hold, for `childServeRefuses`.
-const Refusal = enum { secret_missing, secret_malformed, password_short, postgres_short, bundle_missing, bundle_too_large };
+const Refusal = enum { secret_missing, secret_malformed, password_short, postgres_short, key_short, key_readable, bundle_missing, bundle_too_large };
 
 /// Child: a start through `serve` on the served child's config with one file made wrong
 /// as `refusal` says, which must stop it with that file's error before it serves. It
@@ -2080,6 +2171,7 @@ fn childServeRefuses(comptime refusal: Refusal) fn () u8 {
             _ = linux.unlink(config.eve_client_secret_file.path());
             _ = linux.unlink(config.valkey_password_file.path());
             _ = linux.unlink(config.postgres_password_file.path());
+            _ = linux.unlink(config.token_key_file.path());
             if (extra[0] != 0) _ = linux.unlink(&extra);
             _ = linux.rmdir(dir);
             if (startup.bytes_live != 0) return child_wrong_result;
@@ -2117,6 +2209,16 @@ fn breakFile(refusal: Refusal, config: *cc.config.Config, dir: []const u8, extra
             writeTestFile(postgres, "short\n") catch return null;
             return error.PasswordTooShort;
         },
+        .key_short => {
+            const key = config.token_key_file.path();
+            _ = linux.unlink(key);
+            writeTestFile(key, served_token_key[0 .. served_token_key.len - 1]) catch return null;
+            return error.KeySizeWrong;
+        },
+        .key_readable => {
+            if (linux.errno(linux.chmod(config.token_key_file.path(), 0o640)) != .SUCCESS) return null;
+            return error.KeyFileReadableByOthers;
+        },
         .bundle_missing, .bundle_too_large => {
             const path = std.fmt.bufPrintSentinel(extra, "{s}/bundle", .{dir}, 0) catch return null;
             config.ca_bundle_file.len = @intCast(path.len);
@@ -2133,12 +2235,14 @@ fn breakFile(refusal: Refusal, config: *cc.config.Config, dir: []const u8, extra
     }
 }
 
-test "main: a missing or malformed secret, or a bad CA bundle, stops the start naming the file" {
+test "main: a missing or malformed secret or key file, or a bad CA bundle, stops the start naming the file" {
     const cases = [_]struct { refusal: Refusal, logged: []const u8 }{
         .{ .refusal = .secret_missing, .logged = "/e: SecretUnavailable" },
         .{ .refusal = .secret_malformed, .logged = "/e or callback URL path: ClientSecretInvalid" },
         .{ .refusal = .password_short, .logged = "/v: PasswordTooShort" },
         .{ .refusal = .postgres_short, .logged = "/p: PasswordTooShort" },
+        .{ .refusal = .key_short, .logged = "/k: KeySizeWrong" },
+        .{ .refusal = .key_readable, .logged = "/k: KeyFileReadableByOthers" },
         .{ .refusal = .bundle_missing, .logged = "/bundle: FileNotFound" },
         .{ .refusal = .bundle_too_large, .logged = "/bundle: 4194305 bytes, over 4194304: CaBundleTooLarge" },
     };
@@ -2148,7 +2252,7 @@ test "main: a missing or malformed secret, or a bad CA bundle, stops the start n
         if (result.status != child_ok) std.debug.print("{t}: status {d}, stderr:\n{s}\n", .{ case.refusal, result.status, logged });
         try testing.expectEqual(child_ok, result.status);
         try testing.expect(std.mem.find(u8, logged, case.logged) != null);
-        // Neither secret's bytes reach the log.
+        // No secret's or key's bytes reach the log.
         try testing.expect(std.mem.find(u8, logged, "madeUp") == null);
     }
 }

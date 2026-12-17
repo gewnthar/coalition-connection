@@ -155,6 +155,17 @@ pub const Done = struct {
     result: JobError!void,
 };
 
+/// What submits jobs while the server serves: the loop calls `tick` once a tick, before
+/// the driver's own, and hands `done` each job the driver ended. The token sweep is the
+/// one such owner (tokens/sweep.zig).
+pub fn Jobs(comptime IO: type) type {
+    return struct {
+        context: *anyopaque,
+        tick: *const fn (context: *anyopaque, storage: *Driver(IO), now: u64) void,
+        done: *const fn (context: *anyopaque, done: Done, now: u64) void,
+    };
+}
+
 pub const Phase = enum(u8) {
     /// No socket: connects again once the pool's retry time has come.
     closed,

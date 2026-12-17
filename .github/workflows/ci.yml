@@ -458,6 +458,7 @@ jobs:
           app_has 'coalition-connection-valkey-password,type=mount,target=/run/secrets/valkey-password,uid=10001,gid=10001,mode=0400' "the Valkey password as the app's secret"
           app_has 'coalition-connection-eve-client-secret,type=mount,target=/run/secrets/eve-client-secret,uid=10001,gid=10001,mode=0400' "the EVE client secret as the app's secret"
           app_has 'coalition-connection-postgres-app-password,type=mount,target=/run/secrets/postgres-app-password,uid=10001,gid=10001,mode=0400' "the app role's Postgres password as the app's secret"
+          app_has 'coalition-connection-token-key,type=mount,target=/run/secrets/token-key,uid=10001,gid=10001,mode=0400' "the token key file as the app's secret"
           # The superuser's password stays with Postgres and the admin.
           if grep -q 'coalition-connection-postgres-password' "$RUNNER_TEMP/app.service"; then
             echo "coalition-connection.service mounts the Postgres superuser's password" >&2

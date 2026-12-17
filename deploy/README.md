@@ -159,6 +159,21 @@ EVE client secret too before the first start:
 podman secret create coalition-connection-eve-client-secret <file>
 ```
 
+The unit mounts the token key file the same way: the key pilots' stored tokens are
+encrypted with. It is binary, a key ID byte and 32 random bytes. Back it up offline, never
+beside the database's dumps: without it no stored token opens.
+
+```sh
+{ printf '\001'; openssl rand 32; } > token-key
+podman secret create coalition-connection-token-key token-key
+# Once token-key is in the offline backup:
+shred -u token-key
+```
+
+On its first start the app writes the key's check value to the database; every later
+start checks the key file against it and against the keys stored tokens use, and stops,
+naming why, when they disagree.
+
 The config names the EVE application's client ID and its callback URL, exactly as
 registered on EVE's developer site: `https://<your site>/sso/callback`, and Postgres's
 port on the pod's loopback, 5432 unless Postgres runs elsewhere. The app reads the client

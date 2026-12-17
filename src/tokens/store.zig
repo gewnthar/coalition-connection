@@ -1,0 +1,295 @@
+//! Token rows: the schema that keeps sealed tokens and each key's check value, the
+//! statements that read and write them, and the checks on every row read back.
+//!
+//! Job:
+//!   Own migration 2. `token_key_checks` holds one check value per key ID (seal.zig's
+//!   `sealCheck`), so a key file that doesn't match the database is seen at startup instead
+//!   of as tokens that won't open. `esi_tokens` holds a character's sealed refresh token,
+//!   one per character, and goes with the character's row (ON DELETE CASCADE). Like
+//!   pg/query.zig, nothing here does I/O: callers run each statement through the pool.
+//!
+//! Inputs:
+//!   Sealed tokens to write; the fields of the rows `KeysInUse`, `Checks` and `SweepBatch`
+//!   return (untrusted: read back from Postgres, so parsed with named errors).
+//!
+//! Outputs:
+//!   Each statement's parameters, and each row as seal.zig's `Stored`, whose slices point
+//!   into the row's fields and are valid only while the row is.
+//!
+//! Limits (src/constants.zig):
+//!   token_size_max (the longest ciphertext a row may hold), token_sweep_rows_max.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const constants = @import("../constants.zig");
+const query = @import("../pg/query.zig");
+const seal = @import("seal.zig");
+
+pub const sweep_rows_max: u32 = constants.token_sweep_rows_max;
+
+comptime {
+    assert(seal.token_size_max == constants.token_size_max);
+    assert(sweep_rows_max > 0 and sweep_rows_max <= 1000);
+}
+
+/// Migration 2: key check values, and pilots' sealed refresh tokens.
+pub const schema_sql = std.fmt.comptimePrint(
+    \\CREATE TABLE token_key_checks (
+    \\    key_id int2 PRIMARY KEY CHECK (key_id BETWEEN 0 AND 255),
+    \\    version int2 NOT NULL,
+    \\    nonce bytea NOT NULL CHECK (octet_length(nonce) = {d}),
+    \\    tag bytea NOT NULL CHECK (octet_length(tag) = {d}),
+    \\    ciphertext bytea NOT NULL CHECK (octet_length(ciphertext) BETWEEN 1 AND {d})
+    \\);
+    \\CREATE TABLE esi_tokens (
+    \\    character_id int8 PRIMARY KEY REFERENCES characters (character_id) ON DELETE CASCADE,
+    \\    version int2 NOT NULL,
+    \\    key_id int2 NOT NULL CHECK (key_id BETWEEN 0 AND 255),
+    \\    nonce bytea NOT NULL CHECK (octet_length(nonce) = {d}),
+    \\    tag bytea NOT NULL CHECK (octet_length(tag) = {d}),
+    \\    ciphertext bytea NOT NULL CHECK (octet_length(ciphertext) BETWEEN 1 AND {d}),
+    \\    stored_at timestamptz NOT NULL DEFAULT now()
+    \\);
+    \\CREATE INDEX esi_tokens_by_key ON esi_tokens (key_id)
+, .{
+    seal.nonce_length, seal.tag_length, seal.token_size_max,
+    seal.nonce_length, seal.tag_length, seal.token_size_max,
+});
+
+/// Every key ID some token row is sealed under: at most 256, one per int2 the table takes.
+pub const KeysInUse = query.Statement(
+    "SELECT DISTINCT key_id FROM esi_tokens",
+    &.{},
+    &.{.int2},
+);
+
+/// Every key's check value: at most 256 rows, one per key ID. The columns are in
+/// `decodeSealed`'s order.
+pub const Checks = query.Statement(
+    "SELECT version, key_id, nonce, tag, ciphertext FROM token_key_checks",
+    &.{},
+    &.{ .int2, .int2, .bytea, .bytea, .bytea },
+);
+
+/// A key's check value, unless the key already has one. Returns the key ID when it wrote
+/// the row, and no row when one was there.
+pub const InsertCheck = query.Statement(
+    "INSERT INTO token_key_checks (key_id, version, nonce, tag, ciphertext) " ++
+        "VALUES ($1, $2, $3, $4, $5) ON CONFLICT (key_id) DO NOTHING RETURNING key_id",
+    &.{ .int2, .int2, .bytea, .bytea, .bytea },
+    &.{.int2},
+);
+
+/// A character's refresh token, sealed, replacing any it had.
+pub const Store = query.Statement(
+    "INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext) " ++
+        "VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (character_id) DO UPDATE SET " ++
+        "version = EXCLUDED.version, key_id = EXCLUDED.key_id, nonce = EXCLUDED.nonce, " ++
+        "tag = EXCLUDED.tag, ciphertext = EXCLUDED.ciphertext, stored_at = now()",
+    &.{ .int8, .int2, .int2, .bytea, .bytea, .bytea },
+    &.{},
+);
+
+/// Up to `sweep_rows_max` token rows sealed under the previous key ($1), after character
+/// $2, in character order: the sweep's cursor, so a row that doesn't open is passed once
+/// and never read again ahead of the rest.
+pub const SweepBatch = query.Statement(
+    std.fmt.comptimePrint(
+        "SELECT character_id, version, key_id, nonce, tag, ciphertext FROM esi_tokens " ++
+            "WHERE key_id = $1 AND character_id > $2 ORDER BY character_id LIMIT {d}",
+        .{sweep_rows_max},
+    ),
+    &.{ .int2, .int8 },
+    &.{ .int8, .int2, .int2, .bytea, .bytea, .bytea },
+);
+
+/// One swept row, resealed, written only while the row still holds the nonce it was read
+/// with ($7), so a token stored since the read is never overwritten with the old one.
+/// Returns the character's ID when the row moved.
+pub const Reseal = query.Statement(
+    "UPDATE esi_tokens SET version = $2, key_id = $3, nonce = $4, tag = $5, ciphertext = $6 " ++
+        "WHERE character_id = $1 AND nonce = $7 RETURNING character_id",
+    &.{ .int8, .int2, .int2, .bytea, .bytea, .bytea, .bytea },
+    &.{.int8},
+);
+
+pub const RowError = error{
+    /// A field read back that is null or not a value of its column's type.
+    RowInvalid,
+    /// A key ID read back outside 0 to 255.
+    KeyIdInvalid,
+    /// A character ID read back that is not above zero.
+    CharacterIdInvalid,
+};
+
+/// A key ID column: an int2 from 0 to 255.
+pub fn decodeKeyId(field: ?[]const u8) RowError!u8 {
+    const bytes = field orelse return error.RowInvalid;
+    const value = query.decodeInt(i16, bytes) catch return error.RowInvalid;
+    if (value < 0 or value > std.math.maxInt(u8)) return error.KeyIdInvalid;
+    const id: u8 = @intCast(value);
+    return id;
+}
+
+/// A character ID column: an int8 above zero.
+pub fn decodeCharacterId(field: ?[]const u8) RowError!u64 {
+    const bytes = field orelse return error.RowInvalid;
+    const value = query.decodeInt(i64, bytes) catch return error.RowInvalid;
+    if (value <= 0) return error.CharacterIdInvalid;
+    const id: u64 = @intCast(value);
+    return id;
+}
+
+/// The sealed part of a row: version, key ID, nonce, tag and ciphertext, in that column
+/// order. Lengths are left to `seal.open`, which names each wrong one, and so is a version
+/// outside u8, read as 0, which no row is sealed with.
+pub fn decodeSealed(fields: [5]?[]const u8) RowError!seal.Stored {
+    const version_bytes = fields[0] orelse return error.RowInvalid;
+    const version = query.decodeInt(i16, version_bytes) catch return error.RowInvalid;
+    const key_id = try decodeKeyId(fields[1]);
+    const stored: seal.Stored = .{
+        // A version seal.zig can't know still opens as `error.VersionUnknown`.
+        .version = if (version >= 0 and version <= std.math.maxInt(u8)) @intCast(version) else 0,
+        .key_id = key_id,
+        .nonce = fields[2] orelse return error.RowInvalid,
+        .tag = fields[3] orelse return error.RowInvalid,
+        .ciphertext = fields[4] orelse return error.RowInvalid,
+    };
+    return stored;
+}
+
+/// The parameters that write `sealed` as a key's check value.
+pub fn insertCheckParameters(sealed: *const seal.Sealed) InsertCheck.Parameters {
+    assert(sealed.version == seal.version);
+    assert(sealed.len > 0 and sealed.len <= seal.token_size_max);
+    return .{
+        .{ .int2 = sealed.key_id },
+        .{ .int2 = sealed.version },
+        .{ .bytea = &sealed.nonce },
+        .{ .bytea = &sealed.tag },
+        .{ .bytea = sealed.ciphertextSlice() },
+    };
+}
+
+/// The parameters that store `sealed` as `character_id`'s refresh token.
+pub fn storeParameters(character_id: u64, sealed: *const seal.Sealed) error{CharacterIdInvalid}!Store.Parameters {
+    assert(sealed.version == seal.version);
+    assert(sealed.len > 0 and sealed.len <= seal.token_size_max);
+    if (character_id == 0 or character_id > std.math.maxInt(i64)) return error.CharacterIdInvalid;
+    return .{
+        .{ .int8 = @intCast(character_id) },
+        .{ .int2 = sealed.version },
+        .{ .int2 = sealed.key_id },
+        .{ .bytea = &sealed.nonce },
+        .{ .bytea = &sealed.tag },
+        .{ .bytea = sealed.ciphertextSlice() },
+    };
+}
+
+/// The parameters that move `character_id`'s row, read with `old_nonce`, to `sealed`.
+/// The character ID came from a row `decodeCharacterId` checked.
+pub fn resealParameters(character_id: u64, sealed: *const seal.Sealed, old_nonce: *const [seal.nonce_length]u8) Reseal.Parameters {
+    assert(character_id > 0 and character_id <= std.math.maxInt(i64));
+    assert(!std.mem.eql(u8, &sealed.nonce, old_nonce));
+    return .{
+        .{ .int8 = @intCast(character_id) },
+        .{ .int2 = sealed.version },
+        .{ .int2 = sealed.key_id },
+        .{ .bytea = &sealed.nonce },
+        .{ .bytea = &sealed.tag },
+        .{ .bytea = sealed.ciphertextSlice() },
+        .{ .bytea = old_nonce },
+    };
+}
+
+// ---- Tests -------------------------------------------------------------------------------
+
+const testing = std.testing;
+const wire = @import("../pg/wire.zig");
+
+fn int2Field(value: i16) [2]u8 {
+    var bytes: [2]u8 = undefined;
+    std.mem.writeInt(i16, &bytes, value, .big);
+    return bytes;
+}
+
+test "decodeKeyId: 0 to 255, and nothing else" {
+    try testing.expectEqual(@as(u8, 0), try decodeKeyId(&int2Field(0)));
+    try testing.expectEqual(@as(u8, 255), try decodeKeyId(&int2Field(255)));
+    try testing.expectError(error.KeyIdInvalid, decodeKeyId(&int2Field(256)));
+    try testing.expectError(error.KeyIdInvalid, decodeKeyId(&int2Field(-1)));
+    try testing.expectError(error.RowInvalid, decodeKeyId(null));
+    try testing.expectError(error.RowInvalid, decodeKeyId("\x00\x01\x02"));
+}
+
+test "decodeCharacterId: above zero, as int8" {
+    var bytes: [8]u8 = undefined;
+    std.mem.writeInt(i64, &bytes, 2112345678, .big);
+    try testing.expectEqual(@as(u64, 2112345678), try decodeCharacterId(&bytes));
+    std.mem.writeInt(i64, &bytes, 0, .big);
+    try testing.expectError(error.CharacterIdInvalid, decodeCharacterId(&bytes));
+    std.mem.writeInt(i64, &bytes, -5, .big);
+    try testing.expectError(error.CharacterIdInvalid, decodeCharacterId(&bytes));
+    try testing.expectError(error.RowInvalid, decodeCharacterId(null));
+    try testing.expectError(error.RowInvalid, decodeCharacterId(bytes[0..4]));
+}
+
+test "decodeSealed: each field is checked; lengths are left to opening" {
+    const version = int2Field(1);
+    const key = int2Field(7);
+    const row = try decodeSealed(.{ &version, &key, "n", "t", "c" });
+    try testing.expectEqual(@as(u8, 1), row.version);
+    try testing.expectEqual(@as(u8, 7), row.key_id);
+    try testing.expectEqualStrings("n", row.nonce);
+    try testing.expectEqualStrings("c", row.ciphertext);
+    // A version outside u8 becomes 0, which no row seals with, so opening names it.
+    const far = int2Field(300);
+    try testing.expectEqual(@as(u8, 0), (try decodeSealed(.{ &far, &key, "n", "t", "c" })).version);
+    try testing.expectError(error.RowInvalid, decodeSealed(.{ null, &key, "n", "t", "c" }));
+    try testing.expectError(error.RowInvalid, decodeSealed(.{ &version, &key, null, "t", "c" }));
+    try testing.expectError(error.RowInvalid, decodeSealed(.{ &version, &key, "n", null, "c" }));
+    try testing.expectError(error.RowInvalid, decodeSealed(.{ &version, &key, "n", "t", null }));
+    try testing.expectError(error.KeyIdInvalid, decodeSealed(.{ &version, &int2Field(-2), "n", "t", "c" }));
+}
+
+test "parameters: each statement's values, written as an extended query" {
+    var sealed: seal.Sealed = .{
+        .version = seal.version,
+        .key_id = 3,
+        .nonce = @splat(0xaa),
+        .tag = @splat(0xbb),
+        .ciphertext = @splat(0xcc),
+        .len = 5,
+    };
+    var buffer: [2048]u8 = undefined;
+    var writer: wire.Writer = .init(&buffer);
+    const check = insertCheckParameters(&sealed);
+    try testing.expectEqual(@as(i16, 3), check[0].?.int2);
+    try testing.expectEqual(@as(usize, 5), check[4].?.bytea.len);
+    _ = try query.startExtended(&writer, InsertCheck, &check);
+    const store = try storeParameters(2112345678, &sealed);
+    try testing.expectEqual(@as(i64, 2112345678), store[0].?.int8);
+    try testing.expectEqual(@as(i16, 3), store[2].?.int2);
+    _ = try query.startExtended(&writer, Store, &store);
+    try testing.expectError(error.CharacterIdInvalid, storeParameters(0, &sealed));
+    try testing.expectError(error.CharacterIdInvalid, storeParameters(@as(u64, std.math.maxInt(i64)) + 1, &sealed));
+    const old: [seal.nonce_length]u8 = @splat(0x11);
+    const moved = resealParameters(9, &sealed, &old);
+    try testing.expectEqual(@as(i64, 9), moved[0].?.int8);
+    try testing.expectEqualSlices(u8, &old, moved[6].?.bytea);
+    _ = try query.startExtended(&writer, Reseal, &moved);
+    const batch: SweepBatch.Parameters = .{ .{ .int2 = 3 }, .{ .int8 = 0 } };
+    _ = try query.startExtended(&writer, SweepBatch, &batch);
+}
+
+test "schema: the table checks match the sealed row's sizes" {
+    try testing.expect(std.mem.find(u8, schema_sql, "octet_length(nonce) = 24") != null);
+    try testing.expect(std.mem.find(u8, schema_sql, "octet_length(tag) = 16") != null);
+    try testing.expect(std.mem.find(u8, schema_sql, "BETWEEN 1 AND 512") != null);
+    try testing.expect(std.mem.find(u8, schema_sql, "ON DELETE CASCADE") != null);
+    try testing.expect(std.mem.find(u8, SweepBatch.text, "LIMIT 32") != null);
+    try testing.expect(std.mem.find(u8, SweepBatch.text, "WHERE key_id = $1 AND character_id > $2 ") != null);
+    // Both reads return the sealed columns in `decodeSealed`'s order.
+    try testing.expect(std.mem.startsWith(u8, Checks.text, "SELECT version, key_id, nonce, tag, ciphertext "));
+    try testing.expect(std.mem.startsWith(u8, SweepBatch.text, "SELECT character_id, version, key_id, nonce, tag, ciphertext "));
+}
