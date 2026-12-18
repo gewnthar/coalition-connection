@@ -2102,6 +2102,28 @@ test "sim: same seed, same accepts, refusals and faults, in the same order" {
 /// Ticks in the wait after a Backpressure.
 const wait_ticks: u32 = @intCast(constants.io_accept_backpressure_wait_ns / constants.tick_ns);
 
+/// The state a refused accept must leave unchanged, kept off the stack: a `Sim` is
+/// hundreds of KiB, and Debug copies of it passed by value ran past the test binary's
+/// 16 MiB stack.
+var refused_accept_expected: Sim = undefined;
+
+/// Compares two simulators field by field through pointers. Array fields (`slots` alone
+/// is most of a `Sim`) are compared as slices, element by element, so no large field is
+/// copied onto the stack. Bounded: the loop runs once per field, unrolled at compile time.
+fn expectSimEqual(expected: *const Sim, actual: *const Sim) !void {
+    assert(expected != actual);
+    assert(actual.in_flight <= slots_count);
+    const info = @typeInfo(Sim).@"struct";
+    inline for (info.field_names, info.field_types) |name, field_type| {
+        if (@typeInfo(field_type) == .array) {
+            const Element = @typeInfo(field_type).array.child;
+            try testing.expectEqualSlices(Element, &@field(expected.*, name), &@field(actual.*, name));
+        } else {
+            try testing.expectEqual(@field(expected.*, name), @field(actual.*, name));
+        }
+    }
+}
+
 test "sim: after Backpressure an accept is refused until the wait is over, sends are not" {
     var fixture: TableFixture = undefined;
     try fixture.setUpPeers(test_peers);
@@ -2120,10 +2142,11 @@ test "sim: after Backpressure an accept is refused until the wait is over, sends
     // slot: only the refusal count changes.
     var ticks: u32 = 0;
     while (ticks < wait_ticks) : (ticks += 1) {
-        var expected = sim;
+        const expected = &refused_accept_expected;
+        expected.* = sim;
         expected.accept_wait.refused += 1;
         try testing.expectError(error.AcceptTooSoon, sim.submit(acceptSubmission(0)));
-        try testing.expectEqual(expected, sim);
+        try expectSimEqual(expected, &sim);
         sim.tick();
     }
     try testing.expectEqual(@as(u64, wait_ticks), sim.accept_wait.refused);
