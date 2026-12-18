@@ -79,6 +79,8 @@ comptime {
     assert(subject_prefix.len + 20 <= short_size_max);
     // u8 lengths.
     assert(key_id_size_max <= 255 and name_size_max <= 255 and owner_hash_size_max <= 255);
+    // The scratch value buffer also holds the short values the claims compare.
+    assert(client_id_size_max >= short_size_max);
 }
 
 pub const Error = error{
@@ -175,6 +177,24 @@ pub const Character = struct {
     }
 };
 
+/// Every buffer a token is decoded into while it is checked. The functions that fill it
+/// zero all of it before they return, on every path, so nothing read from the claims (the
+/// character's ID, name and owner hash, the times) outlives the check on the stack. The
+/// header's `alg` and `kid` are copied out by `parseHeader` and left: EVE publishes both.
+const Scratch = struct {
+    /// The decoded header, then the decoded claims.
+    decoded: [decoded_size_max]u8,
+    signature: [modulus_bytes]u8,
+    /// A member name while it is matched.
+    name: [short_size_max]u8,
+    /// A string value while it is compared: issuer, subject, audience or authorized party.
+    value: [client_id_size_max]u8,
+    /// The claims as read, before the checks that compare them.
+    claims: Claims,
+    /// The character as read, copied out only when every check passed.
+    result: Character,
+};
+
 /// Checks `token` against `keys`, `client_id` and the time `now` (Unix seconds); on
 /// success writes who logged in to `character`, which is left untouched on any error.
 pub fn verify(
@@ -186,22 +206,35 @@ pub fn verify(
 ) Error!void {
     assert(keys.len <= keys_max);
     assert(client_id.len > 0 and client_id.len <= client_id_size_max);
+    var scratch: Scratch = undefined;
+    return verifyWith(token, keys, client_id, now, character, &scratch);
+}
+
+/// `verify`, decoding into `scratch`, which is all zero when this returns.
+fn verifyWith(
+    token: []const u8,
+    keys: []const Key,
+    client_id: []const u8,
+    now: i64,
+    character: *Character,
+    scratch: *Scratch,
+) Error!void {
+    defer std.crypto.secureZero(u8, std.mem.asBytes(scratch));
+    assert(keys.len <= keys_max);
+    assert(client_id.len > 0 and client_id.len <= client_id_size_max);
     if (token.len > token_size_max) return error.TokenTooLong;
     const parts = try split(token);
-    var decoded: [decoded_size_max]u8 = undefined;
-    const header_text = decode(parts.header, &decoded) catch return error.HeaderInvalid;
+    const header_text = decode(parts.header, &scratch.decoded) catch return error.HeaderInvalid;
     const header = try parseHeader(header_text);
     const key = findKey(keys, header.idSlice()) orelse return error.KeyUnknown;
-    var signature: [modulus_bytes]u8 = undefined;
+    const signature = &scratch.signature;
     if ((base64.calcSizeForSlice(parts.signature) catch 0) != modulus_bytes) return error.SignatureInvalid;
-    base64.decode(&signature, parts.signature) catch return error.SignatureInvalid;
-    rsa.PKCS1v1_5Signature.verify(modulus_bytes, &signature, parts.signed, key.public_key, Sha256) catch
+    base64.decode(signature, parts.signature) catch return error.SignatureInvalid;
+    rsa.PKCS1v1_5Signature.verify(modulus_bytes, signature, parts.signed, key.public_key, Sha256) catch
         return error.SignatureInvalid;
-    const claims_text = decode(parts.claims, &decoded) catch return error.ClaimsInvalid;
-    var checked: Character = undefined;
-    try parseClaims(claims_text, client_id, now, &checked);
-    assert(checked.id > 0);
-    character.* = checked;
+    const claims_text = decode(parts.claims, &scratch.decoded) catch return error.ClaimsInvalid;
+    try parseClaimsWith(claims_text, client_id, now, character, scratch);
+    assert(character.id > 0);
 }
 
 const Parts = struct {
@@ -326,69 +359,82 @@ const Claims = struct {
 };
 
 /// Reads decoded claims and checks them against `client_id` and `now`; on success writes
-/// who logged in to `character`.
+/// who logged in to `character`, which is left untouched on any error.
 pub fn parseClaims(text: []const u8, client_id: []const u8, now: i64, character: *Character) Error!void {
+    assert(text.len <= decoded_size_max);
+    assert(client_id.len > 0 and client_id.len <= client_id_size_max);
+    var scratch: Scratch = undefined;
+    return parseClaimsWith(text, client_id, now, character, &scratch);
+}
+
+/// `parseClaims`, reading into `scratch` (whose `decoded` may hold `text`), which is all
+/// zero when this returns.
+fn parseClaimsWith(
+    text: []const u8,
+    client_id: []const u8,
+    now: i64,
+    character: *Character,
+    scratch: *Scratch,
+) Error!void {
+    defer std.crypto.secureZero(u8, std.mem.asBytes(scratch));
     assert(text.len <= decoded_size_max);
     assert(client_id.len > 0 and client_id.len <= client_id_size_max);
     if (!std.unicode.utf8ValidateSlice(text)) return error.ClaimsInvalid;
     var reader = json.Reader.init(text);
-    var claims: Claims = .{};
-    var result: Character = .{
-        .id = 0,
-        .name = undefined,
-        .name_len = 0,
-        .owner_hash = undefined,
-        .owner_hash_len = 0,
-    };
+    scratch.claims = .{};
+    const claims = &scratch.claims;
+    const result = &scratch.result;
+    result.name_len = 0;
+    result.owner_hash_len = 0;
     reader.objectBegin() catch return error.ClaimsInvalid;
     var members: u32 = 0;
     while (members < text.len) : (members += 1) {
-        var name_buffer: [short_size_max]u8 = undefined;
-        const name_len = (reader.member(members == 0, &name_buffer) catch return error.ClaimsInvalid) orelse break;
-        const name = if (name_len <= short_size_max) name_buffer[0..name_len] else "";
-        claim(&reader, name, client_id, &claims, &result) catch |err| switch (err) {
+        const name_len = (reader.member(members == 0, &scratch.name) catch return error.ClaimsInvalid) orelse break;
+        const name = if (name_len <= short_size_max) scratch.name[0..name_len] else "";
+        claim(&reader, name, client_id, claims, scratch) catch |err| switch (err) {
             error.Syntax => return error.ClaimsInvalid,
             error.Duplicate => return error.ClaimsInvalid,
         };
     } else unreachable;
     reader.end() catch return error.ClaimsInvalid;
-    try checkClaims(&claims, now);
+    try checkClaims(claims, now);
     result.id = claims.subject.?;
     assert(result.name_len > 0 and result.owner_hash_len > 0);
     assert(result.id > 0);
     assert(reader.at >= 4 * members);
-    character.* = result;
+    character.* = result.*;
 }
 
-/// Reads one member's value into `claims` (and the name and owner hash into `result`), or
-/// skips it if the checks don't use it.
+/// Reads one member's value into `claims` (and the name and owner hash into the scratch
+/// `result`), or skips it if the checks don't use it.
 fn claim(
     reader: *json.Reader,
     name: []const u8,
     client_id: []const u8,
     claims: *Claims,
-    result: *Character,
+    scratch: *Scratch,
 ) error{ Syntax, Duplicate }!void {
     assert(client_id.len > 0);
     assert(reader.at > 0);
+    const result = &scratch.result;
     if (std.mem.eql(u8, name, "iss")) {
         if (claims.issuer_known != null) return error.Duplicate;
-        var value: [short_size_max]u8 = undefined;
-        const len = try reader.string(&value);
+        const value = scratch.value[0..short_size_max];
+        const len = try reader.string(value);
         claims.issuer_known = len <= value.len and
             (std.mem.eql(u8, value[0..len], issuers[0]) or std.mem.eql(u8, value[0..len], issuers[1]));
     } else if (std.mem.eql(u8, name, "aud")) {
         if (claims.audience_seen) return error.Duplicate;
         claims.audience_seen = true;
-        try audience(reader, client_id, claims);
+        try audience(reader, client_id, claims, &scratch.value);
     } else if (std.mem.eql(u8, name, "exp")) {
         if (claims.expires != null) return error.Duplicate;
         claims.expires = try reader.integer();
     } else if (std.mem.eql(u8, name, "sub")) {
         if (claims.subject_seen) return error.Duplicate;
         claims.subject_seen = true;
-        var value: [short_size_max]u8 = undefined;
-        const len = try reader.string(&value);
+        const value = scratch.value[0..short_size_max];
+        const len = try reader.string(value);
         claims.subject = if (len <= value.len) subjectId(value[0..len]) else null;
     } else if (std.mem.eql(u8, name, "name")) {
         if (claims.name_valid != null) return error.Duplicate;
@@ -400,8 +446,8 @@ fn claim(
         claims.not_before = try reader.integer();
     } else if (std.mem.eql(u8, name, "azp")) {
         if (claims.party_client != null) return error.Duplicate;
-        var value: [client_id_size_max]u8 = undefined;
-        const len = try reader.string(&value);
+        const value = &scratch.value;
+        const len = try reader.string(value);
         claims.party_client = len <= value.len and std.mem.eql(u8, value[0..len], client_id);
     } else if (std.mem.eql(u8, name, "owner")) {
         if (claims.owner_valid != null) return error.Duplicate;
@@ -415,7 +461,12 @@ fn claim(
 
 /// Reads `aud`: one string or an array of strings, noting whether it holds this app's
 /// client ID and "EVE Online".
-fn audience(reader: *json.Reader, client_id: []const u8, claims: *Claims) json.Error!void {
+fn audience(
+    reader: *json.Reader,
+    client_id: []const u8,
+    claims: *Claims,
+    value: *[client_id_size_max]u8,
+) json.Error!void {
     assert(client_id.len > 0);
     assert(claims.audience_seen);
     const array = reader.atArray();
@@ -424,8 +475,7 @@ fn audience(reader: *json.Reader, client_id: []const u8, claims: *Claims) json.E
     while (count < reader.text.len) : (count += 1) {
         if (array and !try reader.element(count == 0)) break;
         if (!array and count == 1) break;
-        var value: [client_id_size_max]u8 = undefined;
-        const len = try reader.string(&value);
+        const len = try reader.string(value);
         if (len > value.len) continue;
         if (std.mem.eql(u8, value[0..len], client_id)) claims.audience_client = true;
         if (std.mem.eql(u8, value[0..len], audience_eve)) claims.audience_eve = true;
@@ -795,6 +845,77 @@ test "jwt: claims must be one UTF-8 JSON object" {
         try testing.expectError(error.ClaimsInvalid, parseClaims(text, vectors.client_id, vectors.now, &character));
     }
     try testing.expectEqualSlices(u8, std.mem.asBytes(&untouched()), std.mem.asBytes(&character));
+}
+
+/// A scratch whose every byte is 0xaa, so a test sees whether the wipe reached all of it.
+fn scratchFilled() Scratch {
+    var scratch: Scratch = undefined;
+    @memset(std.mem.asBytes(&scratch), 0xaa);
+    return scratch;
+}
+
+fn expectWiped(scratch: *const Scratch) !void {
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(scratch), 0));
+}
+
+test "jwt: verify leaves no decoded part of the token behind, passed or refused" {
+    const keys = testKeys();
+    var scratch = scratchFilled();
+    var character: Character = undefined;
+    try verifyWith(vectors.valid, &keys, vectors.client_id, vectors.now, &character, &scratch);
+    try testing.expectEqualStrings("Gewnthar Test", character.nameSlice());
+    try expectWiped(&scratch);
+    var header_buffer: [token_size_max]u8 = undefined;
+    const Case = struct { token: []const u8, client_id: []const u8 = vectors.client_id, now: i64 = vectors.now, expected: Error };
+    const cases = [_]Case{
+        .{ .token = repeat("a", (token_size_max + 1)), .expected = error.TokenTooLong },
+        .{ .token = "a.b", .expected = error.TokenMalformed },
+        .{ .token = "a=.b.c", .expected = error.HeaderInvalid },
+        .{ .token = swapPart(&header_buffer, 0, "{\"kid\":\"nobody\"}"), .expected = error.HeaderInvalid },
+        .{ .token = vectors.alg_rs512, .expected = error.AlgorithmRefused },
+        .{ .token = vectors.kid_other, .expected = error.KeyUnknown },
+        .{ .token = vectors.other_key, .expected = error.SignatureInvalid },
+        .{ .token = "eyJhbGciOiJSUzI1NiIsImtpZCI6IkpXVC1TaWduYXR1cmUtS2V5In0.e30.AAAA", .expected = error.SignatureInvalid },
+        .{ .token = vectors.valid, .now = vectors.now + 1200, .expected = error.Expired },
+        .{ .token = vectors.escaped, .client_id = "another-client", .expected = error.AudienceWrong },
+    };
+    for (cases) |case| {
+        scratch = scratchFilled();
+        var kept = untouched();
+        try testing.expectError(case.expected, verifyWith(case.token, &keys, case.client_id, case.now, &kept, &scratch));
+        try expectWiped(&scratch);
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&untouched()), std.mem.asBytes(&kept));
+    }
+}
+
+test "jwt: reading claims leaves no name, owner hash or value behind" {
+    var buffer: [1024]u8 = undefined;
+    var scratch = scratchFilled();
+    var character: Character = undefined;
+    const azp = ",\"azp\":\"" ++ vectors.client_id ++ "\"";
+    try parseClaimsWith(claimsText(&buffer, .{ .extra = azp }), vectors.client_id, vectors.now, &character, &scratch);
+    try testing.expectEqualStrings("Pilot", character.nameSlice());
+    try expectWiped(&scratch);
+    const refused = [_]struct { fields: Fields, expected: Error }{
+        .{ .fields = .{ .iss = "\"x\"" }, .expected = error.IssuerWrong },
+        .{ .fields = .{ .sub = "\"CHARACTER:EVE:0\"" }, .expected = error.SubjectInvalid },
+        .{ .fields = .{ .name = "\"\"" }, .expected = error.NameInvalid },
+        .{ .fields = .{ .owner = "\"a b\"" }, .expected = error.OwnerInvalid },
+        .{ .fields = .{ .extra = ",\"nbf\":9223372036854775807" }, .expected = error.NotYetValid },
+        .{ .fields = .{ .name = "\"\xff\"" }, .expected = error.ClaimsInvalid },
+        .{ .fields = .{ .exp = "[" }, .expected = error.ClaimsInvalid },
+        .{ .fields = .{ .exp = "0" }, .expected = error.Expired },
+        .{ .fields = .{ .extra = ",\"azp\":\"other\"" }, .expected = error.AuthorizedPartyWrong },
+        .{ .fields = .{ .extra = ",\"name\":\"Pilot\"" }, .expected = error.ClaimsInvalid },
+    };
+    for (refused) |case| {
+        scratch = scratchFilled();
+        var kept = untouched();
+        const text = claimsText(&buffer, case.fields);
+        try testing.expectError(case.expected, parseClaimsWith(text, vectors.client_id, vectors.now, &kept, &scratch));
+        try expectWiped(&scratch);
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&untouched()), std.mem.asBytes(&kept));
+    }
 }
 
 /// `vectors.valid` with one part swapped for `replacement`'s base64url.
