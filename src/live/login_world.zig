@@ -86,6 +86,8 @@ pub const World = struct {
     delay_max: u32 = 0,
     valkey_down: bool = false,
     postgres_down: bool = false,
+    /// Random bytes can't be drawn while set.
+    random_down: bool = false,
     /// The stand-in Postgres's schema version and its users and characters.
     schema: u32 = 0,
     users: stand_in.Users = .{},
@@ -152,6 +154,7 @@ pub const World = struct {
     pub fn randomBytes(self: *World, buffer: []u8) io.RandomError!void {
         assert(buffer.len > 0);
         assert(buffer.len <= constants.io_random_bytes_max);
+        if (self.random_down) return error.RandomUnavailable;
         self.prng.random().bytes(buffer);
     }
 
@@ -445,7 +448,7 @@ const key_body = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"" ++ vectors.key_id ++
     "\",\"e\":\"AQAB\",\"n\":\"" ++ vectors.modulus ++ "\"}]}";
 
 /// What the scripted SSO answers a token exchange with.
-pub const ExchangeReply = enum { token, refused, garbled };
+pub const ExchangeReply = enum { token, refused, garbled, no_refresh, refresh_twice, refresh_empty };
 
 const Slot = struct {
     busy: bool = false,
@@ -500,6 +503,9 @@ pub const Pool = struct {
             .token => written(request.response, 200, token_body),
             .refused => written(request.response, 400, "{\"error\":\"invalid_grant\"}"),
             .garbled => written(request.response, 200, "{\"access_token\":7}"),
+            .no_refresh => written(request.response, 200, "{\"access_token\":\"" ++ vectors.valid ++ "\"}"),
+            .refresh_twice => written(request.response, 200, token_body[0 .. token_body.len - 1] ++ ",\"refresh_token\":\"x\"}"),
+            .refresh_empty => written(request.response, 200, "{\"refresh_token\":\"\",\"access_token\":\"" ++ vectors.valid ++ "\"}"),
         };
     }
 };

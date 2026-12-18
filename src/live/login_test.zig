@@ -16,6 +16,8 @@ const vectors = @import("../sso/jwt_vectors.zig");
 const session = @import("../sessions/session.zig");
 const login_wait = @import("../sessions/login_wait.zig");
 const driver_type = @import("../valkey/driver.zig");
+const tokens = @import("../tokens/root.zig");
+const stand_in = @import("../pg/stand_in.zig");
 const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
 
 const World = world_type.World;
@@ -37,6 +39,7 @@ const Fixture = struct {
     world: World,
     pool: world_type.Pool,
     cache: keys.Cache,
+    token_keys: tokens.Keys,
     outgoing: Login.Outgoing,
     driver: Login.Driver,
     storage: Login.Storage,
@@ -70,7 +73,8 @@ const Fixture = struct {
         });
         const settings = try login_type.Settings.init(vectors.client_id, secret, callback_url, vectors.now, 0);
         self.login = try Login.init(&self.startup, &self.world, &self.driver, &self.outgoing, &self.cache, capacity, settings);
-        self.login.attachStorage(&self.storage);
+        try tokens.Keys.parse(&tokens.keys.testFile(1, 1), &self.token_keys);
+        self.login.attachStorage(&self.storage, &self.token_keys);
         self.startup.finishStartup();
         self.now = 0;
         self.text_len = 0;
@@ -831,4 +835,98 @@ test "login: a wait abandoned while its link is out drops the job's end, and the
     try testing.expectEqual(http_response.Status.found, try f.logIn(1, "c"));
     const id = f.field("Set-Cookie: __Host-session=").?[0..session.id_len].*;
     try testing.expectEqualStrings("1 " ++ world_type.character_name, f.world.valueOf(&session.keyFor(&id)).?);
+}
+
+/// The character's stored token row, opened with the fixture's keys.
+fn openStored(f: *Fixture, plain: *tokens.Plain) !*stand_in.Users.Token {
+    const row = f.world.users.tokenRow(world_type.character_id) orelse return error.TestUnexpectedResult;
+    const stored: tokens.Stored = .{
+        .version = @intCast(row.version),
+        .key_id = @intCast(row.key_id),
+        .nonce = &row.nonce,
+        .tag = &row.tag,
+        .ciphertext = row.ciphertextSlice(),
+    };
+    try tokens.seal.open(&f.token_keys, stored, .esi_refresh, world_type.character_id, plain);
+    return row;
+}
+
+test "login: a login stores its refresh token sealed, one row per character, replaced by the next" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    try testing.expectEqual(http_response.Status.found, try f.logIn(0, "c"));
+    var plain: tokens.Plain = .{};
+    defer plain.wipe();
+    var row = try openStored(&f, &plain);
+    try testing.expectEqualStrings("abc", plain.slice());
+    try testing.expectEqual(@as(u32, 1), row.stores);
+    try testing.expectEqual(@as(i16, f.token_keys.current()), row.key_id);
+    // The row holds the token sealed, never in the clear.
+    try testing.expect(std.mem.find(u8, row.ciphertextSlice(), "abc") == null);
+    const first_nonce = row.nonce;
+    plain.wipe();
+    try testing.expectEqual(http_response.Status.found, try f.logIn(1, "c"));
+    row = try openStored(&f, &plain);
+    try testing.expectEqualStrings("abc", plain.slice());
+    try testing.expectEqual(@as(u32, 2), row.stores);
+    try testing.expectEqual(@as(u32, 1), f.world.users.tokenCount());
+    try testing.expect(!std.mem.eql(u8, &first_nonce, &row.nonce));
+    try testing.expect(f.exchangesWiped());
+}
+
+// The reply's parsing is pinned by login.zig's tokenFields test; this one shows each such
+// reply ends the login before it links.
+test "login: a reply without one refresh token is answered 503, linking and storing nothing" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const replies = [_]world_type.ExchangeReply{ .no_refresh, .refresh_twice, .refresh_empty };
+    for (replies, 0..) |exchange_reply, index| {
+        f.pool.exchange_reply = exchange_reply;
+        try testing.expectEqual(http_response.Status.service_unavailable, try f.logIn(@intCast(index), "c"));
+        try testing.expect(f.field("Set-Cookie: __Host-session=") == null);
+    }
+    try testing.expect(f.world.users.characterRow(world_type.character_id) == null);
+    try testing.expectEqual(@as(u32, 0), f.world.users.tokenCount());
+    try testing.expectEqual(@as(u64, 0), f.login.counts.sessions);
+    try testing.expect(f.exchangesWiped());
+}
+
+test "login: a store Postgres refuses is answered 503 and starts no session" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    f.world.users.token_refusal = "53100";
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.logIn(0, "c"));
+    try testing.expect(f.field("Set-Cookie: __Host-session=") == null);
+    try testing.expectEqual(@as(u64, 0), f.login.counts.sessions);
+    try testing.expectEqual(@as(u32, 0), f.world.users.tokenCount());
+    // The link stood; the retry finds it, stores the token and starts the session.
+    try testing.expect(f.world.users.characterRow(world_type.character_id) != null);
+    f.world.users.token_refusal = null;
+    try testing.expectEqual(http_response.Status.found, try f.logIn(1, "c"));
+    try testing.expectEqual(@as(u32, 1), f.world.users.tokenCount());
+    try testing.expectEqual(@as(u64, 1), f.login.counts.sessions);
+}
+
+test "login: a seal that can't draw its nonce is answered 503, linking nothing" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    try testing.expectEqual(http_response.Status.found, try f.ask(0, "GET /login HTTP/1.1\r\nHost: a\r\n\r\n"));
+    const state = f.field("Set-Cookie: __Host-login=").?[0..login_wait.token_len].*;
+    var buffer: [512]u8 = undefined;
+    const callback = try std.fmt.bufPrint(&buffer, "GET /sso/callback?code=c&state={s} HTTP/1.1\r\nHost: a\r\n" ++
+        "Cookie: __Host-login={s}\r\n\r\n", .{ &state, &state });
+    f.world.random_down = true;
+    const exchanges = f.pool.exchanges;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, callback));
+    f.world.random_down = false;
+    // The login was claimed and its exchange made: the seal is what failed.
+    try testing.expectEqual(exchanges + 1, f.pool.exchanges);
+    try testing.expect(std.mem.find(u8, f.answer(), "Set-Cookie: " ++ login_wait.clear_cookie ++ "\r\n") != null);
+    try testing.expect(f.world.users.characterRow(world_type.character_id) == null);
+    try testing.expectEqual(@as(u32, 0), f.world.users.tokenCount());
+    try testing.expect(f.exchangesWiped());
 }

@@ -112,7 +112,7 @@ const pinned = struct {
     const valkey_loop: Pin = .{ .trace = 0x7426f3620e740470, .counts = 0x6fb78808b664131e };
     /// Added with the login workload; moved when callbacks began linking characters in
     /// Postgres, which restarts now and then.
-    const login: Pin = .{ .trace = 0x2046efd1f042598d, .counts = 0x6cb5586c58dc215a };
+    const login: Pin = .{ .trace = 0x78c1c0a3e1600bdd, .counts = 0xb074f8076a24c066 };
     /// Added with the Postgres loop workload.
     const pg_loop: Pin = .{ .trace = 0x2d9cd44758b52031, .counts = 0x6c81265bbaa3fae7 };
 };

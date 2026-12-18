@@ -41,6 +41,7 @@ const keys = cc.sso.keys;
 const vectors = cc.sso.jwt_vectors;
 const session = cc.sessions.session;
 const login_wait = cc.sessions.login_wait;
+const tokens = cc.tokens;
 
 pub const Error = error{InvariantBroken};
 
@@ -90,6 +91,7 @@ const Workload = struct {
     world: World,
     pool: world_type.Pool,
     cache: keys.Cache,
+    token_keys: tokens.Keys,
     outgoing: Login.Outgoing,
     driver: Login.Driver,
     storage: Server.Storage,
@@ -144,7 +146,11 @@ fn setUp(w: *Workload, seed: u64) Error!void {
     w.server = Server.init(&w.startup, &w.world, &w.table, 3, 2, .{ .login_ns = settings.timeout_ns }) catch return error.InvariantBroken;
     w.server.attachLogin(&w.login);
     w.server.attachStorage(&w.storage);
-    w.login.attachStorage(&w.storage);
+    // One made-up key: the simulation stores sealed tokens and never opens them.
+    var key_file: [tokens.keys.record_size]u8 = @splat(0x5a);
+    key_file[0] = 1;
+    tokens.Keys.parse(&key_file, &w.token_keys) catch return error.InvariantBroken;
+    w.login.attachStorage(&w.storage, &w.token_keys);
     w.startup.finishStartup();
     w.counts = .{};
     w.phase = .idle;

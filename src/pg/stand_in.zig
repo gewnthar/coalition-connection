@@ -14,8 +14,10 @@
 //!   check's insert, which returns the key ID its Bind named and is then forgotten, so
 //!   every start finds a fresh install. With a `Users` store, it also answers the login's
 //!   statements (src/users/root.zig) against that store, as Postgres would against the
-//!   users and characters tables, unique key and foreign keys included. Any other extended
-//!   query is a syntax error.
+//!   users and characters tables, unique key and foreign keys included, and the login's
+//!   store of a sealed refresh token (src/tokens/store.zig's `Store`) into a token table
+//!   that goes with its character, as `esi_tokens` does. Any other extended query is a
+//!   syntax error.
 //!
 //!   It does no I/O and imports nothing but std, so a build tool can take this file alone.
 //!   The schema's version is the caller's, so every connection to one stand-in database
@@ -156,6 +158,7 @@ const Extended = enum(u8) {
     link_alt,
     unlink,
     name_main,
+    store_token,
     unknown,
 };
 
@@ -172,6 +175,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "WITH linked AS (INSERT INTO characters", .kind = .link_alt },
         .{ .start = "DELETE FROM characters WHERE character_id = $1 AND owner_hash = $2 AND user_id = $3", .kind = .unlink },
         .{ .start = "WITH named AS (UPDATE users SET main_character_id = $2", .kind = .name_main },
+        .{ .start = "INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext)", .kind = .store_token },
     };
     for (known) |each| {
         if (std.mem.startsWith(u8, text, each.start)) return each.kind;
@@ -195,9 +199,10 @@ fn bindFirstInt2(body: []const u8) Error!i16 {
     return value;
 }
 
-/// A Bind's parameter values, each its bytes or null for NULL, up to `bound_max`; returns
-/// how many it holds.
-fn bindValues(body: []const u8, values: *[bound_max]?[]const u8) Error!u32 {
+/// A Bind's parameter values, each its bytes or null for NULL, up to `values.len`; returns
+/// how many it holds. The values point into `body`.
+fn bindValues(body: []const u8, values: []?[]const u8) Error!u32 {
+    assert(values.len > 0);
     var reader: Reader = .{ .body = body };
     _ = try reader.string(); // The portal.
     _ = try reader.string(); // The statement.
@@ -205,18 +210,23 @@ fn bindValues(body: []const u8, values: *[bound_max]?[]const u8) Error!u32 {
     if (formats < 0 or formats > 64) return error.Malformed;
     _ = try reader.take(@as(u32, @intCast(formats)) * 2);
     const count = std.mem.readInt(i16, (try reader.take(2))[0..2], .big);
-    if (count < 0 or count > bound_max) return error.Malformed;
+    if (count < 0 or count > values.len) return error.Malformed;
     for (values[0..@intCast(count)]) |*value| {
         const length = std.mem.readInt(i32, (try reader.take(4))[0..4], .big);
         value.* = if (length < 0) null else try reader.take(@intCast(length));
     }
     assert(reader.position <= body.len);
+    assert(count <= values.len);
     return @intCast(count);
 }
 
 /// Parameters a login statement binds at most, and the bytes each may hold.
 const bound_max: u32 = 4;
 const bound_size_max: u32 = 64;
+/// The token store's parameters, and the longest ciphertext it keeps: the token module's
+/// `token_size_max`, which this file can't import (a test in src/users/link.zig checks they match).
+const store_parameters: u32 = 6;
+pub const token_bytes_max: u32 = 512;
 
 /// The users and characters the login's statements read and write, shared by every
 /// connection to one stand-in database. A user's main of 0 is NULL; an ID of 0 is a free
@@ -245,9 +255,31 @@ pub const Users = struct {
         }
     };
 
+    /// A character's sealed refresh token: one per character, as `esi_tokens`'s key keeps.
+    pub const Token = struct {
+        character: i64 = 0,
+        version: i16 = 0,
+        key_id: i16 = 0,
+        nonce: [24]u8 = undefined,
+        tag: [16]u8 = undefined,
+        ciphertext: [token_bytes_max]u8 = undefined,
+        len: u16 = 0,
+        /// Stores into this row so far, replacements included.
+        stores: u32 = 0,
+
+        pub fn ciphertextSlice(token: *const Token) []const u8 {
+            assert(token.character > 0);
+            assert(token.len > 0 and token.len <= token_bytes_max);
+            return token.ciphertext[0..token.len];
+        }
+    };
+
     next_user: i64 = 1,
     users: [users_max]User = @splat(.{}),
     characters: [characters_max]Character = @splat(.{}),
+    tokens: [characters_max]Token = @splat(.{}),
+    /// When set, every token store is refused with this SQLSTATE: a failing store.
+    token_refusal: ?*const [5]u8 = null,
 
     pub fn userRow(self: *Users, id: i64) ?*User {
         assert(id > 0);
@@ -265,6 +297,27 @@ pub const Users = struct {
         assert(id > 0);
         for (&self.characters) |*row| if (row.id == id) return row;
         return null;
+    }
+
+    pub fn tokenRow(self: *Users, character: i64) ?*Token {
+        assert(character > 0);
+        for (&self.tokens) |*row| if (row.character == character) {
+            assert(row.len > 0 and row.stores > 0);
+            return row;
+        };
+        return null;
+    }
+
+    /// Token rows held.
+    pub fn tokenCount(self: *const Users) u32 {
+        var count: u32 = 0;
+        for (self.tokens) |row| count += @intFromBool(row.character > 0);
+        assert(count <= characters_max);
+        // A token goes with its character: never more tokens than characters.
+        var characters: u32 = 0;
+        for (self.characters) |row| characters += @intFromBool(row.id > 0);
+        assert(count <= characters);
+        return count;
     }
 
     /// Characters linked to `id`.
@@ -319,8 +372,11 @@ pub const Users = struct {
         if (self.userRow(owner_of)) |owner| {
             if (owner.main == id) owner.main = 0;
         }
+        // The token row goes with its character: the foreign key's ON DELETE CASCADE.
+        if (self.tokenRow(id)) |token| token.* = .{};
         row.* = .{};
         assert(self.characterRow(id) == null);
+        assert(self.tokenRow(id) == null);
     }
 };
 
@@ -346,6 +402,8 @@ pub const StandIn = struct {
     users: ?*Users = null,
     bound: [bound_max][bound_size_max]u8 = undefined,
     bound_len: [bound_max]?u8 = @splat(null),
+    /// The last token store's Bind, for its Sync; `character` is 0 when none is waiting.
+    bound_token: Users.Token = .{},
 
     pub fn init(options: Options, schema: *u32) StandIn {
         assert(options.password.len > 0 and options.user.len > 0);
@@ -509,6 +567,7 @@ pub const StandIn = struct {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
                     .find_character, .create_user, .link_alt, .unlink, .name_main => try self.bind(whole[5..]),
+                    .store_token => try self.bindToken(whole[5..]),
                     else => {},
                 }
             },
@@ -519,6 +578,7 @@ pub const StandIn = struct {
                     .migration_read => self.read(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch => self.tokens(out),
                     .find_character, .create_user, .link_alt, .unlink, .name_main => self.login(out),
+                    .store_token => self.storeToken(out),
                     .unknown => {
                         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
                         try out.ready();
@@ -625,6 +685,73 @@ pub const StandIn = struct {
             self.bound_len[at] = @intCast(bytes.len);
         }
         assert(count == bound_max or self.bound_len[count] == null);
+    }
+
+    /// Keeps a token store's Bind values, for its Sync: the character, the key ID and the
+    /// sealed parts, each its binary type at its length.
+    fn bindToken(self: *StandIn, body: []const u8) Error!void {
+        assert(self.extended == .store_token);
+        self.bound_token = .{};
+        var values: [store_parameters]?[]const u8 = @splat(null);
+        if (try bindValues(body, &values) != store_parameters) return error.Malformed;
+        var lengths: [store_parameters]usize = undefined;
+        for (values, &lengths) |value, *length| length.* = (value orelse return error.Malformed).len;
+        if (lengths[0] != 8 or lengths[1] != 2 or lengths[2] != 2) return error.Malformed;
+        if (lengths[3] != 24 or lengths[4] != 16) return error.Malformed;
+        if (lengths[5] == 0 or lengths[5] > token_bytes_max) return error.Malformed;
+        const character = std.mem.readInt(i64, values[0].?[0..8], .big);
+        if (character <= 0) return error.Malformed;
+        const token = &self.bound_token;
+        token.* = .{
+            .character = character,
+            .version = std.mem.readInt(i16, values[1].?[0..2], .big),
+            .key_id = std.mem.readInt(i16, values[2].?[0..2], .big),
+            .len = @intCast(lengths[5]),
+        };
+        @memcpy(&token.nonce, values[3].?);
+        @memcpy(&token.tag, values[4].?);
+        @memcpy(token.ciphertext[0..token.len], values[5].?);
+        assert(std.mem.eql(u8, token.ciphertextSlice(), values[5].?));
+    }
+
+    /// A token store, against the store: the character's row replaced, or a new one. A
+    /// character Postgres doesn't hold breaks the foreign key (23503).
+    fn storeToken(self: *StandIn, out: *Output) Error!void {
+        assert(self.state == .ready);
+        assert(self.extended == .store_token);
+        self.extended = .unknown;
+        const store = self.users orelse {
+            try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
+            return out.ready();
+        };
+        try out.message('1', "");
+        try out.message('2', "");
+        try out.message('n', "");
+        const bound = self.bound_token;
+        self.bound_token = .{};
+        // A Sync with no Bind of its own: Postgres would refuse the unbound portal.
+        if (bound.character == 0) return error.Malformed;
+        const refused: ?*const [5]u8 = refused: {
+            if (store.token_refusal) |code| break :refused code;
+            if (store.characterRow(bound.character) == null) break :refused "23503";
+            const row = store.tokenRow(bound.character) orelse for (&store.tokens) |*free| {
+                if (free.character == 0) break free;
+            } else break :refused "53100";
+            const stores = row.stores;
+            row.* = bound;
+            row.stores = stores + 1;
+            break :refused null;
+        };
+        if (refused) |code| {
+            try out.begin('E');
+            try out.string("SERROR");
+            try out.bytes("C");
+            try out.string(code);
+            try out.bytes("Mrefused\x00\x00");
+            out.finish();
+        } else try out.message('C', "INSERT 0 1\x00");
+        try out.ready();
+        assert(self.extended == .unknown and self.bound_token.character == 0);
     }
 
     /// Bound value `at`, which must be there.

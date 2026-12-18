@@ -4,10 +4,11 @@
 //! Job:
 //!   Read the character's row (`Find`), decide with `plan` what the login does, then run
 //!   it on the same connection: `Unlink` when the character changed EVE accounts, then
-//!   `CreateUser` or `LinkAlt`, or nothing when it is already the user's. Last, `NameMain`
+//!   `CreateUser` or `LinkAlt`, or nothing when it is already the user's. Then `NameMain`
 //!   names the character the user's main when they have none and reads the main's name,
-//!   which the session keeps. A character another user holds under the same owner ends
-//!   the job with `elsewhere`, having changed nothing.
+//!   which the session keeps. Last, the token module's `Store` keeps the login's sealed
+//!   refresh token for the character, replacing any older one, so a login that ends well has always stored its token. A character another user holds
+//!   under the same owner ends the job with `elsewhere`, having changed and stored nothing.
 //!
 //!   Each statement is its own implicit transaction, so a login that races this one ends
 //!   in a refusal, never a wrong link (root.zig): the insert's unique key (SQLSTATE 23505)
@@ -23,6 +24,7 @@
 //!
 //! Inputs:
 //!   The character a checked token names; the user the request's session names, if any;
+//!   the login's refresh token, already sealed for that character (tokens/seal.zig);
 //!   the backend's answers, one message at a time (rows read back are untrusted: parsed
 //!   with named errors).
 //!
@@ -42,12 +44,14 @@ const wire = @import("../pg/wire.zig");
 const query = @import("../pg/query.zig");
 const driver = @import("../pg/driver.zig");
 const jwt = @import("../sso/jwt.zig");
+const seal = @import("../tokens/seal.zig");
+const token_store = @import("../tokens/store.zig");
 
 const UserId = users.UserId;
 
 /// Statements one job runs at most: `Find`, `Unlink`, `LinkAlt` and then `CreateUser`
-/// when the session's user is gone, and `NameMain` twice.
-pub const statements_max: u32 = 6;
+/// when the session's user is gone, `NameMain` twice, and `Store`.
+pub const statements_max: u32 = 7;
 
 pub const Error = users.Error || query.Error || error{
     /// A statement returned more rows than it can.
@@ -61,7 +65,7 @@ pub const Error = users.Error || query.Error || error{
     QueryRefused,
 };
 
-pub const Phase = enum(u8) { finding, unlinking, creating, linking, naming, done };
+pub const Phase = enum(u8) { finding, unlinking, creating, linking, naming, storing, done };
 
 pub const Linked = struct {
     user: UserId,
@@ -85,6 +89,8 @@ pub const Result = union(enum) {
 pub const Link = struct {
     character: jwt.Character,
     session_user: ?UserId,
+    /// The login's refresh token, sealed for `character`.
+    sealed: seal.Sealed,
     phase: Phase = .finding,
     query: query.Query = undefined,
     /// The character's row, once `Find` read one.
@@ -103,10 +109,11 @@ pub const Link = struct {
     failure: ?Error = null,
     result: ?Result = null,
 
-    pub fn init(character: *const jwt.Character, session_user: ?UserId) Link {
+    pub fn init(character: *const jwt.Character, session_user: ?UserId, sealed: *const seal.Sealed) Link {
         assert(character.id > 0 and character.name_len > 0 and character.owner_hash_len > 0);
         assert(session_user == null or session_user.? > 0);
-        return .{ .character = character.*, .session_user = session_user };
+        assert(sealed.version == seal.version and sealed.len > 0);
+        return .{ .character = character.*, .session_user = session_user, .sealed = sealed.* };
     }
 
     /// The job to submit. `self` must stay put until the driver ends it.
@@ -158,6 +165,7 @@ pub const Link = struct {
             .creating => try query.startExtended(writer, users.CreateUser, &try users.createParameters(character)),
             .linking => try query.startExtended(writer, users.LinkAlt, &try users.linkParameters(character, self.user)),
             .naming => try query.startExtended(writer, users.NameMain, &try users.nameMainParameters(self.user, character)),
+            .storing => try query.startExtended(writer, token_store.Store, &try token_store.storeParameters(character.id, &self.sealed)),
             .done => unreachable,
         };
         assert(writer.written().len > 0);
@@ -207,6 +215,8 @@ pub const Link = struct {
                 @memcpy(self.name[0..name.len], name);
                 self.name_len = @intCast(name.len);
             },
+            // `Store` returns no rows: one with no columns is the backend's error.
+            .storing => return error.RowsTooMany,
             .done => unreachable,
         }
         assert(self.phase != .naming or self.name_len > 0);
@@ -238,6 +248,12 @@ pub const Link = struct {
                     return .pending;
                 }
                 if (self.rows == 0) return error.RowMissing;
+                self.phase = .storing;
+            },
+            .storing => {
+                // `Find`, at least, ran before; and the main was named.
+                assert(self.statements >= 3 and self.statements <= statements_max);
+                assert(self.user > 0 and self.name_len > 0);
                 var linked: Linked = .{ .user = self.user, .name = undefined, .name_len = self.name_len };
                 @memcpy(linked.name[0..self.name_len], self.name[0..self.name_len]);
                 self.result = .{ .linked = linked };
@@ -287,6 +303,26 @@ const stand_in = @import("../pg/stand_in.zig");
 const test_backend = @import("../tokens/test_backend.zig");
 
 const options: stand_in.Options = .{ .user = "app", .database = "coalition", .password = "pencil" };
+
+test "link: the stand-in keeps a ciphertext as long as the token module seals" {
+    comptime assert(stand_in.token_bytes_max == seal.token_size_max);
+    try testing.expect(stand_in.token_bytes_max > 0);
+}
+
+/// A sealed token as a login hands it over. The job only stores it, so its bytes need not
+/// open under any key.
+const test_sealed: seal.Sealed = sealed: {
+    var sealed: seal.Sealed = .{
+        .version = seal.version,
+        .key_id = 3,
+        .nonce = @splat(0x4e),
+        .tag = @splat(0x54),
+        .ciphertext = @splat(0),
+        .len = 5,
+    };
+    sealed.ciphertext[0..5].* = "token".*;
+    break :sealed sealed;
+};
 
 fn testCharacter(id: u64, name: []const u8, owner_hash: []const u8) jwt.Character {
     assert(id > 0 and name.len > 0 and owner_hash.len > 0);
@@ -342,7 +378,7 @@ fn linkedOf(job: *const Link) !Linked {
 }
 
 fn logIn(store: *stand_in.Users, character: *const jwt.Character, session_user: ?UserId) !Link {
-    var job: Link = .init(character, session_user);
+    var job: Link = .init(character, session_user, &test_sealed);
     try runJob(store, &job, null);
     return job;
 }
@@ -355,12 +391,12 @@ test "link: a first login makes a user, a second finds them, and an alt keeps th
     var linked = try linkedOf(&job);
     try testing.expectEqual(@as(UserId, 1), linked.user);
     try testing.expectEqualStrings("Ann Bee", linked.nameSlice());
-    try testing.expectEqual(@as(u32, 3), job.statements);
+    try testing.expectEqual(@as(u32, 4), job.statements);
 
     job = try logIn(&store, &ann, null);
     linked = try linkedOf(&job);
     try testing.expectEqual(@as(UserId, 1), linked.user);
-    try testing.expectEqual(@as(u32, 2), job.statements);
+    try testing.expectEqual(@as(u32, 3), job.statements);
 
     job = try logIn(&store, &cid, 1);
     linked = try linkedOf(&job);
@@ -393,7 +429,7 @@ test "link: a character that changed accounts leaves its old user, who keeps no 
     const sold = testCharacter(90000001, "Ann Bee", "hashZ");
     var job = try logIn(&store, &sold, null);
     try testing.expectEqual(@as(UserId, 2), (try linkedOf(&job)).user);
-    try testing.expectEqual(@as(u32, 4), job.statements);
+    try testing.expectEqual(@as(u32, 5), job.statements);
     try testing.expectEqual(@as(i64, 0), store.userRow(1).?.main);
     try testing.expectEqualStrings("hashZ", store.characterRow(90000001).?.ownerSlice());
 
@@ -439,19 +475,19 @@ test "link: races end in a refusal, never a wrong link" {
     _ = try logIn(&store, &ann, null);
     // The session's user is deleted between the read and the link: the foreign key says
     // the session names no one, so the character gets a user of its own.
-    var job: Link = .init(&cid, 1);
+    var job: Link = .init(&cid, 1, &test_sealed);
     try runJob(&store, &job, deleteUserOne);
     const linked = try linkedOf(&job);
     try testing.expectEqual(@as(UserId, 2), linked.user);
     try testing.expectEqualStrings("Cid Dee", linked.nameSlice());
-    try testing.expectEqual(@as(u32, 4), job.statements);
+    try testing.expectEqual(@as(u32, 5), job.statements);
     try testing.expect(job.sqlstate == null);
 
     // A login that raced this one moved the row between its read and the unlink: the job
     // ends at the statement's ReadyForQuery, keeping the connection.
     store = .{};
     _ = try logIn(&store, &ann, null);
-    job = .init(&testCharacter(90000001, "Ann Bee", "hashZ"), null);
+    job = .init(&testCharacter(90000001, "Ann Bee", "hashZ"), null, &test_sealed);
     try runJob(&store, &job, sellAnn);
     try testing.expectEqual(error.RowMissing, job.failure.?);
     try testing.expect(job.result == null);
@@ -459,7 +495,7 @@ test "link: races end in a refusal, never a wrong link" {
 
     // A racing insert of the same character: the unique key ends the job the same way.
     store = .{};
-    job = .init(&ann, null);
+    job = .init(&ann, null, &test_sealed);
     try runJob(&store, &job, linkAnnFirst);
     try testing.expectEqual(error.QueryRefused, job.failure.?);
     try testing.expectEqualStrings("23505", &job.sqlstate.?);
@@ -477,20 +513,20 @@ test "link: a row read back that can't be ours fails the job" {
     const ann = testCharacter(90000001, "Ann Bee", "hashA");
     _ = try logIn(&store, &ann, null);
     store.characterRow(90000001).?.owner[2] = ' ';
-    var job: Link = .init(&ann, null);
+    var job: Link = .init(&ann, null, &test_sealed);
     try testing.expectError(error.ExchangeFailed, runJob(&store, &job, null));
     try testing.expectEqual(error.OwnerHashInvalid, job.failure.?);
 
     store.characterRow(90000001).?.owner[2] = 's';
     store.characterRow(90000001).?.name[0] = 0x7f;
-    job = .init(&ann, null);
+    job = .init(&ann, null, &test_sealed);
     try testing.expectError(error.ExchangeFailed, runJob(&store, &job, null));
     try testing.expectEqual(error.NameInvalid, job.failure.?);
 }
 
 test "link: a read that returns two rows fails the job" {
     const ann = testCharacter(90000001, "Ann Bee", "hashA");
-    var job: Link = .init(&ann, null);
+    var job: Link = .init(&ann, null, &test_sealed);
     var sent: [1024]u8 = undefined;
     var writer: wire.Writer = .init(&sent);
     const exchange = job.exchange();
@@ -506,11 +542,11 @@ test "link: a read that returns two rows fails the job" {
 
 test "link: NameMain finding no row runs once more with a fresh snapshot, then fails" {
     const ann = testCharacter(90000001, "Ann Bee", "hashA");
-    var sent: [1024]u8 = undefined;
+    var sent: [4096]u8 = undefined;
     var writer: wire.Writer = .init(&sent);
     for ([_]bool{ true, false }) |found_again| {
         writer = .init(&sent);
-        var job: Link = .init(&ann, null);
+        var job: Link = .init(&ann, null, &test_sealed);
         // As a racing login leaves it: the user is known, their main named after this
         // statement's snapshot.
         job.phase = .naming;
@@ -526,11 +562,97 @@ test "link: NameMain finding no row runs once more with a fresh snapshot, then f
         if (found_again) again.message('D', "\x00\x01\x00\x00\x00\x07Ann Bee");
         again.end(if (found_again) "SELECT 1\x00" else "SELECT 0\x00");
         const step = try again.feed(&job, Link.receive, &writer);
-        try testing.expect(step == .done);
+        try testing.expect((step == .done) == !found_again);
         if (found_again) {
+            // The main is named: the token's store comes last.
+            try testing.expectEqual(Phase.storing, job.phase);
+            try testing.expect(job.result == null);
+            var stored: test_backend.Backend = .{};
+            stored.message('1', "");
+            stored.message('2', "");
+            stored.message('n', "");
+            stored.end("INSERT 0 1\x00");
+            try testing.expect(try stored.feed(&job, Link.receive, &writer) == .done);
             try testing.expectEqualStrings("Ann Bee", (try linkedOf(&job)).nameSlice());
         } else {
             try testing.expectEqual(error.RowMissing, job.failure.?);
         }
     }
+}
+
+test "link: a login that ends well has stored its sealed token, one row per character" {
+    var store: stand_in.Users = .{};
+    const ann = testCharacter(90000001, "Ann Bee", "hashA");
+    const cid = testCharacter(90000002, "Cid Dee", "hashC");
+    _ = try logIn(&store, &ann, null);
+    const row = store.tokenRow(90000001).?;
+    try testing.expectEqual(@as(u32, 1), row.stores);
+    try testing.expectEqual(@as(i16, 3), row.key_id);
+    try testing.expectEqualSlices(u8, &test_sealed.nonce, &row.nonce);
+    try testing.expectEqualSlices(u8, &test_sealed.tag, &row.tag);
+    try testing.expectEqualStrings("token", row.ciphertextSlice());
+
+    // A second login replaces the row; an alt gets one of its own.
+    var newer = test_sealed;
+    newer.nonce = @splat(0x6e);
+    newer.ciphertext[0..5].* = "newer".*;
+    var job: Link = .init(&ann, null, &newer);
+    try runJob(&store, &job, null);
+    _ = try linkedOf(&job);
+    _ = try logIn(&store, &cid, 1);
+    try testing.expectEqual(@as(u32, 2), store.tokenCount());
+    try testing.expectEqual(@as(u32, 2), store.tokenRow(90000001).?.stores);
+    try testing.expectEqualStrings("newer", store.tokenRow(90000001).?.ciphertextSlice());
+    try testing.expectEqualSlices(u8, &newer.nonce, &store.tokenRow(90000001).?.nonce);
+
+    // The row goes with its character when the character changes accounts.
+    _ = try logIn(&store, &testCharacter(90000001, "Ann Bee", "hashZ"), null);
+    try testing.expectEqual(@as(u32, 1), store.tokenRow(90000001).?.stores);
+}
+
+test "link: a character another user holds stores no token" {
+    var store: stand_in.Users = .{};
+    _ = try logIn(&store, &testCharacter(90000001, "Ann Bee", "hashA"), null);
+    const cid = testCharacter(90000002, "Cid Dee", "hashC");
+    _ = try logIn(&store, &cid, null);
+    store.tokenRow(90000002).?.* = .{};
+    const job = try logIn(&store, &cid, 1);
+    try testing.expectEqual(Result.elsewhere, job.result.?);
+    try testing.expect(store.tokenRow(90000002) == null);
+}
+
+test "link: a refused store fails the job at its ReadyForQuery, with no result" {
+    var store: stand_in.Users = .{};
+    const ann = testCharacter(90000001, "Ann Bee", "hashA");
+    store.token_refusal = "53100";
+    var job: Link = .init(&ann, null, &test_sealed);
+    try runJob(&store, &job, null);
+    try testing.expectEqual(error.QueryRefused, job.failure.?);
+    try testing.expectEqualStrings("53100", &job.sqlstate.?);
+    try testing.expect(job.result == null);
+    try testing.expectEqual(Phase.done, job.phase);
+    try testing.expectEqual(@as(u32, 0), store.tokenCount());
+    // The link itself stands; a retry finds it and stores the token.
+    store.token_refusal = null;
+    job = try logIn(&store, &ann, null);
+    try testing.expectEqual(@as(UserId, 1), (try linkedOf(&job)).user);
+    try testing.expectEqual(@as(u32, 1), store.tokenCount());
+}
+
+test "link: a row back from the store fails the job" {
+    const ann = testCharacter(90000001, "Ann Bee", "hashA");
+    var job: Link = .init(&ann, null, &test_sealed);
+    job.phase = .storing;
+    job.user = 1;
+    job.name_len = 1;
+    var sent: [1024]u8 = undefined;
+    var writer: wire.Writer = .init(&sent);
+    try job.write(&writer);
+    var backend: test_backend.Backend = .{};
+    backend.message('1', "");
+    backend.message('2', "");
+    backend.message('n', "");
+    backend.message('D', "\x00\x00");
+    try testing.expectError(error.ExchangeFailed, backend.feed(&job, Link.receive, &writer));
+    try testing.expectEqual(error.RowsTooMany, job.failure.?);
 }

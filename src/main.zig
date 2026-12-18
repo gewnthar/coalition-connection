@@ -770,8 +770,9 @@ fn Serving(comptime IO: type) type {
             };
             if (stopped_checking) return self.closeUnserved(startup, stop);
             self.server.attachStorage(&self.storage);
-            // The schema is migrated: the login links characters through the same driver.
-            self.login.attachStorage(&self.storage);
+            // The schema is migrated: the login links characters and stores their sealed
+            // tokens through the same driver.
+            self.login.attachStorage(&self.storage, &outbound.token_keys);
             self.sweep = .init(&self.io, &outbound.token_keys, self.io.now());
             self.server.attachStorageJobs(self.sweep.jobs());
             announceReady(self.listener.socket, self.listener.path()) catch |err| {
