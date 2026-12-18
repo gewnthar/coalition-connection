@@ -1034,7 +1034,8 @@ test "login: a characters wait that times out with its list out frees the list w
         try testing.expect(tick < ticks_max);
         try testing.expectEqual(@as(u32, 0), f.step());
     }
-    try testing.expectEqual(@as(u32, 0), f.login.lists[0].job.count);
+    // Nothing of the user's list is left in the slot for the next user.
+    try testing.expectEqual(@as(?usize, null), std.mem.find(u8, std.mem.asBytes(&f.login.lists[0].job), "Ann Bee"));
 }
 
 test "login: a stored name that can't be EVE's answers the characters page 503, and frees the list" {
