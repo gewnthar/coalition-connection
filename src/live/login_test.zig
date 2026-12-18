@@ -132,7 +132,8 @@ const Fixture = struct {
         var scan: http_request.HeadScan = .{};
         const request = try http_request.parse(text, &scan);
         const route = self.login.match(request.target).?;
-        if (!self.login.begin(index, route, &request, self.now)) {
+        const request_body = text[request.head_len..][0..request.content_length];
+        if (!self.login.begin(index, route, &request, request_body, self.now)) {
             var tick: u32 = 0;
             while (self.step() & (@as(u32, 1) << @intCast(index)) == 0) : (tick += 1) {
                 if (tick == ticks_max) return error.NeverAnswered;
@@ -247,7 +248,7 @@ test "login: a callback that can't be this browser's login is refused at once, c
     for (refused) |text| {
         var scan: http_request.HeadScan = .{};
         const request = try http_request.parse(text, &scan);
-        try testing.expect(f.login.begin(0, .callback, &request, f.now));
+        try testing.expect(f.login.begin(0, .callback, &request, &.{}, f.now));
         try testing.expectEqual(http_response.Status.bad_request, try f.take(0));
         try testing.expectEqualStrings("__Host-login=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax", f.field("Set-Cookie: ").?);
     }
@@ -339,7 +340,7 @@ test "login: with Valkey down /login is answered 503 within the wait for a conne
     const before = f.now;
     var scan: http_request.HeadScan = .{};
     const request = try http_request.parse("GET /login HTTP/1.1\r\nHost: a\r\n\r\n", &scan);
-    try testing.expect(!f.login.begin(2, .login, &request, f.now));
+    try testing.expect(!f.login.begin(2, .login, &request, &.{}, f.now));
     var tick: u32 = 0;
     while (f.step() & (1 << 2) == 0) : (tick += 1) try testing.expect(tick < 1_000);
     try testing.expectEqual(http_response.Status.service_unavailable, try f.take(2));
@@ -381,7 +382,7 @@ test "login: an abandoned wait drops its result, and the entry starts afresh" {
     defer f.tearDown();
     var scan: http_request.HeadScan = .{};
     const request = try http_request.parse("GET /login HTTP/1.1\r\nHost: a\r\n\r\n", &scan);
-    try testing.expect(!f.login.begin(3, .login, &request, f.now));
+    try testing.expect(!f.login.begin(3, .login, &request, &.{}, f.now));
     f.login.abandon(3);
     var tick: u32 = 0;
     while (f.login.counts.stale == 0) : (tick += 1) {
@@ -399,7 +400,7 @@ test "login: after the driver stops, a login is answered 503 at once" {
     f.login.stopDriver(f.now);
     var scan: http_request.HeadScan = .{};
     const request = try http_request.parse("GET /login HTTP/1.1\r\nHost: a\r\n\r\n", &scan);
-    try testing.expect(f.login.begin(0, .login, &request, f.now));
+    try testing.expect(f.login.begin(0, .login, &request, &.{}, f.now));
     try testing.expectEqual(http_response.Status.service_unavailable, try f.take(0));
 }
 
@@ -435,7 +436,7 @@ test "login: a wait that ends while its command waits for a connection still sen
     const request = try http_request.parse("GET /login HTTP/1.1\r\nHost: a\r\n\r\n", &scan);
     // The first login's SET is queued, not yet encoded, when its wait ends and the same
     // entry starts another login.
-    try testing.expect(!f.login.begin(3, .login, &request, f.now));
+    try testing.expect(!f.login.begin(3, .login, &request, &.{}, f.now));
     f.login.abandon(3);
     try testing.expectEqual(http_response.Status.found, try f.ask(3, "GET /login HTTP/1.1\r\nHost: a\r\n\r\n"));
     var tick: u32 = 0;
@@ -508,7 +509,7 @@ test "login: a callback answered 503 before its login was claimed keeps the logi
     };
     var scan: http_request.HeadScan = .{};
     const request = try http_request.parse(callback, &scan);
-    try testing.expect(!f.login.begin(1, .callback, &request, f.now));
+    try testing.expect(!f.login.begin(1, .callback, &request, &.{}, f.now));
     var waited: u32 = 0;
     while (f.step() & 2 == 0) : (waited += 1) try testing.expect(waited < 1_000);
     try testing.expectEqual(http_response.Status.service_unavailable, try f.take(1));
@@ -659,7 +660,7 @@ test "login: with Valkey down the page with a session and the logout are answere
     for (texts) |text| {
         var scan: http_request.HeadScan = .{};
         const request = try http_request.parse(text, &scan);
-        try testing.expect(!f.login.begin(2, f.login.match(request.target).?, &request, f.now));
+        try testing.expect(!f.login.begin(2, f.login.match(request.target).?, &request, &.{}, f.now));
         var tick: u32 = 0;
         while (f.step() & (1 << 2) == 0) : (tick += 1) try testing.expect(tick < 1_000);
         try testing.expectEqual(http_response.Status.service_unavailable, try f.take(2));
@@ -692,7 +693,7 @@ test "login: after the driver stops, only what needs Valkey is answered 503" {
         var scan: http_request.HeadScan = .{};
         const request = try http_request.parse(case.text, &scan);
         // Each is answered at once: nothing waits on a stopped driver.
-        try testing.expect(f.login.begin(0, f.login.match(request.target).?, &request, f.now));
+        try testing.expect(f.login.begin(0, f.login.match(request.target).?, &request, &.{}, f.now));
         try testing.expectEqual(case.status, try f.take(0));
         if (case.clears) |cookie| {
             try testing.expectEqualStrings(cookie, f.field("Set-Cookie: ").?);
@@ -816,7 +817,7 @@ test "login: a wait abandoned while its link is out drops the job's end, and the
         "Cookie: __Host-login={s}\r\n\r\n", .{ &state, &state });
     var scan: http_request.HeadScan = .{};
     const request = try http_request.parse(text, &scan);
-    try testing.expect(!f.login.begin(1, .callback, &request, f.now));
+    try testing.expect(!f.login.begin(1, .callback, &request, &.{}, f.now));
     var tick: u32 = 0;
     while (f.login.waits[1].step != .linking) : (tick += 1) {
         try testing.expect(tick < ticks_max);
@@ -842,6 +843,12 @@ test "login: a wait abandoned while its link is out drops the job's end, and the
 /// The planted session's Cookie line, and a request for `target` carrying it.
 const planted_cookie = "Cookie: __Host-session=" ++ planted_id ++ "\r\n";
 
+/// An alt's row on the characters page, with the button that makes it the main.
+fn altRow(comptime name: []const u8, comptime id: []const u8) []const u8 {
+    return comptime "<li>" ++ name ++ " <form method=\"post\" action=\"/characters/main\">" ++
+        "<button type=\"submit\" name=\"character\" value=\"" ++ id ++ "\">Make main</button></form></li>\n";
+}
+
 fn listsFree(f: *const Fixture) bool {
     for (f.login.lists) |*listing| if (!listing.free()) return false;
     return true;
@@ -855,7 +862,8 @@ test "login: the characters page lists the user's characters, the main first, ei
     try testing.expect(f.world.users.link(90000002, user, "hashZ", "Zed <b>"));
     try testing.expect(f.world.users.link(90000003, user, "hashB", "Bob Cee"));
     try testing.expect(f.world.users.link(90000004, user + 1, "hashO", "Abe Other"));
-    const ascending = "<ul>\n<li><strong>Ann Bee</strong> (main)</li>\n<li>Bob Cee</li>\n<li>Zed &lt;b&gt;</li>\n</ul>\n";
+    const ascending = comptime "<ul>\n<li><strong>Ann Bee</strong> (main)</li>\n" ++ altRow("Bob Cee", "90000003") ++
+        altRow("Zed &lt;b&gt;", "90000002") ++ "</ul>\n";
     try testing.expectEqual(http_response.Status.ok, try f.ask(0, "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
     try testing.expect(std.mem.find(u8, body(&f), ascending) != null);
     try testing.expect(std.mem.find(u8, body(&f), "<a href=\"/characters?sort=desc\">Sort Z to A</a>") != null);
@@ -872,7 +880,8 @@ test "login: the characters page lists the user's characters, the main first, ei
     @memcpy(copy[0..length.len], length);
     const kept = copy[0..length.len];
 
-    const descending = "<ul>\n<li><strong>Ann Bee</strong> (main)</li>\n<li>Zed &lt;b&gt;</li>\n<li>Bob Cee</li>\n</ul>\n";
+    const descending = comptime "<ul>\n<li><strong>Ann Bee</strong> (main)</li>\n" ++ altRow("Zed &lt;b&gt;", "90000002") ++
+        altRow("Bob Cee", "90000003") ++ "</ul>\n";
     try testing.expectEqual(http_response.Status.ok, try f.ask(1, "GET /characters?sort=desc HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
     try testing.expect(std.mem.find(u8, body(&f), descending) != null);
     try testing.expect(std.mem.find(u8, body(&f), "<a href=\"/characters\">Sort A to Z</a>") != null);
@@ -978,7 +987,7 @@ test "login: a characters wait abandoned with its list out or held frees the lis
     var scan: http_request.HeadScan = .{};
     const request = try http_request.parse("GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n", &scan);
     // Abandoned while its job is out: the job's end is dropped, and the list is free.
-    try testing.expect(!f.login.begin(0, .characters, &request, f.now));
+    try testing.expect(!f.login.begin(0, .characters, &request, &.{}, f.now));
     var tick: u32 = 0;
     while (f.login.waits[0].step != .listing) : (tick += 1) {
         try testing.expect(tick < ticks_max);
@@ -993,7 +1002,7 @@ test "login: a characters wait abandoned with its list out or held frees the lis
     }
     try testing.expectEqual(stale_before + 1, f.login.counts.stale);
     // Abandoned once answered, before its page was written: the wait held the list.
-    try testing.expect(!f.login.begin(1, .characters, &request, f.now));
+    try testing.expect(!f.login.begin(1, .characters, &request, &.{}, f.now));
     tick = 0;
     while (f.step() & 0b10 == 0) : (tick += 1) try testing.expect(tick < ticks_max);
     try testing.expect(!listsFree(&f));
@@ -1020,7 +1029,7 @@ test "login: a characters wait that times out with its list out frees the list w
     _ = try plantUser(&f);
     var scan: http_request.HeadScan = .{};
     const request = try http_request.parse("GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n", &scan);
-    try testing.expect(!f.login.begin(0, .characters, &request, f.now));
+    try testing.expect(!f.login.begin(0, .characters, &request, &.{}, f.now));
     var tick: u32 = 0;
     while (f.login.waits[0].step != .listing) : (tick += 1) {
         try testing.expect(tick < ticks_max);
@@ -1053,7 +1062,7 @@ test "login: a stored name that can't be EVE's answers the characters page 503, 
     // Mended, the page reads again on a new connection.
     f.world.users.characterRow(90000002).?.name[0] = 'B';
     try testing.expectEqual(http_response.Status.ok, try f.ask(0, "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
-    try testing.expect(std.mem.find(u8, body(&f), "<li>BBad</li>") != null);
+    try testing.expect(std.mem.find(u8, body(&f), altRow("BBad", "90000002")) != null);
 }
 
 /// The character's stored token row, opened with the fixture's keys.
@@ -1148,4 +1157,210 @@ test "login: a seal that can't draw its nonce is answered 503, linking nothing" 
     try testing.expect(f.world.users.characterRow(world_type.character_id) == null);
     try testing.expectEqual(@as(u32, 0), f.world.users.tokenCount());
     try testing.expect(f.exchangesWiped());
+}
+
+fn choicesFree(f: *const Fixture) bool {
+    for (f.login.choices) |choice| if (choice.tag != null) return false;
+    return true;
+}
+
+/// A choice of main as the characters page's button posts it, with `origin` and `cookie`
+/// lines (or empty) and `form` as its body.
+fn chooseText(buffer: *[512]u8, origin: []const u8, cookie: []const u8, form: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "POST /characters/main HTTP/1.1\r\nHost: a\r\n{s}{s}" ++
+        "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n{s}", .{ origin, cookie, form.len, form });
+}
+
+const site_origin = "Origin: https://auth.example.org\r\n";
+
+test "login: choosing a main makes it the user's main, renames the session, and shows at once" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000002, user, "hashB", "Bob Cee"));
+    var buffer: [512]u8 = undefined;
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, try chooseText(&buffer, site_origin, planted_cookie, "character=90000002")));
+    try testing.expectEqualStrings("/characters", f.field("Location: ").?);
+    try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    try testing.expectEqualStrings("no-store", f.field("Cache-Control: ").?);
+    try testing.expectEqual(@as(i64, 90000002), f.world.users.userRow(user).?.main);
+    var want: [32]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{d} Bob Cee", .{user}), f.world.valueOf(&session.keyFor(&planted_id)).?);
+    // The home page and the characters page both show the new main.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, "GET / HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    try testing.expect(std.mem.find(u8, body(&f), "Logged in as <strong>Bob Cee</strong>") != null);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    const rows = comptime "<ul>\n<li><strong>Bob Cee</strong> (main)</li>\n" ++ altRow("Ann Bee", "90000001") ++ "</ul>\n";
+    try testing.expect(std.mem.find(u8, body(&f), rows) != null);
+    // Choosing the main it already is changes nothing, and still answers 303.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(3, try chooseText(&buffer, site_origin, planted_cookie, "x=1&character=90000002")));
+    try testing.expectEqual(@as(i64, 90000002), f.world.users.userRow(user).?.main);
+    try testing.expectEqual(@as(u64, 2), f.login.counts.choices);
+    try testing.expectEqual(@as(u32, 0), f.login.activeCount());
+    try testing.expect(choicesFree(&f));
+}
+
+test "login: a choice of main from another site, or naming no character of the user's, changes nothing" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    const other = f.world.users.newUser(90000004).?;
+    try testing.expect(f.world.users.link(90000004, other, "hashO", "Abe Other"));
+    var buffer: [512]u8 = undefined;
+    const value_before = "Ann Bee";
+    // No Origin, or another site's: 403, before the body or the cookie is read.
+    for ([_][]const u8{ "", "Origin: https://evil.example\r\n" }) |origin| {
+        try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, try chooseText(&buffer, origin, "Cookie: __Host-session=bad\r\n", "x")));
+    }
+    // A body that names no character as an ID: 400, before the cookie is read.
+    const forms = [_][]const u8{ "", "character=", "character=0", "character=abc", "character=-1", "character=1&character=2", "character=%31", "x=1" };
+    for (forms) |form| {
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(1, try chooseText(&buffer, site_origin, "Cookie: __Host-session=bad\r\n", form)));
+        try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    }
+    // Another user's character, or one nobody holds: 400, the main and the session kept.
+    for ([_][]const u8{ "character=90000004", "character=90000009" }) |form| {
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(2, try chooseText(&buffer, site_origin, planted_cookie, form)));
+        try testing.expectEqual(@as(i64, 90000001), f.world.users.userRow(user).?.main);
+        try testing.expectEqual(@as(i64, 90000004), f.world.users.userRow(other).?.main);
+        try testing.expect(std.mem.endsWith(u8, f.world.valueOf(&session.keyFor(&planted_id)).?, value_before));
+    }
+    // No session: home; a garbled cookie goes too.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(3, try chooseText(&buffer, site_origin, "", "character=90000001")));
+    try testing.expectEqualStrings("/", f.field("Location: ").?);
+    try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(3, try chooseText(&buffer, site_origin, "Cookie: __Host-session=bad\r\n", "character=90000001")));
+    try testing.expectEqualStrings(session.clear_cookie, f.field("Set-Cookie: ").?);
+    // Only POST.
+    try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(3, "GET /characters/main HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expectEqualStrings("POST", f.field("Allow: ").?);
+    try testing.expect(choicesFree(&f));
+}
+
+test "login: with Postgres refusing, down or stopping, a choice of main is answered 503" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000002, user, "hashB", "Bob Cee"));
+    var buffer: [512]u8 = undefined;
+    const text = try chooseText(&buffer, site_origin, planted_cookie, "character=90000002");
+    f.world.users.refuse_choose = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, text));
+    try testing.expectEqual(@as(i64, 90000001), f.world.users.userRow(user).?.main);
+    try testing.expect(choicesFree(&f));
+    f.world.postgres_down = true;
+    f.world.restartPostgres();
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(1, text));
+    try testing.expect(choicesFree(&f));
+    f.world.postgres_down = false;
+    f.storage.stop(f.now);
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(2, text));
+    try testing.expect(choicesFree(&f));
+    try testing.expect(std.mem.endsWith(u8, f.world.valueOf(&session.keyFor(&planted_id)).?, " Ann Bee"));
+}
+
+test "login: a session that ends while its choice runs stays ended, and the browser goes home" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000002, user, "hashB", "Bob Cee"));
+    var buffer: [512]u8 = undefined;
+    const text = try chooseText(&buffer, site_origin, planted_cookie, "character=90000002");
+    var scan: http_request.HeadScan = .{};
+    const request = try http_request.parse(text, &scan);
+    try testing.expect(!f.login.begin(0, .choose_main, &request, text[request.head_len..], f.now));
+    var tick: u32 = 0;
+    while (f.login.waits[0].step != .choosing) : (tick += 1) {
+        try testing.expect(tick < 1_000);
+        try testing.expectEqual(@as(u32, 0), f.step());
+    }
+    // The session expires, or logs out elsewhere, before the rename.
+    f.world.remove(&session.keyFor(&planted_id));
+    while (f.step() & 1 == 0) : (tick += 1) try testing.expect(tick < 2_000);
+    try testing.expectEqual(http_response.Status.see_other, try f.take(0));
+    try testing.expectEqualStrings("/", f.field("Location: ").?);
+    try testing.expectEqualStrings(session.clear_cookie, f.field("Set-Cookie: ").?);
+    // The main changed, but no session came back from the rename.
+    try testing.expectEqual(@as(i64, 90000002), f.world.users.userRow(user).?.main);
+    try testing.expectEqual(@as(?[]const u8, null), f.world.valueOf(&session.keyFor(&planted_id)));
+}
+
+test "login: a choice abandoned while its job is out drops the job's end, and the slot is used again" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000002, user, "hashB", "Bob Cee"));
+    var buffer: [512]u8 = undefined;
+    const text = try chooseText(&buffer, site_origin, planted_cookie, "character=90000002");
+    var scan: http_request.HeadScan = .{};
+    const request = try http_request.parse(text, &scan);
+    try testing.expect(!f.login.begin(0, .choose_main, &request, text[request.head_len..], f.now));
+    var tick: u32 = 0;
+    while (f.login.waits[0].step != .choosing) : (tick += 1) {
+        try testing.expect(tick < 1_000);
+        _ = f.step();
+    }
+    const stale_before = f.login.counts.stale;
+    f.login.abandon(0);
+    while (!choicesFree(&f)) : (tick += 1) {
+        try testing.expect(tick < 2_000);
+        try testing.expectEqual(@as(u32, 0), f.step());
+    }
+    try testing.expectEqual(stale_before + 1, f.login.counts.stale);
+    // The main is made, but the session keeps the old name until it ends: no rename
+    // follows a dropped end (the module's doc names this gap).
+    try testing.expectEqual(@as(i64, 90000002), f.world.users.userRow(user).?.main);
+    try testing.expect(std.mem.endsWith(u8, f.world.valueOf(&session.keyFor(&planted_id)).?, " Ann Bee"));
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, text));
+}
+
+test "login: every choice in use answers a choice of main 503, changing nothing" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000002, user, "hashB", "Bob Cee"));
+    var buffer: [512]u8 = undefined;
+    const text = try chooseText(&buffer, site_origin, planted_cookie, "character=90000002");
+    // Tags no job of this login's carries: index 0's turn 0 is never drawn.
+    for (f.login.choices) |*choice| choice.tag = 0;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, text));
+    try testing.expectEqual(@as(i64, 90000001), f.world.users.userRow(user).?.main);
+    for (f.login.choices) |*choice| choice.tag = null;
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, text));
+    try testing.expectEqual(@as(i64, 90000002), f.world.users.userRow(user).?.main);
+}
+
+test "login: a choice that times out with its job out frees the slot when the job ends" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000002, user, "hashB", "Bob Cee"));
+    var buffer: [512]u8 = undefined;
+    const text = try chooseText(&buffer, site_origin, planted_cookie, "character=90000002");
+    var scan: http_request.HeadScan = .{};
+    const request = try http_request.parse(text, &scan);
+    try testing.expect(!f.login.begin(0, .choose_main, &request, text[request.head_len..], f.now));
+    var tick: u32 = 0;
+    while (f.login.waits[0].step != .choosing) : (tick += 1) {
+        try testing.expect(tick < 1_000);
+        try testing.expectEqual(@as(u32, 0), f.step());
+    }
+    // Its time runs out while the job is out: 503 on the next tick, the slot still held.
+    f.login.waits[0].deadline = f.now;
+    const stale_before = f.login.counts.stale;
+    try testing.expectEqual(@as(u32, 1), f.step() & 1);
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.take(0));
+    try testing.expectEqual(@as(u64, 1), f.login.counts.timed_out);
+    while (!choicesFree(&f)) : (tick += 1) {
+        try testing.expect(tick < 2_000);
+        try testing.expectEqual(@as(u32, 0), f.step());
+    }
+    try testing.expectEqual(stale_before + 1, f.login.counts.stale);
 }

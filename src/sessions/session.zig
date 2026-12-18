@@ -158,6 +158,18 @@ pub fn create(key: *const Key, user: UserId, name: []const u8, text: *ValueText)
     return .{ .set = .{ .key = key, .value = value, .seconds = constants.session_lifetime_seconds } };
 }
 
+/// SET key "user name" XX KEEPTTL: renames the session's main to `name` after the user
+/// chose another, keeping its expiry, so a session is never extended; a session that ended
+/// meanwhile stays ended. The command points into `key` and `text`.
+pub fn rename(key: *const Key, user: UserId, name: []const u8, text: *ValueText) commands.Command {
+    assert(user != 0);
+    const value = create(key, user, name, text).set.value;
+    const command: commands.Command = .{ .replace = .{ .key = key, .value = value } };
+    // The value names the new main, after the user's ID and its space.
+    assert(std.mem.endsWith(u8, command.replace.value, name) and value.len > name.len + 1);
+    return command;
+}
+
 /// GET key: whom the session names, if it still exists.
 pub fn lookup(key: *const Key) commands.Command {
     assert(std.mem.startsWith(u8, key, key_prefix));
@@ -176,6 +188,18 @@ pub fn logout(key: *const Key) commands.Command {
 pub fn created(result: commands.Result) StoreError!void {
     assert(result == .ok or result == .refused);
     if (result == .refused) return error.StoreRefused;
+}
+
+/// Reads the reply to `rename`: whether the session was still there to take the new name.
+pub fn renamed(result: commands.Result) StoreError!bool {
+    assert(result == .flag or result == .refused);
+    const existed = switch (result) {
+        .flag => |flag| flag,
+        .refused => return error.StoreRefused,
+        // A SET XX KEEPTTL's reply parses to a flag or a refusal, never these.
+        .ok, .value, .length => unreachable,
+    };
+    return existed;
 }
 
 /// Reads the reply to `lookup`: the session's user and name, or null when there is no
@@ -361,8 +385,15 @@ test "sessions: create, lookup and logout build their commands" {
     try testing.expectEqualStrings("10 x", create(&key, 10, "x", &text).set.value);
     try testing.expectEqualStrings(&key, lookup(&key).get);
     try testing.expectEqualStrings(&key, logout(&key).del);
+    const replace = rename(&key, 7, "Moe Main", &text).replace;
+    try testing.expectEqualStrings(&key, replace.key);
+    try testing.expectEqualStrings("7 Moe Main", replace.value);
+    try testing.expect(try renamed(.{ .flag = true }));
+    try testing.expect(!try renamed(.{ .flag = false }));
+    try testing.expectError(error.StoreRefused, renamed(.{ .refused = "ERR" }));
     // Each encodes as a valid command.
     var buffer: [256]u8 = undefined;
+    _ = try commands.encode(&buffer, rename(&key, 1, longest, &text));
     _ = try commands.encode(&buffer, create(&key, 1, longest, &text));
     _ = try commands.encode(&buffer, lookup(&key));
     _ = try commands.encode(&buffer, logout(&key));

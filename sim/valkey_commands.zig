@@ -279,7 +279,7 @@ fn jobCommand(w: *Workload, job: u32, storage: *JobText) Error!Job {
     storage.values = .{ value, "", second_value, key };
     const values: []const []const u8 = &storage.values;
     const pushed = 1 + w.random.random().uintLessThan(u32, push_values_max);
-    const kinds = [_]commands.Kind{ .get, .set, .del, .expire, .push, .pop };
+    const kinds = [_]commands.Kind{ .get, .set, .replace, .del, .expire, .push, .pop };
     var result: Job = .{ .command = undefined, .arguments = undefined, .count = 2 };
     result.arguments[1] = key;
     switch (kinds[w.random.random().uintLessThan(usize, kinds.len)]) {
@@ -287,6 +287,7 @@ fn jobCommand(w: *Workload, job: u32, storage: *JobText) Error!Job {
         .get => result.command = .{ .get = key },
         .del => result.command = .{ .del = key },
         .set => result.command = .{ .set = .{ .key = key, .value = value, .seconds = seconds } },
+        .replace => result.command = .{ .replace = .{ .key = key, .value = value } },
         .expire => result.command = .{ .expire = .{ .key = key, .seconds = seconds } },
         .push => result.command = .{ .push = .{ .side = side, .key = key, .values = values[0..pushed] } },
         .pop => result.command = .{ .pop = .{ .side = side, .key = key } },
@@ -297,6 +298,10 @@ fn jobCommand(w: *Workload, job: u32, storage: *JobText) Error!Job {
         .del => result.arguments[0] = "DEL",
         .set => {
             result.arguments[0..5].* = .{ "SET", key, value, "EX", seconds_text };
+            result.count = 5;
+        },
+        .replace => {
+            result.arguments[0..5].* = .{ "SET", key, value, "XX", "KEEPTTL" };
             result.count = 5;
         },
         .expire => {
@@ -375,6 +380,11 @@ fn script(w: *Workload, slot: u32, job: u32, tick: u64) Error!void {
             const flag = random.boolean();
             connection.expected_result = .{ .flag = flag };
             break :blk if (flag) ":1\r\n" else ":0\r\n";
+        },
+        .replace => blk: {
+            const flag = random.boolean();
+            connection.expected_result = .{ .flag = flag };
+            break :blk if (flag) "+OK\r\n" else "_\r\n";
         },
         .push => try pushAnswer(w, connection),
     };

@@ -48,6 +48,8 @@ const jwt = @import("../sso/jwt.zig");
 pub const link = @import("link.zig");
 /// The job that reads a user's characters for their page.
 pub const list = @import("list.zig");
+/// The job that makes one of a user's characters their main.
+pub const choose = @import("choose.zig");
 
 /// A user's ID, as the users table numbers them from 1.
 pub const UserId = u64;
@@ -122,6 +124,18 @@ pub const NameMain = query.Statement(
         "RETURNING main_character_id) " ++
         "SELECT name FROM characters WHERE user_id = $1 AND character_id = coalesce(" ++
         "(SELECT main_character_id FROM named), (SELECT main_character_id FROM users WHERE id = $1))",
+    &.{ .int8, .int8 },
+    &.{.text},
+);
+
+/// Makes character `$2` the main of user `$1`, when it is one of theirs, and returns its
+/// name. No row means it isn't theirs (or no longer is, or the user is gone): nothing
+/// changed. The join is on the user's own characters; only a login that moves the
+/// character to another user between the join and the update makes the two-column
+/// foreign key refuse it (23503), which the caller answers as a retry.
+pub const ChooseMain = query.Statement(
+    "UPDATE users u SET main_character_id = c.character_id FROM characters c " ++
+        "WHERE u.id = $1 AND c.user_id = $1 AND c.character_id = $2 RETURNING c.name",
     &.{ .int8, .int8 },
     &.{.text},
 );
@@ -304,6 +318,18 @@ pub fn nameMainParameters(user: UserId, character: *const jwt.Character) Error!N
     return parameters;
 }
 
+/// `ChooseMain`'s parameters: the user, and the character they chose as main.
+pub fn chooseParameters(user: UserId, character: u64) Error!ChooseMain.Parameters {
+    assert(user > 0);
+    assert(character > 0);
+    const parameters: ChooseMain.Parameters = .{
+        .{ .int8 = try userIdValue(user) },
+        .{ .int8 = try characterId(character) },
+    };
+    assert(@as(u64, @intCast(parameters[1].?.int8)) == character);
+    return parameters;
+}
+
 /// `ListCharacters`'s parameter: the user whose characters it reads.
 pub fn listParameters(user: UserId) Error!ListCharacters.Parameters {
     assert(user > 0);
@@ -374,6 +400,7 @@ pub fn decodeName(field: ?[]const u8) Error![]const u8 {
 test {
     _ = link;
     _ = list;
+    _ = choose;
 }
 
 const testing = std.testing;
@@ -558,6 +585,18 @@ test "decodeListed: a list row read back is checked field by field" {
     // The ID is checked before the name, and the name before the flag.
     try testing.expectError(error.CharacterIdInvalid, decodeListed(null, null, null));
     try testing.expectError(error.NameInvalid, decodeListed(&id, null, null));
+}
+
+test "chooseParameters: the user and character as int8, and the update is limited to the user's own" {
+    const parameters = try chooseParameters(7, 90000001);
+    try testing.expectEqual(@as(i64, 7), parameters[0].?.int8);
+    try testing.expectEqual(@as(i64, 90000001), parameters[1].?.int8);
+    try testing.expectError(error.UserIdInvalid, chooseParameters(@as(u64, std.math.maxInt(i64)) + 1, 1));
+    try testing.expectError(error.CharacterIdInvalid, chooseParameters(7, @as(u64, std.math.maxInt(i64)) + 1));
+    var buffer: [1024]u8 = undefined;
+    var writer: wire.Writer = .init(&buffer);
+    _ = try query.startExtended(&writer, ChooseMain, &parameters);
+    try testing.expect(std.mem.find(u8, ChooseMain.text, "WHERE u.id = $1 AND c.user_id = $1 AND c.character_id = $2") != null);
 }
 
 test "listParameters: the user as int8, and ListCharacters asks for one row past the limit" {
