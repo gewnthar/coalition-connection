@@ -275,6 +275,8 @@ test "login: each route takes only its methods, and other paths aren't theirs" {
     try testing.expectEqual(login_type.Route.callback, f.login.match("/sso/callback").?);
     try testing.expectEqual(login_type.Route.home, f.login.match("/?a=1").?);
     try testing.expectEqual(login_type.Route.logout, f.login.match("/logout").?);
+    try testing.expectEqual(login_type.Route.characters, f.login.match("/characters?sort=desc").?);
+    try testing.expectEqual(@as(?login_type.Route, null), f.login.match("/characters/"));
     const others = [_][]const u8{ "/login/", "/Login", "/logout/", "/sso/callback/", "/sso", "//", "/index.html", "*" };
     for (others) |target| try testing.expectEqual(@as(?login_type.Route, null), f.login.match(target));
 }
@@ -404,9 +406,9 @@ test "login settings: the secret and the callback's path are checked" {
     const long: [constants.sso_client_secret_size_max + 1]u8 = @splat('a');
     try testing.expectError(error.ClientSecretTooLong, login_type.Settings.init(id, &long, callback_url, 0, 0));
     const paths = [_][]const u8{
-        "https://a.example",        "https://a.example/",      "https://a.example/login", "https://a.example?x=/y",
-        "https://a.example/a%20b",  "https://a.example/a/./b", "https://a.example//b",    "https://a.example/a/../b",
-        "https://a.example/logout",
+        "https://a.example",        "https://a.example/",           "https://a.example/login", "https://a.example?x=/y",
+        "https://a.example/a%20b",  "https://a.example/a/./b",      "https://a.example//b",    "https://a.example/a/../b",
+        "https://a.example/logout", "https://a.example/characters",
     };
     for (paths) |url| try testing.expectError(error.CallbackPathInvalid, login_type.Settings.init(id, secret, url, 0, 0));
     const settings = try login_type.Settings.init(id, secret, "https://a.example:8443/sso/cb?x=1", 0, 0);
@@ -831,4 +833,220 @@ test "login: a wait abandoned while its link is out drops the job's end, and the
     try testing.expectEqual(http_response.Status.found, try f.logIn(1, "c"));
     const id = f.field("Set-Cookie: __Host-session=").?[0..session.id_len].*;
     try testing.expectEqualStrings("1 " ++ world_type.character_name, f.world.valueOf(&session.keyFor(&id)).?);
+}
+
+/// The planted session's Cookie line, and a request for `target` carrying it.
+const planted_cookie = "Cookie: __Host-session=" ++ planted_id ++ "\r\n";
+
+fn listsFree(f: *const Fixture) bool {
+    for (f.login.lists) |*listing| if (!listing.free()) return false;
+    return true;
+}
+
+test "login: the characters page lists the user's characters, the main first, either way" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000002, user, "hashZ", "Zed <b>"));
+    try testing.expect(f.world.users.link(90000003, user, "hashB", "Bob Cee"));
+    try testing.expect(f.world.users.link(90000004, user + 1, "hashO", "Abe Other"));
+    const ascending = "<ul>\n<li><strong>Ann Bee</strong> (main)</li>\n<li>Bob Cee</li>\n<li>Zed &lt;b&gt;</li>\n</ul>\n";
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    try testing.expect(std.mem.find(u8, body(&f), ascending) != null);
+    try testing.expect(std.mem.find(u8, body(&f), "<a href=\"/characters?sort=desc\">Sort Z to A</a>") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "<a href=\"/login\">Add a character</a>") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "Abe Other") == null);
+    try testing.expect(std.mem.endsWith(u8, body(&f), "</body>\n</html>\n"));
+    try testing.expectEqualStrings("text/html; charset=utf-8", f.field("Content-Type: ").?);
+    try testing.expectEqualStrings("no-store", f.field("Cache-Control: ").?);
+    try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    const length = f.field("Content-Length: ").?;
+    var digits: [8]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&digits, "{d}", .{body(&f).len}), length);
+    var copy: [8]u8 = undefined;
+    @memcpy(copy[0..length.len], length);
+    const kept = copy[0..length.len];
+
+    const descending = "<ul>\n<li><strong>Ann Bee</strong> (main)</li>\n<li>Zed &lt;b&gt;</li>\n<li>Bob Cee</li>\n</ul>\n";
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, "GET /characters?sort=desc HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    try testing.expect(std.mem.find(u8, body(&f), descending) != null);
+    try testing.expect(std.mem.find(u8, body(&f), "<a href=\"/characters\">Sort A to Z</a>") != null);
+    // Any other sort, or one named twice, is A to Z.
+    const others = [_][]const u8{
+        "GET /characters?sort=DESC HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n",
+        "GET /characters?sort=desc&sort=desc HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n",
+        "GET /characters?sort= HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n",
+    };
+    for (others) |text| {
+        try testing.expectEqual(http_response.Status.ok, try f.ask(2, text));
+        try testing.expect(std.mem.find(u8, body(&f), ascending) != null);
+    }
+    // A HEAD gets the same head, Content-Length included, and no body.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(3, "HEAD /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    try testing.expectEqual(@as(usize, 0), body(&f).len);
+    try testing.expectEqualStrings(kept, f.field("Content-Length: ").?);
+    try testing.expectEqual(@as(u64, 6), f.login.counts.characters);
+    try testing.expectEqual(@as(u32, 0), f.login.activeCount());
+    try testing.expect(listsFree(&f));
+}
+
+test "login: the home page links the characters page, which lists a new user's one character" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    try testing.expectEqual(http_response.Status.found, try f.logIn(0, "c"));
+    var cookie: [128]u8 = undefined;
+    const line = try sessionCookie(&f, &cookie);
+    var buffer: [256]u8 = undefined;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, try std.fmt.bufPrint(&buffer, "GET / HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{line})));
+    try testing.expect(std.mem.find(u8, body(&f), logout_form ++ "<p><a href=\"/characters\">Your characters</a></p>\n") != null);
+    const page = try std.fmt.bufPrint(&buffer, "GET /characters HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{line});
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, page));
+    try testing.expect(std.mem.find(u8, body(&f), "<ul>\n<li><strong>" ++ world_type.character_name ++ "</strong> (main)</li>\n</ul>\n") != null);
+}
+
+test "login: the characters page with no session goes home, clearing a cookie that names none" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, "GET /characters HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expectEqualStrings("/", f.field("Location: ").?);
+    try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    try testing.expectEqualStrings("no-store", f.field("Cache-Control: ").?);
+    const garbled = [_][]const u8{
+        // Valkey holds no such session.
+        "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n",
+        "GET /characters HTTP/1.1\r\nHost: a\r\nCookie: __Host-session=bad\r\n\r\n",
+        "GET /characters HTTP/1.1\r\nHost: a\r\nCookie: __Host-session=" ++ planted_id ++ "; __Host-session=" ++ planted_id ++ "\r\n\r\n",
+    };
+    for (garbled) |text| {
+        try testing.expectEqual(http_response.Status.see_other, try f.ask(1, text));
+        try testing.expectEqualStrings("/", f.field("Location: ").?);
+        try testing.expectEqualStrings(session.clear_cookie, f.field("Set-Cookie: ").?);
+    }
+    // A stored value that can't be a session is the same.
+    f.world.put(&session.keyFor(&planted_id), "0 Ann");
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(2, garbled[0]));
+    try testing.expectEqualStrings(session.clear_cookie, f.field("Set-Cookie: ").?);
+    // Only GET and HEAD.
+    try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(3, "POST /characters HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expectEqualStrings("GET, HEAD", f.field("Allow: ").?);
+    try testing.expect(listsFree(&f));
+}
+
+test "login: a session whose user has no characters gets the page saying so" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    f.world.put(&session.keyFor(&planted_id), "5 Ann Bee");
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    try testing.expect(std.mem.find(u8, body(&f), "<p>No characters yet.</p>\n") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "<ul>") == null);
+}
+
+test "login: with Postgres refusing, down or stopping, the characters page is answered 503" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    const text = "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n";
+    f.world.users.refuse_list = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, text));
+    try testing.expect(listsFree(&f));
+    // The connection stayed: the next page is read on it.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, text));
+    f.world.postgres_down = true;
+    f.world.restartPostgres();
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(1, text));
+    try testing.expect(listsFree(&f));
+    f.world.postgres_down = false;
+    f.storage.stop(f.now);
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(2, text));
+    try testing.expect(listsFree(&f));
+}
+
+test "login: a characters wait abandoned with its list out or held frees the list" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    var scan: http_request.HeadScan = .{};
+    const request = try http_request.parse("GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n", &scan);
+    // Abandoned while its job is out: the job's end is dropped, and the list is free.
+    try testing.expect(!f.login.begin(0, .characters, &request, f.now));
+    var tick: u32 = 0;
+    while (f.login.waits[0].step != .listing) : (tick += 1) {
+        try testing.expect(tick < ticks_max);
+        try testing.expectEqual(@as(u32, 0), f.step());
+    }
+    f.login.abandon(0);
+    const stale_before = f.login.counts.stale;
+    tick = 0;
+    while (!listsFree(&f)) : (tick += 1) {
+        try testing.expect(tick < ticks_max);
+        try testing.expectEqual(@as(u32, 0), f.step());
+    }
+    try testing.expectEqual(stale_before + 1, f.login.counts.stale);
+    // Abandoned once answered, before its page was written: the wait held the list.
+    try testing.expect(!f.login.begin(1, .characters, &request, f.now));
+    tick = 0;
+    while (f.step() & 0b10 == 0) : (tick += 1) try testing.expect(tick < ticks_max);
+    try testing.expect(!listsFree(&f));
+    try testing.expectEqual(login_type.Answer.characters_page, f.login.waits[1].answer);
+    f.login.abandon(1);
+    try testing.expect(listsFree(&f));
+}
+
+test "login: every list in use answers the characters page 503 at once" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    for (f.login.lists) |*listing| listing.owned = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    for (f.login.lists) |*listing| listing.owned = false;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+}
+
+test "login: a characters wait that times out with its list out frees the list when the job ends" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    var scan: http_request.HeadScan = .{};
+    const request = try http_request.parse("GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n", &scan);
+    try testing.expect(!f.login.begin(0, .characters, &request, f.now));
+    var tick: u32 = 0;
+    while (f.login.waits[0].step != .listing) : (tick += 1) {
+        try testing.expect(tick < ticks_max);
+        try testing.expectEqual(@as(u32, 0), f.step());
+    }
+    // The job is out: its wait runs out of time first.
+    f.login.waits[0].deadline = f.now;
+    const timed_out = f.login.counts.timed_out;
+    tick = 0;
+    while (f.step() & 1 == 0) : (tick += 1) try testing.expect(tick < ticks_max);
+    try testing.expectEqual(timed_out + 1, f.login.counts.timed_out);
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.take(0));
+    tick = 0;
+    while (!listsFree(&f)) : (tick += 1) {
+        try testing.expect(tick < ticks_max);
+        try testing.expectEqual(@as(u32, 0), f.step());
+    }
+    try testing.expectEqual(@as(u32, 0), f.login.lists[0].job.count);
+}
+
+test "login: a stored name that can't be EVE's answers the characters page 503, and frees the list" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000002, user, "hashB", " Bad"));
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    try testing.expect(listsFree(&f));
+    // Mended, the page reads again on a new connection.
+    f.world.users.characterRow(90000002).?.name[0] = 'B';
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    try testing.expect(std.mem.find(u8, body(&f), "<li>BBad</li>") != null);
 }

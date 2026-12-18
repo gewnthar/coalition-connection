@@ -46,6 +46,8 @@ const jwt = @import("../sso/jwt.zig");
 
 /// The job that runs `plan` for a login.
 pub const link = @import("link.zig");
+/// The job that reads a user's characters for their page.
+pub const list = @import("list.zig");
 
 /// A user's ID, as the users table numbers them from 1.
 pub const UserId = u64;
@@ -124,8 +126,23 @@ pub const NameMain = query.Statement(
     &.{.text},
 );
 
+/// Characters one user may have, and so the rows `ListCharacters` may return.
+pub const characters_per_user_max: u32 = constants.characters_per_user_max;
+
+/// Every character of user `$1`: its ID, its name, and whether it is their main. The main
+/// comes first, then the rest by name, byte for byte (the "C" collation, so the order
+/// doesn't hang on the database's locale), then by ID. It asks for one row past the
+/// per-user limit, so a user over it is told apart from one at it.
+pub const ListCharacters = query.Statement(std.fmt.comptimePrint(
+    "SELECT c.character_id, c.name, coalesce(c.character_id = u.main_character_id, false) " ++
+        "FROM characters c JOIN users u ON u.id = c.user_id WHERE c.user_id = $1 " ++
+        "ORDER BY 3 DESC, c.name COLLATE \"C\", c.character_id LIMIT {d}",
+    .{characters_per_user_max + 1},
+), &.{.int8}, &.{ .int8, .text, .bool });
+
 pub const Error = error{
-    /// A character ID above int8's range, which the table can't hold.
+    /// A character ID above int8's range, which the table can't hold; or one read back
+    /// that is null, not an int8, or not above zero.
     CharacterIdInvalid,
     /// A user ID read back or given that is null, not an int8, or not above zero.
     UserIdInvalid,
@@ -134,6 +151,22 @@ pub const Error = error{
     OwnerHashInvalid,
     /// A name read back that is null, empty, too long, or not a name EVE allows.
     NameInvalid,
+    /// A main flag read back that is null or not a binary bool.
+    MainFlagInvalid,
+};
+
+/// One row of `ListCharacters`.
+pub const Listed = struct {
+    id: u64,
+    name: [name_size_max]u8,
+    name_len: u8,
+    main: bool,
+
+    pub fn nameSlice(listed: *const Listed) []const u8 {
+        assert(listed.name_len > 0 and listed.name_len <= name_size_max);
+        assert(listed.id > 0);
+        return listed.name[0..listed.name_len];
+    }
 };
 
 /// A character's row, as `Find` read it.
@@ -271,6 +304,29 @@ pub fn nameMainParameters(user: UserId, character: *const jwt.Character) Error!N
     return parameters;
 }
 
+/// `ListCharacters`'s parameter: the user whose characters it reads.
+pub fn listParameters(user: UserId) Error!ListCharacters.Parameters {
+    assert(user > 0);
+    const parameters: ListCharacters.Parameters = .{.{ .int8 = try userIdValue(user) }};
+    assert(@as(UserId, @intCast(parameters[0].?.int8)) == user);
+    return parameters;
+}
+
+/// `ListCharacters`'s row, from its three fields as `query.Row.field` gives them.
+pub fn decodeListed(id_field: ?[]const u8, name_field: ?[]const u8, main_field: ?[]const u8) Error!Listed {
+    const id_bytes = id_field orelse return error.CharacterIdInvalid;
+    const id = query.decodeInt(i64, id_bytes) catch return error.CharacterIdInvalid;
+    if (id <= 0) return error.CharacterIdInvalid;
+    const name = try decodeName(name_field);
+    const main_bytes = main_field orelse return error.MainFlagInvalid;
+    const main = query.decodeBool(main_bytes) catch return error.MainFlagInvalid;
+    var listed: Listed = .{ .id = @intCast(id), .name = undefined, .name_len = @intCast(name.len), .main = main };
+    @memcpy(listed.name[0..name.len], name);
+    assert(@as(i64, @intCast(listed.id)) == id);
+    assert(std.mem.eql(u8, listed.nameSlice(), name));
+    return listed;
+}
+
 /// A character a checked token names: an ID, and a name and owner hash within limits.
 fn assertCharacter(character: *const jwt.Character) void {
     assert(character.id > 0);
@@ -317,6 +373,7 @@ pub fn decodeName(field: ?[]const u8) Error![]const u8 {
 
 test {
     _ = link;
+    _ = list;
 }
 
 const testing = std.testing;
@@ -470,4 +527,47 @@ test "statements: the guards that keep a race from linking wrongly" {
     try testing.expect(std.mem.endsWith(u8, Unlink.text, "WHERE character_id = $1 AND owner_hash = $2 AND user_id = $3 RETURNING user_id"));
     try testing.expect(std.mem.find(u8, LinkAlt.text, "WHERE id = $2 AND main_character_id IS NULL") != null);
     try testing.expect(std.mem.startsWith(u8, CreateUser.text, "WITH created AS (INSERT INTO users (main_character_id) VALUES ($1)"));
+}
+
+test "decodeListed: a list row read back is checked field by field" {
+    var id: [8]u8 = undefined;
+    std.mem.writeInt(i64, &id, 90000001, .big);
+    const yes = [_]u8{1};
+    const no = [_]u8{0};
+    const row = try decodeListed(&id, "Ann Bee", &yes);
+    try testing.expectEqual(@as(u64, 90000001), row.id);
+    try testing.expectEqualStrings("Ann Bee", row.nameSlice());
+    try testing.expect(row.main);
+    try testing.expect(!(try decodeListed(&id, "Ann Bee", &no)).main);
+
+    try testing.expectError(error.CharacterIdInvalid, decodeListed(null, "Ann Bee", &yes));
+    try testing.expectError(error.CharacterIdInvalid, decodeListed(id[0..4], "Ann Bee", &yes));
+    for ([_]i64{ 0, -1, std.math.minInt(i64) }) |value| {
+        var bad: [8]u8 = undefined;
+        std.mem.writeInt(i64, &bad, value, .big);
+        try testing.expectError(error.CharacterIdInvalid, decodeListed(&bad, "Ann Bee", &yes));
+    }
+    for ([_][]const u8{ "", " Ann", "Ann\x01", hashes(name_size_max + 1) }) |name| {
+        try testing.expectError(error.NameInvalid, decodeListed(&id, name, &yes));
+    }
+    try testing.expectError(error.NameInvalid, decodeListed(&id, null, &yes));
+    for ([_][]const u8{ "", &.{2}, &.{ 1, 0 } }) |flag| {
+        try testing.expectError(error.MainFlagInvalid, decodeListed(&id, "Ann Bee", flag));
+    }
+    try testing.expectError(error.MainFlagInvalid, decodeListed(&id, "Ann Bee", null));
+    // The ID is checked before the name, and the name before the flag.
+    try testing.expectError(error.CharacterIdInvalid, decodeListed(null, null, null));
+    try testing.expectError(error.NameInvalid, decodeListed(&id, null, null));
+}
+
+test "listParameters: the user as int8, and ListCharacters asks for one row past the limit" {
+    const parameters = try listParameters(7);
+    try testing.expectEqual(@as(i64, 7), parameters[0].?.int8);
+    try testing.expectError(error.UserIdInvalid, listParameters(@as(u64, std.math.maxInt(i64)) + 1));
+    var buffer: [1024]u8 = undefined;
+    var writer: wire.Writer = .init(&buffer);
+    _ = try query.startExtended(&writer, ListCharacters, &parameters);
+    const limit = std.fmt.comptimePrint(" LIMIT {d}", .{characters_per_user_max + 1});
+    try testing.expect(std.mem.endsWith(u8, ListCharacters.text, limit));
+    try testing.expect(std.mem.find(u8, ListCharacters.text, "ORDER BY 3 DESC, c.name COLLATE \"C\", c.character_id") != null);
 }
