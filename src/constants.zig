@@ -128,6 +128,23 @@ pub const login_links_max: u32 = 16;
 /// come to under 1152 bytes; src/live/login.zig checks it at compile time.
 pub const login_link_size_max: u32 = 1152;
 
+/// Character lists the login routes hold at once (src/live/login.zig): one per characters
+/// page being read from Postgres or written out. Reason: a page holds one only for its one
+/// statement and the writing of its answer, milliseconds; 16, like the link jobs, is more
+/// pages loading in the same instant than a coalition makes, and one past them is
+/// answered 503 at once.
+pub const login_lists_max: u32 = 16;
+
+/// The login routes' copy of one character list: every character one user may have, each
+/// an ID, a name and a main flag, and the query's state. Reason: 256 rows of 80 bytes and
+/// the query come to under 21 KiB; src/live/login.zig checks it at compile time.
+pub const login_list_size_max: u32 = 21 * 1024;
+
+/// The characters page, written once per answer into one buffer the login routes hold.
+/// Reason: its fixed parts and 256 rows, each a name escaped at its longest, come to under
+/// 112 KiB; src/live/login.zig checks it at compile time.
+pub const login_characters_page_size_max: u32 = 112 * 1024;
+
 /// The login routes' state for one waiting request, one per connection table entry.
 /// Reason: two tokens, a key, a code of `sso_code_size_max`, two session IDs, a session's
 /// value, a main's name, the checked character and the sealed refresh token come to under
@@ -892,6 +909,16 @@ pub const memory_table = [_]MemoryRow{
         .size = login_link_size_max,
     },
     .{
+        .name = "Login routes' copy of a character list, one per list held",
+        .count = login_lists_max,
+        .size = login_list_size_max,
+    },
+    .{
+        .name = "Login routes' characters page buffer",
+        .count = 1,
+        .size = login_characters_page_size_max,
+    },
+    .{
         .name = "Token exchange request and reply, one per exchange in flight",
         .count = sso_exchanges_max,
         .size = sso_exchange_request_size_max + sso_token_reply_size_max,
@@ -1061,6 +1088,8 @@ comptime {
         @as(u64, outgoing_request_timeout_ms) * std.time.ns_per_ms +
         postgres_connection_wait_ns + 7 * postgres_query_timeout_ns);
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
+    assert(login_lists_max > 0 and login_links_max + login_lists_max <= postgres_jobs_max);
+    assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
     assert(sso_token_reply_size_max > sso_jwt_size_max);
@@ -1300,6 +1329,8 @@ test "constants: the real memory table counts every planned buffer" {
         connections * login_wait_size_max +
         @as(u64, valkey_commands_max) * login_command_size_max +
         @as(u64, login_links_max) * login_link_size_max +
+        @as(u64, login_lists_max) * login_list_size_max +
+        login_characters_page_size_max +
         @as(u64, sso_exchanges_max) * (sso_exchange_request_size_max + sso_token_reply_size_max) +
         sso_keys_reply_size_max +
         @as(u64, postgres_connections_max) * postgres_message_size_max +
@@ -1310,6 +1341,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 23), rows);
+    try std.testing.expectEqual(@as(u32, 25), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }
