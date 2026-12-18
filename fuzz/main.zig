@@ -64,6 +64,11 @@
 //!                  edge or of the wrong length, owner hashes at, past and under the limit
 //!                  or with any byte, checked against a model, with every refusal required
 //!                  to come up (see fuzz/users.zig).
+//!   users_list     a row of a user's character list as Postgres hands it back: IDs near
+//!                  every int8 edge or of the wrong length, names at, past and under the
+//!                  limit, with a space at an end or any byte, and main flags of any byte or
+//!                  length, checked against a model, with every refusal required to come up
+//!                  (see fuzz/users_list.zig).
 //!   net_reply      outgoing HTTP replies framed by the close, a length or chunks, each with
 //!                  at most one fault, checked against a model for the body or the exact
 //!                  error; cut at every byte and mutated by one (see fuzz/net_reply.zig).
@@ -90,6 +95,7 @@ const pg_wire_fuzz = @import("pg_wire.zig");
 const html_fuzz = @import("html.zig");
 const jwt_fuzz = @import("jwt.zig");
 const users_fuzz = @import("users.zig");
+const users_list_fuzz = @import("users_list.zig");
 const net_reply_fuzz = @import("net_reply.zig");
 const sso_keys_fuzz = @import("sso_keys.zig");
 
@@ -1148,6 +1154,7 @@ pub fn main() FuzzError!void {
     try html_fuzz.run(seed);
     try jwt_fuzz.run(seed);
     try users_fuzz.run(seed);
+    try users_list_fuzz.run(seed);
     try net_reply_fuzz.run(seed);
     try sso_keys_fuzz.run(seed);
     var config_failure: ?FuzzError = null;

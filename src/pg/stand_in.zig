@@ -156,6 +156,7 @@ const Extended = enum(u8) {
     link_alt,
     unlink,
     name_main,
+    list_characters,
     unknown,
 };
 
@@ -172,6 +173,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "WITH linked AS (INSERT INTO characters", .kind = .link_alt },
         .{ .start = "DELETE FROM characters WHERE character_id = $1 AND owner_hash = $2 AND user_id = $3", .kind = .unlink },
         .{ .start = "WITH named AS (UPDATE users SET main_character_id = $2", .kind = .name_main },
+        .{ .start = "SELECT c.character_id, c.name, coalesce(c.character_id = u.main_character_id, false)", .kind = .list_characters },
     };
     for (known) |each| {
         if (std.mem.startsWith(u8, text, each.start)) return each.kind;
@@ -246,6 +248,8 @@ pub const Users = struct {
     };
 
     next_user: i64 = 1,
+    /// The next `ListCharacters` is refused as canceled (57014), once.
+    refuse_list: bool = false,
     users: [users_max]User = @splat(.{}),
     characters: [characters_max]Character = @splat(.{}),
 
@@ -508,7 +512,7 @@ pub const StandIn = struct {
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters => try self.bind(whole[5..]),
                     else => {},
                 }
             },
@@ -518,7 +522,7 @@ pub const StandIn = struct {
                 return switch (self.extended) {
                     .migration_read => self.read(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch => self.tokens(out),
-                    .find_character, .create_user, .link_alt, .unlink, .name_main => self.login(out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters => self.login(out),
                     .unknown => {
                         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
                         try out.ready();
@@ -662,6 +666,8 @@ pub const StandIn = struct {
         try out.message('T', switch (kind) {
             .find_character => "\x00\x02user_id" ++ column ++ int8 ++ "owner_hash" ++ column ++ text,
             .name_main => "\x00\x01name" ++ column ++ text,
+            .list_characters => "\x00\x03character_id" ++ column ++ int8 ++ "name" ++ column ++ text ++
+                "coalesce" ++ column ++ "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01",
             else => "\x00\x01user_id" ++ column ++ int8,
         });
         const refused: ?*const [5]u8 = switch (kind) {
@@ -670,6 +676,7 @@ pub const StandIn = struct {
             .link_alt => try self.linkAlt(store, out),
             .unlink => try self.unlinkCharacter(store, out),
             .name_main => try self.nameMain(store, out),
+            .list_characters => try self.listCharacters(store, out),
             else => unreachable,
         };
         if (refused) |code| {
@@ -756,6 +763,42 @@ pub const StandIn = struct {
         return null;
     }
 
+    /// The user's characters, as `ListCharacters` sorts them: the main first, then by
+    /// name byte for byte, then by ID.
+    fn listCharacters(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
+        assert(self.state == .ready);
+        const owner_of = try self.boundId(0);
+        if (store.refuse_list) {
+            store.refuse_list = false;
+            return "57014";
+        }
+        // The join: a user Postgres doesn't hold has no rows.
+        const main: i64 = if (store.userRowConst(owner_of)) |user| user.main else return null;
+        var picked: [Users.characters_max]*const Users.Character = undefined;
+        var count: u32 = 0;
+        for (&store.characters) |*row| {
+            if (row.id == 0 or row.user != owner_of) continue;
+            // Insertion: shift every row that sorts after this one up a place.
+            var at = count;
+            while (at > 0 and listsBefore(row, picked[at - 1], main)) : (at -= 1) picked[at] = picked[at - 1];
+            picked[at] = row;
+            count += 1;
+        }
+        assert(count == store.countOf(owner_of));
+        for (picked[0..count]) |row| {
+            try out.begin('D');
+            try out.int(i16, 3);
+            try out.int(i32, 8);
+            try out.int(i64, row.id);
+            try out.int(i32, row.name_len);
+            try out.bytes(row.nameSlice());
+            try out.int(i32, 1);
+            try out.bytes(&.{@intFromBool(row.id == main)});
+            out.finish();
+        }
+        return null;
+    }
+
     fn fatal(self: *StandIn, out: *Output, code: *const [5]u8, text: []const u8) Error!void {
         assert(self.state != .closed);
         assert(text.len > 0);
@@ -770,6 +813,18 @@ pub const StandIn = struct {
         self.state = .closed;
     }
 };
+
+/// Whether `a` comes before `b` in `ListCharacters`'s order, for a user whose main is `main`.
+fn listsBefore(a: *const Users.Character, b: *const Users.Character, main: i64) bool {
+    assert(a.id > 0 and b.id > 0);
+    assert(a.id != b.id);
+    if ((a.id == main) != (b.id == main)) return a.id == main;
+    return switch (std.mem.order(u8, a.nameSlice(), b.nameSlice())) {
+        .lt => true,
+        .gt => false,
+        .eq => a.id < b.id,
+    };
+}
 
 /// A row of one int8.
 fn idRow(out: *Output, id: i64) Error!void {
