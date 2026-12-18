@@ -19,7 +19,8 @@ env:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The job takes 10 to 20 minutes on hosted runners; 30 leaves room for a slow one.
+    timeout-minutes: 30
     steps:
       # Pinned to a commit, not a tag a later push could move (v5.1.0). The job's token
       # isn't left in .git/config, so no later step, including the build of a pull
