@@ -16,6 +16,7 @@ const keys = @import("../sso/keys.zig");
 const vectors = @import("../sso/jwt_vectors.zig");
 const login_wait = @import("../sessions/login_wait.zig");
 const session = @import("../sessions/session.zig");
+const tokens = @import("../tokens/root.zig");
 const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
 
 const World = world_type.World;
@@ -33,6 +34,7 @@ const Run = struct {
     world: World,
     pool: world_type.Pool,
     cache: keys.Cache,
+    token_keys: tokens.Keys,
     outgoing: Login.Outgoing,
     driver: Login.Driver,
     storage: Server.Storage,
@@ -65,7 +67,8 @@ const Run = struct {
         run.server = try .init(&run.startup, &run.world, &run.table, 3, 2, .{ .login_ns = settings.timeout_ns });
         run.server.attachLogin(&run.login);
         run.server.attachStorage(&run.storage);
-        run.login.attachStorage(&run.storage);
+        try tokens.Keys.parse(&tokens.keys.testFile(1, 1), &run.token_keys);
+        run.login.attachStorage(&run.storage, &run.token_keys);
         run.startup.finishStartup();
     }
 

@@ -8,15 +8,21 @@
 //!   EVE sent back against that cookie, takes the verifier out of Valkey once (GET, then
 //!   DEL), exchanges the code and the verifier for tokens at EVE's token endpoint over the
 //!   outgoing pool, checks the access token against EVE's signing keys (sso/keys.zig),
-//!   links the character to its user in Postgres (src/users/link.zig), starts a session
+//!   seals the reply's refresh token for that character under the token key file's current
+//!   key (tokens/seal.zig), links the character to its user in Postgres and stores the
+//!   sealed token for it in the same job (src/users/link.zig), starts a session
 //!   in Valkey (sessions/session.zig) that names that user and their main, and redirects
 //!   home with the session's cookie. When the callback's own cookie names a session, the
 //!   callback reads it first: the character is added as an alt of the user it names. That
 //!   session is deleted before the new one starts, so a login never leaves an older one
 //!   alive beside it. A character another user holds is refused (400), and the session
-//!   that was there stays. The tokens aren't kept yet: storing them comes later. The exchange's request (the code, the verifier and the
-//!   client secret) and its reply (the tokens) are wiped once the reply is read, on every
-//!   path, a reply that came after its wait ended included.
+//!   that was there stays, with no token stored. The exchange's request (the code, the
+//!   verifier and the client secret) and its reply (the tokens) are wiped once the reply is
+//!   read, on every path, a reply that came after its wait ended included; so are the
+//!   login's copies of both tokens taken from it, once the access token is checked and the
+//!   refresh token sealed. Only the sealed token is kept, until the job has stored it. A reply with
+//!   no refresh token, a seal that can't draw its nonce, or a store that fails answers 503:
+//!   a login never ends well without its token stored, and never stores it unsealed.
 //!
 //!   `/` is the page (core 36, part 1). With no session cookie, or one Valkey no longer
 //!   holds, it offers the login button; with a session, it names the character, escaped
@@ -53,10 +59,11 @@
 //! every callback answer clears the login cookie but a 503 before the login was claimed,
 //! which the same callback may retry.
 //!
-//! Postgres: the server hands over its driver with `attachStorage` and hands back each job
+//! Postgres: the server hands over its driver and the token keys with `attachStorage`, and
+//! hands back each job
 //! this login submitted (`holdsJob`, `onStored`); the login takes their results on its next
 //! tick. With no driver attached, or once it is stopping, a callback is answered 503 where
-//! it would link.
+//! it would link: the token is sealed already, but nothing is stored.
 //!
 //! Generic over the I/O type (`comptime IO: type`, for the Valkey driver and random bytes)
 //! and the outgoing pool (`comptime Pool: type`, see live/outgoing.zig), so the simulator
@@ -107,6 +114,7 @@ const login_wait = @import("../sessions/login_wait.zig");
 const session = @import("../sessions/session.zig");
 const pg_driver = @import("../pg/driver.zig");
 const link_type = @import("../users/link.zig");
+const tokens = @import("../tokens/root.zig");
 const list_type = @import("../users/list.zig");
 const users = @import("../users/root.zig");
 const html = @import("../html/root.zig");
@@ -122,8 +130,13 @@ pub const exchanges_max = constants.sso_exchanges_max;
 pub const links_max = constants.login_links_max;
 pub const lists_max = constants.login_lists_max;
 /// How long a link job may run on its connection: every statement it may send, each
-/// within the query timeout.
-const link_timeout_ns = link_type.statements_max * constants.postgres_query_timeout_ns;
+/// within the query timeout, capped at the longest deadline the driver takes for one job.
+/// Only a job of six or seven statements, each near its own timeout, can reach the cap;
+/// one that slow is answered 503, and a retry finds the rows it wrote.
+const link_timeout_ns = @min(
+    link_type.statements_max * constants.postgres_query_timeout_ns,
+    constants.postgres_migration_timeout_ns,
+);
 
 /// The page that says who is logged in.
 pub const home_path = "/";
@@ -167,13 +180,14 @@ comptime {
     assert(@sizeOf(Sent) <= constants.login_command_size_max);
     assert(constants.connection_table_size_max <= index_mask);
     assert(exchanges_max <= std.math.maxInt(u8));
-    // The token reply is read into a buffer the pool fills, and its access token into one
-    // on the stack.
+    // The token reply is read into a buffer the pool fills, and its tokens into ones on the
+    // stack.
     assert(reply_size > jwt.token_size_max);
     assert(constants.login_request_timeout_ns > 0);
     assert(@sizeOf(Held) <= constants.login_link_size_max);
     assert(links_max > 0 and links_max <= constants.postgres_jobs_max);
-    assert(link_timeout_ns <= constants.postgres_migration_timeout_ns);
+    // The cap still leaves the usual longest job, which runs `NameMain` once, its time.
+    assert(link_timeout_ns >= (link_type.statements_max - 1) * constants.postgres_query_timeout_ns);
     assert(@sizeOf(Listing) <= constants.login_list_size_max);
     assert(lists_max > 0 and lists_max <= std.math.maxInt(u8));
     assert(characters_page_size_max <= constants.login_characters_page_size_max);
@@ -350,6 +364,9 @@ const Wait = struct {
     user: session.UserId = 0,
     /// The callback: the checked character, until it is linked.
     character: jwt.Character = undefined,
+    /// The callback: the refresh token, sealed for `character`, until the link job takes
+    /// its copy.
+    sealed: tokens.Sealed = undefined,
     code_len: u16 = 0,
     /// The current step's tag; 0 when no step waits for a result.
     tag: u64 = 0,
@@ -467,6 +484,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         characters_buffer: []u8,
         /// The Postgres driver, once `attachStorage` ran.
         storage: ?*Storage = null,
+        /// The keys a refresh token is sealed under, once `attachStorage` ran; the caller's.
+        token_keys: ?*const tokens.Keys = null,
         /// One per command the driver holds at most.
         sent: []Sent,
         /// Waits answered during `tick`, by index, for the server to take.
@@ -560,11 +579,14 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             self.* = undefined;
         }
 
-        /// Hands the login the Postgres driver it links characters through, during startup.
-        pub fn attachStorage(self: *Self, storage: *Storage) void {
+        /// Hands the login the Postgres driver it links characters and stores tokens through,
+        /// and the keys it seals tokens under, during startup. Both outlive the login.
+        pub fn attachStorage(self: *Self, storage: *Storage, token_keys: *const tokens.Keys) void {
             assert(self.storage == null and self.active == 0);
             assert(!storage.stopping and storage.io == self.io);
+            assert(token_keys.count > 0);
             self.storage = storage;
+            self.token_keys = token_keys;
         }
 
         /// Whether the job the driver ended under `tag` is this login's.
@@ -1096,7 +1118,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             wait.tag = 0;
             // SSO down, slow or with a bad certificate: a retry may work.
             const len = done.result catch return self.finish(index, .unavailable);
-            const outcome = self.checkTokens(exchange.reply[0..len], now);
+            const outcome = self.checkTokens(exchange.reply[0..len], now, &wait.sealed);
             // EVE refused the code: this login is over. Anything else may work on a retry.
             const character = outcome catch |err| {
                 return self.finish(index, if (err == error.CodeRefused) .refused else .unavailable);
@@ -1104,9 +1126,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             self.startSession(index, &character, now);
         }
 
-        const ExchangeError = reply.Error || keys.VerifyError || error{
+        const ExchangeError = reply.Error || keys.VerifyError || tokens.seal.SealError || error{
             /// EVE refused the code: expired, used, or not this application's.
             CodeRefused,
+            /// No token keys yet: `attachStorage` hasn't run.
+            KeysMissing,
             StatusUnexpected,
             TokenReplyInvalid,
         };
@@ -1123,9 +1147,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         }
 
         /// Reads the exchange's reply and checks its access token: the character it names.
-        fn checkTokens(self: *Self, bytes: []u8, now: u64) ExchangeError!jwt.Character {
+        /// Then seals the refresh token for that character into `sealed`. Both tokens' copies
+        /// are wiped before this returns, on every path.
+        fn checkTokens(self: *Self, bytes: []u8, now: u64, sealed: *tokens.Sealed) ExchangeError!jwt.Character {
             assert(bytes.len <= reply_size);
             assert(now >= self.settings.clock_start_ns);
+            const token_keys = self.token_keys orelse return error.KeysMissing;
             const parsed = try reply.parse(bytes);
             // 400 is EVE's invalid_grant: the code is spent or not ours. A 401 is a client
             // secret EVE refuses, the install's fault, not the pilot's.
@@ -1133,12 +1160,16 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (parsed.status != 200) return error.StatusUnexpected;
             var token: [jwt.token_size_max]u8 = undefined;
             defer std.crypto.secureZero(u8, &token);
-            const len = try accessToken(parsed.body, &token);
+            var refresh: tokens.Plain = .{};
+            defer refresh.wipe();
+            const len = try tokenFields(parsed.body, &token, &refresh);
             const seconds: i64 = @intCast((now - self.settings.clock_start_ns) / std.time.ns_per_s);
             var character: jwt.Character = undefined;
             try self.cache.verify(token[0..len], self.settings.sso.client_id, self.settings.unix_start + seconds, &character);
-            assert(character.id != 0);
-            assert(character.name_len > 0);
+            try tokens.seal.seal(IO, self.io, token_keys, .esi_refresh, character.id, refresh.slice(), sealed);
+            assert(character.id != 0 and character.name_len > 0);
+            // `tokenFields` found both tokens, each non-empty.
+            assert(len > 0 and refresh.len > 0);
             return character;
         }
 
@@ -1168,7 +1199,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 if (held.tag == null) break at;
             } else return self.finish(index, .unavailable);
             const held = &self.links[slot];
-            held.job = .init(&wait.character, session_user);
+            held.job = .init(&wait.character, session_user, &wait.sealed);
             const tag = self.nextTag(index);
             storage.submitTimed(tag, held.job.exchange(), now, link_timeout_ns) catch |err| switch (err) {
                 error.QueueFull => return self.finish(index, .unavailable),
@@ -1188,6 +1219,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             // A job that ended at a refusal or a lost race holds its failure, not a result.
             const result: ?link_type.Result = if (held.ended.?) |_| held.job.result else |_| null;
             if (held.ended.?) |_| assert((result == null) == (held.job.failure != null)) else |_| {}
+            // The job's copy of the sealed token is stored or given up: nothing reads it again.
+            std.crypto.secureZero(u8, std.mem.asBytes(&held.job.sealed));
             held.* = .{};
             const index = self.waitOf(tag) orelse return;
             const wait = &self.waits[index];
@@ -1617,33 +1650,65 @@ fn queryValue(query: []const u8, comptime name: []const u8) error{QueryInvalid}!
     return found;
 }
 
-/// The token reply's `access_token`, copied into `out`; returns its length. The body is
-/// EVE's, read from the network: every check is an error, never an assertion.
-fn accessToken(body: []const u8, out: *[jwt.token_size_max]u8) error{TokenReplyInvalid}!u32 {
+/// The token reply's `access_token`, copied into `access`, and its `refresh_token`, into
+/// `refresh`; returns the access token's length. Each must be there once, a non-empty
+/// string that fits. The body is EVE's, read from the network: every check is an error,
+/// never an assertion. On an error either copy may hold part of a token: the caller wipes
+/// both.
+fn tokenFields(body: []const u8, access: *[jwt.token_size_max]u8, refresh: *tokens.Plain) error{TokenReplyInvalid}!u32 {
     assert(body.len <= reply_size);
-    assert(out.len == jwt.token_size_max);
+    assert(refresh.len == 0);
     if (!std.unicode.utf8ValidateSlice(body)) return error.TokenReplyInvalid;
     var reader: json.Reader = .init(body);
     reader.objectBegin() catch return error.TokenReplyInvalid;
     var found: ?u32 = null;
     var first = true;
     var members: u32 = 0;
-    var name: ["access_token".len + 1]u8 = undefined;
+    var name: ["refresh_token".len + 1]u8 = undefined;
     while (reader.member(first, &name) catch return error.TokenReplyInvalid) |name_len| : (members += 1) {
         assert(members <= body.len);
         first = false;
-        const named = name_len == "access_token".len and std.mem.eql(u8, name[0..name_len], "access_token");
-        if (!named) {
+        const named = if (name_len <= name.len) name[0..name_len] else "";
+        const is_access = std.mem.eql(u8, named, "access_token");
+        if (!is_access and !std.mem.eql(u8, named, "refresh_token")) {
             reader.skip() catch return error.TokenReplyInvalid;
             continue;
         }
-        if (found != null or !reader.atString()) return error.TokenReplyInvalid;
+        const out: []u8 = if (is_access) access else &refresh.bytes;
+        const seen = if (is_access) found != null else refresh.len != 0;
+        if (seen or !reader.atString()) return error.TokenReplyInvalid;
         const len = reader.string(out) catch return error.TokenReplyInvalid;
         if (len == 0 or len > out.len) return error.TokenReplyInvalid;
-        found = len;
+        if (is_access) found = len else refresh.len = @intCast(len);
     }
     reader.end() catch return error.TokenReplyInvalid;
+    if (refresh.len == 0) return error.TokenReplyInvalid;
     return found orelse error.TokenReplyInvalid;
+}
+
+test "login: the token reply must hold one non-empty access token and one refresh token" {
+    var access: [jwt.token_size_max]u8 = undefined;
+    var refresh: tokens.Plain = .{};
+    const len = try tokenFields("{\"refresh_token\":\"r1\",\"x\":[1],\"access_token\":\"a.b.c\"}", &access, &refresh);
+    try std.testing.expectEqualStrings("a.b.c", access[0..len]);
+    try std.testing.expectEqualStrings("r1", refresh.slice());
+    const refused = [_][]const u8{
+        "{\"access_token\":\"a\"}",
+        "{\"refresh_token\":\"r\"}",
+        "{\"access_token\":\"a\",\"refresh_token\":\"\"}",
+        "{\"access_token\":\"\",\"refresh_token\":\"r\"}",
+        "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"refresh_token\":\"s\"}",
+        "{\"access_token\":\"a\",\"access_token\":\"b\",\"refresh_token\":\"r\"}",
+        "{\"access_token\":\"a\",\"refresh_token\":7}",
+        // Names at and past the name buffer's length are other members, skipped.
+        "{\"access_token\":\"a\",\"refresh_tokenX\":\"r\"}",
+        "{\"access_token\":\"a\",\"refresh_tokens_and_more\":\"r\"}",
+        "{\"access_token\":\"a\",\"refresh_token\":\"" ++ &@as([tokens.seal.token_size_max + 1]u8, @splat('r')) ++ "\"}",
+    };
+    for (refused) |body| {
+        refresh.wipe();
+        try std.testing.expectError(error.TokenReplyInvalid, tokenFields(body, &access, &refresh));
+    }
 }
 
 test {

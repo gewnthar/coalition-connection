@@ -123,10 +123,10 @@ pub const login_request_timeout_ns: u64 = 90 * std.time.ns_per_s;
 /// 503 at once.
 pub const login_links_max: u32 = 16;
 
-/// The login routes' copy of one link job: the checked character, its row and the user's
-/// main's name, and the query's state. Reason: they come to under 640 bytes;
-/// src/live/login.zig checks it at compile time.
-pub const login_link_size_max: u32 = 640;
+/// The login routes' copy of one link job: the checked character, its row, the user's
+/// main's name, the sealed refresh token it stores, and the query's state. Reason: they
+/// come to under 1152 bytes; src/live/login.zig checks it at compile time.
+pub const login_link_size_max: u32 = 1152;
 
 /// Character lists the login routes hold at once (src/live/login.zig): one per characters
 /// page being read from Postgres or written out. Reason: a page holds one only for its one
@@ -147,9 +147,9 @@ pub const login_characters_page_size_max: u32 = 112 * 1024;
 
 /// The login routes' state for one waiting request, one per connection table entry.
 /// Reason: two tokens, a key, a code of `sso_code_size_max`, two session IDs, a session's
-/// value, a main's name and the checked character come to under 1024 bytes;
-/// src/live/login.zig checks it at compile time.
-pub const login_wait_size_max: u32 = 1024;
+/// value, a main's name, the checked character and the sealed refresh token come to under
+/// 1408 bytes; src/live/login.zig checks it at compile time.
+pub const login_wait_size_max: u32 = 1408;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
 /// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;
@@ -1082,11 +1082,11 @@ comptime {
     assert(session_lifetime_seconds > 0 and session_lifetime_seconds <= valkey_expiry_seconds_max);
     assert(login_wait_seconds > 0 and login_wait_seconds < session_lifetime_seconds);
     // A login request outlasts each of its steps, which end by themselves: five Valkey
-    // commands, the token exchange and the link job's six statements.
+    // commands, the token exchange and the link job's seven statements.
     assert(login_request_timeout_ns % tick_ns == 0);
     assert(login_request_timeout_ns > 5 * (valkey_connection_wait_ns + valkey_command_timeout_ns) +
         @as(u64, outgoing_request_timeout_ms) * std.time.ns_per_ms +
-        postgres_connection_wait_ns + 6 * postgres_query_timeout_ns);
+        postgres_connection_wait_ns + 7 * postgres_query_timeout_ns);
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
     assert(login_lists_max > 0 and login_links_max + login_lists_max <= postgres_jobs_max);
     assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
