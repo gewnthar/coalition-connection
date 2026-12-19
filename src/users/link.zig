@@ -9,6 +9,8 @@
 //!   which the session keeps. Last, the token module's `Store` keeps the login's sealed
 //!   refresh token for the character, replacing any older one, so a login that ends well has always stored its token. A character another user holds
 //!   under the same owner ends the job with `elsewhere`, having changed and stored nothing.
+//!   A `LinkAlt` to a user who already has as many characters as one user may is refused
+//!   by the cap's trigger (root.zig), and the job ends with `full`, storing nothing.
 //!
 //!   Each statement is its own implicit transaction, so a login that races this one ends
 //!   in a refusal, never a wrong link (root.zig): the insert's unique key (SQLSTATE 23505)
@@ -29,7 +31,7 @@
 //!   with named errors).
 //!
 //! Outputs:
-//!   `result` once the job ends well: the user and their main's name, or `elsewhere`. On
+//!   `result` once the job ends well: the user and their main's name, `elsewhere` or `full`. On
 //!   any failure, `failure` (and `sqlstate` for a refused statement) says why.
 //!
 //! Like the token sweep (src/tokens/sweep.zig), the job is a driver `Exchange` whose
@@ -84,6 +86,9 @@ pub const Result = union(enum) {
     linked: Linked,
     /// Another user holds the character under the same owner: nothing changed.
     elsewhere,
+    /// The session's user already has as many characters as one user may: the character
+    /// isn't linked (though an `Unlink` before it stands) and no token is stored.
+    full,
 };
 
 pub const Link = struct {
@@ -172,19 +177,33 @@ pub const Link = struct {
     }
 
     /// A statement Postgres refused. A session's user gone (`LinkAlt`'s foreign key) means
-    /// the session names no one: the character gets a user of its own. Anything else ends
-    /// the job at this ReadyForQuery.
+    /// the session names no one: the character gets a user of its own. A user at the cap
+    /// (`LinkAlt` refused by migration 3's trigger) ends the job with `full`. Anything else
+    /// ends the job at this ReadyForQuery.
     fn refused(self: *Link, sqlstate: [5]u8, status: query.TransactionStatus, writer: *wire.Writer) error{ExchangeFailed}!driver.Exchange.Step {
         assert(self.phase != .done and self.failure == null);
         self.sqlstate = sqlstate;
-        const user_gone = self.phase == .linking and std.mem.eql(u8, &sqlstate, "23503");
-        if (!user_gone or status != .idle) return self.settleFailed(error.QueryRefused, status);
+        const linking_idle = self.phase == .linking and status == .idle;
+        if (linking_idle and std.mem.eql(u8, &sqlstate, users.characters_full_sqlstate)) return self.settleFull(status);
+        const user_gone = linking_idle and std.mem.eql(u8, &sqlstate, "23503");
+        if (!user_gone) return self.settleFailed(error.QueryRefused, status);
         self.sqlstate = null;
         self.user = 0;
         self.phase = .creating;
         self.write(writer) catch |err| return self.fail(err);
         assert(self.statements <= statements_max);
         return .pending;
+    }
+
+    /// Ends the job with `full` at the idle ReadyForQuery after `LinkAlt`'s refusal: the
+    /// refusal is the answer, not a failure, and nothing was stored.
+    fn settleFull(self: *Link, status: query.TransactionStatus) driver.Exchange.Step {
+        assert(self.statements >= 2); // `Find` ran before `LinkAlt`.
+        assert(self.user > 0 and self.result == null);
+        self.sqlstate = null;
+        self.result = .full;
+        self.phase = .done;
+        return .{ .done = status };
     }
 
     /// Ends the job with `err` at the ReadyForQuery whose status is `status`: the
@@ -373,7 +392,7 @@ fn linkedOf(job: *const Link) !Linked {
     try testing.expectEqual(Phase.done, job.phase);
     return switch (job.result.?) {
         .linked => |linked| linked,
-        .elsewhere => error.TestUnexpectedResult,
+        .elsewhere, .full => error.TestUnexpectedResult,
     };
 }
 
@@ -619,6 +638,86 @@ test "link: a character another user holds stores no token" {
     const job = try logIn(&store, &cid, 1);
     try testing.expectEqual(Result.elsewhere, job.result.?);
     try testing.expect(store.tokenRow(90000002) == null);
+}
+
+test "link: a user at the cap gets no new character and no token, and stays usable" {
+    var store: stand_in.Users = .{};
+    try testing.expectEqualStrings(users.characters_full_sqlstate, stand_in.characters_full_sqlstate);
+    try testing.expectEqual(users.characters_per_user_max, stand_in.characters_per_user_max);
+    store.characters_per_user = 2;
+    const ann = testCharacter(90000001, "Ann Bee", "hashA");
+    const bob = testCharacter(90000002, "Bob Cee", "hashB");
+    const cid = testCharacter(90000003, "Cid Dee", "hashC");
+    _ = try logIn(&store, &ann, null);
+    _ = try logIn(&store, &bob, 1);
+    try testing.expectEqual(@as(u32, 2), store.countOf(1));
+    var job = try logIn(&store, &cid, 1);
+    try testing.expectEqual(Result.full, job.result.?);
+    try testing.expect(job.failure == null and job.sqlstate == null);
+    try testing.expectEqual(Phase.done, job.phase);
+    // `Find`, then the refused `LinkAlt`: no `NameMain`, no `Store`.
+    try testing.expectEqual(@as(u32, 2), job.statements);
+    try testing.expect(store.characterRow(90000003) == null);
+    try testing.expect(store.tokenRow(90000003) == null);
+    try testing.expectEqual(@as(u32, 2), store.tokenCount());
+    // With no session the character makes a user of its own; the full user is untouched.
+    job = try logIn(&store, &cid, null);
+    try testing.expectEqual(@as(UserId, 2), (try linkedOf(&job)).user);
+    try testing.expectEqual(@as(u32, 2), store.countOf(1));
+}
+
+test "link: the cap is checked before the unique key, as the trigger runs before the insert" {
+    var store: stand_in.Users = .{};
+    store.characters_per_user = 1;
+    const ann = testCharacter(90000001, "Ann Bee", "hashA");
+    const cid = testCharacter(90000002, "Cid Dee", "hashC");
+    _ = try logIn(&store, &ann, null);
+    // A racing login links Cid to a user of its own between `Find` and `LinkAlt`.
+    var job: Link = .init(&cid, 1, &test_sealed);
+    try runJob(&store, &job, struct {
+        fn race(raced: *stand_in.Users) void {
+            const user = raced.newUser(90000002).?;
+            assert(raced.link(90000002, user, "hashC", "Cid Dee"));
+        }
+    }.race);
+    // Both checks would refuse; the full user's comes first, as in Postgres.
+    try testing.expectEqual(Result.full, job.result.?);
+    try testing.expect(job.failure == null);
+    try testing.expectEqual(@as(u32, 1), store.countOf(1));
+}
+
+test "link: a character that changed hands leaves its old user even when the new one is full" {
+    var store: stand_in.Users = .{};
+    store.characters_per_user = 1;
+    _ = try logIn(&store, &testCharacter(90000001, "Ann Bee", "hashA"), null);
+    _ = try logIn(&store, &testCharacter(90000002, "Cid Dee", "hashC"), null);
+    // Ann's character now logs in under a new owner, over Cid's full user.
+    const job = try logIn(&store, &testCharacter(90000001, "Ann Bee", "hashZ"), 2);
+    try testing.expectEqual(Result.full, job.result.?);
+    try testing.expectEqual(@as(u32, 3), job.statements);
+    try testing.expect(store.characterRow(90000001) == null);
+    try testing.expect(store.tokenRow(90000001) == null);
+    try testing.expectEqual(@as(u32, 1), store.countOf(2));
+}
+
+test "link: the cap's code from any statement but LinkAlt, or outside idle, fails the job" {
+    const ann = testCharacter(90000001, "Ann Bee", "hashA");
+    const code = users.characters_full_sqlstate.*;
+    var sent: [1024]u8 = undefined;
+    var writer: wire.Writer = .init(&sent);
+    for ([_]Phase{ .finding, .creating, .naming, .storing }) |phase| {
+        var job: Link = .init(&ann, 1, &test_sealed);
+        job.phase = phase;
+        const step = try job.refused(code, .idle, &writer);
+        try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, step);
+        try testing.expectEqual(error.QueryRefused, job.failure.?);
+        try testing.expect(job.result == null);
+    }
+    var linking: Link = .init(&ann, 1, &test_sealed);
+    linking.phase = .linking;
+    _ = try linking.refused(code, .failed, &writer);
+    try testing.expectEqual(error.QueryRefused, linking.failure.?);
+    try testing.expect(linking.result == null);
 }
 
 test "link: a refused store fails the job at its ReadyForQuery, with no result" {

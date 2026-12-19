@@ -29,6 +29,10 @@
 //! together, and `Unlink` deletes only while the row holds the user and owner hash `Find`
 //! read, so a login that raced it and linked the character again is never undone.
 //!
+//! Migration 3 caps a user's characters at `characters_per_user_max`: a trigger refuses
+//! the insert past it with the app's own SQLSTATE (`characters_full_sqlstate`), so
+//! `LinkAlt` to a full user changes nothing and the caller refuses the login.
+//!
 //! Races end in a refusal the caller sees, never in a wrong link: two logins that link the
 //! same character both try the insert and the primary key refuses the second (SQLSTATE
 //! 23505); `Unlink` returns no row when the row changed since `Find`; and `LinkAlt` to a
@@ -36,7 +40,7 @@
 //! caller may run the login again from `Find`, a bounded number of times, or refuse it.
 //!
 //! Limits (src/constants.zig):
-//!   sso_character_name_size_max, sso_owner_hash_size_max.
+//!   sso_character_name_size_max, sso_owner_hash_size_max, characters_per_user_max.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -78,6 +82,39 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\ALTER TABLE users ADD CONSTRAINT users_main_is_own FOREIGN KEY (id, main_character_id)
     \\    REFERENCES characters (user_id, character_id) ON DELETE SET NULL (main_character_id)
 , .{ owner_hash_size_max, name_size_max });
+
+/// The SQLSTATE `characters_cap_sql`'s trigger raises when a user already has
+/// `characters_per_user_max` characters. A code of the app's own, in a class Postgres
+/// leaves to applications (first character 5 to 9 or I to Z, and not one Postgres uses),
+/// so no other refusal is read as a full user.
+pub const characters_full_sqlstate = "UC001";
+/// The SQLSTATE the trigger raises when it runs outside READ COMMITTED, where its count
+/// could miss a racing insert: the insert is refused rather than let past the cap.
+pub const characters_isolation_sqlstate = "UC002";
+
+/// Migration 3: no insert gives a user more than `characters_per_user_max` characters,
+/// whichever statement makes it (no statement moves a character between users). The
+/// trigger locks the user's row before it counts, and under READ COMMITTED, Postgres's
+/// default and the app's, each statement in a PL/pgSQL body reads a fresh snapshot, so
+/// two logins linking to one user at once count one after the other and the cap holds
+/// under a race too. At any other isolation level the trigger refuses the insert. It runs
+/// before the insert's unique and foreign key checks.
+pub const characters_cap_sql = std.fmt.comptimePrint(
+    \\CREATE FUNCTION characters_per_user_check() RETURNS trigger LANGUAGE plpgsql AS $check$
+    \\BEGIN
+    \\    IF current_setting('transaction_isolation') <> 'read committed' THEN
+    \\        RAISE EXCEPTION 'the characters cap needs read committed' USING ERRCODE = '{s}';
+    \\    END IF;
+    \\    PERFORM 1 FROM users WHERE id = NEW.user_id FOR NO KEY UPDATE;
+    \\    IF (SELECT count(*) FROM characters WHERE user_id = NEW.user_id) >= {d} THEN
+    \\        RAISE EXCEPTION 'user % has {d} characters already', NEW.user_id USING ERRCODE = '{s}';
+    \\    END IF;
+    \\    RETURN NEW;
+    \\END
+    \\$check$;
+    \\CREATE TRIGGER characters_per_user BEFORE INSERT ON characters
+    \\    FOR EACH ROW EXECUTE FUNCTION characters_per_user_check()
+, .{ characters_isolation_sqlstate, characters_per_user_max, characters_per_user_max, characters_full_sqlstate });
 
 /// The user a character is linked to, and the owner hash it was linked with.
 pub const Find = query.Statement(
@@ -521,6 +558,29 @@ test "schema: the table checks match the token's limits" {
     const main_check = "FOREIGN KEY (id, main_character_id)\n    REFERENCES characters (user_id, character_id) " ++
         "ON DELETE SET NULL (main_character_id)";
     try testing.expect(std.mem.endsWith(u8, schema_sql, main_check));
+}
+
+test "schema: the cap's trigger counts against the per-user limit and raises the app's code" {
+    const limit = std.fmt.comptimePrint("WHERE user_id = NEW.user_id) >= {d} THEN", .{characters_per_user_max});
+    try testing.expect(std.mem.find(u8, characters_cap_sql, limit) != null);
+    try testing.expect(std.mem.find(u8, characters_cap_sql, "USING ERRCODE = '" ++ characters_full_sqlstate ++ "'") != null);
+    // The lock comes before the count, so racing inserts count one after the other.
+    try testing.expect(std.mem.find(u8, characters_cap_sql, "USING ERRCODE = '" ++ characters_isolation_sqlstate ++ "'") != null);
+    const isolation = std.mem.find(u8, characters_cap_sql, "<> 'read committed' THEN").?;
+    const lock = std.mem.find(u8, characters_cap_sql, "FOR NO KEY UPDATE").?;
+    try testing.expect(isolation < lock);
+    try testing.expect(lock < std.mem.find(u8, characters_cap_sql, "count(*)").?);
+    try testing.expect(std.mem.endsWith(u8, characters_cap_sql, "BEFORE INSERT ON characters\n" ++
+        "    FOR EACH ROW EXECUTE FUNCTION characters_per_user_check()"));
+    // Both codes sit in a class left to applications, and differ.
+    for ([_]*const [5]u8{ characters_full_sqlstate, characters_isolation_sqlstate }) |code| {
+        try testing.expect((code[0] >= '5' and code[0] <= '9') or (code[0] >= 'I' and code[0] <= 'Z'));
+        for (code) |byte| try testing.expect(std.ascii.isDigit(byte) or std.ascii.isUpper(byte));
+        for ([_][]const u8{ "53", "54", "55", "57", "58", "HV", "P0", "XX" }) |class| {
+            try testing.expect(!std.mem.eql(u8, code[0..2], class));
+        }
+    }
+    try testing.expect(!std.mem.eql(u8, characters_full_sqlstate, characters_isolation_sqlstate));
 }
 
 test "statements: the guards that keep a race from linking wrongly" {
