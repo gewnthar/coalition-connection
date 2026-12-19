@@ -15,8 +15,9 @@
 //!   home with the session's cookie. When the callback's own cookie names a session, the
 //!   callback reads it first: the character is added as an alt of the user it names. That
 //!   session is deleted before the new one starts, so a login never leaves an older one
-//!   alive beside it. A character another user holds is refused (400), and the session
-//!   that was there stays, with no token stored. The exchange's request (the code, the
+//!   alive beside it. A character another user holds, or one added to a user who already
+//!   has as many as one user may, is refused (400), and the session that was there stays,
+//!   with no token stored. The exchange's request (the code, the
 //!   verifier and the client secret) and its reply (the tokens) are wiped once the reply is
 //!   read, on every path, a reply that came after its wait ended included; so are the
 //!   login's copies of both tokens taken from it, once the access token is checked and the
@@ -64,7 +65,7 @@
 //! and an exchange and a job from buffers held the same way, so a wait may end at any time. A step that fails answers at
 //! once: 400 for a callback that can't be this browser's login
 //! (no or another state, a code that can't be EVE's, a login unknown, claimed or refused by
-//! EVE, a character another user holds), 503 for anything that may work on a retry (Valkey,
+//! EVE, a character another user holds or a user at the cap), 503 for anything that may work on a retry (Valkey,
 //! SSO or Postgres down or slow, the signing keys not loaded, every exchange or job in use,
 //! a link that lost a race), 405 for a method the route doesn't take, and 403 for a
 //! logout or a choice of main from another site. A wait still running
@@ -1380,7 +1381,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             wait.tag = 0;
             // Postgres down, slow or refusing, or a race lost: a retry may work.
             const linked = switch (result orelse return self.finish(index, .unavailable)) {
-                .elsewhere => return self.finish(index, .refused),
+                // Another user holds the character, or the session's user is full.
+                .elsewhere, .full => return self.finish(index, .refused),
                 .linked => |linked| linked,
             };
             const name = linked.nameSlice();

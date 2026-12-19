@@ -774,6 +774,24 @@ test "login: a character another user holds is refused 400, and the session that
     try testing.expectEqual(@as(u32, 1), f.world.users.countOf(user));
 }
 
+test "login: a character added to a user at the cap is refused 400, storing nothing, and the session stays" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    f.world.users.characters_per_user = 1;
+    const user = try plantUser(&f);
+    try testing.expectEqual(http_response.Status.bad_request, try f.logInWith(0, "c", "; __Host-session=" ++ planted_id));
+    try testing.expect(f.field("Set-Cookie: __Host-session=") == null);
+    try testing.expect(f.world.valueOf(&session.keyFor(&planted_id)) != null);
+    try testing.expect(f.world.users.characterRow(world_type.character_id) == null);
+    try testing.expectEqual(@as(u32, 0), f.world.users.tokenCount());
+    try testing.expectEqual(@as(u32, 1), f.world.users.countOf(user));
+    // One more place, and the same login links it.
+    f.world.users.characters_per_user = 2;
+    try testing.expectEqual(http_response.Status.found, try f.logInWith(1, "c", "; __Host-session=" ++ planted_id));
+    try testing.expectEqual(user, f.world.users.characterRow(world_type.character_id).?.user);
+}
+
 test "login: a session value that names no user links the character to a user of its own" {
     var f: Fixture = undefined;
     try f.setUp();

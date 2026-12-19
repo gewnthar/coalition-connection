@@ -231,6 +231,11 @@ const bound_size_max: u32 = 64;
 /// `token_size_max`, which this file can't import (a test in src/users/link.zig checks they match).
 const store_parameters: u32 = 6;
 pub const token_bytes_max: u32 = 512;
+/// Characters one user may have, as constants.zig sets it. A copy, since the stand-in builds
+/// as a module of its own; the users tests check the two agree.
+pub const characters_per_user_max: u32 = 256;
+/// The SQLSTATE migration 3's trigger raises for a user at the cap (users/root.zig).
+pub const characters_full_sqlstate = "UC001";
 
 /// The users and characters the login's statements read and write, shared by every
 /// connection to one stand-in database. A user's main of 0 is NULL; an ID of 0 is a free
@@ -278,6 +283,9 @@ pub const Users = struct {
         }
     };
 
+    /// Characters one user may have: past it, `LinkAlt` is refused with the cap trigger's
+    /// SQLSTATE (migration 3). Tests lower it, since the store holds far fewer rows.
+    characters_per_user: u32 = characters_per_user_max,
     next_user: i64 = 1,
     /// The next `ListCharacters` is refused as canceled (57014), once.
     refuse_list: bool = false,
@@ -336,6 +344,13 @@ pub const Users = struct {
         // A user with characters exists: the foreign key.
         assert(count == 0 or self.userRowConst(id) != null);
         return count;
+    }
+
+    /// Whether user `id` has as many characters as the cap's trigger allows.
+    fn full(self: *const Users, id: i64) bool {
+        assert(id > 0);
+        assert(self.characters_per_user > 0 and self.characters_per_user <= characters_per_user_max);
+        return self.countOf(id) >= self.characters_per_user;
     }
 
     /// Whether a free user row and a free character row are both left.
@@ -855,6 +870,9 @@ pub const StandIn = struct {
         const id = try self.boundId(0);
         const owner_of = try self.boundId(1);
         assert(id > 0 and owner_of > 0);
+        // The cap's trigger runs before the unique and foreign key checks, so a full user
+        // is refused first; a user that doesn't exist counts no characters.
+        if (store.full(owner_of)) return characters_full_sqlstate;
         if (store.characterRow(id) != null) return "23505";
         const user = store.userRow(owner_of) orelse return "23503";
         if (!store.link(id, owner_of, try self.boundText(2), try self.boundText(3))) return "53100";

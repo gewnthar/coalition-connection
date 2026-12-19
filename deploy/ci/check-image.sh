@@ -142,8 +142,9 @@ esac
 # The token check wrote the key file's one key, ID 1, a check value.
 schema=$(docker exec "$postgres_name" sh -c 'export PGPASSWORD=$(cat /run/secrets/postgres-password); exec psql -w -X -tA -h 127.0.0.1 -U coalition -d coalition -c "select (select max(version) from schema_migrations), (select pg_get_userbyid(relowner) from pg_class where oid = \$\$schema_migrations\$\$::regclass), (select string_agg(key_id::text, \$\$,\$\$) from token_key_checks)"' 2>&1) ||
     true
-if [ "$schema" != '2|coalition_app|1' ]; then
-    echo "image check: the schema isn't at version 2, owned by the app's role, with key 1's check value: $schema" >&2
+# The version is the newest migration's: raise it with each new migration.
+if [ "$schema" != '3|coalition_app|1' ]; then
+    echo "image check: the schema isn't at version 3, owned by the app's role, with key 1's check value: $schema" >&2
     exit 1
 fi
 
