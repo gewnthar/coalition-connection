@@ -76,6 +76,10 @@
 //!                  through a reply and the cache's fetch, checked against a model walking
 //!                  the keys in order; the test token checked against what loaded (see
 //!                  fuzz/sso_keys.zig).
+//!   scram          the server's SCRAM messages, honest or with one fault each, through
+//!                  clientFinal and verifyServerFinal, checked against a model with its own
+//!                  key derivation and base64 decoder, with every named error required to
+//!                  come up (see fuzz/scram.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -98,6 +102,7 @@ const users_fuzz = @import("users.zig");
 const users_list_fuzz = @import("users_list.zig");
 const net_reply_fuzz = @import("net_reply.zig");
 const sso_keys_fuzz = @import("sso_keys.zig");
+const scram_fuzz = @import("scram.zig");
 
 const capacity: u32 = 16;
 const Queue = cc.BoundedQueue(u32, capacity);
@@ -1157,6 +1162,7 @@ pub fn main() FuzzError!void {
     try users_list_fuzz.run(seed);
     try net_reply_fuzz.run(seed);
     try sso_keys_fuzz.run(seed);
+    try scram_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };
