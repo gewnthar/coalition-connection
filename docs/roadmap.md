@@ -12,12 +12,12 @@ SRP 8, so a slice label can't be mistaken for a version.
 | Release | What it adds | Slices |
 | --- | --- | --- |
 | 0.1 | A page served through Cloudflare and nginx under SELinux | core 1 to 6, core 8, core 47 to 54 |
-| 0.2 | EVE login and characters | core 7, core 9 to 14, core 17 to 21, core 31, core 36, core 38 |
-| 0.3 | States, groups, the member and admin spaces, the audit log, in-game corporation roles, revocation on leaving, and each pilot's own characters (skills, location, wallet) | core 16, core 22 to 30, core 56 to 60; roles and revocation have no slices yet |
-| 0.4 | Live pages, leave alerts, confirmed emails, account recovery and the record kept after a member leaves | core 15, core 32 to 35, core 37; emails, recovery and that record have no slices yet |
+| 0.2 | EVE login and characters, and each pilot's own account: a contact email, timezone and availability, leave of absence, special-interest groups, a setup checklist, inventory, planetary industry with its planners, alerts (contracts, corporation projects, mercenary dens, planetary industry, skills and industry jobs) by email or Discord webhook, and leadership's first pages | core 7, core 9 to 14, core 16 to 26, core 28, core 31, core 36, core 38, core 56 to 59, core 62 to 78 |
+| 0.3 | States and permissions with their admin pages, automatic groups, in-game corporation roles, revocation on leaving, and the upgrade test | core 27, core 29, core 30, core 60, core 79, core 80; roles and revocation have no slices yet |
+| 0.4 | Live pages, leave alerts, account recovery, signing out everywhere, downloading or deleting your own data, and the record kept after a member leaves | core 15, core 32 to 35, core 37; recovery, signing out everywhere, your data and that record have no slices yet |
 | 0.5 | Mumble on its own voice server, XMPP and Discord | core 43 to 46, core 61; the voice server's setup and Discord have no slices yet |
 | 0.6 | The installer and the Alliance Auth import | core 39 to 42, core 55 |
-| 0.7 | Taxes | the taxes milestone |
+| 0.7 | Taxes, and the ratting leaderboard with each pilot's opt-out | the taxes milestone |
 | 0.8 | Audits | the audits milestone |
 | 0.9 | SRP | the SRP milestone |
 | 0.10 | Fleet activity tracking | the fleet activity tracking milestone (no slices yet) |
@@ -35,11 +35,11 @@ app; audits come before SRP because SRP's skill checks need the audits' skill hi
 Fleet activity tracking comes before the cutover because coalitions track fleet
 participation. Any release can be split further if it grows.
 
-Each slice ships in the first release that uses it: the audit log (core 16) comes with the
-admin pages that write to it in 0.3, and Valkey pub/sub (core 15) with the live pages in
-0.4. A pilot's own characters (core 59) come in 0.3, right after the ESI client, so the app
-is useful for one's own characters long before the audits in 0.8, which add history to the
-same reads.
+Each slice ships in the first release that uses it. 0.2 is the pilot's own release: what one
+person needs for their own characters, and leadership's first pages, so the ESI client
+(core 22 to 26), email (core 65, core 66) and the audit log (core 16) come with it. The
+corporation's access rules follow in 0.3, Valkey pub/sub (core 15) comes with the live
+pages in 0.4, and the audits in 0.8 add history to the same reads as core 59.
 
 Each slice is one pull request small enough to review in about 15 minutes, and ships with
 the tests named beside it. **Decision** marks a slice that waits on a choice from the
@@ -72,7 +72,8 @@ whose choice is written down, with the date it was made.
 Releases 0.1 to 0.6; the release plan above says which slices go in each.
 
 Built so far: every slice of 0.1 (core 1 to 6, core 8, core 47 to 54), released as 0.1.0
-([release notes](releases/0.1.0.md)). Next: 0.2's slices, starting with EVE login.
+([release notes](releases/0.1.0.md)), and 0.2's EVE login, Postgres and Valkey clients,
+sealed tokens and most of the characters page. Next: the rest of 0.2.
 
 ### Foundations
 
@@ -125,9 +126,11 @@ Built so far: every slice of 0.1 (core 1 to 6, core 8, core 47 to 54), released 
 | # | Slice | Tests |
 | --- | --- | --- |
 | core 27 | States from corporation and alliance, matching Alliance Auth's rules | table-driven unit |
-| core 28 | Groups: open, request, approval and automatic membership | unit |
-| core 29 | Permissions from states and groups | unit; fuzz against a model |
+| core 28 | Groups: open groups, and request groups such as special-interest groups, where the group's leaders or an admin approve; members can leave. Automatic membership by state is core 80 | unit |
+| core 29 | Permissions from states and groups; the first admins (core 56) keep every admin permission through a group made for them | unit; fuzz against a model; removing the last person who holds every admin permission from a group, dropping such a permission from that person's last group, or deleting that group is refused |
 | core 30 | Change events on every access change | unit; simulation |
+| core 79 | Admin pages for states and permissions (needs core 27, core 29, core 57) | unit: each page requires its permission; each action writes an audit-log entry |
+| core 80 | Automatic group membership by state (needs core 27, core 28) | unit |
 
 ### Live updates
 
@@ -139,11 +142,37 @@ Built so far: every slice of 0.1 (core 1 to 6, core 8, core 47 to 54), released 
 | core 34 | Fan-out from Valkey pub/sub to watching pages | simulation |
 | core 35 | The small client script that swaps fragments in | browser test |
 | core 36 | First member-space pages: login, and a characters page where one person manages every character on every EVE account they own: add a character by logging in with it, choose the main, remove one (a character that changes hands also leaves at its new owner's login, core 20), label each with the EVE account it's on, since EVE doesn't say which characters share an account, and sort or group the list by name or label (after the Deployment group below, so they run deployed from the start) | unit; the CI VM |
-| core 56 | Admin frame for the admin space at `/admin/`: its routes, its menu (links a user can't use are left out), and the per-page permission check the router runs before a page, deny by default; member pages take the user from the session, never from the request ([architecture.md](architecture.md#member-and-admin-spaces)) (needs core 16, core 29) | unit: every admin route names a permission, and a route without one fails the check; a request without the permission is refused before the page runs; the menu leaves out links the user can't use; removing the last person who holds every admin permission from a group, dropping such a permission from that person's last group, or deleting that group is refused |
-| core 57 | First admin pages: users (each shown as one person, with their main and every alt, and found by any of their characters), states, groups, permissions and join requests (needs core 56) | unit: each page requires its permission; each action writes an audit-log entry |
-| core 58 | Member-space groups page: the user's groups and requests, taken from the session (needs core 28, core 36) | unit |
-| core 59 | My characters: one member-space page for all of the user's own characters, showing each one's skills and skill queue, location and ship, and wallet balance, read through the ESI client and taken from the session; sortable by any column, grouped by account label (core 36), with totals such as combined wallet balance and skill points. The pilot grants the scopes these reads need character by character, through a second EVE login that asks for them; no one else's characters are shown. Audits 2 and 5 later add history to these reads (needs core 18, core 22 to 26, core 36, core 38) | unit; simulation with ESI down, a refused token refresh and a character whose scopes no longer cover a read |
+| core 56 | Admin frame for the admin space at `/admin/`: its routes, its menu (links a user can't use are left out), and the per-page permission check the router runs before a page, deny by default; member pages take the user from the session, never from the request ([architecture.md](architecture.md#member-and-admin-spaces)). Until core 29, the first admins, characters the config names, hold every admin permission; the installer (core 55) later writes the same setting (needs core 16) | unit: every admin route names a permission, and a route without one fails the check; a request without the permission is refused before the page runs; the menu leaves out links the user can't use; a character that isn't one of the first admins holds no admin permission |
+| core 57 | First admin pages: users (each shown as one person, with their main and every alt, and found by any of their characters), groups and join requests; the states and permissions pages are core 79 (needs core 28, core 56) | unit: each page requires its permission; each action writes an audit-log entry |
+| core 58 | Member-space groups page: the user's groups and requests, and the requests waiting on groups they lead, taken from the session (needs core 28, core 36) | unit |
+| core 59 | My characters: one member-space page for all of the user's own characters, showing each one's skills and skill queue, location and ship, and wallet balance, read through the ESI client and taken from the session; sortable by any column, grouped by account label (core 36), with totals such as combined wallet balance and skill points. The pilot grants the scopes these reads need through core 67; no one else's characters are shown. Audits 2 and 5 later add history to these reads (needs core 22 to 26, core 36, core 67) | unit; simulation with ESI down, a refused token refresh and a character whose scopes no longer cover a read |
 | core 37 | Leave alerts | unit; simulation |
+
+### The pilot's account
+
+Release 0.2. Special-interest groups are core 28's request groups, joined from core 58's
+page. Text other players wrote, such as contract titles and character names, is escaped
+wherever it is shown, and every Discord webhook post turns mentions off.
+
+| # | Slice | Tests |
+| --- | --- | --- |
+| core 62 | Timezone and availability on the account page: an IANA timezone, and when the pilot usually plays, in local time: one window for every day, or a window per weekday, with days marked as not playing; a window may run past midnight. The time zone data is built into the binary from a pinned IANA release, since the image has no files of its own (needs core 36) | unit; table tests across daylight-saving changes and windows past midnight |
+| core 63 | Leave of absence on the account page: a start, an end and an optional note. While it runs, the person is on the do-not-kick list leadership sees; it ends on its own, or when the pilot ends it (needs core 36) | unit |
+| core 64 | Leadership's first pages: the do-not-kick list (who is on leave, until when, and their note) and an availability overview, showing how many members usually play at each hour of the week, with the names behind each hour, in EVE time or the viewer's timezone. Each view goes to the audit log (needs core 56, core 62, core 63) | unit: each page refuses anyone without its permission |
+| core 65 | Email sending through Brevo's HTTPS API, behind the small mail interface in [architecture.md](architecture.md#email), with Amazon SES as the fallback adapter: Brevo's host added to the outgoing list on purpose, its API key a Podman secret, and a bounded send queue in Postgres with retries and a daily cap per user | unit; simulation with the service down, slow and refusing |
+| core 66 | Contact email on the account page: one out-of-game address, sealed at rest like tokens (core 38) and confirmed by a one-time link before anything else is sent to it; the pilot can change or remove it at any time. The pilot opts in per topic: messages from leadership, and alerts. Every email has a one-click unsubscribe link, and leadership never sees the address. A privacy page says what the app keeps about a pilot and who can see it (needs core 65) | unit; simulation with a confirmation link used twice, used late and used by another user |
+| core 67 | Scope grants: the pilot picks once which features they use, and from then on adding a character, or a character's grant button, asks EVE for those features' scopes, so each character needs one login. Tokens are sealed (core 38) and refreshed before use (needs core 18) | unit; simulation with a refused grant, a revoked token and a failed refresh |
+| core 68 | Setup checklist on the account page: for each character, each feature (my characters, inventory, planetary industry, contracts, mercenary dens, skills and industry) and whether its scopes are granted, with a button to grant them, and whether the contact email and timezone are set; later releases add the voice and chat registrations (needs core 62, core 66, core 67) | unit |
+| core 69 | Inactivity list for leadership: each person's last login here and, where a character grants it, last time in game, with members on leave marked. Leadership can send a check-in email from a template to members who opted in to messages from leadership, without seeing their address. Sends are capped, and each view and send goes to the audit log (needs core 22 to 26, core 56, core 63, core 66, core 67) | unit; simulation with ESI down |
+| core 70 | Static data loader: CCP's static data export from its own host, added to the outgoing list on purpose, read one record at a time into Postgres: item names, groups and categories, and the planetary industry schematics, planet resources and storage sizes; read again when CCP publishes a new build. SRP 3 later adds ships, modules and skills to the same loader. Station and structure names come through ESI's names and structures routes (needs core 22 to 26) | unit; fuzz the loader; simulation with the export's host down |
+| core 71 | Inventory: the assets and blueprints of all of the user's characters in one table, with item and location names, containers opened, blueprint originals and copies marked with their runs and efficiencies, a search box, and a plain page the browser's find works on (needs core 67, core 70) | unit; simulation with ESI paging and errors |
+| core 72 | Alerts: per-user subscriptions by kind and channel, found by scheduled reads through the ESI client and each sent once, to an in-app notifications page and, for pilots who opted in, to the confirmed email; alerts from one check go out together, under a daily cap. Discord direct messages come with 0.5's Discord (needs core 22 to 26, core 66, core 67) | unit; simulation |
+| core 73 | Discord webhooks for alerts: the pilot pastes a webhook for a channel of theirs. Only discord.com's webhook address shape is accepted, its host is added to the outgoing list on purpose, the webhook is sealed at rest, and a test button sends one post (needs core 72) | unit; fuzz the webhook address check |
+| core 74 | Contract and corporation project alerts, for pilots who run buyback or corporation projects: the pilot's and their corporation's contracts that are new, accepted, finished or about to expire, and projects that progress or finish (needs core 72) | unit; simulation |
+| core 75 | Planetary industry page: each character's colonies, with extractors and when they stop, storage and idle factories, as of the last time the pilot opened the colony in game, which the page says; alerts when an extractor stops or is about to (needs core 70, core 72) | unit; simulation |
+| core 76 | Planetary industry planners: a chain planner, from a product down to raw materials and the planet types that give them, with the factories it takes; and a product planner, for what a set of planets can make (needs core 70) | unit against known chains |
+| core 77 | Mercenary dens: a page of the pilot's dens with their status and active operation from ESI's mercenary den routes, and alerts when those change, including attacks where ESI's notifications carry them (needs core 72) | unit; simulation |
+| core 78 | Skill and industry alerts: a skill queue that is empty or about to run out, and finished industry jobs (needs core 72) | unit |
 
 ### Importer
 
@@ -207,6 +236,7 @@ Release 0.7.
 | taxes 9 | Import balances and payment history | unit with a sample export |
 | taxes 10 | Unknown characters mining your moons | unit |
 | taxes 11 | Parity: a month of taxes matches the old app to the ISK | parity run |
+| taxes 12 | Ratting leaderboard from the corporation wallet's bounty entries; a pilot who opts out on their account page is left out from then on | unit |
 
 ## Audits
 

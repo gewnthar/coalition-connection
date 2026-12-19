@@ -60,10 +60,11 @@ explicit inputs and outputs. The rules that keep it that way:
   another or trip the error limit.
 - **Outgoing HTTPS reaches a fixed list of hosts.** The list is in `src/net/hosts.zig`:
   EVE's login and ESI hosts so far. A release that adds a service adds its host there on
-  purpose, in a slice of its own, with any secret it needs as a Podman secret: the
-  sending service for [email](#email) in 0.4, Discord in 0.5, and zKillboard in 0.9 if SRP
-  reads killmail links from it. Openfire runs on each coalition's own server, so its
-  address is the list's one entry that comes from the config file, read once at startup.
+  purpose, in a slice of its own, with any secret it needs as a Podman secret: the sending
+  service for [email](#email), Discord's webhooks and CCP's static data export in 0.2, the
+  rest of Discord in 0.5, and zKillboard in 0.9 if SRP reads killmail links from it.
+  Openfire runs on each coalition's own server, so its address is the list's one entry that
+  comes from the config file, read once at startup.
 - **`access` decides; it does not act.** It computes each user's state, groups and
   permissions as a pure function of its inputs and emits change events. `services` and
   `live` act on those events.
@@ -231,7 +232,9 @@ Decided 2026-10-26 (roadmap core 36 and core 56 to 58). The site has two spaces:
   it before the page runs; a page that names none is refused. Links a user can't use are
   left out of the menu.
 - **Admin rights come from groups,** like every other permission, so a group leader or an
-  SRP reviewer gets only their own pages.
+  SRP reviewer gets only their own pages. Until permissions come from groups in 0.3, the
+  first admins the config names hold every admin permission; from 0.3 they keep them through
+  a group made for them.
 - **The last full admin stays.** The installer's first admin starts with every admin
   permission, and the app refuses any admin action that would leave no one holding them
   all: removing that person from a group, dropping a permission from a group, or deleting
@@ -241,12 +244,14 @@ Decided 2026-10-26 (roadmap core 36 and core 56 to 58). The site has two spaces:
 
 ## Email
 
-Decided 2026-10-26. Confirmed emails (release 0.4) mean the app has to send mail. It sends
-it only through a sending service's HTTPS API, never through a mail server of its own:
-large mail providers junk or reject mail from a new address with no sending reputation,
-and hosts often block mail ports on new accounts. Brevo is the first service and Amazon SES
-the fallback. Both sit behind one small mail interface, so switching is a setting and an
-adapter. How the service's API key is stored is settled with the email slices.
+Decided 2026-10-26. Confirmed contact emails (release 0.2) mean the app has to send mail.
+It sends it only through a sending service's HTTPS API, never through a mail server of its
+own: large mail providers junk or reject mail from a new address with no sending
+reputation, and hosts often block mail ports on new accounts. Brevo is the first service
+and Amazon SES the fallback. Both sit behind one small mail interface, so switching is a
+setting and an adapter. The service's API key is a Podman secret, like the app's other
+secrets. A pilot's address is sealed at rest like their tokens, and leaders never see it:
+they send through the app.
 
 ## SRP skill checks
 
