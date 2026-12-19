@@ -702,7 +702,8 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
             const login = self.login.?;
             const route = login.match(request.target) orelse return self.startReply(index, .{ .respond = after });
             self.counts.login_waits += 1;
-            if (login.begin(index, route, &request, self.now)) return self.startReply(index, .{ .login = after });
+            const body = self.requestBuffer(index)[conn.head_len..conn.request_len];
+            if (login.begin(index, route, &request, body, self.now)) return self.startReply(index, .{ .login = after });
             conn.login = true;
             conn.after = after;
             conn.deadline = self.now + self.settings.login_ns + self.settings.write_ns;

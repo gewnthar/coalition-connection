@@ -3,7 +3,8 @@
 //! Job:
 //!   Write one command as RESP3 (resp3.zig) and read its reply into a typed result. The
 //!   login is HELLO 3 with AUTH, which switches the connection to RESP3 and logs in with the
-//!   ACL user in one round trip; the rest are GET, SET with an expiry, DEL, EXPIRE, and a
+//!   ACL user in one round trip; the rest are GET, SET with an expiry, SET of a key that
+//!   exists keeping its expiry (XX KEEPTTL), DEL, EXPIRE, and a
 //!   push to or pop from either end of a list. Like resp3.zig, this does no I/O: the event
 //!   loop sends what `encode` writes and hands `parse` the values `resp3.decode` read.
 //!
@@ -67,6 +68,9 @@ pub const Command = union(enum) {
     get: []const u8,
     /// SET key value EX seconds.
     set: struct { key: []const u8, value: []const u8, seconds: u32 },
+    /// SET key value XX KEEPTTL: a new value for a key that exists, keeping its expiry; a
+    /// missing key stays missing.
+    replace: struct { key: []const u8, value: []const u8 },
     /// DEL key.
     del: []const u8,
     /// EXPIRE key seconds.
@@ -86,6 +90,7 @@ pub const Result = union(enum) {
     /// GET and pops: the value, or null for a missing key or an empty list.
     value: ?[]const u8,
     /// DEL: whether the key existed. EXPIRE: whether the key existed and got its expiry.
+    /// SET XX KEEPTTL: whether the key existed and took the value.
     flag: bool,
     /// Pushes: the list's length after the push.
     length: u64,
@@ -120,7 +125,7 @@ pub fn pushedOf(command: Command) u32 {
     const pushed: u32 = switch (command) {
         // A length past u32 is past push_values_max too: the assertion below names it.
         .push => |push| std.math.cast(u32, push.values.len) orelse std.math.maxInt(u32),
-        .hello, .get, .set, .del, .expire, .pop => 0,
+        .hello, .get, .set, .replace, .del, .expire, .pop => 0,
     };
     assert(pushed <= push_values_max);
     assert((command == .push) == (pushed > 0));
@@ -156,6 +161,11 @@ fn collect(arguments: *[arguments_max][]const u8, seconds_text: *[seconds_digits
             if (set.key.len == 0) return error.KeyInvalid;
             const seconds = try secondsText(seconds_text, set.seconds);
             arguments[0..5].* = .{ "SET", set.key, set.value, "EX", seconds };
+            break :blk 5;
+        },
+        .replace => |replace| blk: {
+            if (replace.key.len == 0) return error.KeyInvalid;
+            arguments[0..5].* = .{ "SET", replace.key, replace.value, "XX", "KEEPTTL" };
             break :blk 5;
         },
         .expire => |expire| blk: {
@@ -228,6 +238,12 @@ pub fn parse(kind: Kind, pushed: u32, values: []const resp3.Value) ParseError!Re
             .ok
         else
             return error.ReplyUnexpected,
+        // XX answers OK when the key existed and took the value, null when it was missing.
+        .replace => switch (value) {
+            .simple_string => |line| if (std.mem.eql(u8, line, "OK")) .{ .flag = true } else return error.ReplyUnexpected,
+            .null => .{ .flag = false },
+            else => return error.ReplyUnexpected,
+        },
         .get, .pop => switch (value) {
             .bulk_string => |bytes| .{ .value = bytes },
             .null => .{ .value = null },
@@ -336,6 +352,7 @@ test "commands: each command encodes as its arguments in order" {
     try expectEncoded(.{ .hello = .{ .username = "app", .password = "p\r\nw" } }, "*5\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$3\r\napp\r\n$4\r\np\r\nw\r\n");
     try expectEncoded(.{ .get = "session:1" }, "*2\r\n$3\r\nGET\r\n$9\r\nsession:1\r\n");
     try expectEncoded(.{ .set = .{ .key = "k", .value = "", .seconds = 3600 } }, "*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$0\r\n\r\n$2\r\nEX\r\n$4\r\n3600\r\n");
+    try expectEncoded(.{ .replace = .{ .key = "k", .value = "v" } }, "*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$2\r\nXX\r\n$7\r\nKEEPTTL\r\n");
     try expectEncoded(.{ .del = "k" }, "*2\r\n$3\r\nDEL\r\n$1\r\nk\r\n");
     try expectEncoded(.{ .expire = .{ .key = "k", .seconds = 1 } }, "*3\r\n$6\r\nEXPIRE\r\n$1\r\nk\r\n$1\r\n1\r\n");
     try expectEncoded(.{ .push = .{ .side = .left, .key = "q", .values = &.{ "a", "bc" } } }, "*4\r\n$5\r\nLPUSH\r\n$1\r\nq\r\n$1\r\na\r\n$2\r\nbc\r\n");
@@ -351,6 +368,7 @@ test "commands: arguments outside the rules are refused before anything is writt
     try testing.expectError(error.KeyInvalid, encode(&buffer, .{ .pop = .{ .side = .left, .key = "" } }));
     try testing.expectError(error.KeyInvalid, encode(&buffer, .{ .set = .{ .key = "", .value = "v", .seconds = 1 } }));
     try testing.expectError(error.KeyInvalid, encode(&buffer, .{ .expire = .{ .key = "", .seconds = 1 } }));
+    try testing.expectError(error.KeyInvalid, encode(&buffer, .{ .replace = .{ .key = "", .value = "v" } }));
     try testing.expectError(error.KeyInvalid, encode(&buffer, .{ .push = .{ .side = .left, .key = "", .values = &.{"a"} } }));
     try testing.expectError(error.CredentialInvalid, encode(&buffer, .{ .hello = .{ .username = "", .password = "p" } }));
     try testing.expectError(error.CredentialInvalid, encode(&buffer, .{ .hello = .{ .username = "u", .password = "" } }));
@@ -379,6 +397,8 @@ test "commands: each reply parses to its command's result" {
     try testing.expectEqual(@as(?[]const u8, null), (try parseText(.pop, "_\r\n", &values)).value);
     try testing.expectEqual(Result{ .flag = true }, try parseText(.del, ":1\r\n", &values));
     try testing.expectEqual(Result{ .flag = false }, try parseText(.expire, ":0\r\n", &values));
+    try testing.expectEqual(Result{ .flag = true }, try parseText(.replace, "+OK\r\n", &values));
+    try testing.expectEqual(Result{ .flag = false }, try parseText(.replace, "_\r\n", &values));
     try testing.expectEqual(Result{ .length = 7 }, try parseText(.push, ":7\r\n", &values));
     const refused = try parseText(.get, "-WRONGTYPE Operation against a key\r\n", &values);
     try testing.expectEqualStrings("WRONGTYPE Operation against a key", refused.refused);
@@ -396,6 +416,9 @@ test "commands: a reply of the wrong shape for its command is unexpected" {
         .{ .kind = .del, .input = ":2\r\n" },
         .{ .kind = .del, .input = ":-1\r\n" },
         .{ .kind = .expire, .input = "+OK\r\n" },
+        .{ .kind = .replace, .input = "+QUEUED\r\n" },
+        .{ .kind = .replace, .input = ":1\r\n" },
+        .{ .kind = .replace, .input = "$2\r\nOK\r\n" },
         .{ .kind = .push, .input = ":-1\r\n" },
         .{ .kind = .push, .input = "_\r\n" },
         .{ .kind = .hello, .input = "+OK\r\n" },

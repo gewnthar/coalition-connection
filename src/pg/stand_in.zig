@@ -160,6 +160,7 @@ const Extended = enum(u8) {
     name_main,
     store_token,
     list_characters,
+    choose_main,
     unknown,
 };
 
@@ -178,6 +179,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "WITH named AS (UPDATE users SET main_character_id = $2", .kind = .name_main },
         .{ .start = "INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext)", .kind = .store_token },
         .{ .start = "SELECT c.character_id, c.name, coalesce(c.character_id = u.main_character_id, false)", .kind = .list_characters },
+        .{ .start = "UPDATE users u SET main_character_id = c.character_id FROM characters c", .kind = .choose_main },
     };
     for (known) |each| {
         if (std.mem.startsWith(u8, text, each.start)) return each.kind;
@@ -287,6 +289,8 @@ pub const Users = struct {
     next_user: i64 = 1,
     /// The next `ListCharacters` is refused as canceled (57014), once.
     refuse_list: bool = false,
+    /// The next `ChooseMain` is refused as canceled (57014), once.
+    refuse_choose: bool = false,
     users: [users_max]User = @splat(.{}),
     characters: [characters_max]Character = @splat(.{}),
     tokens: [characters_max]Token = @splat(.{}),
@@ -585,7 +589,7 @@ pub const StandIn = struct {
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main => try self.bind(whole[5..]),
                     .store_token => try self.bindToken(whole[5..]),
                     else => {},
                 }
@@ -596,7 +600,7 @@ pub const StandIn = struct {
                 return switch (self.extended) {
                     .migration_read => self.read(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch => self.tokens(out),
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters => self.login(out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main => self.login(out),
                     .store_token => self.storeToken(out),
                     .unknown => {
                         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
@@ -807,7 +811,7 @@ pub const StandIn = struct {
         const text = "\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x01";
         try out.message('T', switch (kind) {
             .find_character => "\x00\x02user_id" ++ column ++ int8 ++ "owner_hash" ++ column ++ text,
-            .name_main => "\x00\x01name" ++ column ++ text,
+            .name_main, .choose_main => "\x00\x01name" ++ column ++ text,
             .list_characters => "\x00\x03character_id" ++ column ++ int8 ++ "name" ++ column ++ text ++
                 "coalesce" ++ column ++ "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01",
             else => "\x00\x01user_id" ++ column ++ int8,
@@ -819,6 +823,7 @@ pub const StandIn = struct {
             .unlink => try self.unlinkCharacter(store, out),
             .name_main => try self.nameMain(store, out),
             .list_characters => try self.listCharacters(store, out),
+            .choose_main => try self.chooseMain(store, out),
             else => unreachable,
         };
         if (refused) |code| {
@@ -904,6 +909,29 @@ pub const StandIn = struct {
         try out.int(i16, 1);
         try out.int(i32, main.name_len);
         try out.bytes(main.nameSlice());
+        out.finish();
+        return null;
+    }
+
+    /// `ChooseMain`: the character becomes the user's main when it is one of theirs, and
+    /// its name comes back; otherwise no row and nothing changes.
+    fn chooseMain(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
+        assert(self.state == .ready);
+        const owner_of = try self.boundId(0);
+        const id = try self.boundId(1);
+        if (store.refuse_choose) {
+            store.refuse_choose = false;
+            return "57014";
+        }
+        const user = store.userRow(owner_of) orelse return null;
+        const row = store.characterRow(id) orelse return null;
+        if (row.user != owner_of) return null;
+        user.main = id;
+        assert(user.id == row.user);
+        try out.begin('D');
+        try out.int(i16, 1);
+        try out.int(i32, row.name_len);
+        try out.bytes(row.nameSlice());
         out.finish();
         return null;
     }

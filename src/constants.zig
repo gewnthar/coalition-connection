@@ -140,10 +140,22 @@ pub const login_lists_max: u32 = 16;
 /// the query come to under 21 KiB; src/live/login.zig checks it at compile time.
 pub const login_list_size_max: u32 = 21 * 1024;
 
+/// Main choices the login routes hold at once (src/live/login.zig): one per request to
+/// choose a main, while Postgres runs its one statement. Reason: like the lists, a choice
+/// takes milliseconds, 16 is more than a coalition makes in the same instant, and one past
+/// them is answered 503 at once.
+pub const login_choices_max: u32 = 16;
+
+/// The login routes' copy of one main choice: the user, the character, the main's name and
+/// the query's state. Reason: they come to under 192 bytes; src/live/login.zig checks it at
+/// compile time.
+pub const login_choice_size_max: u32 = 192;
+
 /// The characters page, written once per answer into one buffer the login routes hold.
-/// Reason: its fixed parts and 256 rows, each a name escaped at its longest, come to under
-/// 112 KiB; src/live/login.zig checks it at compile time.
-pub const login_characters_page_size_max: u32 = 112 * 1024;
+/// Reason: its fixed parts and 256 rows, each a name escaped at its longest with the button
+/// that makes it the main, come to under 136 KiB; src/live/login.zig checks it at compile
+/// time.
+pub const login_characters_page_size_max: u32 = 136 * 1024;
 
 /// The login routes' state for one waiting request, one per connection table entry.
 /// Reason: two tokens, a key, a code of `sso_code_size_max`, two session IDs, a session's
@@ -914,6 +926,11 @@ pub const memory_table = [_]MemoryRow{
         .size = login_list_size_max,
     },
     .{
+        .name = "Login routes' copy of a main choice, one per choice held",
+        .count = login_choices_max,
+        .size = login_choice_size_max,
+    },
+    .{
         .name = "Login routes' characters page buffer",
         .count = 1,
         .size = login_characters_page_size_max,
@@ -1088,7 +1105,8 @@ comptime {
         @as(u64, outgoing_request_timeout_ms) * std.time.ns_per_ms +
         postgres_connection_wait_ns + 7 * postgres_query_timeout_ns);
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
-    assert(login_lists_max > 0 and login_links_max + login_lists_max <= postgres_jobs_max);
+    assert(login_lists_max > 0 and login_choices_max > 0);
+    assert(login_links_max + login_lists_max + login_choices_max <= postgres_jobs_max);
     assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
@@ -1330,6 +1348,7 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, valkey_commands_max) * login_command_size_max +
         @as(u64, login_links_max) * login_link_size_max +
         @as(u64, login_lists_max) * login_list_size_max +
+        @as(u64, login_choices_max) * login_choice_size_max +
         login_characters_page_size_max +
         @as(u64, sso_exchanges_max) * (sso_exchange_request_size_max + sso_token_reply_size_max) +
         sso_keys_reply_size_max +
@@ -1341,6 +1360,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 25), rows);
+    try std.testing.expectEqual(@as(u32, 26), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

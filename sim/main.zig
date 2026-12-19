@@ -103,8 +103,9 @@ const pinned = struct {
     /// carrying their hashes and some boots began running an edited binary.
     const pg_migrations: Pin = .{ .trace = 0xb3d015d43f5b6469, .counts = 0x16199c672e937015 };
     /// Added with the Valkey command workload; moved when push answers began naming lists
-    /// as long as the values pushed, longer or shorter, and short ones got their own count.
-    const valkey_commands: Pin = .{ .trace = 0x8563d03db6811040, .counts = 0x9ad6e103077de8ed };
+    /// as long as the values pushed, longer or shorter, and short ones got their own count;
+    /// moved again when jobs began drawing SET XX KEEPTTL.
+    const valkey_commands: Pin = .{ .trace = 0x042a75dc9943758f, .counts = 0xaecd4f927934ed6c };
     /// Added with the session workload.
     const sessions: Pin = .{ .trace = 0x45042216253e7f05, .counts = 0xc37e821005d6fe13 };
     const sso_keys: Pin = .{ .trace = 0x2e13576d44676af6, .counts = 0xac6a668711c4752c };

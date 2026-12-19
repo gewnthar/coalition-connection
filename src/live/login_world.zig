@@ -240,6 +240,14 @@ pub const World = struct {
         entry.value_len = @intCast(value.len);
     }
 
+    /// Deletes `key` as a DEL would, or as its expiry would: for a test to end a session.
+    pub fn remove(self: *World, key: []const u8) void {
+        assert(key.len > 0 and key.len <= text_max);
+        const entry = self.find(key) orelse return;
+        entry.* = .{};
+        assert(self.find(key) == null);
+    }
+
     /// Completes up to `completions.len` operations due by now.
     pub fn poll(self: *World, completions: []io.Completion) u32 {
         assert(completions.len > 0);
@@ -375,6 +383,12 @@ pub const World = struct {
         if (std.mem.eql(u8, name, "HELLO")) return hello_accepted;
         const key = arguments[1];
         if (std.mem.eql(u8, name, "SET")) {
+            // SET key value XX KEEPTTL stores only over a key that is there.
+            const existing = arguments.len == 5 and std.mem.eql(u8, arguments[3], "XX");
+            // The only other SET the login sends sets an expiry; this one keeps the key's.
+            assert(existing == !std.mem.eql(u8, arguments[3], "EX"));
+            assert(!existing or std.mem.eql(u8, arguments[4], "KEEPTTL"));
+            if (existing and self.find(key) == null) return "_\r\n";
             self.put(key, arguments[2]);
             return "+OK\r\n";
         }

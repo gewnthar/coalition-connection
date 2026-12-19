@@ -41,7 +41,21 @@
 //!   `?sort=desc`, each name escaped, with a link that adds a character by logging in with
 //!   it. With no session it sends the browser home (303), clearing a cookie that names
 //!   none. The list is held from the job's submission until its page is written, even
-//!   when its wait ends first.
+//!   when its wait ends first. Each character but the main has a button that posts it to
+//!   `/characters/main`.
+//!
+//!   `/characters/main` takes only a POST, from those buttons, with the character in its
+//!   form body (`character=<id>`). Like the logout it is refused 403 unless its Origin is
+//!   the site's, then 400 when the body names no character ID. It reads the session for its
+//!   user, runs one Postgres job (src/users/choose.zig) that makes the character the main
+//!   when it is the user's (400 when it isn't, changing nothing), then writes the new
+//!   main's name into the session, keeping its expiry (SET XX KEEPTTL), so every page shows
+//!   it at once, and sends the browser to the characters page (303). A session that ended
+//!   meanwhile stays ended, and the browser goes home with the cookie cleared. With no
+//!   session it goes home, as the characters page does. The session's name is a copy:
+//!   Postgres holds the main. The user's other sessions keep the old name until they end,
+//!   and so does this one when the main is made but the rename never runs (the wait
+//!   abandoned or timed out, or Valkey failing it, which answers 503 so a retry renames).
 //!
 //! Each waiting request is a small step machine in a fixed table: one wait per connection
 //! table entry, by the entry's index, so the server never runs out of them. A step sends one
@@ -53,10 +67,10 @@
 //! (no or another state, a code that can't be EVE's, a login unknown, claimed or refused by
 //! EVE, a character another user holds or a user at the cap), 503 for anything that may work on a retry (Valkey,
 //! SSO or Postgres down or slow, the signing keys not loaded, every exchange or job in use,
-//! a link that lost a race), 405 for a method the route doesn't take, and
-//! 403 for a logout from another site. A wait still running `Settings.timeout_ns` after
-//! its request is answered 503; every step ends by itself well before (constants.zig), so
-//! this only catches a step that never ends. Every answer says Cache-Control: no-store, and
+//! a link that lost a race), 405 for a method the route doesn't take, and 403 for a
+//! logout or a choice of main from another site. A wait still running
+//! `Settings.timeout_ns` after its request is answered 503; every step ends by itself well
+//! before (constants.zig), so this only catches a step that never ends. Every answer says Cache-Control: no-store, and
 //! every callback answer clears the login cookie but a 503 before the login was claimed,
 //! which the same callback may retry.
 //!
@@ -92,6 +106,7 @@
 //! Limits (src/constants.zig):
 //!   sso_code_size_max, sso_client_secret_size_max, sso_exchange_request_size_max,
 //!   sso_token_reply_size_max, sso_exchanges_max, login_links_max, login_lists_max,
+//!   login_choices_max,
 //!   login_request_timeout_ns, login_wait_size_max, login_command_size_max,
 //!   sso_character_name_size_max; the pages' own bounds, `page_size_max` and
 //!   `characters_page_size_max`, are checked against http_response_size_max.
@@ -117,6 +132,7 @@ const pg_driver = @import("../pg/driver.zig");
 const link_type = @import("../users/link.zig");
 const tokens = @import("../tokens/root.zig");
 const list_type = @import("../users/list.zig");
+const choose_type = @import("../users/choose.zig");
 const users = @import("../users/root.zig");
 const html = @import("../html/root.zig");
 const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
@@ -130,6 +146,7 @@ const reply_size = constants.sso_token_reply_size_max;
 pub const exchanges_max = constants.sso_exchanges_max;
 pub const links_max = constants.login_links_max;
 pub const lists_max = constants.login_lists_max;
+pub const choices_max = constants.login_choices_max;
 /// How long a link job may run on its connection: every statement it may send, each
 /// within the query timeout, capped at the longest deadline the driver takes for one job.
 /// Only a job of six or seven statements, each near its own timeout, can reach the cap;
@@ -147,6 +164,8 @@ pub const login_path = "/login";
 pub const logout_path = "/logout";
 /// The page that lists the user's characters.
 pub const characters_path = "/characters";
+/// Where the characters page's buttons post the character to make the main.
+pub const choose_path = "/characters/main";
 /// How long a list job may run on its connection: its one statement.
 const list_timeout_ns = constants.postgres_query_timeout_ns;
 /// Where a wait's tag keeps its turn: above the 16 bits of its index.
@@ -192,16 +211,18 @@ comptime {
     assert(@sizeOf(Listing) <= constants.login_list_size_max);
     assert(lists_max > 0 and lists_max <= std.math.maxInt(u8));
     assert(characters_page_size_max <= constants.login_characters_page_size_max);
+    assert(@sizeOf(Choice) <= constants.login_choice_size_max);
+    assert(choices_max > 0 and choices_max <= std.math.maxInt(u8));
 }
 
-pub const Route = enum(u8) { login, callback, home, logout, characters };
+pub const Route = enum(u8) { login, callback, home, logout, characters, choose_main };
 
 pub const SettingsError = authorize.SettingsError || error{
     ClientSecretEmpty,
     ClientSecretTooLong,
     /// The secret holds a character other than a letter, a digit, `-`, `.`, `_` or `~`.
     ClientSecretInvalid,
-    /// The callback URL's path is "/", "/login", "/logout", "/characters", or holds a character other
+    /// The callback URL's path is "/", "/login", "/logout", "/characters", "/characters/main", or holds a character other
     /// than a letter, a digit, `/`, `-`, `.`, `_` or `~`, or a "." segment: no request
     /// could reach it.
     CallbackPathInvalid,
@@ -212,8 +233,8 @@ pub const Settings = struct {
     client_secret: []const u8,
     /// The callback URL's path: where EVE sends the browser back.
     callback_path: []const u8,
-    /// The callback URL's scheme and host ("https://example.org"): the Origin a logout
-    /// must carry.
+    /// The callback URL's scheme and host ("https://example.org"): the Origin a logout or a
+    /// choice of main must carry.
     origin: []const u8,
     /// Scopes every login asks for; none yet, as the login only names the character.
     scopes: []const []const u8 = &.{},
@@ -259,7 +280,7 @@ fn callbackPath(url: []const u8) SettingsError![]const u8 {
     const end = std.mem.findScalar(u8, rest, '?') orelse rest.len;
     if (end < start) return error.CallbackPathInvalid; // A query before any path.
     const path = rest[start..end];
-    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path };
+    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path };
     for (taken) |route_path| if (std.mem.eql(u8, path, route_path)) return error.CallbackPathInvalid;
     for (path, 0..) |byte, index| {
         if (byte != '/' and !isUnreserved(byte)) return error.CallbackPathInvalid;
@@ -313,6 +334,10 @@ pub const Step = enum(u8) {
     ending,
     /// `/characters`: the user's characters being read from Postgres.
     listing,
+    /// `/characters/main`: the chosen character being made the main in Postgres.
+    choosing,
+    /// `/characters/main`: the session taking the new main's name, keeping its expiry.
+    renaming,
     /// The answer is set; the server writes it, then releases the wait.
     answered,
 };
@@ -328,7 +353,7 @@ pub const Answer = enum(u8) {
     not_allowed,
     /// 200: the page, naming the session's character if the wait holds one.
     page,
-    /// 403: a logout whose Origin isn't the site's.
+    /// 403: a logout or a choice of main whose Origin isn't the site's.
     forbidden,
     /// 303 home, clearing the session's cookie: logged out.
     redirect_out,
@@ -336,6 +361,8 @@ pub const Answer = enum(u8) {
     characters_page,
     /// 303 home: no session to list characters for; the cookie goes if it named none.
     see_home,
+    /// 303 to the characters page: the main is chosen.
+    see_characters,
     /// 503: something that may work on a retry failed.
     unavailable,
 };
@@ -356,6 +383,8 @@ const Wait = struct {
     descending: bool = false,
     /// The characters page: the list slot it holds once its job ended, until released.
     listing: ?u8 = null,
+    /// A choice of main: the character it names.
+    chosen: u64 = 0,
     /// The callback's request named a session (`old_session`) to delete before the new one.
     replaces: bool = false,
     /// The name of the session's main, for the page; 0 when there is no session. A
@@ -399,6 +428,11 @@ const Sent = struct {
                 @memcpy(held.value[0..set.value.len], set.value);
                 break :set .{ .set = .{ .key = held.key[0..set.key.len], .value = held.value[0..set.value.len], .seconds = set.seconds } };
             },
+            .replace => |replace| replace: {
+                @memcpy(held.key[0..replace.key.len], replace.key);
+                @memcpy(held.value[0..replace.value.len], replace.value);
+                break :replace .{ .replace = .{ .key = held.key[0..replace.key.len], .value = held.value[0..replace.value.len] } };
+            },
             .get => |key| get: {
                 @memcpy(held.key[0..key.len], key);
                 break :get .{ .get = held.key[0..key.len] };
@@ -439,6 +473,15 @@ const Listing = struct {
     }
 };
 
+/// One choice of main, held from its job's submission until the driver hands its end back
+/// and the login's next tick takes it, even when its wait has ended since.
+const Choice = struct {
+    tag: ?u64 = null,
+    /// The driver's end of the job, until the next tick takes it.
+    ended: ?pg_driver.JobError!void = null,
+    job: choose_type.Choose = undefined,
+};
+
 /// One link job, held from its submission until the driver hands its end back and the
 /// login's next tick takes it, even when its wait has ended since.
 const Held = struct {
@@ -454,6 +497,7 @@ pub const Counts = struct {
     pages: u64 = 0,
     logouts: u64 = 0,
     characters: u64 = 0,
+    choices: u64 = 0,
     sessions: u64 = 0,
     refused: u64 = 0,
     unavailable: u64 = 0,
@@ -481,6 +525,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         exchanges: []Exchange,
         links: []Held,
         lists: []Listing,
+        choices: []Choice,
         /// The characters page, written by `response`: valid until its next call.
         characters_buffer: []u8,
         /// The Postgres driver, once `attachStorage` ran.
@@ -527,6 +572,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             errdefer gpa.free(links);
             const lists = try gpa.alloc(Listing, lists_max);
             errdefer gpa.free(lists);
+            const choices = try gpa.alloc(Choice, choices_max);
+            errdefer gpa.free(choices);
             const characters_buffer = try gpa.alloc(u8, characters_page_size_max);
             errdefer gpa.free(characters_buffer);
             const sent = try gpa.alloc(Sent, driver_type.commands_max);
@@ -536,6 +583,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             @memset(sent, .{});
             @memset(links, .{});
             @memset(lists, .{});
+            @memset(choices, .{});
             // Zeroed, so a buffer never used holds nothing either.
             for (exchanges) |*exchange| exchange.* = .{};
             var result: Self = .{
@@ -550,6 +598,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .exchanges = exchanges,
                 .links = links,
                 .lists = lists,
+                .choices = choices,
                 .characters_buffer = characters_buffer,
                 .sent = sent,
                 .answered = answered,
@@ -570,9 +619,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.sent) |held| assert(held.tag == null);
             for (self.links) |held| assert(held.tag == null);
             for (self.lists) |*listing| assert(listing.free());
+            for (self.choices) |choice| assert(choice.tag == null);
             gpa.free(self.answered);
             gpa.free(self.sent);
             gpa.free(self.characters_buffer);
+            gpa.free(self.choices);
             gpa.free(self.lists);
             gpa.free(self.links);
             gpa.free(self.exchanges);
@@ -603,12 +654,21 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.lists) |listing| {
                 if (listing.tag == tag) return listing.ended == null;
             }
+            for (self.choices) |choice| {
+                if (choice.tag == tag) return choice.ended == null;
+            }
             return false;
         }
 
         /// Takes the end of a job `holdsJob` named; the next `tick` hands it to its wait.
         pub fn onStored(self: *Self, done: pg_driver.Done) void {
             assert(done.tag != 0);
+            for (self.choices) |*choice| {
+                if (choice.tag != done.tag) continue;
+                assert(choice.ended == null);
+                choice.ended = done.result;
+                return;
+            }
             for (self.lists) |*listing| {
                 if (listing.tag != done.tag) continue;
                 assert(listing.ended == null);
@@ -632,15 +692,18 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (std.mem.eql(u8, path, login_path)) return .login;
             if (std.mem.eql(u8, path, logout_path)) return .logout;
             if (std.mem.eql(u8, path, characters_path)) return .characters;
+            if (std.mem.eql(u8, path, choose_path)) return .choose_main;
             if (std.mem.eql(u8, path, self.settings.callback_path)) return .callback;
             return null;
         }
 
-        /// Starts the wait for entry `index`'s request, which `match` routed. Returns true
-        /// when it is answered at once (`response` has it); otherwise its answer comes from
-        /// `nextAnswered` after a later `tick`.
-        pub fn begin(self: *Self, index: u32, route: Route, request: *const http_request.Request, now: u64) bool {
+        /// Starts the wait for entry `index`'s request, which `match` routed, with its
+        /// `body` (Content-Length bytes after the head). Returns true when it is answered at
+        /// once (`response` has it); otherwise its answer comes from `nextAnswered` after a
+        /// later `tick`.
+        pub fn begin(self: *Self, index: u32, route: Route, request: *const http_request.Request, body: []const u8, now: u64) bool {
             assert(index < self.waits.len);
+            assert(body.len == request.content_length);
             assert(self.waits[index].step == .free);
             self.waits[index] = .{ .route = route, .deadline = now + self.settings.timeout_ns };
             self.active += 1;
@@ -651,6 +714,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .home => self.counts.pages += 1,
                 .logout => self.counts.logouts += 1,
                 .characters => self.counts.characters += 1,
+                .choose_main => self.counts.choices += 1,
             }
             wait.head = request.method == .head;
             if (!methodAllowed(route, request.method)) {
@@ -661,6 +725,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .home => self.startHome(index, request, now),
                 .logout => self.startLogout(index, request, now),
                 .characters => self.startCharacters(index, request, now),
+                .choose_main => self.startChooseMain(index, request, body, now),
             }
             assert(wait.step != .free);
             return wait.step == .answered;
@@ -748,8 +813,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const wait = &self.waits[index];
             assert(wait.route == .logout and wait.step == .free);
             assert(request.method == .post);
-            const origin = request.header("Origin") orelse return self.settle(wait, .forbidden);
-            if (!std.ascii.eqlIgnoreCase(origin, self.settings.origin)) return self.settle(wait, .forbidden);
+            if (!self.sameOrigin(request)) return self.settle(wait, .forbidden);
             // A garbled or doubled session cookie names no one session to delete: the
             // browser drops it, and any session it held ends at its expiry.
             const found = session.idFromCookies(request.header("Cookie") orelse "") catch null;
@@ -760,10 +824,42 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.step == .ending or wait.step == .answered);
         }
 
+        /// Whether the request's Origin header is the site's: a form posted from this site.
+        fn sameOrigin(self: *const Self, request: *const http_request.Request) bool {
+            assert(request.method == .post);
+            assert(self.settings.origin.len > "https://".len);
+            const origin = request.header("Origin") orelse return false;
+            return std.ascii.eqlIgnoreCase(origin, self.settings.origin);
+        }
+
+        /// `/characters/main`, posted with `character=<id>` from the characters page: refused
+        /// unless the Origin is the site's, 400 for a character that can't be an ID, home at
+        /// once when no session cookie names a session, or else the session's lookup, for
+        /// its user.
+        fn startChooseMain(self: *Self, index: u32, request: *const http_request.Request, body: []const u8, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.route == .choose_main and wait.step == .free);
+            assert(wait.chosen == 0 and !wait.clear_session);
+            if (!self.sameOrigin(request)) return self.settle(wait, .forbidden);
+            // The form's body, as a browser encodes it: "character=<digits>".
+            const text = (queryValue(body, "character") catch null) orelse return self.settle(wait, .refused);
+            wait.chosen = characterOf(text) orelse return self.settle(wait, .refused);
+            const found = session.idFromCookies(request.header("Cookie") orelse "") catch {
+                wait.clear_session = true;
+                return self.settle(wait, .see_home);
+            };
+            const id = found orelse return self.settle(wait, .see_home);
+            const key = session.keyFor(&id);
+            wait.key[0..key.len].* = key;
+            self.send(index, .looking_up, session.lookup(wait.key[0..session.key_len]), now);
+            assert(wait.step == .looking_up or wait.step == .answered);
+        }
+
         /// Sends `command` for the wait at `index`, which moves to `step` until its result.
         fn send(self: *Self, index: u32, step: Step, command: commands.Command, now: u64) void {
             const wait = &self.waits[index];
-            assert(step != .free and step != .exchanging and step != .linking and step != .listing and step != .answered);
+            assert(step != .free and step != .exchanging and step != .linking and step != .listing);
+            assert(step != .choosing and step != .answered);
             assert(wait.step != .answered and wait.tag == 0);
             // Stopped: anything that needs Valkey is answered at once.
             if (self.driver_stopped) return self.settle(wait, .unavailable);
@@ -815,7 +911,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             switch (answer) {
                 .refused, .not_allowed, .forbidden => self.counts.refused += 1,
                 .unavailable => self.counts.unavailable += 1,
-                .redirect_eve, .page, .redirect_out, .characters_page, .see_home => {},
+                .redirect_eve, .page, .redirect_out, .characters_page, .see_home, .see_characters => {},
                 .redirect_home => self.counts.sessions += 1,
             }
         }
@@ -840,6 +936,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             }
             for (self.lists, 0..) |*listing, slot| {
                 if (listing.ended != null) self.onListed(slot);
+            }
+            for (self.choices, 0..) |*choice, slot| {
+                if (choice.ended != null) self.onChosen(slot, now);
             }
             // Strings in the driver's results stay valid until its next tick.
             var taken: u32 = 0;
@@ -897,7 +996,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const index = self.waitOf(done.tag) orelse return;
             const wait = &self.waits[index];
             assert(wait.step != .exchanging and wait.step != .linking and wait.step != .listing);
-            assert(wait.exchange == null);
+            assert(wait.step != .choosing and wait.exchange == null);
             wait.tag = 0;
             // Valkey down, slow or refusing: any step may work on a retry.
             const result = done.result catch return self.finish(index, .unavailable);
@@ -934,13 +1033,19 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     session.created(result) catch return self.finish(index, .unavailable);
                     self.finish(index, .redirect_home);
                 },
-                .looking_up => if (wait.route == .characters) self.onUserLookup(index, result, now) else self.onLookup(index, result),
+                .looking_up => if (wait.route == .home) self.onLookup(index, result) else self.onUserLookup(index, result, now),
+                .renaming => {
+                    // A session that ended since the lookup stays ended: home, logged out.
+                    const existed = session.renamed(result) catch return self.finish(index, .unavailable);
+                    wait.clear_session = !existed;
+                    self.finish(index, if (existed) .see_characters else .see_home);
+                },
                 .ending => {
                     // Whether or not the session was still there, none is now.
                     _ = session.loggedOut(result) catch return self.finish(index, .unavailable);
                     self.finish(index, .redirect_out);
                 },
-                .free, .exchanging, .linking, .listing, .answered => unreachable, // `waitOf` and the assert above.
+                .free, .exchanging, .linking, .listing, .choosing, .answered => unreachable, // `waitOf` and the asserts above.
             }
         }
 
@@ -965,11 +1070,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.clear_session == (wait.name_len == 0));
         }
 
-        /// The characters page's session: its user's list, or home when there is none,
-        /// clearing the cookie.
+        /// The session of the characters page or of a choice of main: its user's list or
+        /// choice, or home when there is none, clearing the cookie.
         fn onUserLookup(self: *Self, index: u32, result: commands.Result, now: u64) void {
             const wait = &self.waits[index];
-            assert(wait.route == .characters and wait.step == .looking_up);
+            assert(wait.route == .characters or wait.route == .choose_main);
+            assert(wait.step == .looking_up);
             assert(wait.tag == 0 and wait.listing == null);
             const found = session.holderOf(result) catch |err| switch (err) {
                 error.StoreRefused => return self.finish(index, .unavailable),
@@ -980,8 +1086,54 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 return self.finish(index, .see_home);
             };
             wait.user = holder.user;
+            if (wait.route == .choose_main) return self.startChoosing(index, now);
             self.startListing(index, now);
             assert(wait.step == .listing or wait.step == .answered);
+        }
+
+        /// Submits the job that makes the wait's character its user's main.
+        fn startChoosing(self: *Self, index: u32, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.step == .looking_up and wait.tag == 0);
+            assert(wait.user != 0 and wait.chosen != 0);
+            const storage = self.storage orelse return self.finish(index, .unavailable);
+            if (storage.stopping) return self.finish(index, .unavailable);
+            const slot = for (self.choices, 0..) |choice, at| {
+                if (choice.tag == null) break at;
+            } else return self.finish(index, .unavailable);
+            const choice = &self.choices[slot];
+            choice.job = .init(wait.user, wait.chosen);
+            const tag = self.nextTag(index);
+            storage.submitTimed(tag, choice.job.exchange(), now, list_timeout_ns) catch |err| switch (err) {
+                error.QueueFull => return self.finish(index, .unavailable),
+            };
+            choice.tag = tag;
+            wait.step = .choosing;
+            wait.tag = tag;
+            assert(choice.ended == null);
+        }
+
+        /// Hands the end of the choice in `slot` to its wait, if it still waits: the session
+        /// renamed for the new main, a refusal for a character not the user's, or a retry.
+        fn onChosen(self: *Self, slot: usize, now: u64) void {
+            const choice = &self.choices[slot];
+            const tag = choice.tag.?;
+            const ended_well = if (choice.ended.?) |_| choice.job.failure == null else |_| false;
+            if (choice.ended.?) |_| assert(choice.job.done or choice.job.failure != null) else |_| {}
+            const job = choice.job;
+            choice.* = .{};
+            const index = self.waitOf(tag) orelse return;
+            const wait = &self.waits[index];
+            assert(wait.step == .choosing and wait.route == .choose_main);
+            wait.tag = 0;
+            // Postgres down, slow or refusing: a retry may work.
+            if (!ended_well) return self.finish(index, .unavailable);
+            // A character that isn't the user's: nothing changed.
+            if (!job.chosen()) return self.finish(index, .refused);
+            const name = job.nameSlice();
+            const command = session.rename(wait.key[0..session.key_len], wait.user, name, &wait.value_text);
+            self.send(index, .renaming, command, now);
+            if (wait.step == .answered) self.queue(index);
         }
 
         /// Submits the job that reads the wait's user's characters.
@@ -1299,6 +1451,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     body = self.charactersPage(wait, &count);
                     break :characters .ok;
                 },
+                .see_characters => characters: {
+                    self.headers[count] = .{ .name = "Location", .value = characters_path };
+                    count += 1;
+                    break :characters .see_other;
+                },
                 .see_home => home: {
                     self.headers[count] = .{ .name = "Location", .value = home_path };
                     count += 1;
@@ -1424,6 +1581,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.exchanges) |exchange| if (exchange.tag != null) return false;
             for (self.links) |held| if (held.tag != null) return false;
             for (self.lists) |listing| if (listing.tag != null) return false;
+            for (self.choices) |choice| if (choice.tag != null) return false;
             // A signing key fetch still out writes into the cache's buffer.
             if (self.cache.fetching) return false;
             return self.driver.finished();
@@ -1431,13 +1589,13 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
     };
 }
 
-/// Whether `route` takes `method`: the login and the callback GET, the page GET and HEAD,
-/// and the logout POST, from its form.
+/// Whether `route` takes `method`: the login and the callback GET, the pages GET and HEAD,
+/// and the logout and the choice of main POST, from their forms.
 fn methodAllowed(route: Route, method: http_request.Method) bool {
     const allowed = switch (route) {
         .login, .callback => method == .get,
         .home, .characters => method == .get or method == .head,
-        .logout => method == .post,
+        .logout, .choose_main => method == .post,
     };
     // A 405 names exactly the methods the route takes.
     assert(allowed == listsMethod(allowedMethods(route), method));
@@ -1467,11 +1625,12 @@ fn allowedMethods(route: Route) []const u8 {
     const methods: []const u8 = switch (route) {
         .login, .callback => "GET",
         .home, .characters => "GET, HEAD",
-        .logout => "POST",
+        .logout, .choose_main => "POST",
     };
-    // Every route but the logout takes GET; the logout takes only POST.
-    assert(listsMethod(methods, .get) != (route == .logout));
-    assert(listsMethod(methods, .post) == (route == .logout));
+    // The form routes take only POST; every other route takes GET and never POST.
+    const form = route == .logout or route == .choose_main;
+    assert(listsMethod(methods, .get) != form);
+    assert(listsMethod(methods, .post) == form);
     return methods;
 }
 
@@ -1562,7 +1721,10 @@ const characters_list_start = html.markup("<ul>\n");
 const characters_main_start = html.markup("<li><strong>");
 const characters_main_end = html.markup("</strong> (main)</li>\n");
 const characters_alt_start = html.markup("<li>");
-const characters_alt_end = html.markup("</li>\n");
+const characters_choose_start = html.markup(" <form method=\"post\" action=\"/characters/main\"><button type=\"submit\" name=\"character\"");
+const characters_choose_end = html.markup(">Make main</button></form></li>\n");
+/// Digits in the largest character ID, an int8 above zero.
+const character_digits_max: u32 = 19;
 const characters_list_end = html.markup("</ul>\n");
 const characters_end = html.markup(
     \\<p><a href="/login">Add a character</a>: log in with it while logged in here.</p>
@@ -1571,10 +1733,11 @@ const characters_end = html.markup(
     \\</html>
     \\
 );
-/// The longest row: a main's markup and the longest name with every byte escaped at its
-/// longest.
-const characters_row_size_max: u32 = characters_main_start.trusted_bytes.len +
-    users.name_size_max * html.render.escape_expansion_max + characters_main_end.trusted_bytes.len;
+/// The longest row: an alt's markup with its button and the longest ID, and the longest name
+/// with every byte escaped at its longest.
+const characters_row_size_max: u32 = characters_alt_start.trusted_bytes.len +
+    users.name_size_max * html.render.escape_expansion_max + characters_choose_start.trusted_bytes.len +
+    " value=\"\"".len + character_digits_max + characters_choose_end.trusted_bytes.len;
 /// The longest characters page: its fixed parts, the longer sort link, and every row at
 /// its longest.
 const characters_page_size_max: u32 = characters_start.trusted_bytes.len +
@@ -1583,15 +1746,17 @@ const characters_page_size_max: u32 = characters_start.trusted_bytes.len +
     characters_list_end.trusted_bytes.len + characters_end.trusted_bytes.len;
 
 comptime {
-    assert(characters_alt_start.trusted_bytes.len + characters_alt_end.trusted_bytes.len <=
-        characters_main_start.trusted_bytes.len + characters_main_end.trusted_bytes.len);
+    assert(characters_main_start.trusted_bytes.len + characters_main_end.trusted_bytes.len <=
+        characters_alt_start.trusted_bytes.len + characters_choose_start.trusted_bytes.len + characters_choose_end.trusted_bytes.len);
+    assert(std.math.maxInt(i64) < std.math.pow(u64, 10, character_digits_max));
     assert(characters_none.trusted_bytes.len <=
         characters_list_start.trusted_bytes.len + characters_list_end.trusted_bytes.len + characters_row_size_max);
     assert(characters_page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
 }
 
-/// Writes the characters page into `buffer`: each of `rows` in order, the main marked, every
-/// name escaped, with a link that sorts the other way.
+/// Writes the characters page into `buffer`: each of `rows` in order, the main marked and
+/// every other with a button that makes it the main, every name escaped, with a link that
+/// sorts the other way.
 fn renderCharacters(buffer: []u8, rows: []const users.Listed, descending: bool) html.render.Error![]const u8 {
     assert(buffer.len == characters_page_size_max);
     assert(rows.len <= users.characters_per_user_max);
@@ -1602,17 +1767,52 @@ fn renderCharacters(buffer: []u8, rows: []const users.Listed, descending: bool) 
         try writer.raw(characters_none);
     } else {
         try writer.raw(characters_list_start);
-        for (rows) |*row| {
-            if (row.main) try writer.raw(characters_main_start) else try writer.raw(characters_alt_start);
-            try writer.text(row.nameSlice());
-            if (row.main) try writer.raw(characters_main_end) else try writer.raw(characters_alt_end);
-        }
+        for (rows) |*row| try renderRow(&writer, row);
         try writer.raw(characters_list_end);
     }
     try writer.raw(characters_end);
     const written = writer.written();
     assert(std.mem.endsWith(u8, written, "</html>\n"));
     return written;
+}
+
+/// Writes one row of the characters page: the main marked, or an alt with its button.
+fn renderRow(writer: *html.Writer, row: *const users.Listed) html.render.Error!void {
+    assert(row.id > 0 and row.id <= std.math.maxInt(i64));
+    assert(row.name_len > 0);
+    if (row.main) {
+        try writer.raw(characters_main_start);
+        try writer.text(row.nameSlice());
+        return writer.raw(characters_main_end);
+    }
+    try writer.raw(characters_alt_start);
+    try writer.text(row.nameSlice());
+    try writer.raw(characters_choose_start);
+    var digits: [character_digits_max]u8 = undefined;
+    // Digits only: nothing in them for the writer to escape.
+    try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{row.id}) catch unreachable);
+    try writer.raw(characters_choose_end);
+}
+
+/// The character a choice of main names: an int8 above zero in plain decimal, with no sign
+/// or leading zero; null for anything else. The query is the browser's: every check returns
+/// null, never asserts.
+fn characterOf(text: []const u8) ?u64 {
+    assert(text.len <= constants.http_request_size_max);
+    if (text.len == 0 or text.len > character_digits_max or text[0] == '0') return null;
+    for (text) |byte| if (!std.ascii.isDigit(byte)) return null;
+    const value = std.fmt.parseInt(u64, text, 10) catch return null;
+    if (value > std.math.maxInt(i64)) return null;
+    assert(value > 0);
+    return value;
+}
+
+test "login: a choice of main names a character as plain decimal, an int8 above zero" {
+    try std.testing.expectEqual(@as(?u64, 90000001), characterOf("90000001"));
+    try std.testing.expectEqual(@as(?u64, 1), characterOf("1"));
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(i64)), characterOf("9223372036854775807"));
+    const refused = [_][]const u8{ "", "0", "01", "-1", "+1", "1a", " 1", "9223372036854775808", "99999999999999999999", "1.0" };
+    for (refused) |text| try std.testing.expectEqual(@as(?u64, null), characterOf(text));
 }
 
 /// Writes "Basic " and base64 of "id:secret" (RFC 6749, section 2.3.1: both are unreserved
