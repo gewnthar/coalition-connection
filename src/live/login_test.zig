@@ -281,6 +281,8 @@ test "login: each route takes only its methods, and other paths aren't theirs" {
     try testing.expectEqual(login_type.Route.home, f.login.match("/?a=1").?);
     try testing.expectEqual(login_type.Route.logout, f.login.match("/logout").?);
     try testing.expectEqual(login_type.Route.characters, f.login.match("/characters?sort=desc").?);
+    try testing.expectEqual(login_type.Route.choose_main, f.login.match("/characters/main").?);
+    try testing.expectEqual(login_type.Route.remove_character, f.login.match("/characters/remove").?);
     try testing.expectEqual(@as(?login_type.Route, null), f.login.match("/characters/"));
     const others = [_][]const u8{ "/login/", "/Login", "/logout/", "/sso/callback/", "/sso", "//", "/index.html", "*" };
     for (others) |target| try testing.expectEqual(@as(?login_type.Route, null), f.login.match(target));
@@ -861,10 +863,13 @@ test "login: a wait abandoned while its link is out drops the job's end, and the
 /// The planted session's Cookie line, and a request for `target` carrying it.
 const planted_cookie = "Cookie: __Host-session=" ++ planted_id ++ "\r\n";
 
-/// An alt's row on the characters page, with the button that makes it the main.
+/// An alt's row on the characters page, with the buttons that make it the main and remove it.
 fn altRow(comptime name: []const u8, comptime id: []const u8) []const u8 {
     return comptime "<li>" ++ name ++ " <form method=\"post\" action=\"/characters/main\">" ++
-        "<button type=\"submit\" name=\"character\" value=\"" ++ id ++ "\">Make main</button></form></li>\n";
+        "<button type=\"submit\" name=\"character\" value=\"" ++ id ++ "\">Make main</button></form>" ++
+        " <form method=\"post\" action=\"/characters/remove\"><label><input type=\"checkbox\" name=\"confirm\" " ++
+        "value=\"yes\" required> Confirm</label> <button type=\"submit\" name=\"character\" value=\"" ++ id ++
+        "\">Remove</button></form></li>\n";
 }
 
 fn listsFree(f: *const Fixture) bool {
@@ -1381,4 +1386,102 @@ test "login: a choice that times out with its job out frees the slot when the jo
         try testing.expectEqual(@as(u32, 0), f.step());
     }
     try testing.expectEqual(stale_before + 1, f.login.counts.stale);
+}
+
+/// A removal as the characters page's button posts it, with `origin` and `cookie` lines (or
+/// empty) and `form` as its body.
+fn removeText(buffer: *[512]u8, origin: []const u8, cookie: []const u8, form: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "POST /characters/remove HTTP/1.1\r\nHost: a\r\n{s}{s}" ++
+        "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n{s}", .{ origin, cookie, form.len, form });
+}
+
+test "login: removing a confirmed alt takes it and its token, and the page shows it gone" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000002, user, "hashB", "Bob Cee"));
+    f.world.users.plantToken(90000002);
+    var buffer: [512]u8 = undefined;
+    const form = "confirm=yes&character=90000002";
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, try removeText(&buffer, site_origin, planted_cookie, form)));
+    try testing.expectEqualStrings("/characters", f.field("Location: ").?);
+    try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    try testing.expectEqualStrings("no-store", f.field("Cache-Control: ").?);
+    try testing.expect(f.world.users.characterRow(90000002) == null);
+    try testing.expectEqual(@as(u32, 0), f.world.users.tokenCount());
+    try testing.expectEqual(@as(i64, 90000001), f.world.users.userRow(user).?.main);
+    // The session still names the main: a removal renames nothing.
+    try testing.expect(std.mem.endsWith(u8, f.world.valueOf(&session.keyFor(&planted_id)).?, " Ann Bee"));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    try testing.expect(std.mem.find(u8, body(&f), "<ul>\n<li><strong>Ann Bee</strong> (main)</li>\n</ul>\n") != null);
+    // The same removal again finds nothing to remove: 400.
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(2, try removeText(&buffer, site_origin, planted_cookie, "character=90000002&confirm=yes")));
+    try testing.expectEqual(@as(u64, 2), f.login.counts.removals);
+    try testing.expectEqual(@as(u64, 0), f.login.counts.choices);
+    try testing.expectEqual(@as(u32, 0), f.login.activeCount());
+    try testing.expect(choicesFree(&f));
+}
+
+test "login: a removal from another site, unconfirmed, of the main, or of no character of the user's changes nothing" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000002, user, "hashB", "Bob Cee"));
+    const other = f.world.users.newUser(90000004).?;
+    try testing.expect(f.world.users.link(90000004, other, "hashO", "Abe Other"));
+    var buffer: [512]u8 = undefined;
+    // No Origin, or another site's: 403, before the body or the cookie is read.
+    for ([_][]const u8{ "", "Origin: https://evil.example\r\n" }) |origin| {
+        try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, try removeText(&buffer, origin, planted_cookie, "confirm=yes&character=90000002")));
+        // The Origin is checked before the body: a bad body from another site is 403 too.
+        try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, try removeText(&buffer, origin, planted_cookie, "x")));
+    }
+    // No character ID, or no confirmation: 400, before the cookie is read.
+    const forms = [_][]const u8{
+        "",                            "confirm=yes",                                "character=90000002",
+        "character=90000002&confirm=", "character=90000002&confirm=no",              "character=90000002&confirm=YES",
+        "character=0&confirm=yes",     "character=90000002&confirm=yes&confirm=yes", "character=x&confirm=yes",
+    };
+    for (forms) |form| {
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(1, try removeText(&buffer, site_origin, "Cookie: __Host-session=bad\r\n", form)));
+        try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    }
+    // The main, another user's character, or one nobody holds: 400 after the job.
+    for ([_][]const u8{ "confirm=yes&character=90000001", "confirm=yes&character=90000004", "confirm=yes&character=90000009" }) |form| {
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(2, try removeText(&buffer, site_origin, planted_cookie, form)));
+    }
+    try testing.expectEqual(@as(u32, 2), f.world.users.countOf(user));
+    try testing.expectEqual(@as(u32, 1), f.world.users.countOf(other));
+    try testing.expectEqual(@as(i64, 90000001), f.world.users.userRow(user).?.main);
+    try testing.expectEqual(@as(u64, 4 + forms.len + 3), f.login.counts.removals);
+    // No session: home; a garbled cookie goes too.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(3, try removeText(&buffer, site_origin, "", "confirm=yes&character=90000002")));
+    try testing.expectEqualStrings("/", f.field("Location: ").?);
+    try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(3, try removeText(&buffer, site_origin, "Cookie: __Host-session=bad\r\n", "confirm=yes&character=90000002")));
+    try testing.expectEqualStrings(session.clear_cookie, f.field("Set-Cookie: ").?);
+    try testing.expectEqual(@as(u32, 2), f.world.users.countOf(user));
+    // Only POST.
+    try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(3, "GET /characters/remove HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expectEqualStrings("POST", f.field("Allow: ").?);
+    try testing.expect(choicesFree(&f));
+}
+
+test "login: with Postgres refusing a removal, it is answered 503 and the character stays" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000002, user, "hashB", "Bob Cee"));
+    var buffer: [512]u8 = undefined;
+    const text = try removeText(&buffer, site_origin, planted_cookie, "confirm=yes&character=90000002");
+    f.world.users.refuse_remove = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, text));
+    try testing.expectEqual(@as(u32, 2), f.world.users.countOf(user));
+    try testing.expect(choicesFree(&f));
+    // The retry works.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(1, text));
+    try testing.expectEqual(@as(u32, 1), f.world.users.countOf(user));
 }

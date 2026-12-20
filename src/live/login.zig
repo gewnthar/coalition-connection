@@ -42,7 +42,9 @@
 //!   it. With no session it sends the browser home (303), clearing a cookie that names
 //!   none. The list is held from the job's submission until its page is written, even
 //!   when its wait ends first. Each character but the main has a button that posts it to
-//!   `/characters/main`.
+//!   `/characters/main`, and one beside a required "Confirm" box that posts it to
+//!   `/characters/remove`. The main has neither: it can't be removed until another
+//!   character is made main.
 //!
 //!   `/characters/main` takes only a POST, from those buttons, with the character in its
 //!   form body (`character=<id>`). Like the logout it is refused 403 unless its Origin is
@@ -57,6 +59,15 @@
 //!   and so does this one when the main is made but the rename never runs (the wait
 //!   abandoned or timed out, or Valkey failing it, which answers 503 so a retry renames).
 //!
+//!   `/characters/remove` is the same but for its job: a POST from the characters page,
+//!   refused 403 unless its Origin is the site's, then 400 unless the body names a
+//!   character ID and carries the confirmation (`confirm=yes`, the box the browser makes
+//!   the pilot tick). After the session's lookup, the job removes the character and its
+//!   stored tokens when it is the user's and not their main (400 when it is the main,
+//!   isn't theirs, or the user has no main, changing nothing), and the browser goes to the characters page (303).
+//!   The session's name is the main's, which a removal never changes, so nothing is
+//!   renamed.
+//!
 //! Each waiting request is a small step machine in a fixed table: one wait per connection
 //! table entry, by the entry's index, so the server never runs out of them. A step sends one
 //! Valkey command, one exchange or one Postgres job and waits for its result under a tag
@@ -68,7 +79,7 @@
 //! EVE, a character another user holds or a user at the cap), 503 for anything that may work on a retry (Valkey,
 //! SSO or Postgres down or slow, the signing keys not loaded, every exchange or job in use,
 //! a link that lost a race), 405 for a method the route doesn't take, and 403 for a
-//! logout or a choice of main from another site. A wait still running
+//! logout, a choice of main or a removal from another site. A wait still running
 //! `Settings.timeout_ns` after its request is answered 503; every step ends by itself well
 //! before (constants.zig), so this only catches a step that never ends. Every answer says Cache-Control: no-store, and
 //! every callback answer clears the login cookie but a 503 before the login was claimed,
@@ -166,6 +177,8 @@ pub const logout_path = "/logout";
 pub const characters_path = "/characters";
 /// Where the characters page's buttons post the character to make the main.
 pub const choose_path = "/characters/main";
+/// Where the characters page's buttons post the character to remove.
+pub const remove_path = "/characters/remove";
 /// How long a list job may run on its connection: its one statement.
 const list_timeout_ns = constants.postgres_query_timeout_ns;
 /// Where a wait's tag keeps its turn: above the 16 bits of its index.
@@ -215,14 +228,15 @@ comptime {
     assert(choices_max > 0 and choices_max <= std.math.maxInt(u8));
 }
 
-pub const Route = enum(u8) { login, callback, home, logout, characters, choose_main };
+pub const Route = enum(u8) { login, callback, home, logout, characters, choose_main, remove_character };
 
 pub const SettingsError = authorize.SettingsError || error{
     ClientSecretEmpty,
     ClientSecretTooLong,
     /// The secret holds a character other than a letter, a digit, `-`, `.`, `_` or `~`.
     ClientSecretInvalid,
-    /// The callback URL's path is "/", "/login", "/logout", "/characters", "/characters/main", or holds a character other
+    /// The callback URL's path is "/", "/login", "/logout", "/characters", "/characters/main",
+    /// "/characters/remove", or holds a character other
     /// than a letter, a digit, `/`, `-`, `.`, `_` or `~`, or a "." segment: no request
     /// could reach it.
     CallbackPathInvalid,
@@ -233,8 +247,8 @@ pub const Settings = struct {
     client_secret: []const u8,
     /// The callback URL's path: where EVE sends the browser back.
     callback_path: []const u8,
-    /// The callback URL's scheme and host ("https://example.org"): the Origin a logout or a
-    /// choice of main must carry.
+    /// The callback URL's scheme and host ("https://example.org"): the Origin a logout, a
+    /// choice of main or a removal must carry.
     origin: []const u8,
     /// Scopes every login asks for; none yet, as the login only names the character.
     scopes: []const []const u8 = &.{},
@@ -280,7 +294,7 @@ fn callbackPath(url: []const u8) SettingsError![]const u8 {
     const end = std.mem.findScalar(u8, rest, '?') orelse rest.len;
     if (end < start) return error.CallbackPathInvalid; // A query before any path.
     const path = rest[start..end];
-    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path };
+    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path, remove_path };
     for (taken) |route_path| if (std.mem.eql(u8, path, route_path)) return error.CallbackPathInvalid;
     for (path, 0..) |byte, index| {
         if (byte != '/' and !isUnreserved(byte)) return error.CallbackPathInvalid;
@@ -334,7 +348,8 @@ pub const Step = enum(u8) {
     ending,
     /// `/characters`: the user's characters being read from Postgres.
     listing,
-    /// `/characters/main`: the chosen character being made the main in Postgres.
+    /// `/characters/main` or `/characters/remove`: the chosen character being made the main,
+    /// or removed, in Postgres.
     choosing,
     /// `/characters/main`: the session taking the new main's name, keeping its expiry.
     renaming,
@@ -353,7 +368,7 @@ pub const Answer = enum(u8) {
     not_allowed,
     /// 200: the page, naming the session's character if the wait holds one.
     page,
-    /// 403: a logout or a choice of main whose Origin isn't the site's.
+    /// 403: a logout, a choice of main or a removal whose Origin isn't the site's.
     forbidden,
     /// 303 home, clearing the session's cookie: logged out.
     redirect_out,
@@ -361,7 +376,7 @@ pub const Answer = enum(u8) {
     characters_page,
     /// 303 home: no session to list characters for; the cookie goes if it named none.
     see_home,
-    /// 303 to the characters page: the main is chosen.
+    /// 303 to the characters page: the main is chosen, or the character removed.
     see_characters,
     /// 503: something that may work on a retry failed.
     unavailable,
@@ -383,7 +398,7 @@ const Wait = struct {
     descending: bool = false,
     /// The characters page: the list slot it holds once its job ended, until released.
     listing: ?u8 = null,
-    /// A choice of main: the character it names.
+    /// A choice of main or a removal: the character it names.
     chosen: u64 = 0,
     /// The callback's request named a session (`old_session`) to delete before the new one.
     replaces: bool = false,
@@ -473,7 +488,7 @@ const Listing = struct {
     }
 };
 
-/// One choice of main, held from its job's submission until the driver hands its end back
+/// One choice of main or removal, held from its job's submission until the driver hands its end back
 /// and the login's next tick takes it, even when its wait has ended since.
 const Choice = struct {
     tag: ?u64 = null,
@@ -498,6 +513,7 @@ pub const Counts = struct {
     logouts: u64 = 0,
     characters: u64 = 0,
     choices: u64 = 0,
+    removals: u64 = 0,
     sessions: u64 = 0,
     refused: u64 = 0,
     unavailable: u64 = 0,
@@ -693,6 +709,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (std.mem.eql(u8, path, logout_path)) return .logout;
             if (std.mem.eql(u8, path, characters_path)) return .characters;
             if (std.mem.eql(u8, path, choose_path)) return .choose_main;
+            if (std.mem.eql(u8, path, remove_path)) return .remove_character;
             if (std.mem.eql(u8, path, self.settings.callback_path)) return .callback;
             return null;
         }
@@ -715,6 +732,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .logout => self.counts.logouts += 1,
                 .characters => self.counts.characters += 1,
                 .choose_main => self.counts.choices += 1,
+                .remove_character => self.counts.removals += 1,
             }
             wait.head = request.method == .head;
             if (!methodAllowed(route, request.method)) {
@@ -725,7 +743,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .home => self.startHome(index, request, now),
                 .logout => self.startLogout(index, request, now),
                 .characters => self.startCharacters(index, request, now),
-                .choose_main => self.startChooseMain(index, request, body, now),
+                .choose_main, .remove_character => self.startChoice(index, request, body, now),
             }
             assert(wait.step != .free);
             return wait.step == .answered;
@@ -832,18 +850,24 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             return std.ascii.eqlIgnoreCase(origin, self.settings.origin);
         }
 
-        /// `/characters/main`, posted with `character=<id>` from the characters page: refused
-        /// unless the Origin is the site's, 400 for a character that can't be an ID, home at
-        /// once when no session cookie names a session, or else the session's lookup, for
-        /// its user.
-        fn startChooseMain(self: *Self, index: u32, request: *const http_request.Request, body: []const u8, now: u64) void {
+        /// `/characters/main` or `/characters/remove`, posted with `character=<id>` from the
+        /// characters page (a removal with `confirm=yes` too): refused unless the Origin is
+        /// the site's, 400 for a character that can't be an ID or a removal not confirmed,
+        /// home at once when no session cookie names a session, or else the session's
+        /// lookup, for its user.
+        fn startChoice(self: *Self, index: u32, request: *const http_request.Request, body: []const u8, now: u64) void {
             const wait = &self.waits[index];
-            assert(wait.route == .choose_main and wait.step == .free);
-            assert(wait.chosen == 0 and !wait.clear_session);
+            assert(wait.route == .choose_main or wait.route == .remove_character);
+            assert(wait.step == .free and wait.chosen == 0 and !wait.clear_session);
             if (!self.sameOrigin(request)) return self.settle(wait, .forbidden);
-            // The form's body, as a browser encodes it: "character=<digits>".
+            // The form's body, as a browser encodes it: "character=<digits>", and for a
+            // removal "confirm=yes" from its required box.
             const text = (queryValue(body, "character") catch null) orelse return self.settle(wait, .refused);
             wait.chosen = characterOf(text) orelse return self.settle(wait, .refused);
+            if (wait.route == .remove_character) {
+                const confirm = (queryValue(body, "confirm") catch null) orelse return self.settle(wait, .refused);
+                if (!std.mem.eql(u8, confirm, "yes")) return self.settle(wait, .refused);
+            }
             const found = session.idFromCookies(request.header("Cookie") orelse "") catch {
                 wait.clear_session = true;
                 return self.settle(wait, .see_home);
@@ -1070,11 +1094,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.clear_session == (wait.name_len == 0));
         }
 
-        /// The session of the characters page or of a choice of main: its user's list or
-        /// choice, or home when there is none, clearing the cookie.
+        /// The session of the characters page, a choice of main or a removal: its user's
+        /// list or choice, or home when there is none, clearing the cookie.
         fn onUserLookup(self: *Self, index: u32, result: commands.Result, now: u64) void {
             const wait = &self.waits[index];
-            assert(wait.route == .characters or wait.route == .choose_main);
+            assert(wait.route == .characters or wait.route == .choose_main or wait.route == .remove_character);
             assert(wait.step == .looking_up);
             assert(wait.tag == 0 and wait.listing == null);
             const found = session.holderOf(result) catch |err| switch (err) {
@@ -1086,12 +1110,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 return self.finish(index, .see_home);
             };
             wait.user = holder.user;
-            if (wait.route == .choose_main) return self.startChoosing(index, now);
+            if (wait.route != .characters) return self.startChoosing(index, now);
             self.startListing(index, now);
             assert(wait.step == .listing or wait.step == .answered);
         }
 
-        /// Submits the job that makes the wait's character its user's main.
+        /// Submits the job that makes the wait's character its user's main, or removes it.
         fn startChoosing(self: *Self, index: u32, now: u64) void {
             const wait = &self.waits[index];
             assert(wait.step == .looking_up and wait.tag == 0);
@@ -1102,7 +1126,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 if (choice.tag == null) break at;
             } else return self.finish(index, .unavailable);
             const choice = &self.choices[slot];
-            choice.job = .init(wait.user, wait.chosen);
+            const action: choose_type.Action = if (wait.route == .remove_character) .remove else .make_main;
+            choice.job = .init(action, wait.user, wait.chosen);
             const tag = self.nextTag(index);
             storage.submitTimed(tag, choice.job.exchange(), now, list_timeout_ns) catch |err| switch (err) {
                 error.QueueFull => return self.finish(index, .unavailable),
@@ -1114,7 +1139,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         }
 
         /// Hands the end of the choice in `slot` to its wait, if it still waits: the session
-        /// renamed for the new main, a refusal for a character not the user's, or a retry.
+        /// renamed for the new main, the characters page after a removal, a refusal for a
+        /// character the statement couldn't act on, or a retry.
         fn onChosen(self: *Self, slot: usize, now: u64) void {
             const choice = &self.choices[slot];
             const tag = choice.tag.?;
@@ -1124,12 +1150,16 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             choice.* = .{};
             const index = self.waitOf(tag) orelse return;
             const wait = &self.waits[index];
-            assert(wait.step == .choosing and wait.route == .choose_main);
+            assert(wait.step == .choosing);
+            assert(wait.route == .choose_main or wait.route == .remove_character);
             wait.tag = 0;
             // Postgres down, slow or refusing: a retry may work.
             if (!ended_well) return self.finish(index, .unavailable);
-            // A character that isn't the user's: nothing changed.
+            // A character that isn't the user's, or for a removal their main: nothing changed.
             if (!job.chosen()) return self.finish(index, .refused);
+            assert((job.action == .remove) == (wait.route == .remove_character));
+            // A removal leaves the main, and so the session's name, as it was.
+            if (job.action == .remove) return self.finish(index, .see_characters);
             const name = job.nameSlice();
             const command = session.rename(wait.key[0..session.key_len], wait.user, name, &wait.value_text);
             self.send(index, .renaming, command, now);
@@ -1590,12 +1620,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
 }
 
 /// Whether `route` takes `method`: the login and the callback GET, the pages GET and HEAD,
-/// and the logout and the choice of main POST, from their forms.
+/// and the logout, the choice of main and the removal POST, from their forms.
 fn methodAllowed(route: Route, method: http_request.Method) bool {
     const allowed = switch (route) {
         .login, .callback => method == .get,
         .home, .characters => method == .get or method == .head,
-        .logout, .choose_main => method == .post,
+        .logout, .choose_main, .remove_character => method == .post,
     };
     // A 405 names exactly the methods the route takes.
     assert(allowed == listsMethod(allowedMethods(route), method));
@@ -1625,10 +1655,10 @@ fn allowedMethods(route: Route) []const u8 {
     const methods: []const u8 = switch (route) {
         .login, .callback => "GET",
         .home, .characters => "GET, HEAD",
-        .logout, .choose_main => "POST",
+        .logout, .choose_main, .remove_character => "POST",
     };
     // The form routes take only POST; every other route takes GET and never POST.
-    const form = route == .logout or route == .choose_main;
+    const form = route == .logout or route == .choose_main or route == .remove_character;
     assert(listsMethod(methods, .get) != form);
     assert(listsMethod(methods, .post) == form);
     return methods;
@@ -1722,7 +1752,11 @@ const characters_main_start = html.markup("<li><strong>");
 const characters_main_end = html.markup("</strong> (main)</li>\n");
 const characters_alt_start = html.markup("<li>");
 const characters_choose_start = html.markup(" <form method=\"post\" action=\"/characters/main\"><button type=\"submit\" name=\"character\"");
-const characters_choose_end = html.markup(">Make main</button></form></li>\n");
+const characters_choose_end = html.markup(">Make main</button></form>");
+const characters_remove_start = html.markup(" <form method=\"post\" action=\"/characters/remove\">" ++
+    "<label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required> Confirm</label> " ++
+    "<button type=\"submit\" name=\"character\"");
+const characters_remove_end = html.markup(">Remove</button></form></li>\n");
 /// Digits in the largest character ID, an int8 above zero.
 const character_digits_max: u32 = 19;
 const characters_list_end = html.markup("</ul>\n");
@@ -1733,11 +1767,13 @@ const characters_end = html.markup(
     \\</html>
     \\
 );
-/// The longest row: an alt's markup with its button and the longest ID, and the longest name
-/// with every byte escaped at its longest.
+/// The longest row: an alt's markup with its two buttons, each with the longest ID, and the
+/// longest name with every byte escaped at its longest.
 const characters_row_size_max: u32 = characters_alt_start.trusted_bytes.len +
-    users.name_size_max * html.render.escape_expansion_max + characters_choose_start.trusted_bytes.len +
-    " value=\"\"".len + character_digits_max + characters_choose_end.trusted_bytes.len;
+    users.name_size_max * html.render.escape_expansion_max +
+    characters_choose_start.trusted_bytes.len + characters_choose_end.trusted_bytes.len +
+    characters_remove_start.trusted_bytes.len + characters_remove_end.trusted_bytes.len +
+    2 * (" value=\"\"".len + character_digits_max);
 /// The longest characters page: its fixed parts, the longer sort link, and every row at
 /// its longest.
 const characters_page_size_max: u32 = characters_start.trusted_bytes.len +
@@ -1747,7 +1783,8 @@ const characters_page_size_max: u32 = characters_start.trusted_bytes.len +
 
 comptime {
     assert(characters_main_start.trusted_bytes.len + characters_main_end.trusted_bytes.len <=
-        characters_alt_start.trusted_bytes.len + characters_choose_start.trusted_bytes.len + characters_choose_end.trusted_bytes.len);
+        characters_alt_start.trusted_bytes.len + characters_choose_start.trusted_bytes.len + characters_choose_end.trusted_bytes.len +
+            characters_remove_start.trusted_bytes.len + characters_remove_end.trusted_bytes.len);
     assert(std.math.maxInt(i64) < std.math.pow(u64, 10, character_digits_max));
     assert(characters_none.trusted_bytes.len <=
         characters_list_start.trusted_bytes.len + characters_list_end.trusted_bytes.len + characters_row_size_max);
@@ -1755,7 +1792,7 @@ comptime {
 }
 
 /// Writes the characters page into `buffer`: each of `rows` in order, the main marked and
-/// every other with a button that makes it the main, every name escaped, with a link that
+/// every other with buttons that make it the main or remove it, every name escaped, with a link that
 /// sorts the other way.
 fn renderCharacters(buffer: []u8, rows: []const users.Listed, descending: bool) html.render.Error![]const u8 {
     assert(buffer.len == characters_page_size_max);
@@ -1776,7 +1813,7 @@ fn renderCharacters(buffer: []u8, rows: []const users.Listed, descending: bool) 
     return written;
 }
 
-/// Writes one row of the characters page: the main marked, or an alt with its button.
+/// Writes one row of the characters page: the main marked, or an alt with its two buttons.
 fn renderRow(writer: *html.Writer, row: *const users.Listed) html.render.Error!void {
     assert(row.id > 0 and row.id <= std.math.maxInt(i64));
     assert(row.name_len > 0);
@@ -1787,11 +1824,15 @@ fn renderRow(writer: *html.Writer, row: *const users.Listed) html.render.Error!v
     }
     try writer.raw(characters_alt_start);
     try writer.text(row.nameSlice());
-    try writer.raw(characters_choose_start);
     var digits: [character_digits_max]u8 = undefined;
     // Digits only: nothing in them for the writer to escape.
-    try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{row.id}) catch unreachable);
+    const id = std.fmt.bufPrint(&digits, "{d}", .{row.id}) catch unreachable;
+    try writer.raw(characters_choose_start);
+    try writer.attribute("value", id);
     try writer.raw(characters_choose_end);
+    try writer.raw(characters_remove_start);
+    try writer.attribute("value", id);
+    try writer.raw(characters_remove_end);
 }
 
 /// The character a choice of main names: an int8 above zero in plain decimal, with no sign

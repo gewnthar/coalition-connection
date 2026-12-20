@@ -1,20 +1,22 @@
-//! Choosing a user's main (roadmap core 36, part 2): one Postgres job that runs
-//! `ChooseMain` for a user and the character they picked.
+//! A choice on the characters page (roadmap core 36, part 2): one Postgres job that runs
+//! `ChooseMain` or `RemoveCharacter` for a user and the character they picked.
 //!
 //! Job:
-//!   Run the one statement and keep the name it returns: the new main's, which the
-//!   caller writes into the user's session. A character that isn't the user's returns no
-//!   row and changes nothing; the job then ends with `chosen` false, not an error, since
-//!   the request named a character it can't choose. A refused statement ends the job at
-//!   the ReadyForQuery that follows, so the connection stays in use.
+//!   Run the one statement and keep the name it returns: for `make_main`, the new main's,
+//!   which the caller writes into the user's session; for `remove`, the removed
+//!   character's. A character the statement can't act on (not the user's, or for `remove`
+//!   their main) returns no row and changes nothing; the job then ends with `chosen` false,
+//!   not an error, since the request named a character it can't act on. A refused
+//!   statement ends the job at the ReadyForQuery that follows, so the connection stays in
+//!   use.
 //!
 //! Inputs:
-//!   The user the request's session names and the character the request names; the
-//!   backend's answers, one message at a time (the name read back is untrusted: parsed
+//!   The action, the user the request's session names and the character the request names;
+//!   the backend's answers, one message at a time (the name read back is untrusted: parsed
 //!   with a named error).
 //!
 //! Outputs:
-//!   Once the job ends well, `chosen`, and the main's name when it is true. On any
+//!   Once the job ends well, `chosen`, and the character's name when it is true. On any
 //!   failure, `failure` (and `sqlstate` for a refused statement) says why.
 //!
 //! Like the list job (list.zig), the job is a driver `Exchange` whose context is this
@@ -36,7 +38,16 @@ pub const Error = users.Error || query.Error || error{
     QueryRefused,
 };
 
+/// What a choice does to the character it names.
+pub const Action = enum(u8) {
+    /// Make it the user's main (`ChooseMain`).
+    make_main,
+    /// Remove it from the user, unless it is their main (`RemoveCharacter`).
+    remove,
+};
+
 pub const Choose = struct {
+    action: Action,
     user: UserId,
     character: u64,
     query: query.Query = undefined,
@@ -46,10 +57,10 @@ pub const Choose = struct {
     sqlstate: ?[5]u8 = null,
     failure: ?Error = null,
 
-    pub fn init(user: UserId, character: u64) Choose {
+    pub fn init(action: Action, user: UserId, character: u64) Choose {
         assert(user > 0 and user <= std.math.maxInt(i64));
         assert(character > 0 and character <= std.math.maxInt(i64));
-        return .{ .user = user, .character = character };
+        return .{ .action = action, .user = user, .character = character };
     }
 
     /// The job to submit. `self` must stay put until the driver ends it.
@@ -59,14 +70,15 @@ pub const Choose = struct {
         return .{ .context = self, .start = start, .receive = receive };
     }
 
-    /// Whether the character was the user's, and is now their main; once the job ended well.
+    /// Whether the statement acted: the character was the user's and is now their main, or
+    /// was an alt of theirs and is now removed; once the job ended well.
     pub fn chosen(self: *const Choose) bool {
         assert(self.done and self.failure == null);
         assert(self.name_len <= users.name_size_max);
         return self.name_len > 0;
     }
 
-    /// The new main's name, once `chosen`.
+    /// The character's name, once `chosen`: the new main's, or the removed character's.
     pub fn nameSlice(self: *const Choose) []const u8 {
         assert(self.chosen());
         assert(self.name_len <= users.name_size_max);
@@ -77,7 +89,10 @@ pub const Choose = struct {
         const self: *Choose = @ptrCast(@alignCast(context));
         assert(!self.done and self.name_len == 0);
         const parameters = users.chooseParameters(self.user, self.character) catch |err| return self.fail(err);
-        self.query = query.startExtended(writer, users.ChooseMain, &parameters) catch |err| return self.fail(err);
+        self.query = switch (self.action) {
+            .make_main => query.startExtended(writer, users.ChooseMain, &parameters),
+            .remove => query.startExtended(writer, users.RemoveCharacter, &parameters),
+        } catch |err| return self.fail(err);
         assert(self.query.state == .awaiting_parse);
         assert(writer.written().len > 0);
     }
@@ -161,13 +176,13 @@ test "choose: one of the user's characters becomes their main, and its name come
     const user = store.newUser(90000001).?;
     try testing.expect(store.link(90000001, user, "h", "Ann Bee"));
     try testing.expect(store.link(90000002, user, "h", "Bob Cee"));
-    var job: Choose = .init(@intCast(user), 90000002);
+    var job: Choose = .init(.make_main, @intCast(user), 90000002);
     try runJob(&store, &job);
     try testing.expect(job.chosen());
     try testing.expectEqualStrings("Bob Cee", job.nameSlice());
     try testing.expectEqual(@as(i64, 90000002), store.userRow(user).?.main);
     // Choosing the main again changes nothing and names it.
-    var again: Choose = .init(@intCast(user), 90000002);
+    var again: Choose = .init(.make_main, @intCast(user), 90000002);
     try runJob(&store, &again);
     try testing.expectEqualStrings("Bob Cee", again.nameSlice());
 }
@@ -179,7 +194,7 @@ test "choose: another user's character, or none, changes nothing" {
     const other = store.newUser(90000003).?;
     try testing.expect(store.link(90000003, other, "h", "Cid Dee"));
     for ([_]u64{ 90000003, 90000009 }) |character| {
-        var job: Choose = .init(@intCast(user), character);
+        var job: Choose = .init(.make_main, @intCast(user), character);
         try runJob(&store, &job);
         try testing.expect(job.done and job.failure == null);
         try testing.expect(!job.chosen());
@@ -187,7 +202,7 @@ test "choose: another user's character, or none, changes nothing" {
         try testing.expectEqual(@as(i64, 90000003), store.userRow(other).?.main);
     }
     // A user Postgres doesn't hold chooses nothing either.
-    var gone: Choose = .init(@intCast(other + 1), 90000001);
+    var gone: Choose = .init(.make_main, @intCast(other + 1), 90000001);
     try runJob(&store, &gone);
     try testing.expect(!gone.chosen());
 }
@@ -195,22 +210,69 @@ test "choose: another user's character, or none, changes nothing" {
 test "choose: a refused statement ends the job with its SQLSTATE" {
     var store: stand_in.Users = .{};
     store.refuse_choose = true;
-    var job: Choose = .init(7, 90000001);
+    var job: Choose = .init(.make_main, 7, 90000001);
     try runJob(&store, &job);
     try testing.expect(job.done);
     try testing.expectEqual(@as(?Error, error.QueryRefused), job.failure);
     try testing.expectEqualStrings("57014", &job.sqlstate.?);
 }
 
+test "choose: removing an alt deletes it and its token, and names it" {
+    var store: stand_in.Users = .{};
+    const user = store.newUser(90000001).?;
+    try testing.expect(store.link(90000001, user, "h", "Ann Bee"));
+    try testing.expect(store.link(90000002, user, "h", "Bob Cee"));
+    store.plantToken(90000002);
+    try testing.expectEqual(@as(u32, 1), store.tokenCount());
+    var job: Choose = .init(.remove, @intCast(user), 90000002);
+    try runJob(&store, &job);
+    try testing.expect(job.chosen());
+    try testing.expectEqualStrings("Bob Cee", job.nameSlice());
+    try testing.expect(store.characterRow(90000002) == null);
+    try testing.expectEqual(@as(u32, 0), store.tokenCount());
+    try testing.expectEqual(@as(i64, 90000001), store.userRow(user).?.main);
+    try testing.expectEqual(@as(u32, 1), store.countOf(user));
+}
+
+test "choose: the main, another user's character, or none, is never removed" {
+    var store: stand_in.Users = .{};
+    const user = store.newUser(90000001).?;
+    try testing.expect(store.link(90000001, user, "h", "Ann Bee"));
+    try testing.expect(store.link(90000002, user, "h", "Bob Cee"));
+    const other = store.newUser(90000003).?;
+    try testing.expect(store.link(90000003, other, "h", "Cid Dee"));
+    for ([_]u64{ 90000001, 90000003, 90000009 }) |character| {
+        var job: Choose = .init(.remove, @intCast(user), character);
+        try runJob(&store, &job);
+        try testing.expect(job.done and job.failure == null);
+        try testing.expect(!job.chosen());
+        try testing.expectEqual(@as(u32, 2), store.countOf(user));
+        try testing.expectEqual(@as(u32, 1), store.countOf(other));
+        try testing.expectEqual(@as(i64, 90000001), store.userRow(user).?.main);
+    }
+    // With no main (as an old unlink left it), nothing is removed either.
+    store.userRow(user).?.main = 0;
+    var none: Choose = .init(.remove, @intCast(user), 90000002);
+    try runJob(&store, &none);
+    try testing.expect(!none.chosen());
+    try testing.expectEqual(@as(u32, 2), store.countOf(user));
+    // A refused removal ends the job with its SQLSTATE.
+    store.refuse_remove = true;
+    var refused: Choose = .init(.remove, @intCast(user), 90000002);
+    try runJob(&store, &refused);
+    try testing.expectEqual(@as(?Error, error.QueryRefused), refused.failure);
+    try testing.expectEqual(@as(u32, 2), store.countOf(user));
+}
+
 test "choose: a second row, or a name EVE can't give, fails the job" {
-    var job: Choose = .init(7, 90000001);
+    var job: Choose = .init(.make_main, 7, 90000001);
     var bytes: [64]u8 = undefined;
     var row = testRow(&bytes, "Ann Bee");
     try job.takeRow(&row);
     var second = testRow(&bytes, "Bob Cee");
     try testing.expectError(error.RowsTooMany, job.takeRow(&second));
     try testing.expectEqualStrings("Ann Bee", job.name[0..job.name_len]);
-    var fresh: Choose = .init(7, 90000001);
+    var fresh: Choose = .init(.make_main, 7, 90000001);
     var bad = testRow(&bytes, " Bad");
     try testing.expectError(error.NameInvalid, fresh.takeRow(&bad));
     try testing.expectEqual(@as(u8, 0), fresh.name_len);
