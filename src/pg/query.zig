@@ -91,6 +91,8 @@ fn checkSql(comptime sql: []const u8, comptime count: usize) void {
     // `want` shifts a u64's 1 left by `count`, which needs count under 64.
     comptime assert(parameters_max < 64);
     if (sql.len == 0) @compileError("a statement's SQL is empty");
+    // The zero-byte search below takes a branch per byte; the default quota stops at 1000.
+    @setEvalBranchQuota(10 * sql.len + 1000);
     if (std.mem.findScalar(u8, sql, 0) != null) @compileError("a statement's SQL holds a zero byte");
     const seen = placeholders(sql);
     const want: u64 = if (count == 0) 0 else (@as(u64, 1) << @intCast(count)) - 1;

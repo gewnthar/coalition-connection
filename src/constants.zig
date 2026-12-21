@@ -564,6 +564,19 @@ pub const login_wait_seconds: u32 = 10 * 60;
 /// Largest audit-log entry. Reason: an entry records who, what, when and a short reason.
 pub const audit_entry_size_max: u32 = 4 * 1024;
 
+/// Longest audit-log action code, such as "admin.group.member_removed". Reason: a code
+/// names a component, a thing and a verb; 48 bytes fits three plain words each.
+pub const audit_action_size_max: u32 = 48;
+
+/// Longest audit-log detail, the entry's short reason or the field changed. Reason: a
+/// sentence or two; 1 KiB leaves the whole entry well inside `audit_entry_size_max`.
+pub const audit_detail_size_max: u32 = 1024;
+
+comptime {
+    // Who, on whom and the entry's ID (three int8s), its time, the action and the detail.
+    assert(4 * 8 + audit_action_size_max + audit_detail_size_max <= audit_entry_size_max);
+}
+
 // ---- Config file ---------------------------------------------------------------------
 
 /// Largest config file. Reason: the file holds a handful of settings, so 4 KiB is far more
