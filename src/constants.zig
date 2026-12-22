@@ -39,6 +39,11 @@ pub const leave_days_max: u32 = 365;
 /// take more bytes, which say more with each. Its length fits a u8.
 pub const leave_note_size_max: u32 = 240;
 
+/// Days ahead a leave of absence may start, counted from today in the pilot's timezone
+/// (src/live/leave_form.zig). Reason: a quarter covers a planned move, a deployment or a
+/// birth with notice; a leave further out is set nearer the time, when its dates are surer.
+pub const leave_start_days_ahead_max: u32 = 90;
+
 /// Characters across the whole install. Reason: eight per user on average, far below the
 /// per-user maximum, because most pilots register a handful. Provisional.
 pub const characters_max: u32 = 262_144;
@@ -176,10 +181,10 @@ pub const login_choice_size_max: u32 = 320;
 /// instant, and one past them is answered 503 at once.
 pub const login_accounts_max: u32 = 16;
 
-/// The login routes' copy of one account settings job: the user, the timezone and
-/// availability, their stored text and the query's state. Reason: they come to under 320
-/// bytes; src/live/login.zig checks it at compile time.
-pub const login_account_size_max: u32 = 320;
+/// The login routes' copy of one account settings or leave job: the user, the timezone and
+/// availability or the leave and its note, their stored text and the query's state. Reason:
+/// they come to under 384 bytes; src/live/login.zig checks it at compile time.
+pub const login_account_size_max: u32 = 384;
 
 /// The characters page, written once per answer into one buffer the login routes hold.
 /// Reason: its fixed parts and 256 rows, each a name escaped at its longest with the buttons
@@ -189,10 +194,10 @@ pub const login_characters_page_size_max: u32 = 352 * 1024;
 
 /// The login routes' state for one waiting request, one per connection table entry.
 /// Reason: two tokens, a key, a code of `sso_code_size_max`, two session IDs, a session's
-/// value, a main's name, the checked character, the sealed refresh token, a label and an
-/// account's timezone and availability come to under 1664 bytes; src/live/login.zig checks
-/// it at compile time.
-pub const login_wait_size_max: u32 = 1664;
+/// value, a main's name, the checked character, the sealed refresh token, a label, an
+/// account's timezone and availability, and a leave read and a leave form, each with a note,
+/// come to under 2176 bytes; src/live/login.zig checks it at compile time.
+pub const login_wait_size_max: u32 = 2176;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
 /// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;

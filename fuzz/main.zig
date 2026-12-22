@@ -85,6 +85,10 @@
 //!                  a cut, an oversized or a repeated value, look-alike names and padding,
 //!                  checked against a model, with every named error required to come up
 //!                  (see fuzz/login_wait.zig).
+//!   leave_form     the account page's leave form: actions, fields missing or named twice in
+//!                  any order, dates good or out of range, and notes at and past each limit
+//!                  with a refused character, a broken byte or a bad escape, checked against
+//!                  a model, with every outcome required to come up (see fuzz/leave_form.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -109,6 +113,7 @@ const net_reply_fuzz = @import("net_reply.zig");
 const sso_keys_fuzz = @import("sso_keys.zig");
 const scram_fuzz = @import("scram.zig");
 const login_wait_fuzz = @import("login_wait.zig");
+const leave_form_fuzz = @import("leave_form.zig");
 
 const capacity: u32 = 16;
 const Queue = cc.BoundedQueue(u32, capacity);
@@ -1170,6 +1175,7 @@ pub fn main() FuzzError!void {
     try sso_keys_fuzz.run(seed);
     try scram_fuzz.run(seed);
     try login_wait_fuzz.run(seed);
+    try leave_form_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };
