@@ -91,6 +91,8 @@ pub const World = struct {
     /// The stand-in Postgres's schema version and its users and characters.
     schema: u32 = 0,
     users: stand_in.Users = .{},
+    /// The stand-in Postgres's groups, their members and requests (migration 8).
+    groups: stand_in.Groups = .{},
     pending: [pending_max]Pending = undefined,
     pending_count: u32 = 0,
     conns: [conns_max]Conn = @splat(.{}),
@@ -342,6 +344,7 @@ pub const World = struct {
         if (postgres) {
             conn.postgres = .init(postgres_options, &self.schema);
             conn.postgres.?.users = &self.users;
+            conn.postgres.?.groups = &self.groups;
         }
         return peer;
     }

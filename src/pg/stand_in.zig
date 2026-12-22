@@ -175,6 +175,8 @@ const Extended = enum(u8) {
     list_availability,
     /// A group statement (src/storage/groups.zig); `group_action` says which.
     group_change,
+    /// A groups admin read (src/admin/group_reads.zig); `group_read` says which.
+    group_read,
     unknown,
 };
 
@@ -633,13 +635,16 @@ pub const Groups = struct {
         }
     };
 
-    pub const Member = struct { group: i64 = 0, user: i64 = 0, leader: bool = false };
+    /// `order` numbers rows as they were made, which the admin reads take for joined_at and
+    /// asked_at.
+    pub const Member = struct { group: i64 = 0, user: i64 = 0, leader: bool = false, order: u32 = 0 };
 
     pub const Request = struct {
         group: i64 = 0,
         user: i64 = 0,
         note: [group_text_size_max]u8 = undefined,
         note_len: u8 = 0,
+        order: u32 = 0,
 
         pub fn noteSlice(request: *const Request) []const u8 {
             assert(request.group > 0 and request.user > 0);
@@ -656,6 +661,10 @@ pub const Groups = struct {
     next_group: i64 = 1,
     /// The next group statement is refused as canceled (57014), once.
     refuse_change: bool = false,
+    /// The next admin read (src/admin/group_reads.zig) is refused as canceled, once.
+    refuse_read: bool = false,
+    /// The last `order` given to a member or a request.
+    made: u32 = 0,
     groups: [rows_max]Group = @splat(.{}),
     members: [members_max]Member = @splat(.{}),
     requests: [requests_max]Request = @splat(.{}),
@@ -739,7 +748,8 @@ pub const Groups = struct {
         if (self.placesOf(user, group) >= self.places_per_user) return group_places_full_sqlstate;
         if (users.userRowConst(user) == null) return "23503";
         const row = free(Member, "group", &self.members) orelse return "53100";
-        row.* = .{ .group = group, .user = user };
+        self.made += 1;
+        row.* = .{ .group = group, .user = user, .order = self.made };
         return null;
     }
 
@@ -757,6 +767,47 @@ pub const Groups = struct {
         assert(self.counts()[0] < rows_max);
     }
 };
+
+/// The groups admin reads (src/admin/group_reads.zig), told apart by their first CTE's name.
+pub const GroupRead = enum(u8) { groups, group, requests, person };
+
+fn groupReadOf(text: []const u8) ?GroupRead {
+    const known = [_]struct { start: []const u8, read: GroupRead }{
+        .{ .start = "WITH admin_groups AS (", .read = .groups },
+        .{ .start = "WITH admin_group AS (", .read = .group },
+        .{ .start = "WITH admin_requests AS (", .read = .requests },
+        .{ .start = "WITH admin_person AS (", .read = .person },
+    };
+    assert(text.len > 0);
+    for (known) |each| {
+        assert(std.mem.endsWith(u8, each.start, " AS ("));
+        if (std.mem.startsWith(u8, text, each.start)) return each.read;
+    }
+    return null;
+}
+
+/// The name of `user`'s main, or null when they have none.
+fn mainNameOf(users: *const Users, user: i64) ?[]const u8 {
+    assert(user > 0);
+    const row = users.userRowConst(user) orelse return null;
+    if (row.main == 0) return null;
+    const name = users.characterRowConst(row.main).?.nameSlice();
+    assert(name.len > 0);
+    return name;
+}
+
+/// Sorts `items` in place by `before`, as the reads' ORDER BY does; the stores are small.
+fn sortBy(comptime T: type, items: []T, context: anytype, comptime before: fn (@TypeOf(context), T, T) bool) void {
+    assert(items.len <= 64);
+    if (items.len < 2) return;
+    for (1..items.len) |start| {
+        assert(start < items.len);
+        var at = start;
+        while (at > 0 and before(context, items[at], items[at - 1])) : (at -= 1) {
+            std.mem.swap(T, &items[at], &items[at - 1]);
+        }
+    }
+}
 
 /// A group statement's bound values, by the parameters its action takes.
 const GroupBound = struct {
@@ -885,7 +936,8 @@ fn groupSelf(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnsw
             if (!groupTextAllowed(bound.texts[0], false)) return .{ .refused = "23514" };
             if (users.userRowConst(user) == null) return .{ .refused = "23503" };
             const request = Groups.free(Groups.Request, "group", &groups.requests) orelse return .{ .refused = "53100" };
-            request.* = .{ .group = row.id, .user = user, .note_len = @intCast(bound.texts[0].len) };
+            groups.made += 1;
+            request.* = .{ .group = row.id, .user = user, .note_len = @intCast(bound.texts[0].len), .order = groups.made };
             @memcpy(request.note[0..request.note_len], bound.texts[0]);
             changed = 1;
         },
@@ -1004,6 +1056,7 @@ pub const StandIn = struct {
     /// action the last Parse of one named.
     groups: ?*Groups = null,
     group_action: GroupAction = .create,
+    group_read: GroupRead = .groups,
     /// The last token store's Bind, for its Sync; `character` is 0 when none is waiting.
     bound_token: Users.Token = .{},
 
@@ -1169,11 +1222,15 @@ pub const StandIn = struct {
                     self.extended = .group_change;
                     self.group_action = action;
                 }
+                if (groupReadOf(text)) |which| {
+                    self.extended = .group_read;
+                    self.group_read = which;
+                }
             },
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability, .group_change => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
                     .store_token => try self.bindToken(whole[5..]),
                     else => {},
                 }
@@ -1187,6 +1244,7 @@ pub const StandIn = struct {
                     .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability => self.login(out),
                     .store_token => self.storeToken(out),
                     .group_change => self.groupChange(out),
+                    .group_read => self.groupRead(out),
                     .unknown => {
                         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
                         try out.ready();
@@ -1883,6 +1941,223 @@ pub const StandIn = struct {
         if (bytes.len != 1 or bytes[0] > 1) return error.Malformed;
         assert(self.bound_len[at].? == 1);
         return bytes[0] == 1;
+    }
+
+    /// A groups admin read, against the stores, as Postgres would answer it: its rows
+    /// oldest first from the bound offset, each with the count of all. Refused as a syntax
+    /// error without both stores.
+    fn groupRead(self: *StandIn, out: *Output) Error!void {
+        assert(self.state == .ready);
+        assert(self.extended == .group_read);
+        self.extended = .unknown;
+        const users = self.users orelse return self.syntaxError(out);
+        const groups = self.groups orelse return self.syntaxError(out);
+        try out.message('1', "");
+        try out.message('2', "");
+        const column = "\x00\x00\x00\x00\x00\x00\x00";
+        const boolean = "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01";
+        const int8 = "\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01";
+        const text = "\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x01";
+        try out.message('T', switch (self.group_read) {
+            .groups => "\x00\x08id" ++ column ++ int8 ++ "name" ++ column ++ text ++ "kind" ++ column ++ text ++
+                "members" ++ column ++ int8 ++ "waiting" ++ column ++ int8 ++ "leaders" ++ column ++ int8 ++
+                "names" ++ column ++ text ++ "total" ++ column ++ int8,
+            .group => "\x00\x07name" ++ column ++ text ++ "description" ++ column ++ text ++ "kind" ++ column ++ text ++
+                "user_id" ++ column ++ int8 ++ "main" ++ column ++ text ++ "leader" ++ column ++ boolean ++ "total" ++ column ++ int8,
+            .requests => "\x00\x07group_id" ++ column ++ int8 ++ "name" ++ column ++ text ++ "user_id" ++ column ++ int8 ++
+                "main" ++ column ++ text ++ "note" ++ column ++ text ++ "asked" ++ column ++ int8 ++ "total" ++ column ++ int8,
+            .person => "\x00\x01user_id" ++ column ++ int8,
+        });
+        if (groups.refuse_read) {
+            groups.refuse_read = false;
+            try out.message('E', "SERROR\x00C57014\x00Mcanceled\x00\x00");
+            return out.ready();
+        }
+        switch (self.group_read) {
+            .groups => try self.readGroups(groups, users, out),
+            .group => try self.readGroup(groups, users, out),
+            .requests => try self.readRequests(groups, users, out),
+            .person => try self.readPerson(users, out),
+        }
+        try out.message('C', "SELECT\x00");
+        try out.ready();
+    }
+
+    fn fieldText(out: *Output, value: ?[]const u8) Error!void {
+        assert(out.length <= out.buffer.len);
+        const bytes = value orelse return out.int(i32, -1);
+        assert(bytes.len <= 3 * bound_size_max + 2);
+        try out.int(i32, @intCast(bytes.len));
+        try out.bytes(bytes);
+    }
+
+    fn fieldInt8(out: *Output, value: i64) Error!void {
+        assert(out.length <= out.buffer.len);
+        try out.int(i32, 8);
+        try out.int(i64, value);
+    }
+
+    /// The bound offset of a read, at `at`: an int8 of zero or more.
+    fn boundOffset(self: *const StandIn, at: u32) Error!u32 {
+        assert(at < bound_max);
+        const len = self.bound_len[at] orelse return error.Malformed;
+        if (len != 8) return error.Malformed;
+        const value = std.mem.readInt(i64, self.bound[at][0..8], .big);
+        if (value < 0) return error.Malformed;
+        return @intCast(@min(value, std.math.maxInt(u32)));
+    }
+
+    fn readGroups(self: *StandIn, groups: *Groups, users: *Users, out: *Output) Error!void {
+        assert(self.group_read == .groups);
+        const offset = try self.boundOffset(0);
+        var picked: [Groups.rows_max]*const Groups.Group = undefined;
+        var count: u32 = 0;
+        for (&groups.groups) |*row| if (row.id != 0) {
+            picked[count] = row;
+            count += 1;
+        };
+        sortBy(*const Groups.Group, picked[0..count], {}, struct {
+            fn before(_: void, a: *const Groups.Group, b: *const Groups.Group) bool {
+                return a.id < b.id;
+            }
+        }.before);
+        for (picked[@min(offset, count)..@min(count, offset +| 64)]) |row| {
+            var tally: [3]i64 = @splat(0); // members, waiting, leaders
+            var names: [Groups.members_max][]const u8 = undefined;
+            var named: u32 = 0;
+            for (groups.members) |member| if (member.group == row.id) {
+                tally[0] += 1;
+                if (member.leader) {
+                    tally[2] += 1;
+                    if (mainNameOf(users, member.user)) |name| {
+                        names[named] = name;
+                        named += 1;
+                    }
+                }
+            };
+            for (groups.requests) |request| tally[1] += @intFromBool(request.group == row.id);
+            sortBy([]const u8, names[0..named], {}, struct {
+                fn before(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.order(u8, a, b) == .lt;
+                }
+            }.before);
+            var joined: [3 * bound_size_max + 2]u8 = undefined;
+            var joined_len: usize = 0;
+            for (names[0..@min(named, 3)], 0..) |name, at| {
+                if (at > 0) {
+                    joined[joined_len] = '\n';
+                    joined_len += 1;
+                }
+                @memcpy(joined[joined_len..][0..name.len], name);
+                joined_len += name.len;
+            }
+            try out.begin('D');
+            try out.int(i16, 8);
+            try fieldInt8(out, row.id);
+            try fieldText(out, row.nameSlice());
+            try fieldText(out, @tagName(row.kind));
+            for (tally) |value| try fieldInt8(out, value);
+            try fieldText(out, if (named == 0) null else joined[0..joined_len]);
+            try fieldInt8(out, count);
+            out.finish();
+        }
+    }
+
+    fn readGroup(self: *StandIn, groups: *Groups, users: *Users, out: *Output) Error!void {
+        assert(self.group_read == .group);
+        const id = try self.boundId(0);
+        const offset = try self.boundOffset(1);
+        const group = groups.groupRow(id) orelse return;
+        assert(group.id == id);
+        var picked: [Groups.members_max]Groups.Member = undefined;
+        var count: u32 = 0;
+        for (groups.members) |member| if (member.group == id) {
+            picked[count] = member;
+            count += 1;
+        };
+        sortBy(Groups.Member, picked[0..count], {}, struct {
+            fn before(_: void, a: Groups.Member, b: Groups.Member) bool {
+                return a.order < b.order;
+            }
+        }.before);
+        if (count == 0 and offset == 0) {
+            try out.begin('D');
+            try out.int(i16, 7);
+            try fieldText(out, group.nameSlice());
+            try fieldText(out, group.descriptionSlice());
+            try fieldText(out, @tagName(group.kind));
+            for (0..3) |_| try out.int(i32, -1);
+            try fieldInt8(out, 0);
+            out.finish();
+            return;
+        }
+        for (picked[@min(offset, count)..@min(count, offset +| 64)]) |member| {
+            try out.begin('D');
+            try out.int(i16, 7);
+            try fieldText(out, group.nameSlice());
+            try fieldText(out, group.descriptionSlice());
+            try fieldText(out, @tagName(group.kind));
+            try fieldInt8(out, member.user);
+            try fieldText(out, mainNameOf(users, member.user));
+            try out.int(i32, 1);
+            try out.int(u8, @intFromBool(member.leader));
+            try fieldInt8(out, count);
+            out.finish();
+        }
+    }
+
+    /// The moment the stand-in says request number `order` was made: a minute apart.
+    pub const asked_epoch: i64 = 1_797_940_800;
+
+    fn readRequests(self: *StandIn, groups: *Groups, users: *Users, out: *Output) Error!void {
+        assert(self.group_read == .requests);
+        const offset = try self.boundOffset(0);
+        var picked: [Groups.requests_max]*const Groups.Request = undefined;
+        var count: u32 = 0;
+        for (&groups.requests) |*request| if (request.group != 0) {
+            picked[count] = request;
+            count += 1;
+        };
+        sortBy(*const Groups.Request, picked[0..count], {}, struct {
+            fn before(_: void, a: *const Groups.Request, b: *const Groups.Request) bool {
+                return a.order < b.order;
+            }
+        }.before);
+        for (picked[@min(offset, count)..@min(count, offset +| 64)]) |request| {
+            try out.begin('D');
+            try out.int(i16, 7);
+            try fieldInt8(out, request.group);
+            try fieldText(out, groups.groupRow(request.group).?.nameSlice());
+            try fieldInt8(out, request.user);
+            try fieldText(out, mainNameOf(users, request.user));
+            try fieldText(out, request.noteSlice());
+            try fieldInt8(out, asked_epoch + @as(i64, request.order) * 60);
+            try fieldInt8(out, count);
+            out.finish();
+        }
+    }
+
+    fn readPerson(self: *StandIn, users: *Users, out: *Output) Error!void {
+        assert(self.group_read == .person);
+        const name = try self.boundText(0);
+        if (name.len == 0) return error.Malformed;
+        var found: [2]i64 = undefined;
+        var count: u32 = 0;
+        for (&users.characters) |*row| {
+            if (row.id == 0 or !std.mem.eql(u8, row.nameSlice(), name)) continue;
+            if (count > 0 and found[0] == row.user) continue;
+            if (count == 2) break;
+            found[count] = row.user;
+            count += 1;
+        }
+        if (count == 2 and found[1] < found[0]) std.mem.swap(i64, &found[0], &found[1]);
+        assert(count < 2 or found[0] != found[1]);
+        for (found[0..count]) |user| {
+            try out.begin('D');
+            try out.int(i16, 1);
+            try fieldInt8(out, user);
+            out.finish();
+        }
     }
 
     /// A group statement, against the stores: its one row of found, allowed and changed,
