@@ -66,7 +66,7 @@ jobs:
       - name: The app's image starts as its unit runs it, on epoll under the default seccomp
         run: |
           set -euo pipefail
-          shellcheck deploy/ci/check-image.sh
+          shellcheck deploy/ci/check-image.sh deploy/ci/schema-version.sh
           # Only the binary's folder is the build's context, so nothing else reaches the image.
           docker build -q -f deploy/Containerfile -t localhost/coalition-connection:ci zig-out/bin
           # The image holds the one binary and nothing else.
@@ -662,6 +662,7 @@ jobs:
           fi
           smoke="$RUNNER_TEMP/smoke"
           cp deploy/ci/selinux-smoke.sh deploy/ci/ranges-smoke.sh deploy/check-host.sh "$smoke/"
+          sh deploy/ci/schema-version.sh src/pg/migrate.zig > "$smoke/schema-version"
           # The ranges refresh as shipped, with list B and what it generates.
           mkdir -p "$smoke/ranges"
           cp zig-out/bin/coalition-connection-ranges deploy/ranges-install.sh \

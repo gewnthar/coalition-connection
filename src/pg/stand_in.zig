@@ -165,6 +165,8 @@ const Extended = enum(u8) {
     set_label,
     read_account,
     save_account,
+    read_leave,
+    save_leave,
     unknown,
 };
 
@@ -188,6 +190,8 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "WITH owner AS (SELECT main_character_id FROM users WHERE id = $1 FOR NO KEY UPDATE) DELETE", .kind = .remove_character },
         .{ .start = "SELECT timezone, availability FROM users WHERE id = $1", .kind = .read_account },
         .{ .start = "UPDATE users SET timezone = $2, availability = $3 WHERE id = $1 RETURNING id", .kind = .save_account },
+        .{ .start = "SELECT extract(epoch FROM leave_start)::int8 AS leave_start, extract(epoch FROM leave_end)::int8 AS leave_end, leave_note FROM users WHERE id = $1", .kind = .read_leave },
+        .{ .start = "UPDATE users SET leave_start = to_timestamp($2), leave_end = to_timestamp($3), leave_note = $4 WHERE id = $1 RETURNING id", .kind = .save_leave },
     };
     for (known) |each| {
         if (std.mem.startsWith(u8, text, each.start)) return each.kind;
@@ -232,10 +236,17 @@ fn bindValues(body: []const u8, values: []?[]const u8) Error!u32 {
     return @intCast(count);
 }
 
-/// Parameters a login statement binds at most, and the bytes each may hold: a label's
-/// longest, 128 bytes (users/label.zig).
+/// Parameters a login statement binds at most, and the bytes each may hold: a leave's note
+/// at its longest, 240 bytes (users/leave.zig), the longest text a login statement binds,
+/// and a few past it, so the check below is what refuses one too long.
 const bound_max: u32 = 4;
-const bound_size_max: u32 = 128;
+const bound_size_max: u32 = 248;
+/// Migration 7's limits (users/leave.zig): a leave's longest run in seconds and its note's
+/// longest in bytes. Copies, since the stand-in builds as a module of its own; the leave
+/// tests check they agree.
+pub const leave_seconds_max: i64 = 365 * 24 * 60 * 60;
+pub const leave_note_size_max: u32 = 240;
+pub const leave_time_max: i64 = 253_402_300_799;
 /// The token store's parameters, and the longest ciphertext it keeps: the token module's
 /// `token_size_max`, which this file can't import (a test in src/users/link.zig checks they match).
 const store_parameters: u32 = 6;
@@ -261,6 +272,11 @@ pub const Users = struct {
         timezone_len: ?u8 = null,
         availability: [bound_size_max]u8 = undefined,
         availability_len: ?u8 = null,
+        /// The leave as stored (migration 7), in UTC seconds; null is NULL.
+        leave_start: ?i64 = null,
+        leave_end: ?i64 = null,
+        leave_note: [bound_size_max]u8 = undefined,
+        leave_note_len: ?u8 = null,
 
         /// The stored timezone, or null for NULL.
         pub fn timezoneSlice(user: *const User) ?[]const u8 {
@@ -268,6 +284,14 @@ pub const Users = struct {
             const len = user.timezone_len orelse return null;
             assert(len <= bound_size_max);
             return user.timezone[0..len];
+        }
+
+        /// The stored leave note, or null for NULL.
+        pub fn leaveNoteSlice(user: *const User) ?[]const u8 {
+            assert(user.id > 0);
+            const len = user.leave_note_len orelse return null;
+            assert(len <= bound_size_max);
+            return user.leave_note[0..len];
         }
 
         /// The stored availability, or null for NULL.
@@ -341,6 +365,8 @@ pub const Users = struct {
     refuse_label: bool = false,
     /// The next `SaveAccount` is refused as canceled (57014), once.
     refuse_account: bool = false,
+    /// The next `SaveLeave` is refused as canceled (57014), once.
+    refuse_leave: bool = false,
     users: [users_max]User = @splat(.{}),
     characters: [characters_max]Character = @splat(.{}),
     tokens: [characters_max]Token = @splat(.{}),
@@ -684,7 +710,7 @@ pub const StandIn = struct {
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave => try self.bind(whole[5..]),
                     .store_token => try self.bindToken(whole[5..]),
                     else => {},
                 }
@@ -695,7 +721,7 @@ pub const StandIn = struct {
                 return switch (self.extended) {
                     .migration_read => self.read(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch => self.tokens(out),
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account => self.login(out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave => self.login(out),
                     .store_token => self.storeToken(out),
                     .unknown => {
                         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
@@ -911,7 +937,9 @@ pub const StandIn = struct {
                 "coalesce" ++ column ++ "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01" ++
                 "label" ++ column ++ text,
             .read_account => "\x00\x02timezone" ++ column ++ text ++ "availability" ++ column ++ text,
-            .save_account => "\x00\x01id" ++ column ++ int8,
+            .save_account, .save_leave => "\x00\x01id" ++ column ++ int8,
+            .read_leave => "\x00\x03leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++
+                "leave_note" ++ column ++ text,
             else => "\x00\x01user_id" ++ column ++ int8,
         });
         const refused: ?*const [5]u8 = switch (kind) {
@@ -926,6 +954,8 @@ pub const StandIn = struct {
             .set_label => try self.setLabel(store, out),
             .read_account => try self.readAccount(store, out),
             .save_account => try self.saveAccount(store, out),
+            .read_leave => try self.readLeave(store, out),
+            .save_leave => try self.saveLeave(store, out),
             else => unreachable,
         };
         if (refused) |code| {
@@ -1140,6 +1170,66 @@ pub const StandIn = struct {
         return null;
     }
 
+    /// `ReadLeave`: the user's leave, its times as int8 seconds, or no row for a user it
+    /// doesn't hold.
+    fn readLeave(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
+        assert(self.state == .ready);
+        const row = store.userRow(try self.boundId(0)) orelse return null;
+        assert(row.id > 0);
+        try out.begin('D');
+        try out.int(i16, 3);
+        for ([_]?i64{ row.leave_start, row.leave_end }) |field| {
+            if (field) |seconds| {
+                try out.int(i32, 8);
+                try out.int(i64, seconds);
+            } else try out.int(i32, -1);
+        }
+        if (row.leaveNoteSlice()) |note| {
+            try out.int(i32, @intCast(note.len));
+            try out.bytes(note);
+        } else try out.int(i32, -1);
+        out.finish();
+        return null;
+    }
+
+    /// `SaveLeave`: the user's leave becomes the bound one (all NULL clears it) and the
+    /// user's ID comes back, or no row for a user it doesn't hold. Migration 7's check,
+    /// repeated below, refuses a leave the app couldn't read back.
+    fn saveLeave(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
+        assert(self.state == .ready);
+        const id = try self.boundId(0);
+        if (store.refuse_leave) {
+            store.refuse_leave = false;
+            return "57014";
+        }
+        const row = store.userRow(id) orelse return null;
+        const leave_start = try self.boundSeconds(1);
+        const leave_end = try self.boundSeconds(2);
+        const note: ?[]const u8 = if (self.bound_len[3]) |len| self.bound[3][0..len] else null;
+        if (!leaveAllowed(leave_start, leave_end, note)) return "23514";
+        row.leave_start = leave_start;
+        row.leave_end = leave_end;
+        if (note) |bytes| @memcpy(row.leave_note[0..bytes.len], bytes);
+        row.leave_note_len = self.bound_len[3];
+        assert(row.id == id);
+        try out.begin('D');
+        try out.int(i16, 1);
+        try out.int(i32, 8);
+        try out.int(i64, row.id);
+        out.finish();
+        return null;
+    }
+
+    /// A bound int8 of any value, or null for NULL.
+    fn boundSeconds(self: *const StandIn, at: u32) Error!?i64 {
+        assert(at > 0 and at < bound_max); // Parameter 0 is the user's ID.
+        const len = self.bound_len[at] orelse return null;
+        if (len != 8) return error.Malformed;
+        const value = std.mem.readInt(i64, self.bound[at][0..8], .big);
+        assert(self.state == .ready);
+        return value;
+    }
+
     /// The user's characters, as `ListCharacters` sorts them: the main first, then grouped
     /// by label byte for byte with those with none last, then by name byte for byte, then
     /// by ID.
@@ -1247,6 +1337,22 @@ fn availabilityAllowed(value: ?[]const u8) bool {
     assert(count <= 7);
     assert(text.len <= 71);
     return count == 7;
+}
+
+/// Migration 7's check (users/leave.zig), which the stand-in repeats since it can't import
+/// the app: all NULL, or a start from 1970 and an end up to `leave_time_max`, at most
+/// `leave_seconds_max` after it, with no note or one of 1 to `leave_note_size_max` bytes
+/// (valid UTF-8, as Postgres holds text) and no outer spaces.
+fn leaveAllowed(leave_start: ?i64, leave_end: ?i64, note: ?[]const u8) bool {
+    const first = leave_start orelse return leave_end == null and note == null;
+    const last = leave_end orelse return false;
+    if (first < 0 or last > leave_time_max) return false;
+    if (last <= first or last - first > leave_seconds_max) return false;
+    assert(first >= 0 and last <= leave_time_max);
+    const text = note orelse return true;
+    if (text.len == 0 or text.len > leave_note_size_max) return false;
+    if (text[0] == ' ' or text[text.len - 1] == ' ') return false;
+    return std.unicode.utf8ValidateSlice(text);
 }
 
 fn listsBefore(a: *const Users.Character, b: *const Users.Character, main: i64) bool {

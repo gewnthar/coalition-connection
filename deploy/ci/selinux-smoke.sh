@@ -44,11 +44,13 @@
 # postgres/ (app-role.sh from deploy/postgres/),
 # nginx/ (nginx.conf, site-hosts.map, real-ip.conf and ranges.geo
 # from deploy/ and deploy/ci/), firewalld/ (cloudflare-ipv4.xml and cloudflare-ipv6.xml
-# from deploy/ci/) and ranges/ (what ranges-smoke.sh says).
+# from deploy/ci/), ranges/ (what ranges-smoke.sh says) and schema-version (what
+# schema-version.sh printed).
 # Documentation addresses stand in for Cloudflare's and the client's: 192.0.2.10 is inside
 # deploy/ci/ips-v4's ranges, 198.18.0.10 and 198.18.1.1 are outside them.
 set -eu
 files=$1
+schema_version=$(cat "$files/schema-version")
 user=coalition
 host=auth.example.org
 inside=192.0.2.10
@@ -130,8 +132,8 @@ check_app_role() {
     [ "$reply" = 'f|f|f|f|f' ] || fail "the app's role holds a right it shouldn't: $reply"
     reply=$(app_role_query coalition 'select (select max(version) from schema_migrations), (select pg_get_userbyid(relowner) from pg_class where oid = (select tableoid from schema_migrations limit 1))') ||
         true
-    # The version is the newest migration's: raise it with each new migration.
-    [ "$reply" = '6|coalition_app' ] || fail "the app didn't migrate the schema as its role: $reply"
+    [ "$reply" = "$schema_version|coalition_app" ] ||
+        fail "the app didn't migrate the schema to version $schema_version as its role: $reply"
     # The token check wrote the key file's key a check value before it served.
     reply=$(app_role_query coalition 'select key_id from token_key_checks') || true
     [ "$reply" = 1 ] || fail "the app didn't write the token key's check value: $reply"
