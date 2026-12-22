@@ -80,6 +80,11 @@
 //!                  clientFinal and verifyServerFinal, checked against a model with its own
 //!                  key derivation and base64 decoder, with every named error required to
 //!                  come up (see fuzz/scram.zig).
+//!   login_wait     the callback's state and Cookie header: states at every length near the
+//!                  token or with a bad byte, login cookies holding the state, a near miss,
+//!                  a cut, an oversized or a repeated value, look-alike names and padding,
+//!                  checked against a model, with every named error required to come up
+//!                  (see fuzz/login_wait.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -103,6 +108,7 @@ const users_list_fuzz = @import("users_list.zig");
 const net_reply_fuzz = @import("net_reply.zig");
 const sso_keys_fuzz = @import("sso_keys.zig");
 const scram_fuzz = @import("scram.zig");
+const login_wait_fuzz = @import("login_wait.zig");
 
 const capacity: u32 = 16;
 const Queue = cc.BoundedQueue(u32, capacity);
@@ -1163,6 +1169,7 @@ pub fn main() FuzzError!void {
     try net_reply_fuzz.run(seed);
     try sso_keys_fuzz.run(seed);
     try scram_fuzz.run(seed);
+    try login_wait_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };
