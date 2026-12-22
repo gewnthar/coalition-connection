@@ -223,6 +223,9 @@ if ! installed=$(dnf -y install podman passt firewalld grubby openssl audit ipro
     printf '%s\n' "$installed" | tail -n 40
     fail "dnf couldn't install podman and its tools"
 fi
+# dnf takes the newest from AlmaLinux's live repositories, so a failure can come from a package
+# alone: name the ones that start the containers.
+say "$(rpm -q podman crun conmon passt container-selinux | tr '\n' ' ')"
 systemctl is-active -q auditd || fail "auditd isn't running, so denials can't be seen"
 # The host check wants firewalld running, as on a server; the cloud image doesn't start it.
 systemctl enable -q --now firewalld || fail "firewalld didn't start"

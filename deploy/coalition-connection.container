@@ -29,6 +29,9 @@ Exec=/etc/coalition-connection/app/config.zon
 # /run, /tmp and /dev/shm, and it keeps no capability.
 ReadOnly=true
 ReadOnlyTmpfs=false
+# Its secrets' mount points, on a small tmpfs of root's that its user can't write to: with
+# crun 1.31, Podman up to 6.2.0 can't make them on a read-only root.
+Tmpfs=/run/secrets:rw,nosuid,nodev,noexec,mode=0755,size=64k
 DropCapability=all
 NoNewPrivileges=true
 # Podman's default seccomp profile, unchanged. Where it or the host refuses io_uring, the

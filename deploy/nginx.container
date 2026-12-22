@@ -37,6 +37,9 @@ Exec=-c /etc/coalition-connection/nginx/nginx.conf -g "daemon off;"
 # Nothing but its tmpfs is writable, and it keeps no capability: its port is above 1024.
 ReadOnly=true
 Tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m
+# Its secrets' mount points, on a small tmpfs of root's that its user can't write to: with
+# crun 1.31, Podman up to 6.2.0 can't make them on a read-only root.
+Tmpfs=/run/secrets:rw,nosuid,nodev,noexec,mode=0755,size=64k
 DropCapability=all
 NoNewPrivileges=true
 # It holds the origin key in memory, so it never dumps core.

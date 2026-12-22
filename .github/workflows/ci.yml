@@ -433,6 +433,7 @@ jobs:
           has '(^| )--cap-drop[= ]all( |$)' "no capabilities"
           has 'no-new-privileges' "no new privileges"
           has '(^| )--tmpfs[= ]/tmp:' "the tmpfs"
+          has '(^| )--tmpfs[= ]/run/secrets:rw,nosuid,nodev,noexec,mode=0755,size=64k( |$)' "the tmpfs for its secrets' mount points"
           has '(^| )--pod[= ]coalition-connection( |$)' "the pod"
           has '(^| )--entrypoint[= ]/usr/sbin/nginx( |$)' "nginx as the entrypoint"
           has ':/etc/coalition-connection/nginx:ro,Z( |$)' "the config, read-only and labeled"
@@ -459,7 +460,8 @@ jobs:
             fi
           }
           app_has '(^| )--read-only(=true)?( |$)' "a read-only root"
-          app_has '(^| )--read-only-tmpfs[= ]false( |$)' "no tmpfs on the read-only root"
+          app_has '(^| )--read-only-tmpfs[= ]false( |$)' "none of Podman's own tmpfs"
+          app_has '(^| )--tmpfs[= ]/run/secrets:rw,nosuid,nodev,noexec,mode=0755,size=64k( |$)' "the tmpfs for its secrets' mount points"
           app_has '(^| )--name[= ]coalition-connection-app( |$)' "a container name apart from the pod's"
           app_has '(^| )--user[= ]10001:10001( |$)' "the app's user and group"
           app_has '(^| )--cap-drop[= ]all( |$)' "no capabilities"
@@ -564,7 +566,8 @@ jobs:
             }
             service=$1
             store_has '(^| )--read-only(=true)?( |$)' "a read-only root"
-            store_has '(^| )--read-only-tmpfs[= ]false( |$)' "no tmpfs on the read-only root"
+            store_has '(^| )--read-only-tmpfs[= ]false( |$)' "none of Podman's own tmpfs"
+            store_has '(^| )--tmpfs[= ]/run/secrets:rw,nosuid,nodev,noexec,mode=0755,size=64k( |$)' "the tmpfs for its secrets' mount points"
             store_has '(^| )--user[= ]999:999( |$)' "the image's unprivileged user and group"
             store_has '(^| )--cap-drop[= ]all( |$)' "no capabilities"
             store_has 'no-new-privileges' "no new privileges"
