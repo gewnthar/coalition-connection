@@ -29,6 +29,19 @@ pub const character_label_code_points_max: u32 = 32;
 /// each.
 pub const character_label_size_max: u32 = 4 * character_label_code_points_max;
 
+/// Days one leave of absence may run, start to end (src/users/leave.zig). Reason: about six
+/// months covers a deployment, a new baby or a long illness; a longer absence is a new
+/// leave the pilot sets when this one ends, so leadership sees someone check in.
+pub const leave_days_max: u32 = 180;
+
+/// Code points in a leave's note to leadership. Reason: a note says why or how to reach
+/// the pilot, such as "Moving house, back mid-January; on Discord", in one short line on
+/// the do-not-kick list.
+pub const leave_note_code_points_max: u32 = 60;
+
+/// Bytes in a leave's note, as UTF-8. Reason: 60 code points of at most four bytes each.
+pub const leave_note_size_max: u32 = 4 * leave_note_code_points_max;
+
 /// Characters across the whole install. Reason: eight per user on average, far below the
 /// per-user maximum, because most pilots register a handful. Provisional.
 pub const characters_max: u32 = 262_144;
