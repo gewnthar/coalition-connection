@@ -45,8 +45,8 @@ const Fixture = struct {
     storage: Login.Storage,
     login: Login,
     now: u64,
-    /// The last answer taken, written whole.
-    text: [4096]u8,
+    /// The last answer taken, written whole: the account page is the longest.
+    text: [64 * 1024]u8,
     text_len: u32,
 
     fn setUp(self: *Fixture) !void {
@@ -1600,4 +1600,152 @@ test "login: a label from another site, refused by the rules, or on no character
     try testing.expectEqualStrings("POST", f.field("Allow: ").?);
     try testing.expectEqual(@as(u64, 2 + forms.len + 2 + 2 + 1), f.login.counts.labels);
     try testing.expect(choicesFree(&f));
+}
+
+fn saveText(buffer: *[512]u8, origin: []const u8, cookie: []const u8, form: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "POST /account/save HTTP/1.1\r\nHost: a\r\n{s}{s}" ++
+        "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n{s}", .{ origin, cookie, form.len, form });
+}
+
+const account_get = "GET /account HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n";
+
+test "login: the account page shows nothing set, then what the pilot saves" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, account_get));
+    try testing.expect(std.mem.find(u8, body(&f), "<option value=\"\" selected>Not set</option>") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "value=\"none\" checked>") != null);
+    try testing.expectEqualStrings("text/html; charset=utf-8", f.field("Content-Type: ").?);
+    try testing.expectEqualStrings("no-store", f.field("Cache-Control: ").?);
+    var buffer: [512]u8 = undefined;
+    const form = "timezone=Europe%2FBerlin&mode=weekly&daily_start=&daily_end=&d5_start=20%3A00&d5_end=02%3A00&d1_start=&d1_end=";
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(1, try saveText(&buffer, site_origin, planted_cookie, form)));
+    try testing.expectEqualStrings("/account", f.field("Location: ").?);
+    try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    const row = f.world.users.userRow(user).?;
+    try testing.expectEqualStrings("Europe/Berlin", row.timezoneSlice().?);
+    try testing.expectEqualStrings("w -,-,-,-,-,2000-0200,-", row.availabilitySlice().?);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, account_get));
+    try testing.expect(std.mem.find(u8, body(&f), "<option value=\"Europe/Berlin\" selected>") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "value=\"weekly\" checked>") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "aria-label=\"Friday from\" value=\"20:00\">") != null);
+    // A HEAD gets the head alone.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(3, "HEAD /account HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    try testing.expectEqual(@as(usize, 0), body(&f).len);
+    // Not set again clears both.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(1, try saveText(&buffer, site_origin, planted_cookie, "timezone=&mode=none")));
+    try testing.expect(row.timezoneSlice() == null and row.availabilitySlice() == null);
+    try testing.expectEqual(@as(u64, 3), f.login.counts.accounts);
+    try testing.expectEqual(@as(u64, 2), f.login.counts.saves);
+    try testing.expectEqual(@as(u32, 0), f.login.activeCount());
+    try testing.expect(choicesFree(&f));
+}
+
+test "login: the home page links the account page, which needs a session" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, "GET / HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    try testing.expect(std.mem.find(u8, body(&f), "<p><a href=\"/account\">Your account</a></p>\n") != null);
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(1, "GET /account HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expectEqualStrings("/", f.field("Location: ").?);
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(1, "GET /account HTTP/1.1\r\nHost: a\r\nCookie: __Host-session=bad\r\n\r\n"));
+    try testing.expectEqualStrings(session.clear_cookie, f.field("Set-Cookie: ").?);
+    try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(1, "POST /account HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"));
+    try testing.expectEqualStrings("GET, HEAD", f.field("Allow: ").?);
+    try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(1, "GET /account/save HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expectEqualStrings("POST", f.field("Allow: ").?);
+    try testing.expectEqual(login_type.Route.account, f.login.match("/account?x=1").?);
+    try testing.expectEqual(login_type.Route.save_account, f.login.match("/account/save").?);
+    try testing.expectEqual(@as(?login_type.Route, null), f.login.match("/account/"));
+}
+
+test "login: a save from another site, a form the page can't send, or for no user changes nothing" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    const row = f.world.users.userRow(user).?;
+    var buffer: [512]u8 = undefined;
+    const good = "timezone=UTC&mode=daily&daily_start=18%3A00&daily_end=23%3A00";
+    for ([_][]const u8{ "", "Origin: https://evil.example\r\n" }) |origin| {
+        try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, try saveText(&buffer, origin, planted_cookie, good)));
+    }
+    // Refused before the cookie is read.
+    const forms = [_][]const u8{ "mode=none", "timezone=Mars&mode=none", "timezone=UTC&mode=daily&daily_start=18%3A00&daily_end=18%3A00" };
+    for (forms) |form| {
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(1, try saveText(&buffer, site_origin, "Cookie: __Host-session=bad\r\n", form)));
+        try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    }
+    try testing.expect(row.timezoneSlice() == null);
+    // Postgres refusing: 503, nothing saved; down: 503 for the page too.
+    f.world.users.refuse_account = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(2, try saveText(&buffer, site_origin, planted_cookie, good)));
+    try testing.expect(row.timezoneSlice() == null);
+    f.world.postgres_down = true;
+    f.world.restartPostgres();
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(3, account_get));
+    f.world.postgres_down = false;
+    // A session naming a user Postgres doesn't hold: 400 for the page and the save.
+    f.world.put(&session.keyFor(&planted_id), "5 Ann Bee");
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, account_get));
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(1, try saveText(&buffer, site_origin, planted_cookie, good)));
+    try testing.expectEqual(@as(u32, 0), f.login.activeCount());
+    try testing.expect(choicesFree(&f));
+}
+
+test "login: a save from another site is refused 403 before its form is read" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    var buffer: [512]u8 = undefined;
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, try saveText(&buffer, "Origin: https://evil.example\r\n", planted_cookie, "mode=sometimes")));
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, try saveText(&buffer, site_origin, planted_cookie, "mode=sometimes")));
+}
+
+test "login: an account wait abandoned while its job is out drops the end, and a choice uses the slot after" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000002, user, "hashB", "Bob Cee"));
+    var buffer: [512]u8 = undefined;
+    const text = try saveText(&buffer, site_origin, planted_cookie, "timezone=UTC&mode=none");
+    var scan: http_request.HeadScan = .{};
+    const request = try http_request.parse(text, &scan);
+    try testing.expect(!f.login.begin(0, .save_account, &request, text[request.head_len..], f.now));
+    var tick: u32 = 0;
+    while (f.login.waits[0].step != .choosing) : (tick += 1) {
+        try testing.expect(tick < 1_000);
+        _ = f.step();
+    }
+    try testing.expect(!choicesFree(&f));
+    const stale_before = f.login.counts.stale;
+    f.login.abandon(0);
+    while (!choicesFree(&f)) : (tick += 1) {
+        try testing.expect(tick < 2_000);
+        try testing.expectEqual(@as(u32, 0), f.step());
+    }
+    try testing.expectEqual(stale_before + 1, f.login.counts.stale);
+    // The save still ran; the freed slot then serves a choice of main, as a choice.
+    try testing.expectEqualStrings("UTC", f.world.users.userRow(user).?.timezoneSlice().?);
+    for (f.login.choices) |choice| try testing.expect(choice.kind == .choose);
+    var choose: [512]u8 = undefined;
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, try chooseText(&choose, site_origin, planted_cookie, "character=90000002")));
+    try testing.expectEqual(@as(i64, 90000002), f.world.users.userRow(user).?.main);
+}
+
+test "login: every slot in use answers the account page 503" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    // Tags no job of this login's carries: index 0's turn 0 is never drawn.
+    for (f.login.choices) |*choice| choice.tag = 0;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, account_get));
+    for (f.login.choices) |*choice| choice.tag = null;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, account_get));
 }
