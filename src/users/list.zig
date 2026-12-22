@@ -3,9 +3,10 @@
 //!
 //! Job:
 //!   Run the one statement and copy each row it returns: the character's ID, its name,
-//!   and whether it is the user's main. Postgres sorts them: the main first, then the rest
-//!   by name. `order` then puts the rest in the order the page asked for, the main still
-//!   first.
+//!   whether it is the user's main, and its label. Postgres sorts them: the main first,
+//!   then the rest grouped by label (those with none last), each group by name. `order`
+//!   then puts each group's names in the order the page asked for, the main still first
+//!   and the groups where they were.
 //!
 //!   A user with no characters (every one removed, or a session naming a user since
 //!   deleted) gets an empty list, not an error: the page says so. A refused statement ends
@@ -51,7 +52,7 @@ pub const Error = users.Error || query.Error || error{
     QueryRefused,
 };
 
-/// How the page orders the characters after the main.
+/// How the page orders the names in each label group after the main.
 pub const Order = enum(u8) { name_ascending, name_descending };
 
 pub const List = struct {
@@ -83,14 +84,22 @@ pub const List = struct {
         return self.rows[0..self.count];
     }
 
-    /// Puts the characters after the main in `order`. Postgres sent them by name,
-    /// ascending, so descending reverses them in place.
+    /// Puts the names in each label group after the main in `order`. Postgres sent each
+    /// group by name, ascending, so descending reverses each group in place.
     pub fn order(self: *List, wanted: Order) void {
         assert(self.done and self.failure == null);
         assert(self.count <= rows_max);
         if (wanted == .name_ascending) return;
-        const first: u32 = if (self.count > 0 and self.rows[0].main) 1 else 0;
-        std.mem.reverse(Listed, self.rows[first..self.count]);
+        var group: u32 = if (self.count > 0 and self.rows[0].main) 1 else 0;
+        const first = group;
+        while (group < self.count) {
+            var end = group + 1;
+            while (end < self.count and self.rows[end].label.eql(&self.rows[group].label)) end += 1;
+            std.mem.reverse(Listed, self.rows[group..end]);
+            // The group ends at the list's end or where the label changes.
+            assert(end == self.count or !self.rows[end].label.eql(&self.rows[end - 1].label));
+            group = end;
+        }
         // A main is only ever first (`takeRow`), so reversing the rest kept it there.
         for (self.rows[first..self.count]) |*row| assert(!row.main);
     }
@@ -133,7 +142,7 @@ pub const List = struct {
         assert(!self.done);
         assert(self.count <= rows_max);
         if (self.count == rows_max) return error.RowsTooMany;
-        const listed_row = try users.decodeListed(try row.field(), try row.field(), try row.field());
+        const listed_row = try users.decodeListed(try row.field(), try row.field(), try row.field(), try row.field());
         if (listed_row.main and self.count > 0) return error.MainUnexpected;
         self.rows[self.count] = listed_row;
         self.count += 1;
@@ -235,6 +244,30 @@ test "list: a user with no main sorts every character by name, and one with none
     try testing.expectEqual(@as(usize, 0), empty.listed().len);
 }
 
+test "list: groups by label, those with none last, and descending reverses each group's names" {
+    var store: stand_in.Users = .{};
+    const user = store.newUser(90000009).?;
+    try testing.expect(store.link(90000001, user, "h", "Ann Bee"));
+    try testing.expect(store.link(90000002, user, "h", "Bob Cee"));
+    try testing.expect(store.link(90000003, user, "h", "Cid Dee"));
+    try testing.expect(store.link(90000004, user, "h", "Dan Eff"));
+    try testing.expect(store.link(90000005, user, "h", "Eve Gee"));
+    try testing.expect(store.link(90000009, user, "h", "Zed Main"));
+    store.setLabel(90000004, "Account 1");
+    store.setLabel(90000001, "Account 2");
+    store.setLabel(90000005, "Account 1");
+    // The main's label doesn't move it from the top.
+    store.setLabel(90000009, "Account 2");
+    var job: List = .init(@intCast(user));
+    try runJob(&store, &job);
+    try expectNames(&job, &.{ "Zed Main", "Dan Eff", "Eve Gee", "Ann Bee", "Bob Cee", "Cid Dee" });
+    try testing.expectEqualStrings("Account 2", job.listed()[0].label.slice());
+    try testing.expectEqualStrings("Account 1", job.listed()[1].label.slice());
+    try testing.expectEqual(@as(u8, 0), job.listed()[5].label.len);
+    job.order(.name_descending);
+    try expectNames(&job, &.{ "Zed Main", "Eve Gee", "Dan Eff", "Ann Bee", "Cid Dee", "Bob Cee" });
+}
+
 test "list: a refused statement ends the job with its SQLSTATE, keeping the connection" {
     var store: stand_in.Users = .{};
     var job: List = .init(7);
@@ -247,38 +280,41 @@ test "list: a refused statement ends the job with its SQLSTATE, keeping the conn
 
 test "list: rows past the limit, a bad row, or a main out of place fail the job" {
     var job: List = .init(7);
-    var row_bytes: [64]u8 = undefined;
+    var row_bytes: [96]u8 = undefined;
     const Case = struct { id: i64, name: []const u8, main: u8, want: ?Error };
     const cases = [_]Case{
         .{ .id = 1, .name = "Ann Bee", .main = 0, .want = null },
         .{ .id = 2, .name = "Bob Cee", .main = 1, .want = error.MainUnexpected },
     };
     for (cases) |case| {
-        var row = testRow(&row_bytes, case.id, case.name, case.main);
+        var row = testRow(&row_bytes, case.id, case.name, case.main, null);
         if (case.want) |err| {
             try testing.expectError(err, job.takeRow(&row));
         } else {
             try job.takeRow(&row);
         }
     }
-    var bad = testRow(&row_bytes, 3, " Bad", 0);
+    var bad = testRow(&row_bytes, 3, " Bad", 0, null);
     try testing.expectError(error.NameInvalid, job.takeRow(&bad));
+    var bad_label = testRow(&row_bytes, 3, "Cid Dee", 0, " Account");
+    try testing.expectError(error.LabelInvalid, job.takeRow(&bad_label));
     try testing.expectEqual(@as(u32, 1), job.count);
     job.count = rows_max;
-    var over = testRow(&row_bytes, 4, "Dee Eff", 0);
+    var over = testRow(&row_bytes, 4, "Dee Eff", 0, null);
     try testing.expectError(error.RowsTooMany, job.takeRow(&over));
     // A main first is taken.
     var fresh: List = .init(7);
-    var main = testRow(&row_bytes, 5, "Moe Main", 1);
+    var main = testRow(&row_bytes, 5, "Moe Main", 1, null);
     try fresh.takeRow(&main);
     try testing.expect(fresh.rows[0].main);
 }
 
-/// A DataRow's body with the three columns, as `query.Row` reads it.
-fn testRow(buffer: *[64]u8, id: i64, name: []const u8, main: u8) query.Row {
-    assert(name.len + 23 <= buffer.len);
+/// A DataRow's body with the four columns, as `query.Row` reads it; a null label is NULL.
+fn testRow(buffer: *[96]u8, id: i64, name: []const u8, main: u8, label: ?[]const u8) query.Row {
+    const label_len: usize = if (label) |text| text.len else 0;
+    assert(name.len + label_len + 27 <= buffer.len);
     var at: usize = 0;
-    std.mem.writeInt(i16, buffer[at..][0..2], 3, .big);
+    std.mem.writeInt(i16, buffer[at..][0..2], 4, .big);
     at += 2;
     std.mem.writeInt(i32, buffer[at..][0..4], 8, .big);
     std.mem.writeInt(i64, buffer[at + 4 ..][0..8], id, .big);
@@ -289,5 +325,13 @@ fn testRow(buffer: *[64]u8, id: i64, name: []const u8, main: u8) query.Row {
     std.mem.writeInt(i32, buffer[at..][0..4], 1, .big);
     buffer[at + 4] = main;
     at += 5;
-    return .{ .reader = .{ .body = buffer[0..at], .position = 2 }, .columns = 3 };
+    if (label) |text| {
+        std.mem.writeInt(i32, buffer[at..][0..4], @intCast(text.len), .big);
+        @memcpy(buffer[at + 4 ..][0..text.len], text);
+        at += 4 + text.len;
+    } else {
+        std.mem.writeInt(i32, buffer[at..][0..4], -1, .big);
+        at += 4;
+    }
+    return .{ .reader = .{ .body = buffer[0..at], .position = 2 }, .columns = 4 };
 }

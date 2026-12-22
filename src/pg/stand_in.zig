@@ -162,6 +162,7 @@ const Extended = enum(u8) {
     list_characters,
     choose_main,
     remove_character,
+    set_label,
     unknown,
 };
 
@@ -179,7 +180,8 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "WITH gone AS (DELETE FROM characters WHERE character_id = $1 AND owner_hash = $2 AND user_id = $3", .kind = .unlink },
         .{ .start = "WITH named AS (UPDATE users SET main_character_id = $2", .kind = .name_main },
         .{ .start = "INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext)", .kind = .store_token },
-        .{ .start = "SELECT c.character_id, c.name, coalesce(c.character_id = u.main_character_id, false)", .kind = .list_characters },
+        .{ .start = "SELECT c.character_id, c.name, coalesce(c.character_id = u.main_character_id, false), c.label", .kind = .list_characters },
+        .{ .start = "UPDATE characters SET label = $3 WHERE user_id = $1 AND character_id = $2", .kind = .set_label },
         .{ .start = "UPDATE users u SET main_character_id = c.character_id FROM characters c", .kind = .choose_main },
         .{ .start = "WITH owner AS (SELECT main_character_id FROM users WHERE id = $1 FOR NO KEY UPDATE) DELETE", .kind = .remove_character },
     };
@@ -226,9 +228,10 @@ fn bindValues(body: []const u8, values: []?[]const u8) Error!u32 {
     return @intCast(count);
 }
 
-/// Parameters a login statement binds at most, and the bytes each may hold.
+/// Parameters a login statement binds at most, and the bytes each may hold: a label's
+/// longest, 128 bytes (users/label.zig).
 const bound_max: u32 = 4;
-const bound_size_max: u32 = 64;
+const bound_size_max: u32 = 128;
 /// The token store's parameters, and the longest ciphertext it keeps: the token module's
 /// `token_size_max`, which this file can't import (a test in src/users/link.zig checks they match).
 const store_parameters: u32 = 6;
@@ -254,6 +257,17 @@ pub const Users = struct {
         owner_len: u8 = 0,
         name: [bound_size_max]u8 = undefined,
         name_len: u8 = 0,
+        label: [bound_size_max]u8 = undefined,
+        /// Null when the character has no label (migration 5's NULL).
+        label_len: ?u8 = null,
+
+        /// The label, or null when it has none.
+        pub fn labelSlice(character: *const Character) ?[]const u8 {
+            assert(character.id > 0);
+            const len = character.label_len orelse return null;
+            assert(len > 0 and len <= bound_size_max);
+            return character.label[0..len];
+        }
 
         pub fn ownerSlice(character: *const Character) []const u8 {
             assert(character.id > 0);
@@ -295,6 +309,8 @@ pub const Users = struct {
     refuse_choose: bool = false,
     /// The next `RemoveCharacter` is refused as canceled (57014), once.
     refuse_remove: bool = false,
+    /// The next `SetLabel` is refused as canceled (57014), once.
+    refuse_label: bool = false,
     users: [users_max]User = @splat(.{}),
     characters: [characters_max]Character = @splat(.{}),
     tokens: [characters_max]Token = @splat(.{}),
@@ -428,6 +444,15 @@ pub const Users = struct {
             assert(std.mem.order(u8, found.nameSlice(), row.nameSlice()) != .gt);
         }
         return found.id;
+    }
+
+    /// Labels character `id`, which must be linked, as `SetLabel` would: for a test's setup.
+    pub fn setLabel(self: *Users, id: i64, label: []const u8) void {
+        assert(label.len > 0 and label.len <= bound_size_max);
+        const row = self.characterRow(id).?;
+        @memcpy(row.label[0..label.len], label);
+        row.label_len = @intCast(label.len);
+        assert(std.mem.eql(u8, row.labelSlice().?, label));
     }
 
     /// Stores a token row for character `id`, as a login's store would: for a test to see
@@ -629,7 +654,7 @@ pub const StandIn = struct {
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label => try self.bind(whole[5..]),
                     .store_token => try self.bindToken(whole[5..]),
                     else => {},
                 }
@@ -640,7 +665,7 @@ pub const StandIn = struct {
                 return switch (self.extended) {
                     .migration_read => self.read(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch => self.tokens(out),
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character => self.login(out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label => self.login(out),
                     .store_token => self.storeToken(out),
                     .unknown => {
                         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
@@ -851,9 +876,10 @@ pub const StandIn = struct {
         const text = "\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x01";
         try out.message('T', switch (kind) {
             .find_character => "\x00\x02user_id" ++ column ++ int8 ++ "owner_hash" ++ column ++ text,
-            .name_main, .choose_main, .remove_character => "\x00\x01name" ++ column ++ text,
-            .list_characters => "\x00\x03character_id" ++ column ++ int8 ++ "name" ++ column ++ text ++
-                "coalesce" ++ column ++ "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01",
+            .name_main, .choose_main, .remove_character, .set_label => "\x00\x01name" ++ column ++ text,
+            .list_characters => "\x00\x04character_id" ++ column ++ int8 ++ "name" ++ column ++ text ++
+                "coalesce" ++ column ++ "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01" ++
+                "label" ++ column ++ text,
             else => "\x00\x01user_id" ++ column ++ int8,
         });
         const refused: ?*const [5]u8 = switch (kind) {
@@ -865,6 +891,7 @@ pub const StandIn = struct {
             .list_characters => try self.listCharacters(store, out),
             .choose_main => try self.chooseMain(store, out),
             .remove_character => try self.removeCharacter(store, out),
+            .set_label => try self.setLabel(store, out),
             else => unreachable,
         };
         if (refused) |code| {
@@ -1006,8 +1033,37 @@ pub const StandIn = struct {
         return null;
     }
 
-    /// The user's characters, as `ListCharacters` sorts them: the main first, then by
-    /// name byte for byte, then by ID.
+    /// `SetLabel`: the character's label becomes the bound one (NULL clears it) when it is
+    /// one of the user's, and its name comes back; otherwise no row and nothing changes.
+    fn setLabel(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
+        assert(self.state == .ready);
+        const owner_of = try self.boundId(0);
+        const id = try self.boundId(1);
+        if (store.refuse_label) {
+            store.refuse_label = false;
+            return "57014";
+        }
+        const row = store.characterRow(id) orelse return null;
+        if (row.user != owner_of) return null;
+        if (self.bound_len[2]) |len| {
+            // The column's check: a label is never empty, and its outer spaces are trimmed.
+            const label = self.bound[2][0..len];
+            if (len == 0 or label[0] == ' ' or label[len - 1] == ' ') return "23514";
+            @memcpy(row.label[0..len], label);
+        }
+        row.label_len = self.bound_len[2];
+        assert(row.label_len == null or row.label_len.? > 0);
+        try out.begin('D');
+        try out.int(i16, 1);
+        try out.int(i32, row.name_len);
+        try out.bytes(row.nameSlice());
+        out.finish();
+        return null;
+    }
+
+    /// The user's characters, as `ListCharacters` sorts them: the main first, then grouped
+    /// by label byte for byte with those with none last, then by name byte for byte, then
+    /// by ID.
     fn listCharacters(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
         assert(self.state == .ready);
         const owner_of = try self.boundId(0);
@@ -1030,13 +1086,17 @@ pub const StandIn = struct {
         assert(count == store.countOf(owner_of));
         for (picked[0..count]) |row| {
             try out.begin('D');
-            try out.int(i16, 3);
+            try out.int(i16, 4);
             try out.int(i32, 8);
             try out.int(i64, row.id);
             try out.int(i32, row.name_len);
             try out.bytes(row.nameSlice());
             try out.int(i32, 1);
             try out.bytes(&.{@intFromBool(row.id == main)});
+            if (row.labelSlice()) |label| {
+                try out.int(i32, @intCast(label.len));
+                try out.bytes(label);
+            } else try out.int(i32, -1);
             out.finish();
         }
         return null;
@@ -1062,6 +1122,16 @@ fn listsBefore(a: *const Users.Character, b: *const Users.Character, main: i64) 
     assert(a.id > 0 and b.id > 0);
     assert(a.id != b.id);
     if ((a.id == main) != (b.id == main)) return a.id == main;
+    if (a.id != main) {
+        const a_label = a.labelSlice();
+        const b_label = b.labelSlice();
+        if ((a_label == null) != (b_label == null)) return b_label == null;
+        if (a_label != null) switch (std.mem.order(u8, a_label.?, b_label.?)) {
+            .lt => return true,
+            .gt => return false,
+            .eq => {},
+        };
+    }
     return switch (std.mem.order(u8, a.nameSlice(), b.nameSlice())) {
         .lt => true,
         .gt => false,

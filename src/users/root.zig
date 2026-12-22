@@ -30,6 +30,10 @@
 //! together, and `Unlink` deletes only while the row holds the user and owner hash `Find`
 //! read, so a login that raced it and linked the character again is never undone.
 //!
+//! Migration 5 gives each character an optional label (label.zig), the name its user
+//! gives the EVE account it is on; it lives on the character's row, so unlinking the
+//! character drops it, and a character linked again starts with none.
+//!
 //! Migration 3 caps a user's characters at `characters_per_user_max`: a trigger refuses
 //! the insert past it with the app's own SQLSTATE (`characters_full_sqlstate`), so
 //! `LinkAlt` to a full user changes nothing and the caller refuses the login.
@@ -41,7 +45,8 @@
 //! caller may run the login again from `Find`, a bounded number of times, or refuse it.
 //!
 //! Limits (src/constants.zig):
-//!   sso_character_name_size_max, sso_owner_hash_size_max, characters_per_user_max.
+//!   sso_character_name_size_max, sso_owner_hash_size_max, characters_per_user_max,
+//!   character_label_size_max.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -53,8 +58,10 @@ const jwt = @import("../sso/jwt.zig");
 pub const link = @import("link.zig");
 /// The job that reads a user's characters for their page.
 pub const list = @import("list.zig");
-/// The job that makes one of a user's characters their main.
+/// The job that makes one of a user's characters their main, removes it, or labels it.
 pub const choose = @import("choose.zig");
+/// What an account label may hold.
+pub const label = @import("label.zig");
 
 /// A user's ID, as the users table numbers them from 1.
 pub const UserId = u64;
@@ -119,6 +126,14 @@ pub const characters_cap_sql = std.fmt.comptimePrint(
     \\    FOR EACH ROW EXECUTE FUNCTION characters_per_user_check()
 , .{ characters_isolation_sqlstate, characters_per_user_max, characters_per_user_max, characters_full_sqlstate });
 
+/// Migration 5: each character's optional account label. The check repeats the app's byte
+/// limit and trimming (label.zig), so no statement stores a label the app would refuse to
+/// read back; NULL is no label.
+pub const label_sql = std.fmt.comptimePrint(
+    \\ALTER TABLE characters ADD COLUMN label text
+    \\    CHECK (label IS NULL OR (octet_length(label) BETWEEN 1 AND {d} AND label = btrim(label, ' ')))
+, .{label.size_max});
+
 /// The user a character is linked to, and the owner hash it was linked with.
 pub const Find = query.Statement(
     "SELECT user_id, owner_hash FROM characters WHERE character_id = $1",
@@ -149,7 +164,7 @@ pub const LinkAlt = query.Statement(
 /// Unlinks the character while its row still holds the user and owner hash `Find` read.
 /// Returns the old user's ID, or no row when a racing login got there first. When it was
 /// the old user's main, their remaining character first by name (byte for byte, then by
-/// ID, as `ListCharacters` sorts) becomes the main in the same statement; the subquery
+/// ID) becomes the main in the same statement; the subquery
 /// still sees the deleted row, so it leaves it out. The foreign key's ON DELETE SET NULL
 /// runs at the statement's end and finds the main already moved; with no character left,
 /// the main is NULL. One race still leaves a NULL main beside characters: a `LinkAlt` to
@@ -211,6 +226,16 @@ pub const RemoveCharacter = query.Statement(
     &.{.text},
 );
 
+/// Sets the label of character `$2` to `$3` (NULL clears it), when it is one of user
+/// `$1`'s, and returns its name. No row means it isn't theirs (or the user is gone):
+/// nothing changed. The label has been checked (label.zig); the column's check repeats
+/// its byte limit and trimming.
+pub const SetLabel = query.Statement(
+    "UPDATE characters SET label = $3 WHERE user_id = $1 AND character_id = $2 RETURNING name",
+    &.{ .int8, .int8, .text },
+    &.{.text},
+);
+
 comptime {
     // The job runs either statement with the same parameters and reads the same row.
     assert(ChooseMain.Parameters == RemoveCharacter.Parameters);
@@ -219,16 +244,17 @@ comptime {
 /// Characters one user may have, and so the rows `ListCharacters` may return.
 pub const characters_per_user_max: u32 = constants.characters_per_user_max;
 
-/// Every character of user `$1`: its ID, its name, and whether it is their main. The main
-/// comes first, then the rest by name, byte for byte (the "C" collation, so the order
-/// doesn't hang on the database's locale), then by ID. It asks for one row past the
-/// per-user limit, so a user over it is told apart from one at it.
+/// Every character of user `$1`: its ID, its name, whether it is their main, and its
+/// label. The main comes first, then the rest grouped by label, the labelled ones by
+/// label and those with none last, each group by name, byte for byte (the "C" collation,
+/// so the order doesn't hang on the database's locale), then by ID. It asks for one row
+/// past the per-user limit, so a user over it is told apart from one at it.
 pub const ListCharacters = query.Statement(std.fmt.comptimePrint(
-    "SELECT c.character_id, c.name, coalesce(c.character_id = u.main_character_id, false) " ++
+    "SELECT c.character_id, c.name, coalesce(c.character_id = u.main_character_id, false), c.label " ++
         "FROM characters c JOIN users u ON u.id = c.user_id WHERE c.user_id = $1 " ++
-        "ORDER BY 3 DESC, c.name COLLATE \"C\", c.character_id LIMIT {d}",
+        "ORDER BY 3 DESC, c.label IS NULL, c.label COLLATE \"C\", c.name COLLATE \"C\", c.character_id LIMIT {d}",
     .{characters_per_user_max + 1},
-), &.{.int8}, &.{ .int8, .text, .bool });
+), &.{.int8}, &.{ .int8, .text, .bool, .text });
 
 pub const Error = error{
     /// A character ID above int8's range, which the table can't hold; or one read back
@@ -243,6 +269,8 @@ pub const Error = error{
     NameInvalid,
     /// A main flag read back that is null or not a binary bool.
     MainFlagInvalid,
+    /// A label read back that the app would not store (label.zig).
+    LabelInvalid,
 };
 
 /// One row of `ListCharacters`.
@@ -251,6 +279,8 @@ pub const Listed = struct {
     name: [name_size_max]u8,
     name_len: u8,
     main: bool,
+    /// The character's label; empty when it has none.
+    label: label.Label,
 
     pub fn nameSlice(listed: *const Listed) []const u8 {
         assert(listed.name_len > 0 and listed.name_len <= name_size_max);
@@ -406,6 +436,21 @@ pub fn chooseParameters(user: UserId, character: u64) Error!ChooseMain.Parameter
     return parameters;
 }
 
+/// `SetLabel`'s parameters: the user, the character, and its new label (NULL when empty).
+/// They point into `new_label`.
+pub fn labelParameters(user: UserId, character: u64, new_label: *const label.Label) Error!SetLabel.Parameters {
+    assert(user > 0);
+    assert(character > 0);
+    const parameters: SetLabel.Parameters = .{
+        .{ .int8 = try userIdValue(user) },
+        .{ .int8 = try characterId(character) },
+        if (new_label.len == 0) null else .{ .text = new_label.slice() },
+    };
+    assert(@as(u64, @intCast(parameters[1].?.int8)) == character);
+    assert((parameters[2] == null) == (new_label.len == 0));
+    return parameters;
+}
+
 /// `ListCharacters`'s parameter: the user whose characters it reads.
 pub fn listParameters(user: UserId) Error!ListCharacters.Parameters {
     assert(user > 0);
@@ -414,15 +459,27 @@ pub fn listParameters(user: UserId) Error!ListCharacters.Parameters {
     return parameters;
 }
 
-/// `ListCharacters`'s row, from its three fields as `query.Row.field` gives them.
-pub fn decodeListed(id_field: ?[]const u8, name_field: ?[]const u8, main_field: ?[]const u8) Error!Listed {
+/// `ListCharacters`'s row, from its four fields as `query.Row.field` gives them.
+pub fn decodeListed(
+    id_field: ?[]const u8,
+    name_field: ?[]const u8,
+    main_field: ?[]const u8,
+    label_field: ?[]const u8,
+) Error!Listed {
     const id_bytes = id_field orelse return error.CharacterIdInvalid;
     const id = query.decodeInt(i64, id_bytes) catch return error.CharacterIdInvalid;
     if (id <= 0) return error.CharacterIdInvalid;
     const name = try decodeName(name_field);
     const main_bytes = main_field orelse return error.MainFlagInvalid;
     const main = query.decodeBool(main_bytes) catch return error.MainFlagInvalid;
-    var listed: Listed = .{ .id = @intCast(id), .name = undefined, .name_len = @intCast(name.len), .main = main };
+    const stored = (try label.decodeStored(label_field)) orelse label.Label{};
+    var listed: Listed = .{
+        .id = @intCast(id),
+        .name = undefined,
+        .name_len = @intCast(name.len),
+        .main = main,
+        .label = stored,
+    };
     @memcpy(listed.name[0..name.len], name);
     assert(@as(i64, @intCast(listed.id)) == id);
     assert(std.mem.eql(u8, listed.nameSlice(), name));
@@ -477,6 +534,7 @@ test {
     _ = link;
     _ = list;
     _ = choose;
+    _ = label;
 }
 
 const testing = std.testing;
@@ -661,30 +719,62 @@ test "decodeListed: a list row read back is checked field by field" {
     std.mem.writeInt(i64, &id, 90000001, .big);
     const yes = [_]u8{1};
     const no = [_]u8{0};
-    const row = try decodeListed(&id, "Ann Bee", &yes);
+    const row = try decodeListed(&id, "Ann Bee", &yes, null);
     try testing.expectEqual(@as(u64, 90000001), row.id);
     try testing.expectEqualStrings("Ann Bee", row.nameSlice());
     try testing.expect(row.main);
-    try testing.expect(!(try decodeListed(&id, "Ann Bee", &no)).main);
+    try testing.expect(!(try decodeListed(&id, "Ann Bee", &no, null)).main);
 
-    try testing.expectError(error.CharacterIdInvalid, decodeListed(null, "Ann Bee", &yes));
-    try testing.expectError(error.CharacterIdInvalid, decodeListed(id[0..4], "Ann Bee", &yes));
+    try testing.expectError(error.CharacterIdInvalid, decodeListed(null, "Ann Bee", &yes, null));
+    try testing.expectError(error.CharacterIdInvalid, decodeListed(id[0..4], "Ann Bee", &yes, null));
     for ([_]i64{ 0, -1, std.math.minInt(i64) }) |value| {
         var bad: [8]u8 = undefined;
         std.mem.writeInt(i64, &bad, value, .big);
-        try testing.expectError(error.CharacterIdInvalid, decodeListed(&bad, "Ann Bee", &yes));
+        try testing.expectError(error.CharacterIdInvalid, decodeListed(&bad, "Ann Bee", &yes, null));
     }
     for ([_][]const u8{ "", " Ann", "Ann\x01", hashes(name_size_max + 1) }) |name| {
-        try testing.expectError(error.NameInvalid, decodeListed(&id, name, &yes));
+        try testing.expectError(error.NameInvalid, decodeListed(&id, name, &yes, null));
     }
-    try testing.expectError(error.NameInvalid, decodeListed(&id, null, &yes));
+    try testing.expectError(error.NameInvalid, decodeListed(&id, null, &yes, null));
     for ([_][]const u8{ "", &.{2}, &.{ 1, 0 } }) |flag| {
-        try testing.expectError(error.MainFlagInvalid, decodeListed(&id, "Ann Bee", flag));
+        try testing.expectError(error.MainFlagInvalid, decodeListed(&id, "Ann Bee", flag, null));
     }
-    try testing.expectError(error.MainFlagInvalid, decodeListed(&id, "Ann Bee", null));
+    try testing.expectError(error.MainFlagInvalid, decodeListed(&id, "Ann Bee", null, null));
     // The ID is checked before the name, and the name before the flag.
-    try testing.expectError(error.CharacterIdInvalid, decodeListed(null, null, null));
-    try testing.expectError(error.NameInvalid, decodeListed(&id, null, null));
+    try testing.expectError(error.CharacterIdInvalid, decodeListed(null, null, null, null));
+    try testing.expectError(error.NameInvalid, decodeListed(&id, null, null, null));
+    // A label read back is kept, and one the app would refuse fails the row.
+    try testing.expectEqualStrings("Account 3", (try decodeListed(&id, "Ann Bee", &yes, "Account 3")).label.slice());
+    try testing.expectEqual(@as(u8, 0), (try decodeListed(&id, "Ann Bee", &yes, null)).label.len);
+    for ([_][]const u8{ "", " Account", "a\nb" }) |text| {
+        try testing.expectError(error.LabelInvalid, decodeListed(&id, "Ann Bee", &yes, text));
+    }
+    // The flag is checked before the label.
+    try testing.expectError(error.MainFlagInvalid, decodeListed(&id, "Ann Bee", null, ""));
+}
+
+test "SetLabel: limited to the user's own characters, with an empty label stored as NULL" {
+    const account = try label.parse("Account 3");
+    const set = try labelParameters(7, 90000001, &account);
+    try testing.expectEqual(@as(i64, 7), set[0].?.int8);
+    try testing.expectEqual(@as(i64, 90000001), set[1].?.int8);
+    try testing.expectEqualStrings("Account 3", set[2].?.text);
+    const none = try label.parse("  ");
+    const cleared = try labelParameters(7, 90000001, &none);
+    try testing.expect(cleared[2] == null);
+    try testing.expectError(error.UserIdInvalid, labelParameters(@as(u64, std.math.maxInt(i64)) + 1, 1, &account));
+    try testing.expectError(error.CharacterIdInvalid, labelParameters(7, @as(u64, std.math.maxInt(i64)) + 1, &account));
+    var buffer: [1024]u8 = undefined;
+    var writer: wire.Writer = .init(&buffer);
+    _ = try query.startExtended(&writer, SetLabel, &set);
+    _ = try query.startExtended(&writer, SetLabel, &cleared);
+    try testing.expect(std.mem.endsWith(u8, SetLabel.text, "WHERE user_id = $1 AND character_id = $2 RETURNING name"));
+}
+
+test "schema: the label column repeats the app's byte limit and trimming" {
+    const check = std.fmt.comptimePrint("octet_length(label) BETWEEN 1 AND {d} AND label = btrim(label, ' ')", .{label.size_max});
+    try testing.expect(std.mem.find(u8, label_sql, check) != null);
+    try testing.expect(std.mem.startsWith(u8, label_sql, "ALTER TABLE characters ADD COLUMN label text"));
 }
 
 test "chooseParameters: the user and character as int8, and the update is limited to the user's own" {
@@ -731,5 +821,6 @@ test "listParameters: the user as int8, and ListCharacters asks for one row past
     _ = try query.startExtended(&writer, ListCharacters, &parameters);
     const limit = std.fmt.comptimePrint(" LIMIT {d}", .{characters_per_user_max + 1});
     try testing.expect(std.mem.endsWith(u8, ListCharacters.text, limit));
-    try testing.expect(std.mem.find(u8, ListCharacters.text, "ORDER BY 3 DESC, c.name COLLATE \"C\", c.character_id") != null);
+    try testing.expect(std.mem.find(u8, ListCharacters.text, "ORDER BY 3 DESC, c.label IS NULL, c.label COLLATE \"C\", " ++
+        "c.name COLLATE \"C\", c.character_id") != null);
 }

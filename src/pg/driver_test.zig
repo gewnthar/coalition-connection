@@ -256,6 +256,28 @@ test "postgres driver: the migrator runs as a job and brings the schema to the b
     try testing.expectEqual(Migrator.version_latest, f.schema);
 }
 
+test "postgres driver: a schema one step behind, as the audit log left it, runs only the label column's step" {
+    const Migrator = migrate.Migrator(&migrate.schema);
+    // The newest step is the label column's, on top of the audit log's version 4.
+    const labels = migrate.schema[migrate.schema.len - 1];
+    try testing.expectEqual(@as(u32, 5), labels.version);
+    try testing.expectEqualStrings(@import("../users/root.zig").label_sql, labels.sql);
+    var f: Fixture = undefined;
+    try f.setUp(1);
+    defer f.tearDown();
+    try f.logIn(0);
+    f.schema = labels.version - 1;
+    var job: driver_type.MigrationExchange(Migrator) = .{};
+    try f.driver.submitTimed(1, job.exchange(), 0, 40);
+    f.driver.tick(0);
+    // The table's creation, the read, then the one step left.
+    var rounds: u32 = 0;
+    while (f.driver.nextDone() == null and rounds < 2 + Migrator.version_latest) : (rounds += 1) _ = try f.serve(1);
+    try testing.expectEqual(@as(u32, 3), rounds);
+    try testing.expectEqual(@as(?u32, labels.version), job.version);
+    try testing.expectEqual(labels.version, f.schema);
+}
+
 test "postgres driver: a migration that finds an applied step changed fails, naming the step" {
     const Migrator = migrate.Migrator(&migrate.schema);
     var f: Fixture = undefined;

@@ -20,6 +20,15 @@ pub const users_max: u32 = 32_768;
 /// loop. Provisional.
 pub const characters_per_user_max: u32 = 256;
 
+/// Code points in a character's label, the name its user gives the EVE account it is on
+/// (src/users/label.zig). Reason: a label names an account, such as "Account 3" or "Main
+/// trader"; 32 fits that in any script and keeps the characters page's rows short.
+pub const character_label_code_points_max: u32 = 32;
+
+/// Bytes in a character's label, as UTF-8. Reason: 32 code points of at most four bytes
+/// each.
+pub const character_label_size_max: u32 = 4 * character_label_code_points_max;
+
 /// Characters across the whole install. Reason: eight per user on average, far below the
 /// per-user maximum, because most pilots register a handful. Provisional.
 pub const characters_max: u32 = 262_144;
@@ -136,9 +145,9 @@ pub const login_link_size_max: u32 = 1152;
 pub const login_lists_max: u32 = 16;
 
 /// The login routes' copy of one character list: every character one user may have, each
-/// an ID, a name and a main flag, and the query's state. Reason: 256 rows of 80 bytes and
-/// the query come to under 21 KiB; src/live/login.zig checks it at compile time.
-pub const login_list_size_max: u32 = 21 * 1024;
+/// an ID, a name, a main flag and a label, and the query's state. Reason: 256 rows of 208
+/// bytes and the query come to under 54 KiB; src/live/login.zig checks it at compile time.
+pub const login_list_size_max: u32 = 54 * 1024;
 
 /// Main choices and removals the login routes hold at once (src/live/login.zig): one per
 /// request to choose a main or remove a character, while Postgres runs its one statement.
@@ -146,22 +155,22 @@ pub const login_list_size_max: u32 = 21 * 1024;
 /// in the same instant, and one past them is answered 503 at once.
 pub const login_choices_max: u32 = 16;
 
-/// The login routes' copy of one main choice or removal: the action, the user, the
-/// character, its name and the query's state. Reason: they come to under 192 bytes;
-/// src/live/login.zig checks it at compile time.
-pub const login_choice_size_max: u32 = 192;
+/// The login routes' copy of one main choice, removal or label: the action, the user, the
+/// character, its label, its name and the query's state. Reason: they come to under 320
+/// bytes; src/live/login.zig checks it at compile time.
+pub const login_choice_size_max: u32 = 320;
 
 /// The characters page, written once per answer into one buffer the login routes hold.
 /// Reason: its fixed parts and 256 rows, each a name escaped at its longest with the buttons
-/// that make it the main or remove it, come to under 192 KiB; src/live/login.zig checks it
-/// at compile time.
-pub const login_characters_page_size_max: u32 = 192 * 1024;
+/// that make it the main or remove it, a label form and a group heading, each label at its
+/// longest once escaped, come to under 352 KiB; src/live/login.zig checks it at compile time.
+pub const login_characters_page_size_max: u32 = 352 * 1024;
 
 /// The login routes' state for one waiting request, one per connection table entry.
 /// Reason: two tokens, a key, a code of `sso_code_size_max`, two session IDs, a session's
-/// value, a main's name, the checked character and the sealed refresh token come to under
-/// 1408 bytes; src/live/login.zig checks it at compile time.
-pub const login_wait_size_max: u32 = 1408;
+/// value, a main's name, the checked character, the sealed refresh token and a label come
+/// to under 1536 bytes; src/live/login.zig checks it at compile time.
+pub const login_wait_size_max: u32 = 1536;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
 /// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;
