@@ -16,8 +16,9 @@
 //!   the bidirectional formatting characters. A note empty once trimmed is none.
 //!
 //!   Stored, a leave is three columns: `leave_start` and `leave_end` (timestamptz) and
-//!   `leave_note` (text), all NULL when there is none. Migration 7 checks that they agree,
-//!   so no statement stores a leave the app would refuse to read back.
+//!   `leave_note` (text), all NULL when there is none. Migration 7 checks that they agree
+//!   and repeats the app's bounds on times and on a note's length and trimming; a note's
+//!   characters are the app's to check, as with account labels.
 //!
 //! Inputs:
 //!   The page's start, end and note, and the moment of saving; or the columns read back
@@ -120,7 +121,8 @@ pub const Leave = struct {
         assert(now >= 0);
         const leave = try checked(start, end, note);
         if (end <= now) return error.LeaveOver;
-        assert(leave.runningAt(now) or leave.start > now);
+        assert(leave.end > now and leave.end <= time_max);
+        assert(std.mem.eql(u8, leave.note.slice(), note.slice()));
         return leave;
     }
 
@@ -139,9 +141,9 @@ fn checked(start: i64, end: i64, note: *const Note) Error!Leave {
     if (end <= start) return error.LeaveEndsBeforeStart;
     if (end - start > seconds_max) return error.LeaveTooLong;
     const leave: Leave = .{ .start = start, .end = end, .note = note.* };
-    // The start is on leave and the end is not.
-    assert(leave.runningAt(start));
-    assert(!leave.runningAt(end));
+    // The whole leave is in range, and its note came across whole.
+    assert(leave.start >= 0 and leave.end <= time_max);
+    assert(leave.note.len == note.len);
     return leave;
 }
 
@@ -165,15 +167,16 @@ pub fn decodeStored(
         if (note.len != text.len) return error.LeaveInvalid;
     }
     const leave = checked(start, end, &note) catch return error.LeaveInvalid;
-    assert(leave.start == start and leave.end == end);
+    assert(leave.end - leave.start <= seconds_max);
     assert(note_field == null or std.mem.eql(u8, leave.note.slice(), note_field.?));
     return leave;
 }
 
 /// Migration 7: each user's leave of absence, NULL until the pilot sets one. The checks
-/// repeat the app's (above): the three columns are all NULL or a leave whose end is after
-/// its start and at most `days_max` days later, in whole hours so no clock change moves
-/// it, with a note of 1 to `note_size_max` bytes and no outer spaces.
+/// repeat the app's (above): the three columns are all NULL or a leave from 1970 to
+/// `time_max` whose end is after its start and at most `days_max` days later, in whole
+/// hours so no clock change moves it, with a note of 1 to `note_size_max` bytes and
+/// `note_code_points_max` characters and no outer spaces.
 pub const schema_sql = std.fmt.comptimePrint(
     \\ALTER TABLE users
     \\    ADD COLUMN leave_start timestamptz,
@@ -182,16 +185,18 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\    ADD CONSTRAINT users_leave_check CHECK (
     \\        (leave_start IS NULL AND leave_end IS NULL AND leave_note IS NULL)
     \\        OR (leave_start IS NOT NULL AND leave_end IS NOT NULL
+    \\            AND leave_start >= to_timestamp(0) AND leave_end <= to_timestamp({d})
     \\            AND leave_end > leave_start
     \\            AND leave_end <= leave_start + interval '{d} hours'
     \\            AND (leave_note IS NULL OR (octet_length(leave_note) BETWEEN 1 AND {d}
+    \\                AND char_length(leave_note) <= {d}
     \\                AND leave_note = btrim(leave_note, ' ')))))
-, .{ @divExact(seconds_max, 3600), note_size_max });
+, .{ time_max, @divExact(seconds_max, 3600), note_size_max, note_code_points_max });
 
 /// User `$1`'s leave, as int8 seconds and text; no row when Postgres holds no such user.
 pub const ReadLeave = query.Statement(
-    "SELECT extract(epoch FROM leave_start)::int8, extract(epoch FROM leave_end)::int8, leave_note " ++
-        "FROM users WHERE id = $1",
+    "SELECT extract(epoch FROM leave_start)::int8 AS leave_start, " ++
+        "extract(epoch FROM leave_end)::int8 AS leave_end, leave_note FROM users WHERE id = $1",
     &.{.int8},
     &.{ .int8, .int8, .text },
 );
@@ -218,8 +223,9 @@ pub fn saveParameters(user: users.UserId, leave: ?*const Leave) users.Error!Save
         .{ .int8 = set.end },
         if (note.len == 0) null else .{ .text = note },
     };
-    assert(parameters[1].?.int8 < parameters[2].?.int8);
-    assert((parameters[3] == null) == (set.note.len == 0));
+    // The note sent is the leave's own bytes, which the job keeps in place while sent.
+    assert(parameters[3] == null or parameters[3].?.text.ptr == &set.note.bytes);
+    assert(parameters[0].?.int8 > 0);
     return parameters;
 }
 
@@ -420,6 +426,8 @@ test "leave: a leave saved must run forward, at most the longest, and not be ove
     try testing.expectError(error.LeaveEndsBeforeStart, Leave.init(today + day, today + day, &none, today));
     try testing.expectError(error.LeaveEndsBeforeStart, Leave.init(today + 2 * day, today + day, &none, today));
     try testing.expectError(error.LeaveTimeInvalid, Leave.init(-1, today + day, &none, today));
+    // A time out of range is named before an end before the start.
+    try testing.expectError(error.LeaveTimeInvalid, Leave.init(-2, -3, &none, today));
     try testing.expectError(error.LeaveTimeInvalid, Leave.init(time_max - day, time_max + 1, &none, today));
     _ = try Leave.init(time_max - day, time_max, &none, today);
     // An end before the start is named before one that is over, and too long before over.
@@ -460,10 +468,12 @@ test "leave: one read back is none or a whole leave, and anything else is refuse
         .{ .start = null, .end = today, .note = null },
         .{ .start = today, .end = today, .note = null },
         .{ .start = today, .end = today + seconds_max + 1, .note = null },
-        .{ .start = -5, .end = today, .note = null },
-        .{ .start = null, .end = today, .note = null, .raw = "1234" },
+        .{ .start = -5, .end = 55, .note = null },
+        .{ .start = time_max - 10, .end = time_max + 1, .note = null },
+        .{ .start = null, .end = 825_373_500, .note = null, .raw = "1234" },
         .{ .start = today, .end = today + 1, .note = "" },
         .{ .start = today, .end = today + 1, .note = " padded" },
+        .{ .start = today, .end = today + 1, .note = "padded " },
         .{ .start = today, .end = today + 1, .note = "bad\x00byte" },
         .{ .start = today, .end = today + 1, .note = repeat("a", note_code_points_max + 1) },
     };
@@ -480,9 +490,13 @@ test "leave: migration 7 checks the columns agree, and the stand-in's copies of 
     try testing.expect(std.mem.find(u8, schema_sql, "AND leave_end > leave_start\n") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "AND leave_end <= leave_start + interval '4320 hours'\n") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "octet_length(leave_note) BETWEEN 1 AND 240\n") != null);
+    try testing.expect(std.mem.find(u8, schema_sql, "AND char_length(leave_note) <= 60\n") != null);
+    try testing.expect(std.mem.find(u8, schema_sql, "leave_start >= to_timestamp(0) AND leave_end <= to_timestamp(253402300799)\n") != null);
     try testing.expect(std.mem.endsWith(u8, schema_sql, "AND leave_note = btrim(leave_note, ' ')))))"));
     try testing.expectEqual(seconds_max, stand_in.leave_seconds_max);
     try testing.expectEqual(note_size_max, stand_in.leave_note_size_max);
+    try testing.expectEqual(note_code_points_max, stand_in.leave_note_code_points_max);
+    try testing.expectEqual(time_max, stand_in.leave_time_max);
 }
 
 test "saveParameters: the times as int8 seconds, an empty note and no leave as NULL" {
@@ -633,7 +647,10 @@ test "leave job: the stand-in makes migration 7's check, so a leave the app refu
         .{ .start = today, .end = today, .note = null },
         .{ .start = today, .end = today - 1, .note = null },
         .{ .start = today, .end = today + seconds_max + 1, .note = null },
-        .{ .start = std.math.minInt(i64), .end = std.math.maxInt(i64), .note = null },
+        .{ .start = -5, .end = 55, .note = null },
+        .{ .start = time_max - 10, .end = time_max + 1, .note = null },
+        .{ .start = today, .end = today + 1, .note = repeat("a", note_code_points_max + 1) },
+        .{ .start = today, .end = today + 1, .note = "bad \xff byte" },
         .{ .start = today, .end = today + 1, .note = "" },
         .{ .start = today, .end = today + 1, .note = "trailing " },
         .{ .start = today, .end = today + 1, .note = " leading" },
@@ -643,8 +660,11 @@ test "leave job: the stand-in makes migration 7's check, so a leave the app refu
         try testing.expect(store.userRow(user).?.leave_start == null);
     }
     // What the app writes passes, the longest included, and so does all NULL.
-    try testing.expect(!try saveRefused(&store, user, today, today + seconds_max, repeat("a", note_size_max)));
+    try testing.expect(!try saveRefused(&store, user, today, today + seconds_max, repeat("\u{1F680}", note_code_points_max)));
     try testing.expectEqual(@as(?i64, today), store.userRow(user).?.leave_start);
+    try testing.expect(!try saveRefused(&store, user, 0, 1, repeat("a", note_code_points_max)));
+    try testing.expect(!try saveRefused(&store, user, time_max - 1, time_max, null));
+    try testing.expectEqual(@as(?i64, time_max), store.userRow(user).?.leave_end);
     try testing.expect(!try saveRefused(&store, user, null, null, null));
     try testing.expect(store.userRow(user).?.leave_start == null);
 }

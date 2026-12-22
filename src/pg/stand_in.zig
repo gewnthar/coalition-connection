@@ -190,7 +190,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "WITH owner AS (SELECT main_character_id FROM users WHERE id = $1 FOR NO KEY UPDATE) DELETE", .kind = .remove_character },
         .{ .start = "SELECT timezone, availability FROM users WHERE id = $1", .kind = .read_account },
         .{ .start = "UPDATE users SET timezone = $2, availability = $3 WHERE id = $1 RETURNING id", .kind = .save_account },
-        .{ .start = "SELECT extract(epoch FROM leave_start)::int8, extract(epoch FROM leave_end)::int8, leave_note FROM users WHERE id = $1", .kind = .read_leave },
+        .{ .start = "SELECT extract(epoch FROM leave_start)::int8 AS leave_start, extract(epoch FROM leave_end)::int8 AS leave_end, leave_note FROM users WHERE id = $1", .kind = .read_leave },
         .{ .start = "UPDATE users SET leave_start = to_timestamp($2), leave_end = to_timestamp($3), leave_note = $4 WHERE id = $1 RETURNING id", .kind = .save_leave },
     };
     for (known) |each| {
@@ -245,6 +245,8 @@ const bound_size_max: u32 = 240;
 /// tests check they agree.
 pub const leave_seconds_max: i64 = 180 * 24 * 60 * 60;
 pub const leave_note_size_max: u32 = 240;
+pub const leave_note_code_points_max: u32 = 60;
+pub const leave_time_max: i64 = 253_402_300_799;
 /// The token store's parameters, and the longest ciphertext it keeps: the token module's
 /// `token_size_max`, which this file can't import (a test in src/users/link.zig checks they match).
 const store_parameters: u32 = 6;
@@ -1220,11 +1222,11 @@ pub const StandIn = struct {
 
     /// A bound int8 of any value, or null for NULL.
     fn boundSeconds(self: *const StandIn, at: u32) Error!?i64 {
-        assert(at < bound_max);
+        assert(at > 0 and at < bound_max); // Parameter 0 is the user's ID.
         const len = self.bound_len[at] orelse return null;
         if (len != 8) return error.Malformed;
         const value = std.mem.readInt(i64, self.bound[at][0..8], .big);
-        assert(self.bound_len[at].? == 8);
+        assert(self.state == .ready);
         return value;
     }
 
@@ -1338,18 +1340,22 @@ fn availabilityAllowed(value: ?[]const u8) bool {
 }
 
 /// Migration 7's check (users/leave.zig), which the stand-in repeats since it can't import
-/// the app: all NULL, or a start and an end at most `leave_seconds_max` after it, with no
-/// note or one of 1 to `leave_note_size_max` bytes and no outer spaces.
+/// the app: all NULL, or a start from 1970 and an end up to `leave_time_max`, at most
+/// `leave_seconds_max` after it, with no note or one of 1 to `leave_note_size_max` bytes
+/// and `leave_note_code_points_max` characters (valid UTF-8, as Postgres holds text) and
+/// no outer spaces.
 fn leaveAllowed(leave_start: ?i64, leave_end: ?i64, note: ?[]const u8) bool {
     const first = leave_start orelse return leave_end == null and note == null;
     const last = leave_end orelse return false;
-    if (last <= first or @as(i128, last) - first > leave_seconds_max) return false;
+    if (first < 0 or last > leave_time_max) return false;
+    if (last <= first or last - first > leave_seconds_max) return false;
+    assert(first >= 0 and last <= leave_time_max);
     const text = note orelse return true;
     if (text.len == 0 or text.len > leave_note_size_max) return false;
     if (text[0] == ' ' or text[text.len - 1] == ' ') return false;
-    assert(first < last);
-    assert(text.len <= leave_note_size_max);
-    return true;
+    const characters = std.unicode.utf8CountCodepoints(text) catch return false;
+    assert(characters <= text.len);
+    return characters <= leave_note_code_points_max;
 }
 
 fn listsBefore(a: *const Users.Character, b: *const Users.Character, main: i64) bool {
