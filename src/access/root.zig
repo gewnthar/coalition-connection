@@ -18,18 +18,27 @@
 //!   groups_per_user_max
 //!   permissions_max
 //!
-//! Status: stub. No feature code yet; see docs/roadmap.md (core milestone, access slices).
+//! Status: the group rules are in groups.zig (roadmap core 28); their tables and the
+//! statements that change them are in src/storage/groups.zig. States and permissions
+//! come later; see docs/roadmap.md (core milestone, access slices).
 
 const std = @import("std");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
+
+/// Who may join, ask, decide and see, and what a group's texts may hold.
+pub const groups = @import("groups.zig");
 
 comptime {
     assert(constants.groups_per_user_max <= constants.groups_max);
     assert(constants.states_max > 0);
 }
 
-test "access: stub compiles and its limits are set" {
+test {
+    _ = groups;
+}
+
+test "access: its limits are set" {
     try std.testing.expect(constants.states_max > 0);
     try std.testing.expect(constants.groups_max > 0);
     try std.testing.expect(constants.groups_per_user_max > 0);

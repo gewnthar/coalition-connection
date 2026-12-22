@@ -17,7 +17,10 @@
 //!   users and characters tables, unique key and foreign keys included, and the login's
 //!   store of a sealed refresh token (src/tokens/store.zig's `Store`) into a token table
 //!   that goes with its character, as `esi_tokens` does, and the admin pages' audit log
-//!   entries and reads (src/admin/). Any other extended query is a syntax error.
+//!   entries and reads (src/admin/). With a `Groups` store too, it answers the group
+//!   statements (src/storage/groups.zig) against it, as Postgres would against migration
+//!   8's tables, checks, triggers and foreign keys. Any other extended query is a syntax
+//!   error.
 //!
 //!   It does no I/O and imports nothing but std, so a build tool can take this file alone.
 //!   The schema's version is the caller's, so every connection to one stand-in database
@@ -170,6 +173,8 @@ const Extended = enum(u8) {
     append_audit,
     list_leaves,
     list_availability,
+    /// A group statement (src/storage/groups.zig); `group_action` says which.
+    group_change,
     unknown,
 };
 
@@ -245,7 +250,7 @@ fn bindValues(body: []const u8, values: []?[]const u8) Error!u32 {
 /// Parameters a login statement binds at most, and the bytes each may hold: a leave's note
 /// at its longest, 240 bytes (users/leave.zig), the longest text a login statement binds,
 /// and a few past it, so the check below is what refuses one too long.
-const bound_max: u32 = 4;
+const bound_max: u32 = 6;
 const bound_size_max: u32 = 248;
 /// Migration 7's limits (users/leave.zig): a leave's longest run in seconds and its note's
 /// longest in bytes. Copies, since the stand-in builds as a module of its own; the leave
@@ -569,6 +574,394 @@ pub const Users = struct {
     }
 };
 
+/// Migration 8's limits (src/storage/groups.zig): a group's name and its texts in bytes,
+/// the groups an install holds and the places (memberships plus waiting requests) one
+/// person holds, and the SQLSTATEs its triggers raise past them. Copies, since the
+/// stand-in builds as a module of its own; the groups tests check they agree.
+pub const group_name_size_max: u32 = 64;
+pub const group_text_size_max: u32 = 240;
+pub const groups_max: u32 = 2_048;
+pub const group_places_per_user_max: u32 = 256;
+pub const groups_full_sqlstate = "UG001";
+pub const group_places_full_sqlstate = "UG002";
+
+/// The group statements (src/storage/groups.zig), told apart by their first CTE's name:
+/// each begins "WITH group_<action> AS (".
+pub const GroupAction = enum(u8) { create, edit, delete, join, ask, cancel, leave, approve, refuse, add, remove, lead, unlead };
+
+/// The action a group statement's SQL names, or null for any other text.
+fn groupActionOf(text: []const u8) ?GroupAction {
+    const prefix = "WITH group_";
+    if (!std.mem.startsWith(u8, text, prefix)) return null;
+    const rest = text[prefix.len..];
+    const end = std.mem.find(u8, rest, " AS (") orelse return null;
+    const action = std.meta.stringToEnum(GroupAction, rest[0..end]) orelse return null;
+    assert(end > 0);
+    assert(std.mem.eql(u8, rest[0..end], @tagName(action)));
+    return action;
+}
+
+/// The groups, their members and their waiting requests (migration 8), shared by every
+/// connection to one stand-in database. An ID of 0 is a free row. Each group's name is
+/// unique ignoring ASCII case: Postgres's lower() folds more, which no test relies on.
+pub const Groups = struct {
+    pub const rows_max: u32 = 8;
+    pub const members_max: u32 = 32;
+    pub const requests_max: u32 = 16;
+
+    pub const Kind = enum(u8) { open, request, hidden };
+
+    pub const Group = struct {
+        id: i64 = 0,
+        kind: Kind = .open,
+        name: [group_name_size_max]u8 = undefined,
+        name_len: u8 = 0,
+        description: [group_text_size_max]u8 = undefined,
+        description_len: u8 = 0,
+
+        pub fn nameSlice(group: *const Group) []const u8 {
+            assert(group.id > 0);
+            assert(group.name_len > 0 and group.name_len <= group_name_size_max);
+            return group.name[0..group.name_len];
+        }
+
+        pub fn descriptionSlice(group: *const Group) []const u8 {
+            assert(group.id > 0);
+            assert(group.description_len <= group_text_size_max);
+            return group.description[0..group.description_len];
+        }
+    };
+
+    pub const Member = struct { group: i64 = 0, user: i64 = 0, leader: bool = false };
+
+    pub const Request = struct {
+        group: i64 = 0,
+        user: i64 = 0,
+        note: [group_text_size_max]u8 = undefined,
+        note_len: u8 = 0,
+
+        pub fn noteSlice(request: *const Request) []const u8 {
+            assert(request.group > 0 and request.user > 0);
+            assert(request.note_len <= group_text_size_max);
+            return request.note[0..request.note_len];
+        }
+    };
+
+    /// Groups the install may hold and places one person may hold: past either, an insert
+    /// is refused with its trigger's SQLSTATE. Tests lower them, since the store holds far
+    /// fewer rows.
+    groups_cap: u32 = groups_max,
+    places_per_user: u32 = group_places_per_user_max,
+    next_group: i64 = 1,
+    /// The next group statement is refused as canceled (57014), once.
+    refuse_change: bool = false,
+    groups: [rows_max]Group = @splat(.{}),
+    members: [members_max]Member = @splat(.{}),
+    requests: [requests_max]Request = @splat(.{}),
+
+    pub fn groupRow(self: *Groups, id: i64) ?*Group {
+        assert(id > 0);
+        assert(self.groups_cap > 0);
+        for (&self.groups) |*row| if (row.id == id) return row;
+        return null;
+    }
+
+    pub fn memberRow(self: *Groups, group: i64, user: i64) ?*Member {
+        assert(group > 0 and user > 0);
+        assert(self.next_group > group);
+        for (&self.members) |*row| if (row.group == group and row.user == user) return row;
+        return null;
+    }
+
+    pub fn requestRow(self: *Groups, group: i64, user: i64) ?*Request {
+        assert(group > 0 and user > 0);
+        assert(self.next_group > group);
+        for (&self.requests) |*row| if (row.group == group and row.user == user) return row;
+        return null;
+    }
+
+    /// Rows in use: groups, members, requests.
+    pub fn counts(self: *const Groups) [3]u32 {
+        var result: [3]u32 = @splat(0);
+        for (self.groups) |row| result[0] += @intFromBool(row.id != 0);
+        for (self.members) |row| result[1] += @intFromBool(row.group != 0);
+        for (self.requests) |row| result[2] += @intFromBool(row.group != 0);
+        assert(result[0] <= rows_max and result[1] <= members_max);
+        assert(result[2] <= requests_max);
+        return result;
+    }
+
+    /// The places `user` holds outside group `except`, as migration 8's trigger counts.
+    fn placesOf(self: *const Groups, user: i64, except: i64) u32 {
+        assert(user > 0 and except > 0);
+        var count: u32 = 0;
+        for (self.members) |row| count += @intFromBool(row.user == user and row.group != except);
+        for (self.requests) |row| count += @intFromBool(row.user == user and row.group != except);
+        assert(count <= members_max + requests_max);
+        return count;
+    }
+
+    /// Whether another group than `except` (0 for none) has `name`, ignoring ASCII case.
+    fn nameTaken(self: *const Groups, name: []const u8, except: i64) bool {
+        assert(name.len > 0);
+        assert(except >= 0);
+        for (&self.groups) |*row| {
+            if (row.id == 0 or row.id == except) continue;
+            if (std.ascii.eqlIgnoreCase(row.nameSlice(), name)) return true;
+        }
+        return false;
+    }
+
+    /// A free row of `rows`, whose `field` is 0 when free.
+    fn free(comptime T: type, comptime field: []const u8, rows: []T) ?*T {
+        comptime assert(@hasField(T, field));
+        assert(rows.len > 0);
+        for (rows) |*row| if (@field(row, field) == 0) return row;
+        return null;
+    }
+
+    /// Deletes `user`'s request to `group`, if any; whether there was one.
+    fn dropRequest(self: *Groups, group: i64, user: i64) bool {
+        const row = self.requestRow(group, user) orelse return false;
+        row.* = .{};
+        assert(self.requestRow(group, user) == null);
+        return true;
+    }
+
+    /// Makes `user` a member of `group`, as an INSERT into group_members does, after the
+    /// places trigger; the caller has checked the group exists and the user isn't in it.
+    fn join(self: *Groups, users: *Users, group: i64, user: i64) ?*const [5]u8 {
+        assert(self.memberRow(group, user) == null);
+        assert(self.groupRow(group) != null);
+        if (self.placesOf(user, group) >= self.places_per_user) return group_places_full_sqlstate;
+        if (users.userRowConst(user) == null) return "23503";
+        const row = free(Member, "group", &self.members) orelse return "53100";
+        row.* = .{ .group = group, .user = user };
+        return null;
+    }
+
+    /// Deletes group `id` with its members and requests, as its foreign keys cascade.
+    fn drop(self: *Groups, id: i64) void {
+        const row = self.groupRow(id).?;
+        row.* = .{};
+        for (&self.members) |*member| if (member.group == id) {
+            member.* = .{};
+        };
+        for (&self.requests) |*request| if (request.group == id) {
+            request.* = .{};
+        };
+        assert(self.groupRow(id) == null);
+        assert(self.counts()[0] < rows_max);
+    }
+};
+
+/// A group statement's bound values, by the parameters its action takes.
+const GroupBound = struct {
+    action: GroupAction,
+    actor: i64,
+    admin: bool = false,
+    group: i64 = 0,
+    subject: i64 = 0,
+    /// create and edit: the name, description and kind; ask: the note first.
+    texts: [3][]const u8 = @splat(""),
+};
+
+/// What a group statement answers: its one row, or the SQLSTATE that refused it.
+const GroupAnswer = union(enum) {
+    row: struct { found: bool, allowed: bool, changed: i64 },
+    refused: *const [5]u8,
+};
+
+/// Whether `text` passes migration 8's check on a name (`name` true, 1 to its longest) or a
+/// description or note (0 to its longest): no outer spaces, and no '[[:cntrl:]]' character.
+fn groupTextAllowed(text: []const u8, name: bool) bool {
+    const size_max = if (name) group_name_size_max else group_text_size_max;
+    assert(size_max <= 255);
+    if (text.len > size_max or (name and text.len == 0)) return false;
+    if (std.mem.trim(u8, text, " ").len != text.len) return false;
+    return auditDetailAllowed(text);
+}
+
+/// Writes an audit-log entry for a group change, as each statement's `logged` CTE does.
+fn groupAudit(users: *Users, actor: i64, comptime action: []const u8) void {
+    comptime assert(auditActionAllowed(action));
+    assert(actor > 0);
+    users.audits += 1;
+    users.audit_actor = actor;
+    @memcpy(users.audit_action[0..action.len], action);
+    users.audit_action_len = action.len;
+}
+
+/// A group statement, against the stores, as Postgres would run it: every check before any
+/// change, so a refused statement changes nothing.
+fn applyGroup(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnswer {
+    assert(bound.actor > 0);
+    assert(bound.action == .create or bound.group > 0);
+    if (groups.refuse_change) {
+        groups.refuse_change = false;
+        return .{ .refused = "57014" };
+    }
+    return switch (bound.action) {
+        .create => groupCreate(groups, users, bound),
+        .edit, .delete => groupEdit(groups, users, bound),
+        .join, .ask, .cancel, .leave => groupSelf(groups, users, bound),
+        .approve, .refuse => groupDecide(groups, users, bound),
+        .add, .remove, .lead, .unlead => groupManage(groups, users, bound),
+    };
+}
+
+fn groupCreate(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnswer {
+    assert(bound.action == .create);
+    assert(bound.group == 0);
+    if (!bound.admin) return .{ .row = .{ .found = true, .allowed = false, .changed = 0 } };
+    if (groups.counts()[0] >= groups.groups_cap) return .{ .refused = groups_full_sqlstate };
+    const kind = std.meta.stringToEnum(Groups.Kind, bound.texts[2]) orelse return .{ .refused = "23514" };
+    if (!groupTextAllowed(bound.texts[0], true) or !groupTextAllowed(bound.texts[1], false)) return .{ .refused = "23514" };
+    if (groups.nameTaken(bound.texts[0], 0)) return .{ .refused = "23505" };
+    const row = Groups.free(Groups.Group, "id", &groups.groups) orelse return .{ .refused = "53100" };
+    row.* = .{ .id = groups.next_group, .kind = kind, .name_len = @intCast(bound.texts[0].len), .description_len = @intCast(bound.texts[1].len) };
+    @memcpy(row.name[0..row.name_len], bound.texts[0]);
+    @memcpy(row.description[0..row.description_len], bound.texts[1]);
+    groups.next_group += 1;
+    groupAudit(users, bound.actor, "group.create");
+    return .{ .row = .{ .found = true, .allowed = true, .changed = row.id } };
+}
+
+fn groupEdit(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnswer {
+    assert(bound.action == .edit or bound.action == .delete);
+    const row = groups.groupRow(bound.group) orelse return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
+    if (!bound.admin) return .{ .row = .{ .found = true, .allowed = false, .changed = 0 } };
+    if (bound.action == .delete) {
+        groups.drop(bound.group);
+        groupAudit(users, bound.actor, "group.delete");
+        return .{ .row = .{ .found = true, .allowed = true, .changed = 1 } };
+    }
+    const kind = std.meta.stringToEnum(Groups.Kind, bound.texts[2]) orelse return .{ .refused = "23514" };
+    if (!groupTextAllowed(bound.texts[0], true) or !groupTextAllowed(bound.texts[1], false)) return .{ .refused = "23514" };
+    if (groups.nameTaken(bound.texts[0], row.id)) return .{ .refused = "23505" };
+    row.kind = kind;
+    row.name_len = @intCast(bound.texts[0].len);
+    @memcpy(row.name[0..row.name_len], bound.texts[0]);
+    row.description_len = @intCast(bound.texts[1].len);
+    @memcpy(row.description[0..row.description_len], bound.texts[1]);
+    if (kind == .hidden) for (&groups.requests) |*request| if (request.group == row.id) {
+        request.* = .{};
+    };
+    groupAudit(users, bound.actor, "group.edit");
+    assert(row.id == bound.group);
+    return .{ .row = .{ .found = true, .allowed = true, .changed = 1 } };
+}
+
+/// join, ask, cancel and leave: the actor on their own behalf.
+fn groupSelf(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnswer {
+    assert(bound.subject == 0);
+    const user = bound.actor;
+    const row = groups.groupRow(bound.group) orelse return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
+    const member = groups.memberRow(row.id, user) != null;
+    const allowed = switch (bound.action) {
+        .join => row.kind == .open,
+        .ask => row.kind == .request and !member,
+        .cancel, .leave => true,
+        else => unreachable,
+    };
+    if (!allowed) return .{ .row = .{ .found = true, .allowed = false, .changed = 0 } };
+    var changed: i64 = 0;
+    switch (bound.action) {
+        .join => {
+            if (!member) {
+                if (groups.join(users, row.id, user)) |code| return .{ .refused = code };
+                groupAudit(users, user, "group.join");
+                changed = 1;
+            }
+            _ = groups.dropRequest(row.id, user);
+        },
+        .ask => if (groups.requestRow(row.id, user) == null) {
+            if (groups.placesOf(user, row.id) >= groups.places_per_user) return .{ .refused = group_places_full_sqlstate };
+            if (!groupTextAllowed(bound.texts[0], false)) return .{ .refused = "23514" };
+            if (users.userRowConst(user) == null) return .{ .refused = "23503" };
+            const request = Groups.free(Groups.Request, "group", &groups.requests) orelse return .{ .refused = "53100" };
+            request.* = .{ .group = row.id, .user = user, .note_len = @intCast(bound.texts[0].len) };
+            @memcpy(request.note[0..request.note_len], bound.texts[0]);
+            changed = 1;
+        },
+        .cancel => changed = @intFromBool(groups.dropRequest(row.id, user)),
+        .leave => if (groups.memberRow(row.id, user)) |gone| {
+            gone.* = .{};
+            groupAudit(users, user, "group.leave");
+            changed = 1;
+        },
+        else => unreachable,
+    }
+    assert(changed == 0 or changed == 1);
+    return .{ .row = .{ .found = true, .allowed = true, .changed = changed } };
+}
+
+/// Whether `actor` is a leader of `group`, as each statement's leader check reads it.
+fn groupLeader(groups: *Groups, group: i64, actor: i64) bool {
+    assert(group > 0 and actor > 0);
+    const member = groups.memberRow(group, actor) orelse return false;
+    assert(member.user == actor);
+    return member.leader;
+}
+
+/// approve and refuse: a leader of the group or the permission, never in a hidden group.
+fn groupDecide(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnswer {
+    assert(bound.action == .approve or bound.action == .refuse);
+    assert(bound.subject > 0);
+    const row = groups.groupRow(bound.group) orelse return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
+    const allowed = row.kind != .hidden and (bound.admin or groupLeader(groups, row.id, bound.actor));
+    if (!allowed) return .{ .row = .{ .found = true, .allowed = false, .changed = 0 } };
+    if (groups.requestRow(row.id, bound.subject) == null) return .{ .row = .{ .found = true, .allowed = true, .changed = 0 } };
+    var changed: i64 = 1;
+    if (bound.action == .approve) {
+        if (groups.memberRow(row.id, bound.subject) == null) {
+            if (groups.join(users, row.id, bound.subject)) |code| return .{ .refused = code };
+            groupAudit(users, bound.actor, "group.approve");
+        } else changed = 0;
+    } else groupAudit(users, bound.actor, "group.refuse");
+    assert(groups.dropRequest(row.id, bound.subject));
+    return .{ .row = .{ .found = true, .allowed = true, .changed = changed } };
+}
+
+/// add, remove, lead and unlead: the permission, or for remove a leader of the group
+/// removing someone who isn't one.
+fn groupManage(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnswer {
+    assert(bound.subject > 0);
+    assert(bound.action == .add or bound.action == .remove or bound.action == .lead or bound.action == .unlead);
+    const row = groups.groupRow(bound.group) orelse return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
+    const member = groups.memberRow(row.id, bound.subject);
+    const target_leader = if (member) |held| held.leader else false;
+    const allowed = bound.admin or (bound.action == .remove and groupLeader(groups, row.id, bound.actor) and !target_leader);
+    if (!allowed) return .{ .row = .{ .found = true, .allowed = false, .changed = 0 } };
+    var changed: i64 = 0;
+    switch (bound.action) {
+        .add => if (member == null) {
+            if (groups.join(users, row.id, bound.subject)) |code| return .{ .refused = code };
+            _ = groups.dropRequest(row.id, bound.subject);
+            groupAudit(users, bound.actor, "group.add");
+            changed = 1;
+        } else {
+            _ = groups.dropRequest(row.id, bound.subject);
+        },
+        .remove => if (member) |gone| {
+            gone.* = .{};
+            groupAudit(users, bound.actor, "group.remove");
+            changed = 1;
+        },
+        .lead, .unlead => if (member) |held| {
+            const lead = bound.action == .lead;
+            if (held.leader != lead) {
+                held.leader = lead;
+                if (lead) groupAudit(users, bound.actor, "group.leader_give") else groupAudit(users, bound.actor, "group.leader_take");
+                changed = 1;
+            }
+        },
+        else => unreachable,
+    }
+    assert(changed == 0 or changed == 1);
+    return .{ .row = .{ .found = true, .allowed = true, .changed = changed } };
+}
+
 pub const StandIn = struct {
     options: Options,
     /// The schema's version, shared by every connection to the same stand-in database.
@@ -591,6 +984,10 @@ pub const StandIn = struct {
     users: ?*Users = null,
     bound: [bound_max][bound_size_max]u8 = undefined,
     bound_len: [bound_max]?u8 = @splat(null),
+    /// The group statements' store, if this database keeps one (with `users`), and the
+    /// action the last Parse of one named.
+    groups: ?*Groups = null,
+    group_action: GroupAction = .create,
     /// The last token store's Bind, for its Sync; `character` is 0 when none is waiting.
     bound_token: Users.Token = .{},
 
@@ -750,12 +1147,17 @@ pub const StandIn = struct {
             'P' => {
                 var reader: Reader = .{ .body = whole[5..] };
                 _ = try reader.string(); // The statement's name.
-                self.extended = extendedOf(try reader.string());
+                const text = try reader.string();
+                self.extended = extendedOf(text);
+                if (groupActionOf(text)) |action| {
+                    self.extended = .group_change;
+                    self.group_action = action;
+                }
             },
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability, .group_change => try self.bind(whole[5..]),
                     .store_token => try self.bindToken(whole[5..]),
                     else => {},
                 }
@@ -768,6 +1170,7 @@ pub const StandIn = struct {
                     .keys_in_use, .checks, .insert_check, .sweep_batch => self.tokens(out),
                     .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability => self.login(out),
                     .store_token => self.storeToken(out),
+                    .group_change => self.groupChange(out),
                     .unknown => {
                         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
                         try out.ready();
@@ -1421,6 +1824,96 @@ pub const StandIn = struct {
             out.finish();
         }
         return null;
+    }
+
+    /// The bound values of a group statement, by its action's parameters: actor, then for
+    /// create the permission, name, description and kind; edit the permission, group,
+    /// name, description and kind; delete the permission and group; join, cancel and leave
+    /// the group; ask the group and note; the rest the permission, group and person.
+    fn groupBound(self: *const StandIn) Error!GroupBound {
+        const action = self.group_action;
+        var bound: GroupBound = .{ .action = action, .actor = try self.boundId(0) };
+        switch (action) {
+            .join, .cancel, .leave, .ask => {
+                bound.group = try self.boundId(1);
+                if (action == .ask) bound.texts[0] = try self.boundText(2);
+                return bound;
+            },
+            else => bound.admin = try self.boundBool(1),
+        }
+        switch (action) {
+            .create => for (&bound.texts, 2..) |*text, at| {
+                text.* = try self.boundText(@intCast(at));
+            },
+            .edit => {
+                bound.group = try self.boundId(2);
+                for (&bound.texts, 3..) |*text, at| text.* = try self.boundText(@intCast(at));
+            },
+            .delete => bound.group = try self.boundId(2),
+            else => {
+                bound.group = try self.boundId(2);
+                bound.subject = try self.boundId(3);
+            },
+        }
+        assert(bound.actor > 0);
+        assert(action == .create or bound.group > 0);
+        return bound;
+    }
+
+    /// Bound value `at` as a binary bool.
+    fn boundBool(self: *const StandIn, at: u32) Error!bool {
+        assert(at < bound_max);
+        const bytes = try self.boundText(at);
+        if (bytes.len != 1 or bytes[0] > 1) return error.Malformed;
+        assert(self.bound_len[at].? == 1);
+        return bytes[0] == 1;
+    }
+
+    /// A group statement, against the stores: its one row of found, allowed and changed,
+    /// or the SQLSTATE that refused it. Refused as a syntax error without both stores.
+    fn groupChange(self: *StandIn, out: *Output) Error!void {
+        assert(self.state == .ready);
+        assert(self.extended == .group_change);
+        self.extended = .unknown;
+        const users = self.users orelse return self.syntaxError(out);
+        const groups = self.groups orelse return self.syntaxError(out);
+        const bound = try self.groupBound();
+        try out.message('1', "");
+        try out.message('2', "");
+        const column = "\x00\x00\x00\x00\x00\x00\x00";
+        const boolean = "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01";
+        const int8 = "\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01";
+        try out.message('T', "\x00\x03found" ++ column ++ boolean ++ "allowed" ++ column ++ boolean ++ "changed" ++ column ++ int8);
+        switch (applyGroup(groups, users, &bound)) {
+            .row => |row| {
+                try out.begin('D');
+                try out.int(i16, 3);
+                try out.int(i32, 1);
+                try out.int(u8, @intFromBool(row.found));
+                try out.int(i32, 1);
+                try out.int(u8, @intFromBool(row.allowed));
+                try out.int(i32, 8);
+                try out.int(i64, row.changed);
+                out.finish();
+                try out.message('C', "SELECT 1\x00");
+            },
+            .refused => |code| {
+                try out.begin('E');
+                try out.string("SERROR");
+                try out.bytes("C");
+                try out.string(code);
+                try out.bytes("Mrefused\x00\x00");
+                out.finish();
+            },
+        }
+        try out.ready();
+    }
+
+    fn syntaxError(self: *StandIn, out: *Output) Error!void {
+        assert(self.state == .ready);
+        assert(self.extended == .unknown);
+        try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
+        try out.ready();
     }
 
     fn fatal(self: *StandIn, out: *Output, code: *const [5]u8, text: []const u8) Error!void {
