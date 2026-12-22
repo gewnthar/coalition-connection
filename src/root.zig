@@ -12,6 +12,7 @@ pub const config = @import("config.zig");
 pub const overflow_user = @import("overflow_user.zig");
 pub const secret_file = @import("secret_file.zig");
 pub const cloudflare_ranges = @import("deploy/cloudflare_ranges.zig");
+pub const tz = @import("tz/root.zig");
 
 // Components, in build order.
 pub const sso = @import("sso/root.zig");
@@ -41,6 +42,7 @@ test {
     _ = overflow_user;
     _ = secret_file;
     _ = cloudflare_ranges;
+    _ = tz;
     _ = sso;
     _ = net;
     _ = esi;
