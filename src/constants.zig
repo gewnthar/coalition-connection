@@ -160,6 +160,17 @@ pub const login_choices_max: u32 = 16;
 /// bytes; src/live/login.zig checks it at compile time.
 pub const login_choice_size_max: u32 = 320;
 
+/// Account settings jobs the login routes hold at once (src/live/login.zig): one per account
+/// page being read from Postgres or account form being saved. Reason: like the choices, a
+/// job takes one statement, milliseconds; 16 is more than a coalition makes in the same
+/// instant, and one past them is answered 503 at once.
+pub const login_accounts_max: u32 = 16;
+
+/// The login routes' copy of one account settings job: the user, the timezone and
+/// availability, their stored text and the query's state. Reason: they come to under 320
+/// bytes; src/live/login.zig checks it at compile time.
+pub const login_account_size_max: u32 = 320;
+
 /// The characters page, written once per answer into one buffer the login routes hold.
 /// Reason: its fixed parts and 256 rows, each a name escaped at its longest with the buttons
 /// that make it the main or remove it, a label form and a group heading, each label at its
@@ -168,9 +179,10 @@ pub const login_characters_page_size_max: u32 = 352 * 1024;
 
 /// The login routes' state for one waiting request, one per connection table entry.
 /// Reason: two tokens, a key, a code of `sso_code_size_max`, two session IDs, a session's
-/// value, a main's name, the checked character, the sealed refresh token and a label come
-/// to under 1536 bytes; src/live/login.zig checks it at compile time.
-pub const login_wait_size_max: u32 = 1536;
+/// value, a main's name, the checked character, the sealed refresh token, a label and an
+/// account's timezone and availability come to under 1664 bytes; src/live/login.zig checks
+/// it at compile time.
+pub const login_wait_size_max: u32 = 1664;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
 /// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;
@@ -953,7 +965,12 @@ pub const memory_table = [_]MemoryRow{
         .size = login_choice_size_max,
     },
     .{
-        .name = "Login routes' characters page buffer",
+        .name = "Login routes' copy of an account settings job, one per job held",
+        .count = login_accounts_max,
+        .size = login_account_size_max,
+    },
+    .{
+        .name = "Login routes' characters page buffer, which the account page shares",
         .count = 1,
         .size = login_characters_page_size_max,
     },
@@ -1127,8 +1144,8 @@ comptime {
         @as(u64, outgoing_request_timeout_ms) * std.time.ns_per_ms +
         postgres_connection_wait_ns + 7 * postgres_query_timeout_ns);
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
-    assert(login_lists_max > 0 and login_choices_max > 0);
-    assert(login_links_max + login_lists_max + login_choices_max <= postgres_jobs_max);
+    assert(login_lists_max > 0 and login_choices_max > 0 and login_accounts_max > 0);
+    assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max <= postgres_jobs_max);
     assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
@@ -1371,6 +1388,7 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, login_links_max) * login_link_size_max +
         @as(u64, login_lists_max) * login_list_size_max +
         @as(u64, login_choices_max) * login_choice_size_max +
+        @as(u64, login_accounts_max) * login_account_size_max +
         login_characters_page_size_max +
         @as(u64, sso_exchanges_max) * (sso_exchange_request_size_max + sso_token_reply_size_max) +
         sso_keys_reply_size_max +
@@ -1382,6 +1400,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 26), rows);
+    try std.testing.expectEqual(@as(u32, 27), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

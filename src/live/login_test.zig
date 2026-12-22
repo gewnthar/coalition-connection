@@ -45,8 +45,8 @@ const Fixture = struct {
     storage: Login.Storage,
     login: Login,
     now: u64,
-    /// The last answer taken, written whole.
-    text: [4096]u8,
+    /// The last answer taken, written whole: room for the account page.
+    text: [64 * 1024]u8,
     text_len: u32,
 
     fn setUp(self: *Fixture) !void {
@@ -954,7 +954,8 @@ test "login: the home page links the characters page, which lists a new user's o
     const line = try sessionCookie(&f, &cookie);
     var buffer: [256]u8 = undefined;
     try testing.expectEqual(http_response.Status.ok, try f.ask(1, try std.fmt.bufPrint(&buffer, "GET / HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{line})));
-    try testing.expect(std.mem.find(u8, body(&f), logout_form ++ "<p><a href=\"/characters\">Your characters</a></p>\n") != null);
+    try testing.expect(std.mem.find(u8, body(&f), logout_form ++ "<p><a href=\"/characters\">Your characters</a></p>\n" ++
+        "<p><a href=\"/account\">Your account: timezone and when you play</a></p>\n") != null);
     const page = try std.fmt.bufPrint(&buffer, "GET /characters HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{line});
     try testing.expectEqual(http_response.Status.ok, try f.ask(2, page));
     try testing.expect(std.mem.find(u8, body(&f), comptime "<ul>\n" ++ mainRow(world_type.character_name, std.fmt.comptimePrint("{d}", .{world_type.character_id}), "") ++ "</ul>\n") != null);
@@ -1600,4 +1601,170 @@ test "login: a label from another site, refused by the rules, or on no character
     try testing.expectEqualStrings("POST", f.field("Allow: ").?);
     try testing.expectEqual(@as(u64, 2 + forms.len + 2 + 2 + 1), f.login.counts.labels);
     try testing.expect(choicesFree(&f));
+}
+
+fn accountsFree(f: *const Fixture) bool {
+    for (f.login.accounts) |held| if (held.tag != null) return false;
+    return true;
+}
+
+fn saveText(buffer: *[1024]u8, origin: []const u8, cookie: []const u8, form: []const u8) ![]const u8 {
+    return std.mem.print(buffer, "POST /account/save HTTP/1.1\r\nHost: a\r\n{s}{s}" ++
+        "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n{s}", .{ origin, cookie, form.len, form });
+}
+
+const account_text = "GET /account HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n";
+
+test "login: the account page shows nothing set, saves the form, and shows it back in EVE time" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, account_text));
+    try testing.expectEqualStrings("text/html; charset=utf-8", f.field("Content-Type: ").?);
+    try testing.expectEqualStrings("no-store", f.field("Cache-Control: ").?);
+    try testing.expect(std.mem.find(u8, body(&f), "Timezone: <strong>Not set</strong>") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "<form method=\"post\" action=\"/account/save\">") != null);
+    var buffer: [1024]u8 = undefined;
+    const form = "timezone=Europe%2FBerlin&mode=weekday&every_start=&every_end=&start0=&end0=&start1=&end1=" ++
+        "&start2=&end2=&start3=&end3=&start4=&end4=&start5=20%3A00&end5=02%3A00&off6=yes&start6=&end6=";
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(1, try saveText(&buffer, site_origin, planted_cookie, form)));
+    try testing.expectEqualStrings("/account", f.field("Location: ").?);
+    try testing.expectEqual(@as(usize, 0), body(&f).len);
+    const row = f.world.users.userRow(user).?;
+    try testing.expectEqualStrings("Europe/Berlin", row.timezoneSlice().?);
+    try testing.expectEqualStrings("w -,-,-,-,-,2000-0200,-", row.availabilitySlice().?);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, account_text));
+    const page = body(&f);
+    try testing.expect(std.mem.find(u8, page, "Timezone: <strong>Europe/Berlin</strong>") != null);
+    try testing.expect(std.mem.find(u8, page, "<li>Friday: 20:00 to 02:00</li>") != null);
+    try testing.expect(std.mem.find(u8, page, "<option value=\"Europe/Berlin\" selected>Berlin</option>") != null);
+    // The week is the one holding the login's clock now: Berlin's Friday evening in CET.
+    var now_days = @divFloor(vectors.now, 86_400);
+    now_days -= @mod(now_days + 4, 7);
+    var row_text: [160]u8 = undefined;
+    const friday = @import("../tz/root.zig").civil.civilFromDays(now_days + 5);
+    try testing.expect(std.mem.find(u8, page, try std.mem.print(&row_text, "<tr><th>Friday {d}-{d:0>2}-{d:0>2}</th><td>20:00 to 02:00</td>", .{
+        @as(u32, @intCast(friday.year)), friday.month, friday.day,
+    })) != null);
+    try testing.expectEqual(@as(u64, 2), f.login.counts.accounts);
+    try testing.expectEqual(@as(u64, 1), f.login.counts.saves);
+    try testing.expect(accountsFree(&f));
+    // A HEAD gets the head and no body.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, "HEAD /account HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    try testing.expectEqual(@as(usize, 0), body(&f).len);
+}
+
+test "login: an account save from another site, in a bad form or with no session changes nothing" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    var buffer: [1024]u8 = undefined;
+    const good = "timezone=UTC&mode=every&every_start=18%3A00&every_end=23%3A00";
+    // No Origin, or another site's: 403, before the body is read.
+    for ([_][]const u8{ "", "Origin: https://evil.example\r\n" }) |origin| {
+        try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, try saveText(&buffer, origin, planted_cookie, good)));
+    }
+    // The Origin is checked before the form: a bad form from another site is 403.
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, try saveText(&buffer, "", planted_cookie, "mode=none")));
+    // A form the page's rules refuse: 400, before the cookie is read.
+    const forms = [_][]const u8{
+        "mode=none",
+        "timezone=Mars%2FBase&mode=none",
+        "timezone=UTC&mode=every&every_start=18%3A00&every_end=18%3A00",
+        "timezone=UTC&mode=weekday&start1=10%3A00",
+    };
+    for (forms) |form| {
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(1, try saveText(&buffer, site_origin, "Cookie: __Host-session=bad\r\n", form)));
+        try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    }
+    // No session, or one Valkey no longer holds: home, the latter clearing its cookie.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(2, try saveText(&buffer, site_origin, "", good)));
+    try testing.expectEqualStrings("/", f.field("Location: ").?);
+    const gone = "Cookie: __Host-session=" ++ @as([session.id_len]u8, @splat('Z')) ++ "\r\n";
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(2, try saveText(&buffer, site_origin, gone, good)));
+    try testing.expect(f.field("Set-Cookie: ") != null);
+    // Postgres refusing: 503.
+    f.world.users.refuse_account = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(3, try saveText(&buffer, site_origin, planted_cookie, good)));
+    try testing.expect(f.world.users.userRow(user).?.timezoneSlice() == null);
+    try testing.expect(f.world.users.userRow(user).?.availabilitySlice() == null);
+    // Then it saves.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(3, try saveText(&buffer, site_origin, planted_cookie, good)));
+    try testing.expectEqualStrings("d 1800-2300", f.world.users.userRow(user).?.availabilitySlice().?);
+    try testing.expect(accountsFree(&f));
+    // Only POST; the page only GET and HEAD.
+    try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(3, "GET /account/save HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expectEqualStrings("POST", f.field("Allow: ").?);
+    try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(3, "POST /account HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"));
+    try testing.expectEqualStrings("GET, HEAD", f.field("Allow: ").?);
+    try testing.expectEqual(login_type.Route.account, f.login.match("/account?x=1").?);
+    try testing.expectEqual(login_type.Route.save_account, f.login.match("/account/save").?);
+    try testing.expectEqual(@as(?login_type.Route, null), f.login.match("/account/"));
+}
+
+test "login: the account page with no session goes home, and a user Postgres doesn't hold is refused" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, "GET /account HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expectEqualStrings("/", f.field("Location: ").?);
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, "GET /account HTTP/1.1\r\nHost: a\r\nCookie: __Host-session=bad\r\n\r\n"));
+    try testing.expect(f.field("Set-Cookie: ") != null);
+    // A session naming a user Postgres doesn't hold.
+    var value: [32]u8 = undefined;
+    f.world.put(&session.keyFor(&planted_id), try std.mem.print(&value, "{d} Ann Bee", .{@as(i64, 77)}));
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(1, account_text));
+    var buffer: [1024]u8 = undefined;
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(1, try saveText(&buffer, site_origin, planted_cookie, "timezone=&mode=none")));
+    try testing.expect(accountsFree(&f));
+}
+
+test "login: with Postgres down or stopping the account page is answered 503, and every slot in use too" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    for (f.login.accounts) |*held| held.tag = 1;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, account_text));
+    for (f.login.accounts) |*held| held.tag = null;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, account_text));
+    f.world.postgres_down = true;
+    f.world.restartPostgres();
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(1, account_text));
+    try testing.expect(accountsFree(&f));
+    f.world.postgres_down = false;
+    f.storage.stop(f.now);
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(2, account_text));
+    try testing.expect(accountsFree(&f));
+}
+
+test "login: an account wait abandoned with its job out drops the job's end, and the slot is free" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    var scan: http_request.HeadScan = .{};
+    const request = try http_request.parse(account_text, &scan);
+    try testing.expect(!f.login.begin(0, .account, &request, &.{}, f.now));
+    var tick: u32 = 0;
+    while (f.login.waits[0].step != .accounting) : (tick += 1) {
+        try testing.expect(tick < ticks_max);
+        try testing.expectEqual(@as(u32, 0), f.step());
+    }
+    const slot = for (f.login.accounts, 0..) |held, at| {
+        if (held.tag != null) break at;
+    } else unreachable;
+    f.login.abandon(0);
+    const stale_before = f.login.counts.stale;
+    tick = 0;
+    while (!accountsFree(&f)) : (tick += 1) {
+        try testing.expect(tick < ticks_max);
+        try testing.expectEqual(@as(u32, 0), f.step());
+    }
+    try testing.expectEqual(stale_before + 1, f.login.counts.stale);
+    // The job's copy is wiped with its slot.
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&f.login.accounts[slot].job), 0));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, account_text));
 }

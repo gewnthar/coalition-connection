@@ -142,7 +142,8 @@ test "server with login: a client logs in through the loop, and a stop ends the 
     try testing.expect(std.mem.startsWith(u8, named, "HTTP/1.1 200 OK\r\n"));
     try testing.expect(std.mem.endsWith(u8, named, "<strong>Gewnthar Test</strong>.</p>\n" ++
         "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Log out</button></form>\n" ++
-        "<p><a href=\"/characters\">Your characters</a></p>\n</body>\n</html>\n"));
+        "<p><a href=\"/characters\">Your characters</a></p>\n" ++
+        "<p><a href=\"/account\">Your account: timezone and when you play</a></p>\n</body>\n</html>\n"));
     // Other paths still get the router's answer, beside the login's routes.
     run.world.arrive("GET /x HTTP/1.1\r\nHost: a\r\n\r\n", false);
     try testing.expect(std.mem.startsWith(u8, try run.response(2, false), "HTTP/1.1 404 Not Found\r\n"));
