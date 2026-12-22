@@ -237,15 +237,15 @@ fn bindValues(body: []const u8, values: []?[]const u8) Error!u32 {
 }
 
 /// Parameters a login statement binds at most, and the bytes each may hold: a leave's note
-/// at its longest, 240 bytes (users/leave.zig), the longest text a login statement binds.
+/// at its longest, 240 bytes (users/leave.zig), the longest text a login statement binds,
+/// and a few past it, so the check below is what refuses one too long.
 const bound_max: u32 = 4;
-const bound_size_max: u32 = 240;
+const bound_size_max: u32 = 248;
 /// Migration 7's limits (users/leave.zig): a leave's longest run in seconds and its note's
 /// longest in bytes. Copies, since the stand-in builds as a module of its own; the leave
 /// tests check they agree.
-pub const leave_seconds_max: i64 = 180 * 24 * 60 * 60;
+pub const leave_seconds_max: i64 = 365 * 24 * 60 * 60;
 pub const leave_note_size_max: u32 = 240;
-pub const leave_note_code_points_max: u32 = 60;
 pub const leave_time_max: i64 = 253_402_300_799;
 /// The token store's parameters, and the longest ciphertext it keeps: the token module's
 /// `token_size_max`, which this file can't import (a test in src/users/link.zig checks they match).
@@ -1342,8 +1342,7 @@ fn availabilityAllowed(value: ?[]const u8) bool {
 /// Migration 7's check (users/leave.zig), which the stand-in repeats since it can't import
 /// the app: all NULL, or a start from 1970 and an end up to `leave_time_max`, at most
 /// `leave_seconds_max` after it, with no note or one of 1 to `leave_note_size_max` bytes
-/// and `leave_note_code_points_max` characters (valid UTF-8, as Postgres holds text) and
-/// no outer spaces.
+/// (valid UTF-8, as Postgres holds text) and no outer spaces.
 fn leaveAllowed(leave_start: ?i64, leave_end: ?i64, note: ?[]const u8) bool {
     const first = leave_start orelse return leave_end == null and note == null;
     const last = leave_end orelse return false;
@@ -1353,9 +1352,7 @@ fn leaveAllowed(leave_start: ?i64, leave_end: ?i64, note: ?[]const u8) bool {
     const text = note orelse return true;
     if (text.len == 0 or text.len > leave_note_size_max) return false;
     if (text[0] == ' ' or text[text.len - 1] == ' ') return false;
-    const characters = std.unicode.utf8CountCodepoints(text) catch return false;
-    assert(characters <= text.len);
-    return characters <= leave_note_code_points_max;
+    return std.unicode.utf8ValidateSlice(text);
 }
 
 fn listsBefore(a: *const Users.Character, b: *const Users.Character, main: i64) bool {

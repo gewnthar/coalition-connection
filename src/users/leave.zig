@@ -10,10 +10,10 @@
 //!   pilot ends it, which clears it. A leave saved must still have time to run: its end is
 //!   after the moment of saving, though its start may already have passed.
 //!
-//!   A note is valid UTF-8 of at most `note_code_points_max` code points and
-//!   `note_size_max` bytes, its outer spaces trimmed, refusing the characters an account
-//!   label refuses (label.zig): control characters, the line and paragraph separators and
-//!   the bidirectional formatting characters. A note empty once trimmed is none.
+//!   A note is valid UTF-8 of at most `note_size_max` bytes, its outer spaces trimmed,
+//!   refusing the characters an account label refuses (label.zig): control characters, the
+//!   line and paragraph separators and the bidirectional formatting characters. A note
+//!   empty once trimmed is none.
 //!
 //!   Stored, a leave is three columns: `leave_start` and `leave_end` (timestamptz) and
 //!   `leave_note` (text), all NULL when there is none. Migration 7 checks that they agree
@@ -28,8 +28,7 @@
 //!   `Leave` and `Note`, the statements that read and save a leave, and the job that runs
 //!   either.
 //!
-//! Limits (src/constants.zig): leave_days_max, leave_note_code_points_max,
-//! leave_note_size_max.
+//! Limits (src/constants.zig): leave_days_max, leave_note_size_max.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -45,15 +44,13 @@ pub const seconds_per_day: i64 = 24 * 60 * 60;
 /// Seconds from a leave's start to its end, at most.
 pub const seconds_max: i64 = days_max * seconds_per_day;
 pub const note_size_max: u32 = constants.leave_note_size_max;
-pub const note_code_points_max: u32 = constants.leave_note_code_points_max;
 /// The last second a leave may name, 9999-12-31 23:59:59 UTC: well inside what
 /// timestamptz holds, so every time saved reads back as it was.
 pub const time_max: i64 = 253_402_300_799;
 
 comptime {
-    // A note's length fits the u8 that keeps it, and every code point fits its bytes.
+    // A note's length fits the u8 that keeps it.
     assert(note_size_max <= std.math.maxInt(u8));
-    assert(note_code_points_max * 4 <= note_size_max);
     // Migration 7 spells the longest leave in whole hours.
     assert(@rem(seconds_max, 3600) == 0);
     assert(seconds_max > 0 and seconds_max < time_max);
@@ -70,7 +67,7 @@ pub const Error = error{
     LeaveOver,
     /// A note that isn't valid UTF-8.
     NoteNotUtf8,
-    /// More than `note_size_max` bytes or `note_code_points_max` code points once trimmed.
+    /// More than `note_size_max` bytes once trimmed.
     NoteTooLong,
     /// A control or bidirectional formatting character in the note.
     NoteCharacterRefused,
@@ -98,12 +95,11 @@ pub fn parseNote(text: []const u8) Error!Note {
     var count: u32 = 0;
     while (view.nextCodepoint()) |code_point| : (count += 1) {
         assert(count < trimmed.len); // Each code point takes at least one byte.
-        if (count == note_code_points_max) return error.NoteTooLong;
         if (label.refused(code_point)) return error.NoteCharacterRefused;
     }
     var note: Note = .{ .len = @intCast(trimmed.len) };
     @memcpy(note.bytes[0..trimmed.len], trimmed);
-    assert(count <= note_code_points_max);
+    assert(count <= note_size_max);
     assert(std.mem.eql(u8, note.slice(), trimmed));
     return note;
 }
@@ -175,8 +171,8 @@ pub fn decodeStored(
 /// Migration 7: each user's leave of absence, NULL until the pilot sets one. The checks
 /// repeat the app's (above): the three columns are all NULL or a leave from 1970 to
 /// `time_max` whose end is after its start and at most `days_max` days later, in whole
-/// hours so no clock change moves it, with a note of 1 to `note_size_max` bytes and
-/// `note_code_points_max` characters and no outer spaces.
+/// hours so no clock change moves it, with a note of 1 to `note_size_max` bytes and no
+/// outer spaces.
 pub const schema_sql = std.fmt.comptimePrint(
     \\ALTER TABLE users
     \\    ADD COLUMN leave_start timestamptz,
@@ -189,9 +185,8 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\            AND leave_end > leave_start
     \\            AND leave_end <= leave_start + interval '{d} hours'
     \\            AND (leave_note IS NULL OR (octet_length(leave_note) BETWEEN 1 AND {d}
-    \\                AND char_length(leave_note) <= {d}
     \\                AND leave_note = btrim(leave_note, ' ')))))
-, .{ time_max, @divExact(seconds_max, 3600), note_size_max, note_code_points_max });
+, .{ time_max, @divExact(seconds_max, 3600), note_size_max });
 
 /// User `$1`'s leave, as int8 seconds and text; no row when Postgres holds no such user.
 pub const ReadLeave = query.Statement(
@@ -397,11 +392,11 @@ test "leave: a note is trimmed and checked, and empty is none" {
     try testing.expectEqualStrings("Moving house, back mid-January", (try parseNote("  Moving house, back mid-January ")).slice());
     try testing.expectEqual(@as(u8, 0), (try parseNote("")).len);
     try testing.expectEqual(@as(u8, 0), (try parseNote("   ")).len);
-    // At its longest in code points (four bytes each), and one past.
-    const longest = repeat("\u{1F680}", note_code_points_max);
+    // At its longest, in code points of four bytes and of one, and a byte past it.
+    const longest = repeat("\u{1F680}", note_size_max / 4);
     try testing.expectEqual(@as(u8, note_size_max), (try parseNote(longest)).len);
-    try testing.expectError(error.NoteTooLong, parseNote(repeat("a", (note_code_points_max + 1))));
-    try testing.expectEqual(@as(u8, note_code_points_max), (try parseNote(repeat("a", note_code_points_max))).len);
+    try testing.expectEqual(@as(u8, note_size_max), (try parseNote(repeat("a", note_size_max))).len);
+    try testing.expectError(error.NoteTooLong, parseNote(repeat("a", note_size_max + 1)));
     var past: [note_size_max + 1]u8 = undefined;
     @memcpy(past[0..note_size_max], longest);
     past[note_size_max] = 'a';
@@ -475,7 +470,7 @@ test "leave: one read back is none or a whole leave, and anything else is refuse
         .{ .start = today, .end = today + 1, .note = " padded" },
         .{ .start = today, .end = today + 1, .note = "padded " },
         .{ .start = today, .end = today + 1, .note = "bad\x00byte" },
-        .{ .start = today, .end = today + 1, .note = repeat("a", note_code_points_max + 1) },
+        .{ .start = today, .end = today + 1, .note = repeat("a", note_size_max + 1) },
     };
     for (bad) |case| {
         const start_field = case.raw orelse if (case.start) |seconds| int8Field(&a, seconds) else null;
@@ -488,14 +483,12 @@ test "leave: migration 7 checks the columns agree, and the stand-in's copies of 
     try testing.expect(std.mem.startsWith(u8, schema_sql, "ALTER TABLE users\n    ADD COLUMN leave_start timestamptz,"));
     try testing.expect(std.mem.find(u8, schema_sql, "(leave_start IS NULL AND leave_end IS NULL AND leave_note IS NULL)\n") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "AND leave_end > leave_start\n") != null);
-    try testing.expect(std.mem.find(u8, schema_sql, "AND leave_end <= leave_start + interval '4320 hours'\n") != null);
+    try testing.expect(std.mem.find(u8, schema_sql, "AND leave_end <= leave_start + interval '8760 hours'\n") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "octet_length(leave_note) BETWEEN 1 AND 240\n") != null);
-    try testing.expect(std.mem.find(u8, schema_sql, "AND char_length(leave_note) <= 60\n") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "leave_start >= to_timestamp(0) AND leave_end <= to_timestamp(253402300799)\n") != null);
     try testing.expect(std.mem.endsWith(u8, schema_sql, "AND leave_note = btrim(leave_note, ' ')))))"));
     try testing.expectEqual(seconds_max, stand_in.leave_seconds_max);
     try testing.expectEqual(note_size_max, stand_in.leave_note_size_max);
-    try testing.expectEqual(note_code_points_max, stand_in.leave_note_code_points_max);
     try testing.expectEqual(time_max, stand_in.leave_time_max);
 }
 
@@ -550,7 +543,7 @@ test "leave job: a new user has none, what is saved reads back, and ending it cl
     var store: stand_in.Users = .{};
     const user: users.UserId = @intCast(store.newUser(90000001).?);
     try testing.expectEqual(@as(?Leave, null), try readBack(&store, user));
-    const longest = repeat("\u{1F680}", note_code_points_max);
+    const longest = repeat("\u{1F680}", note_size_max / 4);
     const wanted = testLeave(today, today + seconds_max, longest);
     var save: Job = .initSave(user, &wanted);
     try runJob(&store, &save);
@@ -649,7 +642,7 @@ test "leave job: the stand-in makes migration 7's check, so a leave the app refu
         .{ .start = today, .end = today + seconds_max + 1, .note = null },
         .{ .start = -5, .end = 55, .note = null },
         .{ .start = time_max - 10, .end = time_max + 1, .note = null },
-        .{ .start = today, .end = today + 1, .note = repeat("a", note_code_points_max + 1) },
+        .{ .start = today, .end = today + 1, .note = repeat("a", note_size_max + 1) },
         .{ .start = today, .end = today + 1, .note = "bad \xff byte" },
         .{ .start = today, .end = today + 1, .note = "" },
         .{ .start = today, .end = today + 1, .note = "trailing " },
@@ -660,9 +653,9 @@ test "leave job: the stand-in makes migration 7's check, so a leave the app refu
         try testing.expect(store.userRow(user).?.leave_start == null);
     }
     // What the app writes passes, the longest included, and so does all NULL.
-    try testing.expect(!try saveRefused(&store, user, today, today + seconds_max, repeat("\u{1F680}", note_code_points_max)));
+    try testing.expect(!try saveRefused(&store, user, today, today + seconds_max, repeat("\u{1F680}", note_size_max / 4)));
     try testing.expectEqual(@as(?i64, today), store.userRow(user).?.leave_start);
-    try testing.expect(!try saveRefused(&store, user, 0, 1, repeat("a", note_code_points_max)));
+    try testing.expect(!try saveRefused(&store, user, 0, 1, repeat("a", note_size_max)));
     try testing.expect(!try saveRefused(&store, user, time_max - 1, time_max, null));
     try testing.expectEqual(@as(?i64, time_max), store.userRow(user).?.leave_end);
     try testing.expect(!try saveRefused(&store, user, null, null, null));
