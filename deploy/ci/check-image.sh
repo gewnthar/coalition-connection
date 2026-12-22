@@ -19,6 +19,7 @@ name=coalition-connection-check
 postgres_name=coalition-connection-check-postgres
 here=$(dirname "$0")
 postgres_image=$(sed -n 's/^Image=//p' "$here/../postgres.container")
+schema_version=$(sh "$here/schema-version.sh" "$here/../../src/pg/migrate.zig")
 config="$work/config"
 run="$work/run"
 secrets="$work/secrets"
@@ -142,9 +143,8 @@ esac
 # The token check wrote the key file's one key, ID 1, a check value.
 schema=$(docker exec "$postgres_name" sh -c 'export PGPASSWORD=$(cat /run/secrets/postgres-password); exec psql -w -X -tA -h 127.0.0.1 -U coalition -d coalition -c "select (select max(version) from schema_migrations), (select pg_get_userbyid(relowner) from pg_class where oid = \$\$schema_migrations\$\$::regclass), (select string_agg(key_id::text, \$\$,\$\$) from token_key_checks)"' 2>&1) ||
     true
-# The version is the newest migration's: raise it with each new migration.
-if [ "$schema" != '7|coalition_app|1' ]; then
-    echo "image check: the schema isn't at version 7, owned by the app's role, with key 1's check value: $schema" >&2
+if [ "$schema" != "$schema_version|coalition_app|1" ]; then
+    echo "image check: the schema isn't at version $schema_version, owned by the app's role, with key 1's check value: $schema" >&2
     exit 1
 fi
 
