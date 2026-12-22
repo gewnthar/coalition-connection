@@ -19,18 +19,26 @@
 //!   valkey_message_size_max
 //!   audit_entry_size_max
 //!
-//! Status: stub. No feature code yet; see docs/roadmap.md (core milestone, storage slices).
+//! Status: the audit log's table and its write are in audit.zig (roadmap core 16); the
+//! Postgres driver lives in src/pg/.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
+
+/// The audit log: its migration and the job that writes one entry.
+pub const audit = @import("audit.zig");
 
 comptime {
     assert(constants.postgres_connections_max > 0);
     assert(constants.audit_entry_size_max <= constants.postgres_message_size_max);
 }
 
-test "storage: stub compiles and its limits are set" {
+test {
+    _ = audit;
+}
+
+test "storage: its limits are set" {
     try std.testing.expect(constants.postgres_connections_max > 0);
     try std.testing.expect(constants.postgres_message_size_max > 0);
     try std.testing.expect(constants.valkey_connections_max > 0);
