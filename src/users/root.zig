@@ -34,6 +34,9 @@
 //! gives the EVE account it is on; it lives on the character's row, so unlinking the
 //! character drops it, and a character linked again starts with none.
 //!
+//! Migration 6 gives each user a timezone and an availability (account.zig), NULL until
+//! the pilot sets them.
+//!
 //! Migration 3 caps a user's characters at `characters_per_user_max`: a trigger refuses
 //! the insert past it with the app's own SQLSTATE (`characters_full_sqlstate`), so
 //! `LinkAlt` to a full user changes nothing and the caller refuses the login.
@@ -62,6 +65,9 @@ pub const list = @import("list.zig");
 pub const choose = @import("choose.zig");
 /// What an account label may hold.
 pub const label = @import("label.zig");
+/// The pilot's timezone and availability: their stored form and the job that reads or
+/// saves them.
+pub const account = @import("account.zig");
 
 /// A user's ID, as the users table numbers them from 1.
 pub const UserId = u64;
@@ -535,6 +541,7 @@ test {
     _ = list;
     _ = choose;
     _ = label;
+    _ = account;
 }
 
 const testing = std.testing;
@@ -754,16 +761,16 @@ test "decodeListed: a list row read back is checked field by field" {
 }
 
 test "SetLabel: limited to the user's own characters, with an empty label stored as NULL" {
-    const account = try label.parse("Account 3");
-    const set = try labelParameters(7, 90000001, &account);
+    const account_label = try label.parse("Account 3");
+    const set = try labelParameters(7, 90000001, &account_label);
     try testing.expectEqual(@as(i64, 7), set[0].?.int8);
     try testing.expectEqual(@as(i64, 90000001), set[1].?.int8);
     try testing.expectEqualStrings("Account 3", set[2].?.text);
     const none = try label.parse("  ");
     const cleared = try labelParameters(7, 90000001, &none);
     try testing.expect(cleared[2] == null);
-    try testing.expectError(error.UserIdInvalid, labelParameters(@as(u64, std.math.maxInt(i64)) + 1, 1, &account));
-    try testing.expectError(error.CharacterIdInvalid, labelParameters(7, @as(u64, std.math.maxInt(i64)) + 1, &account));
+    try testing.expectError(error.UserIdInvalid, labelParameters(@as(u64, std.math.maxInt(i64)) + 1, 1, &account_label));
+    try testing.expectError(error.CharacterIdInvalid, labelParameters(7, @as(u64, std.math.maxInt(i64)) + 1, &account_label));
     var buffer: [1024]u8 = undefined;
     var writer: wire.Writer = .init(&buffer);
     _ = try query.startExtended(&writer, SetLabel, &set);

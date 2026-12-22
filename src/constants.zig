@@ -155,10 +155,11 @@ pub const login_list_size_max: u32 = 54 * 1024;
 /// in the same instant, and one past them is answered 503 at once.
 pub const login_choices_max: u32 = 16;
 
-/// The login routes' copy of one main choice, removal or label: the action, the user, the
-/// character, its label, its name and the query's state. Reason: they come to under 320
-/// bytes; src/live/login.zig checks it at compile time.
-pub const login_choice_size_max: u32 = 320;
+/// The login routes' copy of one main choice, removal or label, or one read or save of the
+/// account page: the action, the user, the character, its label, its name, the timezone,
+/// the availability and its stored text, and the query's state. Reason: they come to under
+/// 576 bytes; src/live/login.zig checks it at compile time.
+pub const login_choice_size_max: u32 = 576;
 
 /// The characters page, written once per answer into one buffer the login routes hold.
 /// Reason: its fixed parts and 256 rows, each a name escaped at its longest with the buttons
@@ -168,9 +169,10 @@ pub const login_characters_page_size_max: u32 = 352 * 1024;
 
 /// The login routes' state for one waiting request, one per connection table entry.
 /// Reason: two tokens, a key, a code of `sso_code_size_max`, two session IDs, a session's
-/// value, a main's name, the checked character, the sealed refresh token and a label come
-/// to under 1536 bytes; src/live/login.zig checks it at compile time.
-pub const login_wait_size_max: u32 = 1536;
+/// value, a main's name, the checked character, the sealed refresh token, a label and the
+/// account page's settings come to under 1664 bytes; src/live/login.zig checks it at
+/// compile time.
+pub const login_wait_size_max: u32 = 1664;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
 /// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;
