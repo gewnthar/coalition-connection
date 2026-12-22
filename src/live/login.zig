@@ -90,6 +90,12 @@
 //!   refused 403 unless its Origin is the site's, then 400 unless the form is one the
 //!   page's rules take; after the session's lookup, its job saves both settings (400 for a
 //!   user Postgres doesn't hold), and the browser goes back to the account page (303).
+//!   The account page also reads the pilot's leave of absence (core 63, src/users/leave.zig)
+//!   in a second job and shows it with the leave form (src/live/leave_form.zig).
+//!   `/account/leave` takes only a POST from that form, checked the same way: "end" clears
+//!   the leave in one job; a save first reads the settings, works out the leave's instants
+//!   from its days in the saved timezone (400 when its first day is past or too far ahead),
+//!   then saves it. A stored leave the app refuses shows the page without it. Either way the browser goes back to the account page (303).
 //!
 //! Each waiting request is a small step machine in a fixed table: one wait per connection
 //! table entry, by the entry's index, so the server never runs out of them. A step sends one
@@ -169,6 +175,8 @@ const list_type = @import("../users/list.zig");
 const choose_type = @import("../users/choose.zig");
 const account_type = @import("../users/account.zig");
 const account_page = @import("account_page.zig");
+const leave_type = @import("../users/leave.zig");
+const leave_form = @import("leave_form.zig");
 const form = @import("form.zig");
 const users = @import("../users/root.zig");
 const html = @import("../html/root.zig");
@@ -212,6 +220,8 @@ pub const label_path = "/characters/label";
 pub const account_path = "/account";
 /// Where the account page's form posts.
 pub const save_account_path = account_page.save_path;
+/// Where the account page's leave of absence forms post.
+pub const save_leave_path = leave_form.save_path;
 /// How long a list job may run on its connection: its one statement.
 const list_timeout_ns = constants.postgres_query_timeout_ns;
 /// Where a wait's tag keeps its turn: above the 16 bits of its index.
@@ -264,9 +274,10 @@ comptime {
     // The account page is written into the characters page's buffer: one page at a time.
     assert(account_page.page_size_max <= characters_page_size_max);
     assert(std.mem.startsWith(u8, save_account_path, account_path ++ "/"));
+    assert(std.mem.startsWith(u8, save_leave_path, account_path ++ "/"));
 }
 
-pub const Route = enum(u8) { login, callback, home, logout, characters, choose_main, remove_character, label_character, account, save_account };
+pub const Route = enum(u8) { login, callback, home, logout, characters, choose_main, remove_character, label_character, account, save_account, save_leave };
 
 pub const SettingsError = authorize.SettingsError || error{
     ClientSecretEmpty,
@@ -332,7 +343,7 @@ fn callbackPath(url: []const u8) SettingsError![]const u8 {
     const end = std.mem.findScalar(u8, rest, '?') orelse rest.len;
     if (end < start) return error.CallbackPathInvalid; // A query before any path.
     const path = rest[start..end];
-    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path, remove_path, label_path, account_path, save_account_path };
+    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path, remove_path, label_path, account_path, save_account_path, save_leave_path };
     for (taken) |route_path| if (std.mem.eql(u8, path, route_path)) return error.CallbackPathInvalid;
     for (path, 0..) |byte, index| {
         if (byte != '/' and !isUnreserved(byte)) return error.CallbackPathInvalid;
@@ -391,7 +402,8 @@ pub const Step = enum(u8) {
     choosing,
     /// `/characters/main`: the session taking the new main's name, keeping its expiry.
     renaming,
-    /// `/account` or `/account/save`: the user's settings being read or saved, in Postgres.
+    /// `/account`, `/account/save` or `/account/leave`: the user's settings or leave being
+    /// read or saved, in Postgres.
     accounting,
     /// The answer is set; the server writes it, then releases the wait.
     answered,
@@ -450,6 +462,10 @@ const Wait = struct {
     account: account_type.Settings = .{},
     /// The account page: Unix seconds when its settings were read, for this week's table.
     unix_now: i64 = 0,
+    /// The account page: the leave read back, or none.
+    leave: ?leave_type.Leave = null,
+    /// A leave save: what its form asks for, checked against today once the timezone is read.
+    leave_form: leave_form.Form = .end,
     /// The callback's request named a session (`old_session`) to delete before the new one.
     replaces: bool = false,
     /// The name of the session's main, for the page; 0 when there is no session. A
@@ -547,14 +563,20 @@ const Choice = struct {
     job: choose_type.Choose = undefined,
 };
 
-/// One read or save of a user's settings, held from its job's submission until the driver
-/// hands its end back and the login's next tick takes it, even when its wait has ended
-/// since. A read's wait copies the settings out, so the slot is free again at once.
+/// The account page's jobs: a user's settings, or their leave of absence.
+const AccountJob = union(enum) {
+    settings: account_type.Job,
+    leave: leave_type.Job,
+};
+
+/// One read or save of a user's settings or leave, held from its job's submission until
+/// the driver hands its end back and the login's next tick takes it, even when its wait has
+/// ended since. A read's wait copies what it read out, so the slot is free again at once.
 const AccountHeld = struct {
     tag: ?u64 = null,
     /// The driver's end of the job, until the next tick takes it.
     ended: ?pg_driver.JobError!void = null,
-    job: account_type.Job = undefined,
+    job: AccountJob = undefined,
 };
 
 /// One link job, held from its submission until the driver hands its end back and the
@@ -577,6 +599,7 @@ pub const Counts = struct {
     labels: u64 = 0,
     accounts: u64 = 0,
     saves: u64 = 0,
+    leaves: u64 = 0,
     sessions: u64 = 0,
     refused: u64 = 0,
     unavailable: u64 = 0,
@@ -792,6 +815,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (std.mem.eql(u8, path, label_path)) return .label_character;
             if (std.mem.eql(u8, path, account_path)) return .account;
             if (std.mem.eql(u8, path, save_account_path)) return .save_account;
+            if (std.mem.eql(u8, path, save_leave_path)) return .save_leave;
             if (std.mem.eql(u8, path, self.settings.callback_path)) return .callback;
             return null;
         }
@@ -818,6 +842,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .label_character => self.counts.labels += 1,
                 .account => self.counts.accounts += 1,
                 .save_account => self.counts.saves += 1,
+                .save_leave => self.counts.leaves += 1,
             }
             wait.head = request.method == .head;
             if (!methodAllowed(route, request.method)) {
@@ -831,6 +856,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .choose_main, .remove_character, .label_character => self.startChoice(index, request, body, now),
                 .account => self.startUserLookup(index, request, now),
                 .save_account => self.startSaveAccount(index, request, body, now),
+                .save_leave => self.startSaveLeave(index, request, body, now),
             }
             assert(wait.step != .free);
             return wait.step == .answered;
@@ -985,6 +1011,19 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(request.method == .post);
             if (!self.sameOrigin(request)) return self.settle(wait, .forbidden);
             wait.account = account_page.parseForm(body) catch return self.settle(wait, .refused);
+            self.startUserLookup(index, request, now);
+            assert(wait.step == .looking_up or wait.step == .answered);
+        }
+
+        /// `/account/leave`, posted from the account page's leave section: refused unless the
+        /// Origin is the site's, 400 for a form the section's rules refuse (leave_form.zig),
+        /// or else the session's lookup, for its user.
+        fn startSaveLeave(self: *Self, index: u32, request: *const http_request.Request, body: []const u8, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.route == .save_leave and wait.step == .free);
+            assert(request.method == .post);
+            if (!self.sameOrigin(request)) return self.settle(wait, .forbidden);
+            wait.leave_form = leave_form.parseForm(body) catch return self.settle(wait, .refused);
             self.startUserLookup(index, request, now);
             assert(wait.step == .looking_up or wait.step == .answered);
         }
@@ -1215,7 +1254,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const wait = &self.waits[index];
             assert(wait.route == .characters or wait.route == .choose_main or
                 wait.route == .remove_character or wait.route == .label_character or
-                wait.route == .account or wait.route == .save_account);
+                wait.route == .account or wait.route == .save_account or wait.route == .save_leave);
             assert(wait.step == .looking_up);
             assert(wait.tag == 0 and wait.listing == null);
             const found = session.holderOf(result) catch |err| switch (err) {
@@ -1227,7 +1266,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 return self.finish(index, .see_home);
             };
             wait.user = holder.user;
-            if (wait.route == .account or wait.route == .save_account) return self.startAccounting(index, now);
+            if (wait.route == .account or wait.route == .save_account or wait.route == .save_leave) {
+                return self.startAccounting(index, now);
+            }
             if (wait.route != .characters) return self.startChoosing(index, now);
             self.startListing(index, now);
             assert(wait.step == .listing or wait.step == .answered);
@@ -1290,21 +1331,44 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (wait.step == .answered) self.queue(index);
         }
 
-        /// Submits the job that reads the wait's user's settings for the account page, or
-        /// saves the ones its form posted.
+        /// Submits the wait's first job: the account page reads the settings, then the leave;
+        /// a settings save saves them; a leave save reads the settings for their timezone,
+        /// then saves the leave; ending a leave saves none.
         fn startAccounting(self: *Self, index: u32, now: u64) void {
             const wait = &self.waits[index];
             assert(wait.step == .looking_up and wait.tag == 0);
-            assert(wait.user != 0 and (wait.route == .account or wait.route == .save_account));
+            assert(wait.user != 0);
+            const job: AccountJob = switch (wait.route) {
+                .account => .{ .settings = .initRead(wait.user) },
+                .save_account => .{ .settings = .initSave(wait.user, &wait.account) },
+                .save_leave => switch (wait.leave_form) {
+                    .end => .{ .leave = .initSave(wait.user, null) },
+                    .save => .{ .settings = .initRead(wait.user) },
+                },
+                // `onUserLookup` starts accounting only for the three routes above.
+                .login, .callback, .home, .logout, .characters, .choose_main, .remove_character, .label_character => unreachable,
+            };
+            self.submitAccount(index, &job, now);
+            assert(wait.step == .accounting or wait.step == .answered);
+        }
+
+        /// Submits `job` for the wait at `index` from a free account slot, or answers 503.
+        fn submitAccount(self: *Self, index: u32, job: *const AccountJob, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.tag == 0 and wait.user != 0);
+            assert(wait.step == .looking_up or wait.step == .accounting);
             const storage = self.storage orelse return self.finish(index, .unavailable);
             if (storage.stopping) return self.finish(index, .unavailable);
             const slot = for (self.accounts, 0..) |held, at| {
                 if (held.tag == null) break at;
             } else return self.finish(index, .unavailable);
             const held = &self.accounts[slot];
-            held.job = if (wait.route == .account) .initRead(wait.user) else .initSave(wait.user, &wait.account);
+            held.job = job.*;
+            const exchange = switch (held.job) {
+                inline else => |*inner| inner.exchange(),
+            };
             const tag = self.nextTag(index);
-            storage.submitTimed(tag, held.job.exchange(), now, list_timeout_ns) catch |err| switch (err) {
+            storage.submitTimed(tag, exchange, now, list_timeout_ns) catch |err| switch (err) {
                 error.QueueFull => {
                     std.crypto.secureZero(u8, std.mem.asBytes(&held.job));
                     return self.finish(index, .unavailable);
@@ -1316,17 +1380,15 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(held.ended == null);
         }
 
-        /// Hands the end of the settings job in `slot` to its wait, if it still waits: the
-        /// account page with the settings read, the account page again after a save, a
-        /// refusal for a user Postgres doesn't hold, or a retry. The slot is free at once.
+        /// Hands the end of the job in `slot` to its wait, if it still waits. The slot is
+        /// free at once: the job is copied out and the slot wiped.
         fn onAccounted(self: *Self, slot: usize, now: u64) void {
             const held = &self.accounts[slot];
             const tag = held.tag.?;
-            const ended_well = if (held.ended.?) |_| held.job.failure == null else |_| false;
-            if (held.ended.?) |_| assert(held.job.done or held.job.failure != null) else |_| {}
-            const found = ended_well and held.job.found();
-            const settings = held.job.settings;
-            const action = held.job.action;
+            const result = held.ended.?;
+            var job = held.job;
+            // The copy is wiped as the slot is, once its wait has taken what it needs.
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&job));
             // Wiped rather than left undefined: the next user's job starts from zeros.
             std.crypto.secureZero(u8, std.mem.asBytes(&held.job));
             held.tag = null;
@@ -1334,18 +1396,72 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const index = self.waitOf(tag) orelse return;
             const wait = &self.waits[index];
             assert(wait.step == .accounting);
-            assert((action == .read) == (wait.route == .account));
             wait.tag = 0;
+            switch (job) {
+                .settings => |*settings| self.onSettings(index, settings, result, now),
+                .leave => |*leave| self.onLeave(index, leave, result, now),
+            }
+            assert(wait.step == .accounting or wait.step == .answered);
+        }
+
+        /// A settings job's end: the account page goes on to read the leave, a settings save
+        /// goes back to the page, and a leave save turns its days into the leave it saves in
+        /// the timezone read (400 when the days no longer fit the rules); a refusal for a user
+        /// Postgres doesn't hold, or a retry.
+        fn onSettings(self: *Self, index: u32, job: *const account_type.Job, result: pg_driver.JobError!void, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.step == .accounting and wait.tag == 0);
+            assert((job.action == .save) == (wait.route == .save_account));
+            const ended_well = if (result) |_| job.failure == null else |_| false;
+            if (result) |_| assert(job.done or job.failure != null) else |_| {}
             // Postgres down, slow or refusing: a retry may work.
             if (!ended_well) return self.finish(index, .unavailable);
             // A session whose user Postgres no longer holds: nothing to show or save.
-            if (!found) return self.finish(index, .refused);
-            if (action == .save) return self.finish(index, .see_account);
-            wait.account = settings;
+            if (!job.found()) return self.finish(index, .refused);
+            if (job.action == .save) return self.finish(index, .see_account);
+            wait.account = job.settings;
+            if (wait.route == .account) return self.submitAccount(index, &.{ .leave = .initRead(wait.user) }, now);
+            assert(wait.route == .save_leave and wait.leave_form == .save);
+            const set = leave_form.leaveIn(&wait.leave_form.save, wait.account.timezone.slice(), self.unixNow(now)) catch |err| switch (err) {
+                // Days the pilot's today or the storage's bounds rule out: the form's fault.
+                error.StartPast, error.StartTooLate, error.LeaveTimeInvalid, error.LeaveEndsBeforeStart, error.LeaveTooLong, error.LeaveOver => return self.finish(index, .refused),
+                // The saved form's note was checked when it was parsed.
+                error.NoteNotUtf8, error.NoteTooLong, error.NoteCharacterRefused => unreachable,
+                // A zone or a time the converter can't take: the server's fault.
+                error.ZoneUnknown, error.TimeOutOfRange, error.WindowChangesTooMany => return self.finish(index, .unavailable),
+                else => return self.finish(index, .unavailable),
+            };
+            self.submitAccount(index, &.{ .leave = .initSave(wait.user, &set) }, now);
+        }
+
+        /// A leave job's end: the account page with the settings and leave read, the page
+        /// again after a save, a refusal for a user Postgres doesn't hold, or a retry.
+        fn onLeave(self: *Self, index: u32, job: *const leave_type.Job, result: pg_driver.JobError!void, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.step == .accounting and wait.tag == 0);
+            assert((job.action == .read) == (wait.route == .account));
+            const ended_well = if (result) |_| job.failure == null else |_| false;
+            if (result) |_| assert(job.done or job.failure != null) else |_| {}
+            // A stored leave the app refuses still shows the page, without it, so the pilot can
+            // reach the form that replaces it.
+            // The job names its own failure, whether or not the driver's end is an error.
+            const unreadable = if (job.failure) |err| err == error.LeaveInvalid else false;
+            if (!ended_well and !unreadable) return self.finish(index, .unavailable);
+            if (!unreadable and !job.found()) return self.finish(index, .refused);
+            if (job.action == .save) return self.finish(index, .see_account);
+            wait.leave = if (unreadable) null else job.leave;
+            wait.unix_now = self.unixNow(now);
+            self.finish(index, .account_page);
+        }
+
+        /// Unix seconds at monotonic time `now`, from the clock the login started with.
+        fn unixNow(self: *const Self, now: u64) i64 {
             assert(now >= self.settings.clock_start_ns);
             const seconds: i64 = @intCast((now - self.settings.clock_start_ns) / std.time.ns_per_s);
-            wait.unix_now = self.settings.unix_start + seconds;
-            self.finish(index, .account_page);
+            const unix = self.settings.unix_start + seconds;
+            // The clock started after 1970, so every second it gives is too.
+            assert(unix > 0);
+            return unix;
         }
 
         /// Submits the job that reads the wait's user's characters.
@@ -1731,7 +1847,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
             count.* = 2;
             // The page's fixed parts and every value at its longest fit (`page_size_max`).
-            const written = account_page.render(self.characters_buffer, &wait.account, wait.unix_now) catch unreachable;
+            const set: ?*const leave_type.Leave = if (wait.leave) |*current| current else null;
+            const written = account_page.render(self.characters_buffer, &wait.account, set, wait.unix_now) catch unreachable;
             assert(written.len > 0 and written.ptr == self.characters_buffer.ptr);
             return written;
         }
@@ -1831,7 +1948,7 @@ fn methodAllowed(route: Route, method: http_request.Method) bool {
     const allowed = switch (route) {
         .login, .callback => method == .get,
         .home, .characters, .account => method == .get or method == .head,
-        .logout, .choose_main, .remove_character, .label_character, .save_account => method == .post,
+        .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave => method == .post,
     };
     // A 405 names exactly the methods the route takes.
     assert(allowed == listsMethod(allowedMethods(route), method));
@@ -1861,11 +1978,11 @@ fn allowedMethods(route: Route) []const u8 {
     const methods: []const u8 = switch (route) {
         .login, .callback => "GET",
         .home, .characters, .account => "GET, HEAD",
-        .logout, .choose_main, .remove_character, .label_character, .save_account => "POST",
+        .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave => "POST",
     };
     // The form routes take only POST; every other route takes GET and never POST.
     const posted = route == .logout or route == .choose_main or route == .remove_character or
-        route == .label_character or route == .save_account;
+        route == .label_character or route == .save_account or route == .save_leave;
     assert(listsMethod(methods, .get) != posted);
     assert(listsMethod(methods, .post) == posted);
     return methods;

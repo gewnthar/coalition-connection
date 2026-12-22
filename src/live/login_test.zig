@@ -1740,6 +1740,123 @@ test "login: with Postgres down or stopping the account page is answered 503, an
     try testing.expect(accountsFree(&f));
 }
 
+fn leaveText(buffer: *[1024]u8, origin: []const u8, cookie: []const u8, form: []const u8) ![]const u8 {
+    return std.mem.print(buffer, "POST /account/leave HTTP/1.1\r\nHost: a\r\n{s}{s}" ++
+        "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n{s}", .{ origin, cookie, form.len, form });
+}
+
+/// The login's clock in these tests, 2025-12-06 05:46:40 UTC, and the day it falls on.
+const leave_today: i64 = 20_428;
+
+test "login: a leave saves in the pilot's days, shows on the account page, and ends now" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expectEqual(leave_today, @divFloor(vectors.now, 86_400));
+    var buffer: [1024]u8 = undefined;
+    // No timezone saved: the days are UTC's.
+    const form = "action=save&start=2025-12-06&end=2025-12-10&note=Moving+house";
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, try leaveText(&buffer, site_origin, planted_cookie, form)));
+    try testing.expectEqualStrings("/account", f.field("Location: ").?);
+    var row = f.world.users.userRow(user).?;
+    try testing.expectEqual(@as(?i64, leave_today * 86_400), row.leave_start);
+    try testing.expectEqual(@as(?i64, (leave_today + 5) * 86_400), row.leave_end);
+    try testing.expectEqualStrings("Moving house", row.leaveNoteSlice().?);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, account_text));
+    const page = body(&f);
+    try testing.expect(std.mem.find(u8, page, "<p>On leave from <strong>Sat 2025-12-06</strong> to <strong>Wed 2025-12-10</strong>, the last day included.</p>") != null);
+    try testing.expect(std.mem.find(u8, page, "Your note to leadership: Moving house</p>") != null);
+    try testing.expect(std.mem.find(u8, page, ">End now</button>") != null);
+    try testing.expect(std.mem.find(u8, page, "Timezone: <strong>Not set</strong>") != null);
+    // End now: the running leave is cleared.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(3, try leaveText(&buffer, site_origin, planted_cookie, "action=end")));
+    try testing.expectEqualStrings("/account", f.field("Location: ").?);
+    row = f.world.users.userRow(user).?;
+    try testing.expectEqual(@as(?i64, null), row.leave_start);
+    try testing.expectEqual(@as(?[]const u8, null), row.leaveNoteSlice());
+    // In Tokyo (UTC+9) it is already the 6th at 14:46, so the 6th is today there too, and
+    // the leave starts at Tokyo's midnight.
+    const tokyo = "timezone=Asia%2FTokyo&mode=none";
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(2, try saveText(&buffer, site_origin, planted_cookie, tokyo)));
+    const replaced = "action=save&start=2025-12-07&end=2025-12-07&note=";
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(2, try leaveText(&buffer, site_origin, planted_cookie, replaced)));
+    row = f.world.users.userRow(user).?;
+    try testing.expectEqual(@as(?i64, (leave_today + 1) * 86_400 - 9 * 3600), row.leave_start);
+    try testing.expectEqual(@as(?i64, (leave_today + 2) * 86_400 - 9 * 3600), row.leave_end);
+    try testing.expectEqual(@as(?[]const u8, null), row.leaveNoteSlice());
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, account_text));
+    try testing.expect(std.mem.find(u8, body(&f), "<p>Leave to come, from <strong>Sun 2025-12-07</strong> to <strong>Sun 2025-12-07</strong>") != null);
+    try testing.expect(std.mem.find(u8, body(&f), ">Cancel</button>") != null);
+    // Cancel, the same form as End now: the leave is cleared.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(3, try leaveText(&buffer, site_origin, planted_cookie, "action=end")));
+    row = f.world.users.userRow(user).?;
+    try testing.expectEqual(@as(?i64, null), row.leave_start);
+    try testing.expectEqual(@as(?i64, null), row.leave_end);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, account_text));
+    try testing.expect(std.mem.find(u8, body(&f), "<p>You have no leave set.</p>") != null);
+    // A stored leave the app refuses (a note with a control character, which the migration
+    // leaves to the app) still shows the page, without it, and the form replaces it.
+    row = f.world.users.userRow(user).?;
+    row.leave_start = leave_today * 86_400;
+    row.leave_end = (leave_today + 1) * 86_400;
+    row.leave_note[0] = '\n';
+    row.leave_note_len = 1;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, account_text));
+    try testing.expect(std.mem.find(u8, body(&f), "<p>You have no leave set.</p>") != null);
+    try testing.expectEqual(@as(u64, 4), f.login.counts.leaves);
+    try testing.expect(accountsFree(&f));
+}
+
+test "login: a leave from another site, in a bad form, out of its days or with no session changes nothing" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    var buffer: [1024]u8 = undefined;
+    const good = "action=save&start=2025-12-08&end=2025-12-09&note=";
+    // No Origin, or another site's: 403, before the body is read.
+    for ([_][]const u8{ "", "Origin: https://evil.example\r\n" }) |origin| {
+        try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, try leaveText(&buffer, origin, planted_cookie, good)));
+        try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, try leaveText(&buffer, origin, planted_cookie, "action=end")));
+    }
+    // A form the rules refuse: 400, before the cookie is read.
+    const forms = [_][]const u8{
+        "action=pause",
+        "action=save&start=2025-12-08&end=2025-12-07&note=",
+        "action=save&start=2025-12-08&end=2026-12-08&note=",
+        "action=save&start=2025-02-30&end=2025-12-09&note=",
+        "action=save&start=2025-12-08&end=2025-12-09&note=%FF",
+    };
+    for (forms) |form| {
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(1, try leaveText(&buffer, site_origin, "Cookie: __Host-session=bad\r\n", form)));
+        try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    }
+    // Days the pilot's today rules out: 400 once the timezone is read. Yesterday, and 91
+    // days ahead.
+    for ([_][]const u8{ "action=save&start=2025-12-05&end=2025-12-09&note=", "action=save&start=2026-03-07&end=2026-03-08&note=" }) |form| {
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(2, try leaveText(&buffer, site_origin, planted_cookie, form)));
+    }
+    try testing.expectEqual(@as(?i64, null), f.world.users.userRow(user).?.leave_start);
+    // No session: home. Postgres refusing: 503. Only POST.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(3, try leaveText(&buffer, site_origin, "", good)));
+    try testing.expectEqualStrings("/", f.field("Location: ").?);
+    f.world.users.refuse_leave = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(3, try leaveText(&buffer, site_origin, planted_cookie, good)));
+    try testing.expectEqual(@as(?i64, null), f.world.users.userRow(user).?.leave_start);
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(3, try leaveText(&buffer, site_origin, planted_cookie, "action=save&start=2026-03-06&end=2026-03-06&note=")));
+    try testing.expect(f.world.users.userRow(user).?.leave_start != null);
+    try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(3, "GET /account/leave HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expectEqualStrings("POST", f.field("Allow: ").?);
+    try testing.expectEqual(login_type.Route.save_leave, f.login.match("/account/leave").?);
+    // A user Postgres doesn't hold: 400, for a save and an end alike.
+    var value: [32]u8 = undefined;
+    f.world.put(&session.keyFor(&planted_id), try std.mem.print(&value, "{d} Ann Bee", .{@as(i64, 77)}));
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(1, try leaveText(&buffer, site_origin, planted_cookie, good)));
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(1, try leaveText(&buffer, site_origin, planted_cookie, "action=end")));
+    try testing.expect(accountsFree(&f));
+}
+
 test "login: an account wait abandoned with its job out drops the job's end, and the slot is free" {
     var f: Fixture = undefined;
     try f.setUp();
