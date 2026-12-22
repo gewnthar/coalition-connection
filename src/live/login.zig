@@ -97,6 +97,15 @@
 //!   from its days in the saved timezone (400 when its first day is past or too far ahead),
 //!   then saves it. A stored leave the app refuses shows the page without it. Either way the browser goes back to the account page (303).
 //!
+//!   `/admin/` (GET and HEAD) is the admin space's menu (core 56, admin/root.zig). With no
+//!   session it sends the browser to `/login` (303), clearing a cookie that names none.
+//!   With one, it reads the user's characters from Postgres on every request (the list
+//!   job), never trusting the session for it: the user holds every admin permission while
+//!   any of them is a first admin the config names, and gets the menu of the pages they may
+//!   open; anyone else gets 403, at once when the config names none. When the config names
+//!   some, `/` reads the user's characters the same way and links `/admin/` only for a
+//!   person who may open it; when that read fails, the page goes without the link.
+//!
 //! Each waiting request is a small step machine in a fixed table: one wait per connection
 //! table entry, by the entry's index, so the server never runs out of them. A step sends one
 //! Valkey command, one exchange or one Postgres job and waits for its result under a tag
@@ -179,6 +188,7 @@ const leave_type = @import("../users/leave.zig");
 const leave_form = @import("leave_form.zig");
 const form = @import("form.zig");
 const users = @import("../users/root.zig");
+const admin = @import("../admin/root.zig");
 const html = @import("../html/root.zig");
 const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
 
@@ -222,6 +232,8 @@ pub const account_path = "/account";
 pub const save_account_path = account_page.save_path;
 /// Where the account page's leave of absence forms post.
 pub const save_leave_path = leave_form.save_path;
+/// The admin space's menu (admin/root.zig).
+pub const admin_path = admin.path;
 /// How long a list job may run on its connection: its one statement.
 const list_timeout_ns = constants.postgres_query_timeout_ns;
 /// Where a wait's tag keeps its turn: above the 16 bits of its index.
@@ -267,6 +279,8 @@ comptime {
     assert(@sizeOf(Listing) <= constants.login_list_size_max);
     assert(lists_max > 0 and lists_max <= std.math.maxInt(u8));
     assert(characters_page_size_max <= constants.login_characters_page_size_max);
+    // So is the admin menu.
+    assert(admin.menu_size_max <= characters_page_size_max);
     assert(@sizeOf(Choice) <= constants.login_choice_size_max);
     assert(choices_max > 0 and choices_max <= std.math.maxInt(u8));
     assert(@sizeOf(AccountHeld) <= constants.login_account_size_max);
@@ -277,7 +291,7 @@ comptime {
     assert(std.mem.startsWith(u8, save_leave_path, account_path ++ "/"));
 }
 
-pub const Route = enum(u8) { login, callback, home, logout, characters, choose_main, remove_character, label_character, account, save_account, save_leave };
+pub const Route = enum(u8) { login, callback, home, logout, characters, choose_main, remove_character, label_character, account, save_account, save_leave, admin };
 
 pub const SettingsError = authorize.SettingsError || error{
     ClientSecretEmpty,
@@ -285,7 +299,7 @@ pub const SettingsError = authorize.SettingsError || error{
     /// The secret holds a character other than a letter, a digit, `-`, `.`, `_` or `~`.
     ClientSecretInvalid,
     /// The callback URL's path is "/", "/login", "/logout", "/characters", "/characters/main",
-    /// "/characters/remove", "/characters/label", "/account", "/account/save", or holds a character other
+    /// "/characters/remove", "/characters/label", "/account", "/account/save", "/admin/", or holds a character other
     /// than a letter, a digit, `/`, `-`, `.`, `_` or `~`, or a "." segment: no request
     /// could reach it.
     CallbackPathInvalid,
@@ -305,6 +319,9 @@ pub const Settings = struct {
     unix_start: i64,
     clock_start_ns: u64,
     timeout_ns: u64 = constants.login_request_timeout_ns,
+    /// The characters whose person holds every admin permission (admin/root.zig); none
+    /// unless the config names some.
+    first_admins: admin.FirstAdmins = .{},
 
     /// Checks every value, so a bad one stops the server before it serves a login.
     pub fn init(
@@ -343,7 +360,7 @@ fn callbackPath(url: []const u8) SettingsError![]const u8 {
     const end = std.mem.findScalar(u8, rest, '?') orelse rest.len;
     if (end < start) return error.CallbackPathInvalid; // A query before any path.
     const path = rest[start..end];
-    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path, remove_path, label_path, account_path, save_account_path, save_leave_path };
+    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path, remove_path, label_path, account_path, save_account_path, save_leave_path, admin_path };
     for (taken) |route_path| if (std.mem.eql(u8, path, route_path)) return error.CallbackPathInvalid;
     for (path, 0..) |byte, index| {
         if (byte != '/' and !isUnreserved(byte)) return error.CallbackPathInvalid;
@@ -395,7 +412,8 @@ pub const Step = enum(u8) {
     looking_up,
     /// `/logout`: the session being deleted.
     ending,
-    /// `/characters`: the user's characters being read from Postgres.
+    /// `/characters`: the user's characters being read from Postgres; `/admin/`, and `/`
+    /// when the config names first admins: read to learn whether one of them is the user's.
     listing,
     /// `/characters/main`, `/characters/remove` or `/characters/label`: the chosen character
     /// being made the main, removed or labelled, in Postgres.
@@ -420,7 +438,8 @@ pub const Answer = enum(u8) {
     not_allowed,
     /// 200: the page, naming the session's character if the wait holds one.
     page,
-    /// 403: a logout, a choice of main, a removal or a label whose Origin isn't the site's.
+    /// 403: a logout, a choice of main, a removal or a label whose Origin isn't the site's;
+    /// or the admin space for someone who holds no admin permission.
     forbidden,
     /// 303 home, clearing the session's cookie: logged out.
     redirect_out,
@@ -436,6 +455,11 @@ pub const Answer = enum(u8) {
     see_account,
     /// 503: something that may work on a retry failed.
     unavailable,
+    /// 200: the admin menu, listing the pages the wait's permissions open.
+    admin_page,
+    /// 303 to the login: no session to open the admin space with; the cookie goes if it
+    /// named none.
+    see_login,
 };
 
 const Wait = struct {
@@ -466,6 +490,11 @@ const Wait = struct {
     leave: ?leave_type.Leave = null,
     /// A leave save: what its form asks for, checked against today once the timezone is read.
     leave_form: leave_form.Form = .end,
+    /// `/admin/`, and `/` when the config names first admins: the admin permissions the
+    /// user holds, read from Postgres on this request.
+    permissions: admin.Permissions = .empty,
+    /// `/admin/`: the menu or the admin page the request names.
+    admin_target: admin.Target = null,
     /// The callback's request named a session (`old_session`) to delete before the new one.
     replaces: bool = false,
     /// The name of the session's main, for the page; 0 when there is no session. A
@@ -600,6 +629,9 @@ pub const Counts = struct {
     accounts: u64 = 0,
     saves: u64 = 0,
     leaves: u64 = 0,
+    admins: u64 = 0,
+    /// Home pages sent without their admin link: the user's characters couldn't be read.
+    admin_links_dropped: u64 = 0,
     sessions: u64 = 0,
     refused: u64 = 0,
     unavailable: u64 = 0,
@@ -816,6 +848,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (std.mem.eql(u8, path, account_path)) return .account;
             if (std.mem.eql(u8, path, save_account_path)) return .save_account;
             if (std.mem.eql(u8, path, save_leave_path)) return .save_leave;
+            if (admin.find(admin.pages, path)) |_| return .admin else |_| {}
             if (std.mem.eql(u8, path, self.settings.callback_path)) return .callback;
             return null;
         }
@@ -843,6 +876,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .account => self.counts.accounts += 1,
                 .save_account => self.counts.saves += 1,
                 .save_leave => self.counts.leaves += 1,
+                .admin => self.counts.admins += 1,
             }
             wait.head = request.method == .head;
             if (!methodAllowed(route, request.method)) {
@@ -857,6 +891,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .account => self.startUserLookup(index, request, now),
                 .save_account => self.startSaveAccount(index, request, body, now),
                 .save_leave => self.startSaveLeave(index, request, body, now),
+                .admin => self.startAdmin(index, request, now),
             }
             assert(wait.step != .free);
             return wait.step == .answered;
@@ -948,6 +983,17 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.step == .ending or wait.step == .answered);
         }
 
+        /// `/admin/`: the login at once when no session cookie names a session, or else the
+        /// session's lookup, for its user.
+        fn startAdmin(self: *Self, index: u32, request: *const http_request.Request, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.route == .admin and wait.step == .free);
+            assert(request.method == .get or request.method == .head);
+            const end = std.mem.findScalar(u8, request.target, '?') orelse request.target.len;
+            wait.admin_target = admin.find(admin.pages, request.target[0..end]) catch unreachable; // `match` found it.
+            self.startUserLookup(index, request, now);
+        }
+
         /// Whether the request's Origin header is the site's: a form posted from this site.
         fn sameOrigin(self: *const Self, request: *const http_request.Request) bool {
             assert(request.method == .post);
@@ -993,9 +1039,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.route != .home and wait.route != .login and wait.route != .callback and wait.route != .logout);
             const found = session.idFromCookies(request.header("Cookie") orelse "") catch {
                 wait.clear_session = true;
-                return self.settle(wait, .see_home);
+                return self.settle(wait, noSession(wait.route));
             };
-            const id = found orelse return self.settle(wait, .see_home);
+            const id = found orelse return self.settle(wait, noSession(wait.route));
             const key = session.keyFor(&id);
             wait.key[0..key.len].* = key;
             self.send(index, .looking_up, session.lookup(wait.key[0..session.key_len]), now);
@@ -1085,7 +1131,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .refused, .not_allowed, .forbidden => self.counts.refused += 1,
                 .unavailable => self.counts.unavailable += 1,
                 .redirect_eve, .page, .redirect_out, .characters_page, .see_home, .see_characters => {},
-                .account_page, .see_account => {},
+                .account_page, .see_account, .admin_page, .see_login => {},
                 .redirect_home => self.counts.sessions += 1,
             }
         }
@@ -1210,7 +1256,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     session.created(result) catch return self.finish(index, .unavailable);
                     self.finish(index, .redirect_home);
                 },
-                .looking_up => if (wait.route == .home) self.onLookup(index, result) else self.onUserLookup(index, result, now),
+                .looking_up => if (wait.route == .home) self.onLookup(index, result, now) else self.onUserLookup(index, result, now),
                 .renaming => {
                     // A session that ended since the lookup stays ended: home, logged out.
                     const existed = session.renamed(result) catch return self.finish(index, .unavailable);
@@ -1227,8 +1273,10 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         }
 
         /// The page for the session the lookup found; with none, or a stored value that
-        /// can't be a session, the page without one, clearing the cookie.
-        fn onLookup(self: *Self, index: u32, result: commands.Result) void {
+        /// can't be a session, the page without one, clearing the cookie. When the config
+        /// names first admins, the user's characters are read first, so the page links the
+        /// admin space only for a person who may open it.
+        fn onLookup(self: *Self, index: u32, result: commands.Result, now: u64) void {
             const wait = &self.waits[index];
             assert(wait.step == .looking_up and wait.tag == 0);
             assert(wait.name_len == 0);
@@ -1236,15 +1284,17 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 error.StoreRefused => return self.finish(index, .unavailable),
                 error.StoredValueInvalid => null,
             };
-            if (found) |holder| {
-                const name = holder.nameSlice();
-                @memcpy(wait.name[0..name.len], name);
-                wait.name_len = holder.name_len;
-            } else {
+            const holder = found orelse {
                 wait.clear_session = true;
-            }
-            self.finish(index, .page);
-            assert(wait.clear_session == (wait.name_len == 0));
+                return self.finish(index, .page);
+            };
+            const name = holder.nameSlice();
+            @memcpy(wait.name[0..name.len], name);
+            wait.name_len = holder.name_len;
+            assert(!wait.clear_session and wait.name_len > 0);
+            if (self.settings.first_admins.count == 0) return self.finish(index, .page);
+            wait.user = holder.user;
+            self.startListing(index, now);
         }
 
         /// The session of the characters page, a choice of main, a removal, a label, the
@@ -1254,7 +1304,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const wait = &self.waits[index];
             assert(wait.route == .characters or wait.route == .choose_main or
                 wait.route == .remove_character or wait.route == .label_character or
-                wait.route == .account or wait.route == .save_account or wait.route == .save_leave);
+                wait.route == .account or wait.route == .save_account or wait.route == .save_leave or
+                wait.route == .admin);
             assert(wait.step == .looking_up);
             assert(wait.tag == 0 and wait.listing == null);
             const found = session.holderOf(result) catch |err| switch (err) {
@@ -1263,13 +1314,15 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             };
             const holder = found orelse {
                 wait.clear_session = true;
-                return self.finish(index, .see_home);
+                return self.finish(index, noSession(wait.route));
             };
             wait.user = holder.user;
+            // With no first admins named, nobody holds an admin permission: no job to run.
+            if (wait.route == .admin and self.settings.first_admins.count == 0) return self.finish(index, .forbidden);
             if (wait.route == .account or wait.route == .save_account or wait.route == .save_leave) {
                 return self.startAccounting(index, now);
             }
-            if (wait.route != .characters) return self.startChoosing(index, now);
+            if (wait.route != .characters and wait.route != .admin) return self.startChoosing(index, now);
             self.startListing(index, now);
             assert(wait.step == .listing or wait.step == .answered);
         }
@@ -1346,7 +1399,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     .save => .{ .settings = .initRead(wait.user) },
                 },
                 // `onUserLookup` starts accounting only for the three routes above.
-                .login, .callback, .home, .logout, .characters, .choose_main, .remove_character, .label_character => unreachable,
+                .login, .callback, .home, .logout, .characters, .choose_main, .remove_character, .label_character, .admin => unreachable,
             };
             self.submitAccount(index, &job, now);
             assert(wait.step == .accounting or wait.step == .answered);
@@ -1464,21 +1517,22 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             return unix;
         }
 
-        /// Submits the job that reads the wait's user's characters.
+        /// Submits the job that reads the wait's user's characters: for the characters page,
+        /// the admin space, or the home page's admin link.
         fn startListing(self: *Self, index: u32, now: u64) void {
             const wait = &self.waits[index];
             assert(wait.step == .looking_up and wait.tag == 0);
             assert(wait.user != 0);
-            const storage = self.storage orelse return self.finish(index, .unavailable);
-            if (storage.stopping) return self.finish(index, .unavailable);
+            const storage = self.storage orelse return self.failList(index);
+            if (storage.stopping) return self.failList(index);
             const slot = for (self.lists, 0..) |*listing, at| {
                 if (listing.free()) break at;
-            } else return self.finish(index, .unavailable);
+            } else return self.failList(index);
             const listing = &self.lists[slot];
             listing.job = .init(wait.user);
             const tag = self.nextTag(index);
             storage.submitTimed(tag, listing.job.exchange(), now, list_timeout_ns) catch |err| switch (err) {
-                error.QueueFull => return self.finish(index, .unavailable),
+                error.QueueFull => return self.failList(index),
             };
             listing.tag = tag;
             wait.step = .listing;
@@ -1503,12 +1557,37 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             // Postgres down, slow or refusing: a retry may work.
             if (!ended_well) {
                 self.freeList(slot);
-                return self.finish(index, .unavailable);
+                return self.failList(index);
             }
+            if (wait.route != .characters) return self.onAdminListed(index, slot);
             listing.job.order(if (wait.descending) .name_descending else .name_ascending);
             listing.owned = true;
             wait.listing = @intCast(slot);
             self.finish(index, .characters_page);
+        }
+
+        /// Answers a wait whose characters couldn't be read: a retry for the characters page
+        /// and the admin space, the home page without its admin link.
+        fn failList(self: *Self, index: u32) void {
+            const wait = &self.waits[index];
+            assert(wait.step != .answered and wait.tag == 0);
+            if (wait.route == .home) self.counts.admin_links_dropped += 1;
+            self.finish(index, listFailure(wait.route, wait.user));
+        }
+
+        /// Takes the admin permissions of the wait's user from the characters the list in
+        /// `slot` read, then frees it: the admin menu or a refusal, or the home page.
+        fn onAdminListed(self: *Self, index: u32, slot: usize) void {
+            const wait = &self.waits[index];
+            assert(wait.route == .admin or wait.route == .home);
+            assert(wait.step == .listing and wait.tag == 0);
+            const rows = self.lists[slot].job.listed();
+            wait.permissions = admin.permissionsOf(&self.settings.first_admins, users.Listed, rows);
+            self.freeList(slot);
+            if (wait.route == .home) return self.finish(index, .page);
+            // The check the router runs before any admin page: deny by default.
+            const open = admin.opens(admin.pages, wait.admin_target, wait.permissions);
+            self.finish(index, if (open) .admin_page else .forbidden);
         }
 
         /// Frees the list in `slot`, leaving none of its rows behind for the next user.
@@ -1788,24 +1867,35 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     count += 1;
                     break :account .see_other;
                 },
+                .admin_page => menu: {
+                    body = self.adminPage(wait, &count);
+                    break :menu .ok;
+                },
+                .see_login => self.seeOther(wait, &count, login_path),
                 .see_characters => characters: {
                     self.headers[count] = .{ .name = "Location", .value = characters_path };
                     count += 1;
                     break :characters .see_other;
                 },
-                .see_home => home: {
-                    self.headers[count] = .{ .name = "Location", .value = home_path };
-                    count += 1;
-                    if (wait.clear_session) {
-                        self.headers[count] = .{ .name = "Set-Cookie", .value = session.clear_cookie };
-                        count += 1;
-                    }
-                    break :home .see_other;
-                },
+                .see_home => self.seeOther(wait, &count, home_path),
             };
             assert(count <= self.headers.len);
             assert((status == .ok) == (body.len > 0));
             return .{ .status = status, .headers = self.headers[0..count], .body = body, .omit_body = wait.head };
+        }
+
+        /// A 303 to `location`, clearing the session's cookie when the wait found it named
+        /// no session.
+        fn seeOther(self: *Self, wait: *const Wait, count: *u32, location: []const u8) http_response.Status {
+            assert(wait.answer == .see_home or wait.answer == .see_login);
+            assert(count.* + 2 <= self.headers.len and location[0] == '/');
+            self.headers[count.*] = .{ .name = "Location", .value = location };
+            count.* += 1;
+            if (wait.clear_session) {
+                self.headers[count.*] = .{ .name = "Set-Cookie", .value = session.clear_cookie };
+                count.* += 1;
+            }
+            return .see_other;
         }
 
         /// Renders the page for the wait into this login's buffer, with its headers.
@@ -1819,8 +1909,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 count.* = 3;
             }
             const name: ?[]const u8 = if (wait.name_len > 0) wait.name[0..wait.name_len] else null;
+            const admin_link = name != null and admin.mayEnter(wait.permissions);
             // The page's fixed parts and the longest name, escaped, fit (`page_size_max`).
-            const written = renderPage(&self.page_buffer, name) catch unreachable;
+            const written = renderPage(&self.page_buffer, name, admin_link) catch unreachable;
             assert(written.len > 0 and written.ptr == &self.page_buffer);
             return written;
         }
@@ -1849,6 +1940,21 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             // The page's fixed parts and every value at its longest fit (`page_size_max`).
             const set: ?*const leave_type.Leave = if (wait.leave) |*current| current else null;
             const written = account_page.render(self.characters_buffer, &wait.account, set, wait.unix_now) catch unreachable;
+            assert(written.len > 0 and written.ptr == self.characters_buffer.ptr);
+            return written;
+        }
+
+        /// Renders the admin menu for the wait's permissions, with its headers, into the
+        /// characters page's buffer: only one page is written at a time.
+        fn adminPage(self: *Self, wait: *const Wait, count: *u32) []const u8 {
+            assert(wait.route == .admin and count.* == 1);
+            assert(admin.opens(admin.pages, wait.admin_target, wait.permissions));
+            // Only the menu has a page so far; each admin page's slice writes its own here.
+            assert(wait.admin_target == null);
+            self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
+            count.* = 2;
+            // The menu's fixed parts and every page fit (`admin.menu_size_max`).
+            const written = admin.renderMenu(self.characters_buffer, admin.pages, wait.permissions) catch unreachable;
             assert(written.len > 0 and written.ptr == self.characters_buffer.ptr);
             return written;
         }
@@ -1941,19 +2047,38 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
     };
 }
 
+/// The answer for a request with no session behind it: the admin space sends the browser
+/// to log in, the other pages home.
+fn noSession(route: Route) Answer {
+    assert(route != .login and route != .callback and route != .logout);
+    // The home page shows itself without a session; it never asks.
+    assert(route != .home);
+    return if (route == .admin) .see_login else .see_home;
+}
+
+/// The answer when the user's characters can't be read: the home page goes without its
+/// admin link; the characters page and the admin space may work on a retry.
+fn listFailure(route: Route, user: session.UserId) Answer {
+    assert(route == .home or route == .characters or route == .admin);
+    // Only a session's user has characters to read.
+    assert(user != 0);
+    return if (route == .home) .page else .unavailable;
+}
+
 /// Whether `route` takes `method`: the login and the callback GET, the pages GET and HEAD,
 /// and the logout, the choice of main, the removal, the label and the account's save POST,
 /// from their forms.
 fn methodAllowed(route: Route, method: http_request.Method) bool {
     const allowed = switch (route) {
         .login, .callback => method == .get,
-        .home, .characters, .account => method == .get or method == .head,
+        .home, .characters, .account, .admin => method == .get or method == .head,
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave => method == .post,
     };
     // A 405 names exactly the methods the route takes.
     assert(allowed == listsMethod(allowedMethods(route), method));
     // Only the pages answer a HEAD: the others' answers have no body to leave out.
-    assert(!allowed or method != .head or route == .home or route == .characters or route == .account);
+    assert(!allowed or method != .head or route == .home or route == .characters or
+        route == .account or route == .admin);
     return allowed;
 }
 
@@ -1977,7 +2102,7 @@ fn listsMethod(list: []const u8, method: http_request.Method) bool {
 fn allowedMethods(route: Route) []const u8 {
     const methods: []const u8 = switch (route) {
         .login, .callback => "GET",
-        .home, .characters, .account => "GET, HEAD",
+        .home, .characters, .account, .admin => "GET, HEAD",
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave => "POST",
     };
     // The form routes take only POST; every other route takes GET and never POST.
@@ -2012,6 +2137,10 @@ const page_name_end = html.markup(
     \\<p><a href="/account">Your account: timezone and when you play</a></p>
     \\
 );
+const page_admin_link = html.markup(
+    \\<p><a href="/admin/">Admin</a></p>
+    \\
+);
 const page_end = html.markup(
     \\</body>
     \\</html>
@@ -2021,7 +2150,7 @@ const page_end = html.markup(
 /// every byte escaped at its longest.
 const page_size_max: u32 = page_start.trusted_bytes.len + page_name_start.trusted_bytes.len +
     session.name_size_max * html.render.escape_expansion_max + page_name_end.trusted_bytes.len +
-    page_end.trusted_bytes.len;
+    page_admin_link.trusted_bytes.len + page_end.trusted_bytes.len;
 
 comptime {
     assert(page_logged_out.trusted_bytes.len <= page_name_start.trusted_bytes.len + page_name_end.trusted_bytes.len);
@@ -2029,16 +2158,18 @@ comptime {
     assert(page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
 }
 
-/// Writes the page into `buffer`: who `name` is, escaped, with the logout button, or with
-/// no name the login button.
-fn renderPage(buffer: *[page_size_max]u8, name: ?[]const u8) html.render.Error![]const u8 {
+/// Writes the page into `buffer`: who `name` is, escaped, with the logout button and, when
+/// `admin_link`, a link to the admin space; or with no name the login button.
+fn renderPage(buffer: *[page_size_max]u8, name: ?[]const u8, admin_link: bool) html.render.Error![]const u8 {
     assert(name == null or (name.?.len > 0 and name.?.len <= session.name_size_max));
+    assert(!admin_link or name != null);
     var writer: html.Writer = .init(buffer);
     try writer.raw(page_start);
     if (name) |text| {
         try writer.raw(page_name_start);
         try writer.text(text);
         try writer.raw(page_name_end);
+        if (admin_link) try writer.raw(page_admin_link);
     } else {
         try writer.raw(page_logged_out);
     }

@@ -32,6 +32,7 @@ pub const services = @import("services/root.zig");
 pub const taxes = @import("taxes/root.zig");
 pub const audits = @import("audits/root.zig");
 pub const srp = @import("srp/root.zig");
+pub const admin = @import("admin/root.zig");
 
 test {
     _ = constants;
@@ -60,4 +61,5 @@ test {
     _ = taxes;
     _ = audits;
     _ = srp;
+    _ = admin;
 }

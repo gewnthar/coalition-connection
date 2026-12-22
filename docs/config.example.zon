@@ -3,7 +3,7 @@
 // leave this file 0664, so run it from a copy only you can write; README.md shows how,
 // with the socket moved to a directory of your own. `zig build test` starts the server
 // on such a copy of this file, so it is always one the server accepts. Every field is
-// required and unknown fields are refused; src/config.zig has the limits.
+// required but first_admins, and unknown fields are refused; src/config.zig has the limits.
 .{
     // The local socket nginx reaches, where the server listens. Its directory must be
     // owned by the server's user or root, writable by neither group nor others (so not
@@ -37,4 +37,8 @@
     // pilots' stored tokens are encrypted with. Binary, 33 bytes per key: a key ID byte
     // and 32 random bytes, the current key first, then at most one previous key.
     .token_key_file = "/run/secrets/token-key",
+    // The first admins: characters whose person holds every admin permission and may open
+    // /admin/, as their character IDs in one string, separated by commas
+    // ("2112625428, 95465499"), at most 16. Leave it out, or empty, for none.
+    .first_admins = "",
 }

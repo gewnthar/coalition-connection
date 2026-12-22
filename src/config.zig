@@ -56,8 +56,11 @@
 //! (4294967295) is refused; the server also refuses the kernel's overflow user at startup
 //! (src/overflow_user.zig), since every unmapped user shows as that one.
 //!
-//! Every field is required and unknown fields are refused, so a typo can't silently fall
-//! back to a default.
+//! Every field is required but `first_admins`, and unknown fields are refused, so a typo
+//! can't silently fall back to a default. `first_admins` names the characters whose person
+//! holds every admin permission until permissions come from groups: their IDs in one
+//! string, separated by commas ("2112625428, 95465499"), at most
+//! `admin_first_admins_max` of them. Without it, or with "", nobody is an admin.
 //!
 //! The file decides where the server listens, so it must be owned by the server's user or
 //! by root, and writable by neither its group nor others; anything else is refused before a
@@ -78,6 +81,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const linux = std.os.linux;
 const constants = @import("constants.zig");
+const admin = @import("admin/root.zig");
 const authorize = @import("sso/authorize.zig");
 
 const file_size_max = constants.config_file_size_max;
@@ -168,7 +172,7 @@ pub const ParseError = error{
     PostgresPasswordFileInvalid,
     /// The same, for the token key's file path.
     TokenKeyFileInvalid,
-} || authorize.SettingsError;
+} || authorize.SettingsError || admin.FirstAdminsError;
 
 pub const LoadError = ReadError || ParseError || error{OutOfMemory};
 
@@ -209,6 +213,9 @@ pub const Config = struct {
     postgres_password_file: FilePath,
     /// The token key file (tokens/keys.zig): the keys pilots' stored tokens are sealed with.
     token_key_file: FilePath,
+    /// The first admins (src/admin/root.zig): characters whose person holds every admin
+    /// permission. None unless the file names some.
+    first_admins: admin.FirstAdmins,
 
     pub fn socketPath(self: *const Config) []const u8 {
         assert(self.socket_path_len > 0);
@@ -255,6 +262,7 @@ const FileFields = struct {
     postgres_port: u16,
     postgres_password_file: []const u8,
     token_key_file: []const u8,
+    first_admins: []const u8 = "",
 };
 
 /// Reads and parses the config file at `path`, using `startup` for the file buffer and the
@@ -691,6 +699,7 @@ fn check(fields: FileFields) ParseError!Config {
     if (fields.postgres_port == 0) return error.PostgresPortZero;
     const postgres_file = filePath(fields.postgres_password_file) orelse return error.PostgresPasswordFileInvalid;
     const key_file = filePath(fields.token_key_file) orelse return error.TokenKeyFileInvalid;
+    const first_admins = try admin.FirstAdmins.parse(fields.first_admins);
 
     const path = fields.socket_path;
     var config: Config = .{
@@ -708,6 +717,7 @@ fn check(fields: FileFields) ParseError!Config {
         .postgres_port = fields.postgres_port,
         .postgres_password_file = postgres_file,
         .token_key_file = key_file,
+        .first_admins = first_admins,
     };
     @memcpy(config.socket_path_bytes[0..path.len], path);
     @memcpy(config.eve_client_id_bytes[0..fields.eve_client_id.len], fields.eve_client_id);
@@ -792,6 +802,24 @@ test "config: a valid file parses to its values" {
     try testing.expectEqualStrings("/run/coalition-connection/app.sock", config.socketPath());
     try testing.expectEqual(@as(u32, 1024), config.connections_max);
     try testing.expectEqual(@as(linux.uid_t, 101), config.proxy_user);
+}
+
+test "config: the first admins are optional, empty by default, and checked by name" {
+    // valid_source names none: nobody is an admin.
+    try testing.expectEqual(@as(u8, 0), (try parseTest(valid_source)).first_admins.count);
+    const head = ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 101, " ++ test_rest;
+    const named = try parseTest(head ++ ", .first_admins = \"2112625428, 95465499\" }");
+    try testing.expectEqual(@as(u8, 2), named.first_admins.count);
+    try testing.expect(named.first_admins.contains(95465499));
+    try testing.expect(!named.first_admins.contains(95465498));
+    try testing.expectEqual(@as(u8, 0), (try parseTest(head ++ ", .first_admins = \"\" }")).first_admins.count);
+    try testing.expectError(error.FirstAdminInvalid, parseTest(head ++ ", .first_admins = \"95465499, x\" }"));
+    try testing.expectError(error.FirstAdminDuplicate, parseTest(head ++ ", .first_admins = \"7, 7\" }"));
+    const sixteen = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16";
+    try testing.expectEqual(@as(u8, 16), (try parseTest(head ++ ", .first_admins = \"" ++ sixteen ++ "\" }")).first_admins.count);
+    try testing.expectError(error.FirstAdminsTooMany, parseTest(head ++ ", .first_admins = \"" ++ sixteen ++ ", 17\" }"));
+    // A number, not a string, is mistyped.
+    try testing.expectError(error.ConfigSyntax, parseTest(head ++ ", .first_admins = 95465499 }"));
 }
 
 test "config: the proxy's user may be any user ID but the \"no user\" value" {
