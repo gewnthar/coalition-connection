@@ -35,7 +35,8 @@
 //! character drops it, and a character linked again starts with none.
 //!
 //! Migration 6 gives each user a timezone and an availability (account.zig), NULL until
-//! the pilot sets them.
+//! the pilot sets them. Migration 7 gives each user a leave of absence (leave.zig), NULL
+//! until the pilot sets one.
 //!
 //! Migration 3 caps a user's characters at `characters_per_user_max`: a trigger refuses
 //! the insert past it with the app's own SQLSTATE (`characters_full_sqlstate`), so
@@ -68,6 +69,8 @@ pub const label = @import("label.zig");
 /// The pilot's timezone and availability: their stored form and the job that reads or
 /// saves them.
 pub const account = @import("account.zig");
+/// The pilot's leave of absence: its stored form and the job that reads or saves it.
+pub const leave = @import("leave.zig");
 
 /// A user's ID, as the users table numbers them from 1.
 pub const UserId = u64;
@@ -542,6 +545,7 @@ test {
     _ = choose;
     _ = label;
     _ = account;
+    _ = leave;
 }
 
 const testing = std.testing;
