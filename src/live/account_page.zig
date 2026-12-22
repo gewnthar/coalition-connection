@@ -1,59 +1,210 @@
-//! The account page (roadmap core 62): the pilot's timezone and when they usually play.
+//! The account page (roadmap core 62, the page): a pilot's timezone and when they usually
+//! play, shown back as saved, as this week in EVE time, and in one form that saves both.
 //!
 //! Job:
-//!   Write the page for a user's `Settings`, and read its form back into `Settings`. The
-//!   page has one form, posted to `/account/save`: a list of every built-in zone, with
-//!   "Not set" first; and the availability, as "Not set", "Every day" with one window, or
-//!   "By weekday" with a window per day, Monday first, where a day left empty is one of
-//!   not playing. Times are `<input type="time">`, which a browser sends as "HH:MM" (its
-//!   colon escaped or not); a window that ends before it starts runs past midnight.
+//!   Read the form a browser posts (`parseForm`) into the settings users/account.zig
+//!   stores, and write the page (`render`) from the stored settings and the time now. The
+//!   timezone select lists every built-in zone, grouped by region, with UTC first and
+//!   labelled as EVE time, the game's clock. Availability is not set, one window for every
+//!   day, or a window per weekday with a "not playing" box. Times are local to the pilot's
+//!   timezone; the week's table also gives each window in EVE time, for the days of the
+//!   pilot's current week, Sunday first, so daylight-saving changes show where they fall.
+//!
+//!   The storage takes no window whose start and end are the same minute, so a whole day
+//!   is 00:00 to 23:59, and the page says so. A day in the weekday table with no times and
+//!   no tick counts as not playing; a day with only one of its two times is refused.
 //!
 //! Inputs:
-//!   The settings to show, read from Postgres and already checked (users/account.zig); a
-//!   form body from the browser, untrusted, so every check is a named error.
+//!   The form body, untrusted: every check is a named error. The stored settings, already
+//!   checked by users/account.zig. The time now, in Unix seconds.
 //!
 //! Outputs:
-//!   The page, at most `size_max` bytes, every value escaped; or the form's `Settings`.
+//!   `Settings` from a form, or the page in the caller's buffer.
+//!
+//! Limits: `page_size_max`, checked at compile time against the response buffer.
 
 const std = @import("std");
 const assert = std.debug.assert;
+const constants = @import("../constants.zig");
 const html = @import("../html/root.zig");
 const tz = @import("../tz/root.zig");
 const account = @import("../users/account.zig");
-const constants = @import("../constants.zig");
+const form = @import("form.zig");
 
-pub const Settings = account.Settings;
+const Settings = account.Settings;
+const Availability = account.Availability;
+const Window = account.Window;
+const days_per_week = account.days_per_week;
+const seconds_per_day = tz.civil.seconds_per_day;
+
+/// Where the page's form posts.
+pub const save_path = "/account/save";
 
 pub const FormError = error{
-    /// No timezone or mode field, a field the form's mode reads named twice, or a mode
-    /// other than "none", "daily" or "weekly". A weekday's missing times are a day off.
-    FormInvalid,
-    /// A timezone the binary has no zone for, or one whose escapes don't decode.
+    /// A field the form always sends is missing, or a window has only one of its times.
+    FieldMissing,
+    /// A field named twice, with a bad escape, or not in the form's shape.
+    FieldInvalid,
+    /// A timezone the binary has no zone for.
     TimezoneUnknown,
-    /// A time that isn't "HH:MM", a window with only one end, or with the same start and
-    /// end.
-    AvailabilityInvalid,
+    /// A window whose start and end are the same minute.
+    WindowInvalid,
 };
 
-/// The weekdays as the page lists them, Monday first, each with its `tz.civil.weekday`
-/// number (0 for Sunday) and its fields' names.
-const Day = struct { name: []const u8, weekday: u8, start: []const u8, end: []const u8 };
-const days = [_]Day{
-    .{ .name = "Monday", .weekday = 1, .start = "d1_start", .end = "d1_end" },
-    .{ .name = "Tuesday", .weekday = 2, .start = "d2_start", .end = "d2_end" },
-    .{ .name = "Wednesday", .weekday = 3, .start = "d3_start", .end = "d3_end" },
-    .{ .name = "Thursday", .weekday = 4, .start = "d4_start", .end = "d4_end" },
-    .{ .name = "Friday", .weekday = 5, .start = "d5_start", .end = "d5_end" },
-    .{ .name = "Saturday", .weekday = 6, .start = "d6_start", .end = "d6_end" },
-    .{ .name = "Sunday", .weekday = 0, .start = "d0_start", .end = "d0_end" },
-};
+/// The days' names, Sunday first, as `tz.civil.weekday` numbers them.
+const weekday_names = [days_per_week][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+/// Bytes of a time as a browser's time input sends it, "HH:MM".
+const time_size: u32 = 5;
+/// Bytes of a date and time as the page writes it, "Sun 2026-12-20 23:00".
+const moment_size: u32 = 20;
 
-comptime {
-    // Each weekday once.
-    var seen: u8 = 0;
-    for (days) |day| seen |= @as(u8, 1) << @intCast(day.weekday);
-    assert(seen == 0x7f and days.len == account.days_per_week);
+// ---- The form ------------------------------------------------------------------------
+
+/// The settings the form in `body` asks for.
+pub fn parseForm(body: []const u8) FormError!Settings {
+    assert(body.len <= constants.http_request_size_max);
+    const timezone = try parseTimezoneField(body);
+    const mode = (try field(body, "mode")) orelse return error.FieldMissing;
+    const availability: Availability = if (std.mem.eql(u8, mode, "none"))
+        .unset
+    else if (std.mem.eql(u8, mode, "every"))
+        .{ .every_day = (try parseWindow(body, "every_start", "every_end")) orelse return error.FieldMissing }
+    else if (std.mem.eql(u8, mode, "weekday"))
+        .{ .per_weekday = try parseWeek(body) }
+    else
+        return error.FieldInvalid;
+    const settings: Settings = .{ .timezone = timezone, .availability = availability };
+    assert(settings.timezone.len <= account.timezone_size_max);
+    assert((settings.availability == .unset) == std.mem.eql(u8, mode, "none"));
+    return settings;
 }
+
+/// The raw value of `name`, or null; a value named twice is refused.
+fn field(body: []const u8, comptime name: []const u8) FormError!?[]const u8 {
+    assert(body.len <= constants.http_request_size_max);
+    comptime assert(name.len > 0);
+    return form.value(body, name) catch error.FieldInvalid;
+}
+
+/// The `timezone` field: a built-in zone's name, or empty for none.
+fn parseTimezoneField(body: []const u8) FormError!account.Timezone {
+    const encoded = (try field(body, "timezone")) orelse return error.FieldMissing;
+    var buffer: [account.timezone_size_max]u8 = undefined;
+    const name = form.decode(encoded, &buffer) catch return error.FieldInvalid;
+    const timezone = account.parseTimezone(name) catch return error.TimezoneUnknown;
+    assert(timezone.len == name.len);
+    assert(timezone.len == 0 or tz.zones.find(timezone.slice()) != null);
+    return timezone;
+}
+
+/// A time field's minute of the day, or null when it is missing or empty.
+fn parseTime(encoded: ?[]const u8) FormError!?u16 {
+    const value = encoded orelse return null;
+    var buffer: [time_size]u8 = undefined;
+    const text = form.decode(value, &buffer) catch return error.FieldInvalid;
+    if (text.len == 0) return null;
+    if (text.len != time_size or text[2] != ':') return error.FieldInvalid;
+    for ([_]u8{ text[0], text[1], text[3], text[4] }) |digit| {
+        if (!std.ascii.isDigit(digit)) return error.FieldInvalid;
+    }
+    const hours: u16 = (text[0] - '0') * 10 + (text[1] - '0');
+    const minutes: u16 = (text[3] - '0') * 10 + (text[4] - '0');
+    if (hours > 23 or minutes > 59) return error.FieldInvalid;
+    const minute = hours * 60 + minutes;
+    assert(minute < account.minutes_per_day);
+    // Written back, the minute gives the text read: one form per time.
+    var again: [time_size]u8 = undefined;
+    assert(std.mem.eql(u8, formatTime(&again, minute), text));
+    return minute;
+}
+
+/// The window named by two time fields; null when both are empty, refused when only one is.
+fn parseWindow(body: []const u8, comptime start_name: []const u8, comptime end_name: []const u8) FormError!?Window {
+    const start = try parseTime(try field(body, start_name));
+    const end = try parseTime(try field(body, end_name));
+    if (start == null and end == null) return null;
+    if (start == null or end == null) return error.FieldMissing;
+    assert(start.? < account.minutes_per_day and end.? < account.minutes_per_day);
+    const window = Window.init(start.?, end.?) catch return error.WindowInvalid;
+    assert(window.start == start.? and window.end == end.?);
+    return window;
+}
+
+/// The weekday table: each day ticked "not playing" or left empty is off, whatever its
+/// times; any other day is its window.
+fn parseWeek(body: []const u8) FormError![days_per_week]?Window {
+    assert(body.len <= constants.http_request_size_max);
+    var days: [days_per_week]?Window = @splat(null);
+    inline for (0..days_per_week) |day| {
+        const suffix = std.fmt.comptimePrint("{d}", .{day});
+        const off = try field(body, "off" ++ suffix);
+        if (off) |text| {
+            if (!std.mem.eql(u8, text, "yes")) return error.FieldInvalid;
+        } else {
+            days[day] = try parseWindow(body, "start" ++ suffix, "end" ++ suffix);
+        }
+        // A ticked day is off, whatever its times.
+        assert(off == null or days[day] == null);
+    }
+    return days;
+}
+
+// ---- This week in EVE time -------------------------------------------------------------
+
+/// One window in UTC seconds: from `start` until `end`.
+pub const EveWindow = struct { start: i64, end: i64 };
+
+/// The pilot's current week, Sunday first: `sunday` counts local days since 1970-01-01.
+pub const Week = struct {
+    sunday: i64,
+    windows: [days_per_week]?EveWindow,
+};
+
+/// The windows of the pilot's current local week, each in UTC from its first start to its
+/// last end. A start the clocks skip begins at the change; a start that happens twice
+/// takes the earlier, and an end the later. So on the night clocks go back, a window with
+/// one end in the repeated hour spans more than `account.playingAt` counts: it plays the
+/// repeated part twice, with a gap between that this span covers.
+pub fn weekInEve(zone: *const tz.Zone, availability: *const Availability, now: i64) tz.convert.Error!Week {
+    assert(zone.type_count >= 1);
+    assert(availability.* != .unset);
+    const local_type = try tz.convert.localType(zone, now);
+    const today = @divFloor(now + local_type.utoff, seconds_per_day);
+    const sunday = today - tz.civil.weekday(today);
+    var week: Week = .{ .sunday = sunday, .windows = @splat(null) };
+    for (&week.windows, 0..) |*slot, day| {
+        const window = availability.windowOn(@intCast(day)) orelse continue;
+        const midnight = (sunday + @as(i64, @intCast(day))) * seconds_per_day;
+        const end_day: i64 = if (window.end < window.start) seconds_per_day else 0;
+        const start = try utcOf(zone, midnight + @as(i64, window.start) * 60, false);
+        const end = try utcOf(zone, midnight + end_day + @as(i64, window.end) * 60, true);
+        // Only a window wholly inside a skipped hour comes to nothing.
+        assert(start <= end);
+        // A start falls within a day and the largest offset of its local midnight.
+        assert(@abs(start - midnight) < seconds_per_day + tz.tzif.utoff_max - tz.tzif.utoff_min);
+        slot.* = .{ .start = start, .end = end };
+    }
+    // Today is in the week.
+    assert(today >= week.sunday and today - week.sunday < days_per_week);
+    return week;
+}
+
+/// The UTC second the zone's clocks read `local`: the earlier or `later` of two, or the
+/// change when the clocks skip it.
+fn utcOf(zone: *const tz.Zone, local: i64, later: bool) tz.convert.Error!i64 {
+    assert(zone.type_count >= 1);
+    const found = try tz.convert.toUtc(zone, local);
+    const time = switch (found) {
+        .unique => |unique| unique,
+        .repeated => |repeated| if (later) repeated.later else repeated.earlier,
+        .skipped => |skipped| skipped.change,
+    };
+    // A zone's offset is under a day and a few hours either way.
+    assert(time - local <= -tz.tzif.utoff_min and local - time <= tz.tzif.utoff_max);
+    return time;
+}
+
+// ---- The page ----------------------------------------------------------------------------
 
 const page_start = html.markup(
     \\<!doctype html>
@@ -65,31 +216,62 @@ const page_start = html.markup(
     \\</head>
     \\<body>
     \\<h1>Your account</h1>
-    \\<form method="post" action="/account/save">
-    \\<p><label for="timezone">Timezone</label> <select id="timezone" name="timezone">
+    \\<h2>Saved</h2>
+    \\<p>Timezone: <strong>
+);
+const saved_none = html.markup("Not set");
+const saved_utc = html.markup("UTC (EVE time)");
+const saved_play = html.markup("</strong></p>\n<p>When you usually play, in your timezone: <strong>");
+const saved_every = html.markup("every day, ");
+const saved_weekday = html.markup("per weekday</strong></p>\n<ul>\n");
+const saved_day_start = html.markup("<li>");
+const saved_day_end = html.markup("</li>\n");
+const saved_weekday_end = html.markup("</ul>\n");
+const saved_end = html.markup("</strong></p>\n");
+const saved_off = html.markup("not playing");
+const saved_to = html.markup(" to ");
+const saved_colon = html.markup(": ");
+const week_start = html.markup("<h2>This week in EVE time</h2>\n");
+const week_no_timezone = html.markup("<p>Pick your timezone to see your windows in EVE time.</p>\n");
+const week_no_play = html.markup("<p>Say when you usually play to see your windows in EVE time.</p>\n");
+const week_failed = html.markup("<p>Your windows can't be shown in EVE time for this week.</p>\n");
+const week_table = html.markup("<table>\n<tr><th>Your day</th><th>Your time</th><th>EVE time</th></tr>\n");
+const week_row_start = html.markup("<tr><th>");
+const week_cell = html.markup("</th><td>");
+const week_cell_next = html.markup("</td><td>");
+const week_row_end = html.markup("</td></tr>\n");
+const week_off = html.markup("Not playing");
+const week_skipped = html.markup("Not this week: the clocks skip it");
+const week_end = html.markup("</table>\n");
+const form_start = html.markup("<h2>Change</h2>\n<form method=\"post\" action=\"" ++ save_path ++ "\">\n" ++
+    \\<p><label for="timezone">Timezone</label>
+    \\<select id="timezone" name="timezone">
     \\<option value=""
 );
+const option_none_end = html.markup(">Not set</option>\n<option value=\"UTC\"");
+const option_utc_end = html.markup(">UTC (EVE time)</option>\n");
 const option_start = html.markup("<option");
+const option_middle = html.markup(">");
+const option_end = html.markup("</option>\n");
+const optgroup_end = html.markup("</optgroup>\n");
 const selected = html.markup(" selected");
 const checked = html.markup(" checked");
-const tag_end = html.markup(">");
-const option_end = html.markup("</option>\n");
-const none_end = html.markup(">Not set</option>\n");
-const zones_end = html.markup(
+const play_start = html.markup(
     \\</select></p>
-    \\<fieldset><legend>When you usually play, in your timezone</legend>
+    \\<fieldset>
+    \\<legend>When you usually play</legend>
+    \\<p>Times are in your timezone. A window that ends before it starts runs past midnight into the next day. For a whole day, enter 00:00 to 23:59, the longest window kept: it leaves out the last minute.</p>
     \\<p><label><input type="radio" name="mode" value="none"
 );
-const mode_daily = html.markup("> Not set</label></p>\n<p><label><input type=\"radio\" name=\"mode\" value=\"daily\"");
-const daily_times = html.markup("> Every day</label> from <input type=\"time\" name=\"daily_start\" aria-label=\"Every day from\"");
-const daily_to = html.markup("> to <input type=\"time\" name=\"daily_end\" aria-label=\"Every day to\"");
-const mode_weekly = html.markup("></p>\n<p><label><input type=\"radio\" name=\"mode\" value=\"weekly\"");
-const weekly_list = html.markup("> By weekday (leave a day empty when you don't play)</label></p>\n<ul>\n");
-const day_end = html.markup("></li>\n");
-const page_end = html.markup(
-    \\</ul>
+const play_every = html.markup("> Not set</label></p>\n<p><label><input type=\"radio\" name=\"mode\" value=\"every\"");
+const play_every_start = html.markup("> Every day</label> from <input type=\"time\" name=\"every_start\" aria-label=\"Every day from\"");
+const play_every_end = html.markup("> to <input type=\"time\" name=\"every_end\" aria-label=\"Every day until\"");
+const play_weekday = html.markup("></p>\n<p><label><input type=\"radio\" name=\"mode\" value=\"weekday\"");
+const play_table = html.markup("> Per weekday</label></p>\n<table>\n<tr><th>Day</th><th>From</th><th>To</th><th>Not playing</th></tr>\n");
+const form_end = html.markup(
+    \\</table>
+    \\<p>A day left empty counts as not playing.</p>
     \\</fieldset>
-    \\<p>A time that ends before it starts runs past midnight.</p>
     \\<p><button type="submit">Save</button></p>
     \\</form>
     \\<p><a href="/">Home</a></p>
@@ -98,359 +280,524 @@ const page_end = html.markup(
     \\
 );
 
-/// One weekday's line, up to its first time's value, and the markup between its two.
-fn dayStart(comptime day: Day) html.Markup {
-    comptime assert(day.weekday < account.days_per_week);
-    comptime assert(std.mem.endsWith(u8, day.start, "_start"));
-    return html.markup("<li>" ++ day.name ++ " from <input type=\"time\" name=\"" ++ day.start ++
-        "\" aria-label=\"" ++ day.name ++ " from\"");
-}
-fn dayTo(comptime day: Day) html.Markup {
-    comptime assert(day.weekday < account.days_per_week);
-    comptime assert(std.mem.endsWith(u8, day.end, "_end"));
-    return html.markup("> to <input type=\"time\" name=\"" ++ day.end ++ "\" aria-label=\"" ++ day.name ++ " to\"");
+/// One weekday's row of the form: its time inputs and its "not playing" box, in three parts
+/// the values go between.
+fn DayRow(comptime day: u8) type {
+    assert(day < days_per_week);
+    const name = weekday_names[day];
+    const suffix = std.fmt.comptimePrint("{d}", .{day});
+    return struct {
+        const start = html.markup("<tr><th>" ++ name ++ "</th><td><input type=\"time\" name=\"start" ++ suffix ++
+            "\" aria-label=\"" ++ name ++ " from\"");
+        const middle = html.markup("></td><td><input type=\"time\" name=\"end" ++ suffix ++ "\" aria-label=\"" ++ name ++ " until\"");
+        const box = html.markup("></td><td><input type=\"checkbox\" name=\"off" ++ suffix ++
+            "\" value=\"yes\" aria-label=\"" ++ name ++ ": not playing\"");
+        const end = html.markup("></td></tr>\n");
+        const size = start.trusted_bytes.len + middle.trusted_bytes.len + box.trusted_bytes.len + end.trusted_bytes.len;
+    };
 }
 
-/// A time's value attribute, ` value="HH:MM"`.
-const time_value_size: u32 = " value=\"HH:MM\"".len;
+/// A region of the zone list: the zones `first` up to `end`, all named "<name>/...".
+const Region = struct { name: []const u8, first: u32, end: u32 };
 
-/// The fixed markup, every part at most once.
-const fixed_size: u32 = fixed: {
-    var size: u32 = page_start.trusted_bytes.len + none_end.trusted_bytes.len + zones_end.trusted_bytes.len +
-        mode_daily.trusted_bytes.len + daily_times.trusted_bytes.len + daily_to.trusted_bytes.len +
-        mode_weekly.trusted_bytes.len + weekly_list.trusted_bytes.len + page_end.trusted_bytes.len +
-        4 * checked.trusted_bytes.len + selected.trusted_bytes.len + 2 * time_value_size;
-    for (days) |day| size += dayStart(day).trusted_bytes.len + dayTo(day).trusted_bytes.len +
-        day_end.trusted_bytes.len + 2 * time_value_size;
-    break :fixed size;
+/// Regions in a sorted zone list: every name but "UTC" has a region before its first '/'.
+const regions: []const Region = buildRegions();
+
+fn buildRegions() []const Region {
+    @setEvalBranchQuota(200_000);
+    var list: [tz.zones.count]Region = undefined;
+    var count: u32 = 0;
+    for (tz.zones.entries, 0..) |entry, index| {
+        if (std.mem.eql(u8, entry.name, "UTC")) continue;
+        const slash = std.mem.findScalar(u8, entry.name, '/') orelse
+            @compileError("zone with no region: " ++ entry.name);
+        const name = entry.name[0..slash];
+        if (count > 0 and std.mem.eql(u8, list[count - 1].name, name) and list[count - 1].end == index) {
+            list[count - 1].end = index + 1;
+            continue;
+        }
+        for (list[0..count]) |region| if (std.mem.eql(u8, region.name, name)) @compileError("region split: " ++ name);
+        list[count] = .{ .name = name, .first = index, .end = index + 1 };
+        count += 1;
+    }
+    const result = list[0..count].*;
+    return &result;
+}
+
+/// The option markup of every zone in its region, at its longest: each name twice, the
+/// second without its region, with no byte to escape.
+const zones_size_max: u32 = sized: {
+    @setEvalBranchQuota(400_000);
+    var size: u32 = 0;
+    for (regions) |region| {
+        size += ("<optgroup label=\"\">\n".len + region.name.len) + optgroup_end.trusted_bytes.len;
+        for (tz.zones.entries[region.first..region.end]) |entry| {
+            if (html.render.escapedLength(entry.name) != entry.name.len) @compileError("zone name to escape: " ++ entry.name);
+            size += option_start.trusted_bytes.len + " value=\"\"".len + entry.name.len +
+                option_middle.trusted_bytes.len + (entry.name.len - region.name.len - 1) + option_end.trusted_bytes.len;
+        }
+    }
+    break :sized size + selected.trusted_bytes.len;
 };
 
-/// The longest page: the fixed parts, and an option per zone, its name twice, escaped.
-pub const size_max: u32 = fixed_size + tz.zones.count * (option_start.trusted_bytes.len +
-    " value=\"\"".len + selected.trusted_bytes.len + tag_end.trusted_bytes.len +
-    option_end.trusted_bytes.len + 2 * account.timezone_size_max * html.render.escape_expansion_max);
+/// A time input's value attribute, " value=\"HH:MM\"", at its longest.
+const time_value_size: u32 = " value=\"\"".len + time_size;
+/// The saved section's longest line for one day: its name, ": ", and a window or "not playing".
+const saved_day_size_max: u32 = saved_day_start.trusted_bytes.len + "Wednesday".len + saved_colon.trusted_bytes.len +
+    @max(saved_off.trusted_bytes.len, 2 * time_size + saved_to.trusted_bytes.len) + saved_day_end.trusted_bytes.len;
+/// One row of the week's table at its longest: the day and date, the local window and the
+/// window in EVE time.
+const week_row_size_max: u32 = week_row_start.trusted_bytes.len + "Wednesday ".len + "YYYY-MM-DD".len +
+    week_cell.trusted_bytes.len + 2 * time_size + saved_to.trusted_bytes.len + week_cell_next.trusted_bytes.len +
+    2 * moment_size + saved_to.trusted_bytes.len + week_row_end.trusted_bytes.len;
+/// The form's weekday rows at their longest: every day's markup, two times and a tick.
+const day_rows_size_max: u32 = sized: {
+    var size: u32 = 0;
+    for (0..days_per_week) |day| size += DayRow(day).size + 2 * time_value_size + checked.trusted_bytes.len;
+    break :sized size;
+};
+
+/// The longest page: every fixed part, the longest zone named in the saved section, the
+/// longer availability, the week's table full, and the form with every value at its longest.
+pub const page_size_max: u32 = page_start.trusted_bytes.len + account.timezone_size_max +
+    saved_play.trusted_bytes.len + saved_weekday.trusted_bytes.len + days_per_week * saved_day_size_max +
+    saved_weekday_end.trusted_bytes.len + week_start.trusted_bytes.len + week_table.trusted_bytes.len +
+    days_per_week * week_row_size_max + week_end.trusted_bytes.len + form_start.trusted_bytes.len +
+    selected.trusted_bytes.len + option_none_end.trusted_bytes.len + option_utc_end.trusted_bytes.len +
+    zones_size_max + play_start.trusted_bytes.len + play_every.trusted_bytes.len +
+    play_every_start.trusted_bytes.len + play_every_end.trusted_bytes.len + play_weekday.trusted_bytes.len +
+    play_table.trusted_bytes.len + checked.trusted_bytes.len + 2 * time_value_size + day_rows_size_max +
+    form_end.trusted_bytes.len;
 
 comptime {
-    assert(size_max + constants.http_response_head_room <= constants.http_response_size_max);
+    assert(page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
+    // The availability's other forms and the week's messages are no longer than the parts
+    // the bound counts for them.
+    assert(saved_every.trusted_bytes.len + 2 * time_size + saved_to.trusted_bytes.len + saved_end.trusted_bytes.len <=
+        saved_weekday.trusted_bytes.len + days_per_week * saved_day_size_max + saved_weekday_end.trusted_bytes.len);
+    assert(saved_none.trusted_bytes.len + saved_end.trusted_bytes.len <=
+        saved_weekday.trusted_bytes.len + saved_weekday_end.trusted_bytes.len);
+    for ([_]html.Markup{ week_no_timezone, week_no_play, week_failed }) |message| {
+        assert(message.trusted_bytes.len <= week_table.trusted_bytes.len + week_end.trusted_bytes.len);
+    }
+    assert(saved_none.trusted_bytes.len <= account.timezone_size_max);
+    assert(saved_utc.trusted_bytes.len <= account.timezone_size_max);
+    assert(regions.len >= 1);
+    assert(week_skipped.trusted_bytes.len <= 2 * moment_size + saved_to.trusted_bytes.len);
 }
 
-/// Writes the account page for `settings` into `buffer`.
-pub fn render(buffer: []u8, settings: *const Settings) html.render.Error![]const u8 {
-    assert(buffer.len >= size_max);
+/// Writes the page into `buffer`, which holds `page_size_max` bytes: `settings` as saved,
+/// this week in EVE time as of Unix second `now`, and the form holding `settings`.
+pub fn render(buffer: []u8, settings: *const Settings, now: i64) html.render.Error![]const u8 {
+    assert(buffer.len >= page_size_max);
     assert(settings.timezone.len <= account.timezone_size_max);
-    var writer: html.Writer = .init(buffer[0..size_max]);
+    var writer: html.Writer = .init(buffer[0..page_size_max]);
     try writer.raw(page_start);
-    if (settings.timezone.len == 0) try writer.raw(selected);
-    try writer.raw(none_end);
+    try renderSaved(&writer, settings);
+    try writer.raw(week_start);
+    try renderWeek(&writer, settings, now);
     try renderZones(&writer, settings.timezone.slice());
-    try writer.raw(zones_end);
-    try renderModes(&writer, &settings.availability);
-    inline for (days) |day| {
-        const window = switch (settings.availability) {
-            .per_weekday => |each| each[day.weekday],
-            else => null,
-        };
-        try writer.raw(comptime dayStart(day));
-        if (window) |w| try timeValue(&writer, w.start);
-        try writer.raw(comptime dayTo(day));
-        if (window) |w| try timeValue(&writer, w.end);
-        try writer.raw(day_end);
-    }
-    try writer.raw(page_end);
+    try renderPlay(&writer, &settings.availability);
     const written = writer.written();
     assert(std.mem.endsWith(u8, written, "</html>\n"));
     return written;
 }
 
-/// Writes an option per built-in zone, the one named `chosen` selected.
-fn renderZones(writer: *html.Writer, chosen: []const u8) html.render.Error!void {
-    assert(chosen.len <= account.timezone_size_max);
-    var selected_count: u32 = 0;
-    for (tz.zones.entries) |entry| {
-        try writer.raw(option_start);
-        try writer.attribute("value", entry.name);
-        if (std.mem.eql(u8, entry.name, chosen)) {
-            try writer.raw(selected);
-            selected_count += 1;
-        }
-        try writer.raw(tag_end);
-        try writer.text(entry.name);
-        try writer.raw(option_end);
+/// The saved section after "Timezone: <strong>": the timezone, then the availability.
+fn renderSaved(writer: *html.Writer, settings: *const Settings) html.render.Error!void {
+    const name = settings.timezone.slice();
+    assert(writer.context == .text);
+    if (name.len == 0) {
+        try writer.raw(saved_none);
+    } else if (std.mem.eql(u8, name, "UTC")) {
+        try writer.raw(saved_utc);
+    } else {
+        try writer.text(name);
     }
-    // A timezone is set only to a built-in zone, and the names are distinct.
-    assert(selected_count == @intFromBool(chosen.len > 0));
-}
-
-/// Writes the three modes, the availability's checked, and the every-day window's times.
-fn renderModes(writer: *html.Writer, availability: *const account.Availability) html.render.Error!void {
-    assert(writer.context == .tag);
-    if (availability.* == .unset) try writer.raw(checked);
-    try writer.raw(mode_daily);
-    if (availability.* == .every_day) try writer.raw(checked);
-    try writer.raw(daily_times);
-    if (availability.* == .every_day) try timeValue(writer, availability.every_day.start);
-    try writer.raw(daily_to);
-    if (availability.* == .every_day) try timeValue(writer, availability.every_day.end);
-    try writer.raw(mode_weekly);
-    if (availability.* == .per_weekday) try writer.raw(checked);
-    try writer.raw(weekly_list);
+    try writer.raw(saved_play);
+    switch (settings.availability) {
+        .unset => {
+            try writer.raw(saved_none);
+            try writer.raw(saved_end);
+        },
+        .every_day => |every| {
+            try writer.raw(saved_every);
+            try writeWindow(writer, every);
+            try writer.raw(saved_end);
+        },
+        .per_weekday => |days| {
+            try writer.raw(saved_weekday);
+            for (days, 0..) |day, weekday| {
+                try writer.raw(saved_day_start);
+                try writer.text(weekday_names[weekday]);
+                try writer.raw(saved_colon);
+                if (day) |window| try writeWindow(writer, window) else try writer.raw(saved_off);
+                try writer.raw(saved_day_end);
+            }
+            try writer.raw(saved_weekday_end);
+        },
+    }
     assert(writer.context == .text);
 }
 
-/// Writes ` value="HH:MM"` for `minute`.
-fn timeValue(writer: *html.Writer, minute: u16) html.render.Error!void {
+/// "HH:MM to HH:MM".
+fn writeWindow(writer: *html.Writer, window: Window) html.render.Error!void {
+    assert(window.start != window.end);
+    const before = writer.written().len;
+    var text: [time_size]u8 = undefined;
+    try writer.text(formatTime(&text, window.start));
+    try writer.raw(saved_to);
+    try writer.text(formatTime(&text, window.end));
+    assert(writer.written().len == before + 2 * time_size + saved_to.trusted_bytes.len);
+}
+
+/// "HH:MM" for `minute` of the day.
+fn formatTime(out: *[time_size]u8, minute: u16) []const u8 {
     assert(minute < account.minutes_per_day);
-    const hours: u8 = @intCast(minute / 60);
-    const minutes: u8 = @intCast(minute % 60);
-    const text = [5]u8{ '0' + hours / 10, '0' + hours % 10, ':', '0' + minutes / 10, '0' + minutes % 10 };
-    assert(std.ascii.isDigit(text[0]) and std.ascii.isDigit(text[4]));
-    try writer.attribute("value", &text);
+    const written = std.mem.print(out, "{d:0>2}:{d:0>2}", .{ minute / 60, minute % 60 }) catch unreachable;
+    assert(written.len == time_size and written[2] == ':');
+    return written;
 }
 
-/// The raw value of `name` in a form body ("a=1&b=2"), or null when it isn't there; a
-/// value named twice is refused.
-fn field(body: []const u8, comptime name: []const u8) FormError!?[]const u8 {
-    assert(body.len <= constants.http_request_size_max);
-    comptime assert(std.mem.findScalar(u8, name, '=') == null and std.mem.findScalar(u8, name, '&') == null);
-    var found: ?[]const u8 = null;
-    var pairs = std.mem.splitScalar(u8, body, '&');
-    var count: u32 = 0;
-    while (pairs.next()) |pair| : (count += 1) {
-        assert(count <= body.len);
-        if (!std.mem.startsWith(u8, pair, name ++ "=")) continue;
-        if (found != null) return error.FormInvalid;
-        found = pair[name.len + 1 ..];
-    }
-    return found;
-}
-
-/// A time as a browser sends it, "HH:MM" with the colon as it is or escaped; null when
-/// empty.
-fn parseTime(raw: []const u8) FormError!?u16 {
-    if (raw.len == 0) return null;
-    const colon: u32 = if (raw.len == 5 and raw[2] == ':') 1 else if (raw.len == 7 and
-        std.ascii.eqlIgnoreCase(raw[2..5], "%3A")) 3 else return error.AvailabilityInvalid;
-    const digits = [4]u8{ raw[0], raw[1], raw[2 + colon], raw[3 + colon] };
-    for (digits) |digit| if (!std.ascii.isDigit(digit)) return error.AvailabilityInvalid;
-    const hours: u16 = (digits[0] - '0') * 10 + (digits[1] - '0');
-    const minutes: u16 = (digits[2] - '0') * 10 + (digits[3] - '0');
-    if (hours > 23 or minutes > 59) return error.AvailabilityInvalid;
-    const minute = hours * 60 + minutes;
-    // Shown back on the page, the minute is the same time: "HH" and "MM" as sent.
-    assert(minute / 60 == (digits[0] - '0') * 10 + (digits[1] - '0'));
-    assert(minute % 60 == (digits[2] - '0') * 10 + (digits[3] - '0'));
-    return minute;
-}
-
-/// A window from two raw times: null when both are empty; one empty is refused.
-fn parseWindow(start_raw: ?[]const u8, end_raw: ?[]const u8) FormError!?account.Window {
-    const start = try parseTime(start_raw orelse "");
-    const end = try parseTime(end_raw orelse "");
-    if (start == null and end == null) return null;
-    if (start == null or end == null) return error.AvailabilityInvalid;
-    const window = account.Window.init(start.?, end.?) catch return error.AvailabilityInvalid;
-    // The window covers its start and never its end, on the day it starts.
-    assert(window.start == start.?);
-    assert((window.end < window.start) or (window.start < window.end));
-    return window;
-}
-
-/// The timezone field, its escapes decoded ('/' comes as %2F): a built-in zone, or none.
-fn parseTimezoneField(raw: []const u8) FormError!account.Timezone {
-    var decoded: [account.timezone_size_max]u8 = undefined;
-    var len: u32 = 0;
-    var at: u32 = 0;
-    while (at < raw.len) : (len += 1) {
-        if (len == decoded.len) return error.TimezoneUnknown;
-        if (raw[at] != '%') {
-            // A '+' is a space in a form; no zone's name holds one, so it stays unknown.
-            decoded[len] = if (raw[at] == '+') ' ' else raw[at];
-            at += 1;
-            continue;
+/// The week's table, or a line saying why there is none.
+fn renderWeek(writer: *html.Writer, settings: *const Settings, now: i64) html.render.Error!void {
+    assert(writer.context == .text);
+    if (settings.timezone.len == 0) return writer.raw(week_no_timezone);
+    if (settings.availability == .unset) return writer.raw(week_no_play);
+    var zone: tz.Zone = undefined;
+    tz.load(settings.timezone.slice(), &zone) catch return writer.raw(week_failed);
+    const week = weekInEve(&zone, &settings.availability, now) catch return writer.raw(week_failed);
+    try writer.raw(week_table);
+    for (week.windows, 0..) |eve, day| {
+        const local_day = week.sunday + @as(i64, @intCast(day));
+        const date = tz.civil.civilFromDays(local_day);
+        // `localType` took `now`, so the week's dates are in the civil range: four digits.
+        assert(date.year >= tz.civil.year_min and date.year <= tz.civil.year_max);
+        var text: [moment_size]u8 = undefined;
+        try writer.raw(week_row_start);
+        try writer.text(std.mem.print(&text, "{s} {d:0>4}-{d:0>2}-{d:0>2}", .{
+            weekday_names[day], @as(u32, @intCast(date.year)), date.month, date.day,
+        }) catch unreachable);
+        try writer.raw(week_cell);
+        const window = settings.availability.windowOn(@intCast(day));
+        if (window) |local| try writeWindow(writer, local) else try writer.raw(week_off);
+        try writer.raw(week_cell_next);
+        if (eve) |times| if (times.start == times.end) {
+            try writer.raw(week_skipped);
+        } else {
+            try writer.text(formatMoment(&text, times.start));
+            try writer.raw(saved_to);
+            try writer.text(formatMoment(&text, times.end));
+        } else {
+            try writer.raw(week_off);
         }
-        if (at + 3 > raw.len) return error.TimezoneUnknown;
-        const high = std.fmt.charToDigit(raw[at + 1], 16) catch return error.TimezoneUnknown;
-        const low = std.fmt.charToDigit(raw[at + 2], 16) catch return error.TimezoneUnknown;
-        decoded[len] = high * 16 + low;
-        at += 3;
+        try writer.raw(week_row_end);
     }
-    // Each decoded byte took one to three raw ones.
-    assert(len <= raw.len and raw.len <= 3 * len);
-    assert(at == raw.len);
-    return account.parseTimezone(decoded[0..len]) catch error.TimezoneUnknown;
+    try writer.raw(week_end);
 }
 
-/// The availability the form's mode and times name.
-fn parseAvailability(body: []const u8) FormError!account.Availability {
-    assert(body.len <= constants.http_request_size_max);
-    const mode = (try field(body, "mode")) orelse return error.FormInvalid;
-    if (std.mem.eql(u8, mode, "none")) return .unset;
-    if (std.mem.eql(u8, mode, "daily")) {
-        const window = try parseWindow(try field(body, "daily_start"), try field(body, "daily_end"));
-        return .{ .every_day = window orelse return error.AvailabilityInvalid };
-    }
-    if (!std.mem.eql(u8, mode, "weekly")) return error.FormInvalid;
-    var each: [account.days_per_week]?account.Window = @splat(null);
-    inline for (days) |day| {
-        each[day.weekday] = try parseWindow(try field(body, day.start), try field(body, day.end));
-    }
-    for (each) |day| assert(day == null or day.?.start != day.?.end);
-    assert(body.len >= "mode=weekly".len);
-    return .{ .per_weekday = each };
+/// "Sun 2026-12-20 23:00" for UTC second `time`.
+fn formatMoment(out: *[moment_size]u8, time: i64) []const u8 {
+    assert(time >= tz.civil.time_min and time <= tz.civil.time_max);
+    const days = @divFloor(time, seconds_per_day);
+    const date = tz.civil.civilFromDays(days);
+    const minute: u16 = @intCast(@divFloor(time - days * seconds_per_day, 60));
+    const written = std.mem.print(out, "{s} {d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
+        weekday_names[tz.civil.weekday(days)][0..3], @as(u32, @intCast(date.year)), date.month, date.day,
+        minute / 60,                                 minute % 60,
+    }) catch unreachable;
+    assert(written.len == moment_size);
+    return written;
 }
 
-/// The settings a form body names: its timezone (empty is none) and its availability.
-pub fn parseForm(body: []const u8) FormError!Settings {
-    assert(body.len <= constants.http_request_size_max);
-    const raw_timezone = (try field(body, "timezone")) orelse return error.FormInvalid;
-    const settings: Settings = .{
-        .timezone = try parseTimezoneField(raw_timezone),
-        .availability = try parseAvailability(body),
-    };
-    assert(settings.timezone.len <= account.timezone_size_max);
-    assert(settings.timezone.len > 0 or raw_timezone.len == 0);
-    return settings;
+/// The form's start and the timezone select: not set, UTC as EVE time, then each region's
+/// zones under its own heading, `name` selected.
+fn renderZones(writer: *html.Writer, name: []const u8) html.render.Error!void {
+    assert(name.len <= account.timezone_size_max);
+    try writer.raw(form_start);
+    if (name.len == 0) try writer.raw(selected);
+    try writer.raw(option_none_end);
+    if (std.mem.eql(u8, name, "UTC")) try writer.raw(selected);
+    try writer.raw(option_utc_end);
+    inline for (regions) |region| {
+        try writer.raw(comptime html.markup("<optgroup label=\"" ++ region.name ++ "\">\n"));
+        for (tz.zones.entries[region.first..region.end]) |entry| {
+            assert(std.mem.startsWith(u8, entry.name, region.name) and entry.name[region.name.len] == '/');
+            try writer.raw(option_start);
+            try writer.attribute("value", entry.name);
+            if (std.mem.eql(u8, entry.name, name)) try writer.raw(selected);
+            try writer.raw(option_middle);
+            try writer.text(entry.name[region.name.len + 1 ..]);
+            try writer.raw(option_end);
+        }
+        try writer.raw(optgroup_end);
+    }
+    assert(writer.context == .text);
+}
+
+/// The availability part of the form, holding `availability`, and the page's end.
+fn renderPlay(writer: *html.Writer, availability: *const Availability) html.render.Error!void {
+    assert(writer.context == .text);
+    try writer.raw(play_start);
+    if (availability.* == .unset) try writer.raw(checked);
+    try writer.raw(play_every);
+    const every: ?Window = if (availability.* == .every_day) availability.every_day else null;
+    if (every != null) try writer.raw(checked);
+    try writer.raw(play_every_start);
+    try writeTimeValue(writer, if (every) |window| window.start else null);
+    try writer.raw(play_every_end);
+    try writeTimeValue(writer, if (every) |window| window.end else null);
+    try writer.raw(play_weekday);
+    const by_day = availability.* == .per_weekday;
+    if (by_day) try writer.raw(checked);
+    try writer.raw(play_table);
+    inline for (0..days_per_week) |day| {
+        const Row = DayRow(day);
+        const window: ?Window = if (by_day) availability.per_weekday[day] else null;
+        try writer.raw(Row.start);
+        try writeTimeValue(writer, if (window) |own| own.start else null);
+        try writer.raw(Row.middle);
+        try writeTimeValue(writer, if (window) |own| own.end else null);
+        try writer.raw(Row.box);
+        if (by_day and window == null) try writer.raw(checked);
+        try writer.raw(Row.end);
+    }
+    try writer.raw(form_end);
+    assert(writer.context == .text);
+}
+
+/// A time input's value: the time, or empty.
+fn writeTimeValue(writer: *html.Writer, minute: ?u16) html.render.Error!void {
+    assert(writer.context == .tag);
+    var text: [time_size]u8 = undefined;
+    const before = writer.written().len;
+    try writer.attribute("value", if (minute) |value| formatTime(&text, value) else "");
+    assert(writer.written().len == before + if (minute == null) " value=\"\"".len else time_value_size);
 }
 
 // ---- Tests -------------------------------------------------------------------------------
 
 const testing = std.testing;
 
-fn testWindow(start: u16, end: u16) account.Window {
-    return account.Window.init(start, end) catch unreachable;
+fn testWindow(start: u16, end: u16) Window {
+    return Window.init(start, end) catch unreachable;
 }
 
-var test_buffer: [size_max]u8 = undefined;
+const empty_week = "&start0=&end0=&start1=&end1=&start2=&end2=&start3=&end3=&start4=&end4=&start5=&end5=&start6=&end6=";
 
-test "account page: an unset account shows Not set selected and no times" {
-    const page = try render(&test_buffer, &.{});
+test "account page: the form reads a timezone and each kind of availability" {
+    const none = try parseForm("timezone=&mode=none&every_start=&every_end=" ++ empty_week);
+    try testing.expectEqual(@as(u8, 0), none.timezone.len);
+    try testing.expectEqual(Availability.unset, none.availability);
+    const every = try parseForm("timezone=Europe%2FLondon&mode=every&every_start=18%3A00&every_end=23%3A30" ++ empty_week);
+    try testing.expectEqualStrings("Europe/London", every.timezone.slice());
+    try testing.expectEqual(Availability{ .every_day = testWindow(18 * 60, 23 * 60 + 30) }, every.availability);
+    // Past midnight, unescaped colons, the whole-day advice, and a name with '-'.
+    const late = try parseForm("timezone=America%2FPort-au-Prince&mode=every&every_start=22:15&every_end=01:05");
+    try testing.expectEqualStrings("America/Port-au-Prince", late.timezone.slice());
+    try testing.expectEqual(Availability{ .every_day = testWindow(22 * 60 + 15, 65) }, late.availability);
+    const whole = try parseForm("timezone=UTC&mode=every&every_start=00%3A00&every_end=23%3A59");
+    try testing.expectEqual(Availability{ .every_day = testWindow(0, 23 * 60 + 59) }, whole.availability);
+    // Ticked days are off whatever their times; empty days are off; the rest are windows.
+    const week = try parseForm("timezone=Asia%2FTokyo&mode=weekday&every_start=18%3A00&every_end=" ++
+        "&start0=20%3A00&end0=02%3A00&off1=yes&start1=10%3A00&end1=&start2=&end2=" ++
+        "&start6=00%3A00&end6=23%3A59");
+    var days: [days_per_week]?Window = @splat(null);
+    days[0] = testWindow(20 * 60, 2 * 60);
+    days[6] = testWindow(0, 23 * 60 + 59);
+    try testing.expectEqual(Availability{ .per_weekday = days }, week.availability);
+    try testing.expectEqualStrings("Asia/Tokyo", week.timezone.slice());
+}
+
+test "account page: a form in any other shape fails with its named error" {
+    const cases = [_]struct { body: []const u8, err: FormError }{
+        .{ .body = "mode=none", .err = error.FieldMissing },
+        .{ .body = "timezone=", .err = error.FieldMissing },
+        .{ .body = "timezone=&timezone=&mode=none", .err = error.FieldInvalid },
+        .{ .body = "timezone=&mode=none&mode=every", .err = error.FieldInvalid },
+        .{ .body = "timezone=&mode=sometimes", .err = error.FieldInvalid },
+        .{ .body = "timezone=%G1&mode=none", .err = error.FieldInvalid },
+        .{ .body = "timezone=Mars%2FOlympus&mode=none", .err = error.TimezoneUnknown },
+        .{ .body = "timezone=europe%2Flondon&mode=none", .err = error.TimezoneUnknown },
+        .{ .body = "timezone=" ++ &@as([65]u8, @splat('A')) ++ "&mode=none", .err = error.FieldInvalid },
+        .{ .body = "timezone=&mode=every", .err = error.FieldMissing },
+        .{ .body = "timezone=&mode=every&every_start=&every_end=", .err = error.FieldMissing },
+        .{ .body = "timezone=&mode=every&every_start=18%3A00", .err = error.FieldMissing },
+        .{ .body = "timezone=&mode=every&every_end=18%3A00", .err = error.FieldMissing },
+        .{ .body = "timezone=&mode=every&every_start=18%3A00&every_end=18%3A00", .err = error.WindowInvalid },
+        .{ .body = "timezone=&mode=every&every_start=24%3A00&every_end=01%3A00", .err = error.FieldInvalid },
+        .{ .body = "timezone=&mode=every&every_start=18%3A60&every_end=01%3A00", .err = error.FieldInvalid },
+        .{ .body = "timezone=&mode=every&every_start=1800&every_end=0100", .err = error.FieldInvalid },
+        .{ .body = "timezone=&mode=every&every_start=18%3A00%3A00&every_end=01%3A00", .err = error.FieldInvalid },
+        .{ .body = "timezone=&mode=every&every_start=8%3A00&every_end=01%3A00", .err = error.FieldInvalid },
+        .{ .body = "timezone=&mode=every&every_start=+8%3A00&every_end=01%3A00", .err = error.FieldInvalid },
+        .{ .body = "timezone=&mode=every&every_start=18%3A0a&every_end=01%3A00", .err = error.FieldInvalid },
+        .{ .body = "timezone=&mode=weekday&start3=10%3A00", .err = error.FieldMissing },
+        .{ .body = "timezone=&mode=weekday&start3=10%3A00&end3=10%3A00", .err = error.WindowInvalid },
+        .{ .body = "timezone=&mode=weekday&off2=on", .err = error.FieldInvalid },
+        .{ .body = "timezone=&mode=weekday&off2=yes&off2=yes", .err = error.FieldInvalid },
+        .{ .body = "timezone=&mode=weekday&start6=10%3A00&start6=11%3A00&end6=12%3A00", .err = error.FieldInvalid },
+    };
+    for (cases) |case| try testing.expectError(case.err, parseForm(case.body));
+    // A mode never reads the fields it doesn't use.
+    try testing.expectEqual(Availability.unset, (try parseForm("timezone=&mode=none&every_start=99%3A99&start0=xx")).availability);
+    _ = try parseForm("timezone=&mode=every&every_start=01%3A00&every_end=02%3A00&off0=yes&off0=yes");
+}
+
+test "account page: this week in EVE time follows the zone's offset on each day" {
+    var zone: tz.Zone = undefined;
+    try tz.load("America/New_York", &zone);
+    // Wednesday 2026-03-11 12:00 UTC: New York moved to EDT on Sunday 03-08 at 07:00 UTC.
+    const now: i64 = 1_773_230_400;
+    var days: [days_per_week]?Window = @splat(null);
+    days[0] = testWindow(1 * 60, 4 * 60); // Sunday 01:00 to 04:00 local: 02:00 to 03:00 never comes.
+    days[1] = testWindow(18 * 60, 23 * 60);
+    days[6] = testWindow(22 * 60, 2 * 60); // Saturday past midnight.
+    const week = try weekInEve(&zone, &.{ .per_weekday = days }, now);
+    try testing.expectEqual(tz.civil.daysFromCivil(.{ .year = 2026, .month = 3, .day = 8 }), week.sunday);
+    // Sunday 01:00 EST is 06:00 UTC; 04:00 EDT is 08:00 UTC.
+    try testing.expectEqual(EveWindow{ .start = 1_772_949_600, .end = 1_772_956_800 }, week.windows[0].?);
+    // Monday 18:00 to 23:00 EDT: 22:00 to 03:00 UTC.
+    try testing.expectEqual(EveWindow{ .start = 1_773_093_600, .end = 1_773_111_600 }, week.windows[1].?);
+    try testing.expectEqual(@as(?EveWindow, null), week.windows[2]);
+    // Saturday 03-14 22:00 EDT to Sunday 02:00 EDT: 02:00 to 06:00 UTC on 03-15.
+    try testing.expectEqual(EveWindow{ .start = 1_773_540_000, .end = 1_773_554_400 }, week.windows[6].?);
+    // Every day, the same: one window on each.
+    const every = try weekInEve(&zone, &.{ .every_day = testWindow(18 * 60, 23 * 60) }, now);
+    for (every.windows) |window| try testing.expect(window != null);
+    try testing.expectEqual(week.windows[1].?, every.windows[1].?);
+}
+
+test "account page: a start the clocks skip begins at the change, and a repeated end takes the later" {
+    var zone: tz.Zone = undefined;
+    try tz.load("Europe/London", &zone);
+    // A window wholly inside the hour London skips on Sunday 2026-03-29 comes to nothing.
+    const now_spring: i64 = 1_774_785_600; // Sunday 03-29 12:00 UTC.
+    const skipped = try weekInEve(&zone, &.{ .every_day = testWindow(60 + 10, 60 + 50) }, now_spring);
+    try testing.expectEqual(EveWindow{ .start = 1_774_746_000, .end = 1_774_746_000 }, skipped.windows[0].?);
+    // On Sunday 2026-10-25, 01:00 to 02:00 happens twice: the window runs over both.
+    const now_autumn: i64 = 1_792_929_600; // Sunday 10-25 12:00 UTC.
+    const repeated = try weekInEve(&zone, &.{ .every_day = testWindow(60, 60 + 30) }, now_autumn);
+    try testing.expectEqual(EveWindow{ .start = 1_792_886_400, .end = 1_792_891_800 }, repeated.windows[0].?);
+}
+
+test "account page: the week is the pilot's local week, and a window past midnight crosses a clock change" {
+    const Case = struct { zone: []const u8, now: i64, sunday: tz.civil.Date };
+    const cases = [_]Case{
+        // Saturday 03-07 22:00 EST in New York, already Sunday 03-08 in UTC.
+        .{ .zone = "America/New_York", .now = 1_772_938_800, .sunday = .{ .year = 2026, .month = 3, .day = 1 } },
+        // Saturday 03-07 20:00 UTC is Sunday 03-08 05:00 in Tokyo.
+        .{ .zone = "Asia/Tokyo", .now = 1_772_913_600, .sunday = .{ .year = 2026, .month = 3, .day = 8 } },
+        .{ .zone = "UTC", .now = 1_772_913_600, .sunday = .{ .year = 2026, .month = 3, .day = 1 } },
+    };
+    const every: Availability = .{ .every_day = testWindow(12 * 60, 13 * 60) };
+    for (cases) |case| {
+        var zone: tz.Zone = undefined;
+        try tz.load(case.zone, &zone);
+        const week = try weekInEve(&zone, &every, case.now);
+        try testing.expectEqual(tz.civil.daysFromCivil(case.sunday), week.sunday);
+    }
+    // Saturday 03-07 22:00 EST to Sunday 03:00 EDT, over the 02:00 change: 03:00 to 07:00 UTC.
+    var zone: tz.Zone = undefined;
+    try tz.load("America/New_York", &zone);
+    var days: [days_per_week]?Window = @splat(null);
+    days[6] = testWindow(22 * 60, 3 * 60);
+    const week = try weekInEve(&zone, &.{ .per_weekday = days }, 1_772_625_600);
+    try testing.expectEqual(EveWindow{ .start = 1_772_938_800, .end = 1_772_953_200 }, week.windows[6].?);
+    // Southern hemisphere: Sydney leaves daylight saving at 03:00 on Sunday 2026-04-05,
+    // so Saturday's 22:00 to 03:00 runs 11:00 to 17:00 UTC, the repeated hour included.
+    try tz.load("Australia/Sydney", &zone);
+    const sydney = try weekInEve(&zone, &.{ .per_weekday = days }, 1_775_131_200);
+    try testing.expectEqual(EveWindow{ .start = 1_775_300_400, .end = 1_775_322_000 }, sydney.windows[6].?);
+}
+
+test "account page: a window the clocks skip says so in the week's table" {
+    var buffer: [page_size_max]u8 = undefined;
+    const skipped: Settings = .{
+        .timezone = try account.parseTimezone("Europe/London"),
+        .availability = .{ .every_day = testWindow(60 + 10, 60 + 50) },
+    };
+    const page = try render(&buffer, &skipped, 1_774_785_600);
+    try testing.expect(std.mem.find(u8, page, "<tr><th>Sunday 2026-03-29</th><td>01:10 to 01:50</td><td>Not this week: the clocks skip it</td></tr>") != null);
+    try testing.expect(std.mem.find(u8, page, "<tr><th>Monday 2026-03-30</th><td>01:10 to 01:50</td><td>Mon 2026-03-30 00:10 to Mon 2026-03-30 00:50</td></tr>") != null);
+}
+
+/// A rendered page in a buffer of `page_size_max`.
+fn renderTest(buffer: *[page_size_max]u8, settings: *const Settings, now: i64) ![]const u8 {
+    const page = try render(buffer, settings, now);
+    try testing.expect(std.mem.startsWith(u8, page, "<!doctype html>"));
+    return page;
+}
+
+test "account page: a new pilot sees nothing set, UTC as EVE time, and why there is no week" {
+    var buffer: [page_size_max]u8 = undefined;
+    const page = try renderTest(&buffer, &.{}, 1_773_230_400);
+    try testing.expect(std.mem.find(u8, page, "Timezone: <strong>Not set</strong>") != null);
+    try testing.expect(std.mem.find(u8, page, "in your timezone: <strong>Not set</strong>") != null);
+    try testing.expect(std.mem.find(u8, page, "Pick your timezone") != null);
     try testing.expect(std.mem.find(u8, page, "<option value=\"\" selected>Not set</option>") != null);
-    try testing.expect(std.mem.find(u8, page, "name=\"mode\" value=\"none\" checked>") != null);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, page, " checked"));
+    try testing.expect(std.mem.find(u8, page, "<option value=\"UTC\">UTC (EVE time)</option>") != null);
+    try testing.expect(std.mem.find(u8, page, "value=\"none\" checked>") != null);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, page, " selected"));
-    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, page, "type=\"time\" name=\"daily_start\" aria-label=\"Every day from\" value="));
-    try testing.expectEqual(@as(usize, tz.zones.count + 1), std.mem.count(u8, page, "<option"));
-    try testing.expect(std.mem.find(u8, page, "<option value=\"Europe/London\">Europe/London</option>") != null);
-    try testing.expect(std.mem.find(u8, page, "action=\"/account/save\"") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, page, " checked"));
+    try testing.expect(std.mem.find(u8, page, "For a whole day, enter 00:00 to 23:59, the longest window kept") != null);
+    // Every zone but UTC is in its region's group, and every region has one.
+    try testing.expectEqual(@as(usize, tz.zones.count), std.mem.count(u8, page, "<option value=\"") - 1);
+    try testing.expectEqual(regions.len, std.mem.count(u8, page, "<optgroup label="));
+    try testing.expect(std.mem.find(u8, page, "<optgroup label=\"Europe\">\n<option value=\"Europe/Amsterdam\">Amsterdam</option>") != null);
+    try testing.expect(std.mem.find(u8, page, "<option value=\"America/Argentina/Buenos_Aires\">Argentina/Buenos_Aires</option>") != null);
+    const timezone = try account.parseTimezone("UTC");
+    const utc = try renderTest(&buffer, &.{ .timezone = timezone }, 1_773_230_400);
+    try testing.expect(std.mem.find(u8, utc, "Timezone: <strong>UTC (EVE time)</strong>") != null);
+    try testing.expect(std.mem.find(u8, utc, "<option value=\"UTC\" selected>") != null);
+    try testing.expect(std.mem.find(u8, utc, "Say when you usually play") != null);
 }
 
-test "account page: the zone, the mode and the times saved are shown" {
-    const every: Settings = .{ .timezone = try account.parseTimezone("Asia/Tokyo"), .availability = .{ .every_day = testWindow(22 * 60 + 5, 60) } };
-    const page = try render(&test_buffer, &every);
-    try testing.expect(std.mem.find(u8, page, "<option value=\"Asia/Tokyo\" selected>") != null);
-    try testing.expect(std.mem.find(u8, page, "<option value=\"\">Not set") != null);
-    try testing.expect(std.mem.find(u8, page, "value=\"daily\" checked>") != null);
-    try testing.expect(std.mem.find(u8, page, "aria-label=\"Every day from\" value=\"22:05\">") != null);
-    try testing.expect(std.mem.find(u8, page, "aria-label=\"Every day to\" value=\"01:00\">") != null);
-    var each: [account.days_per_week]?account.Window = @splat(null);
-    each[0] = testWindow(9 * 60, 12 * 60);
-    each[5] = testWindow(20 * 60, 2 * 60);
-    const week: Settings = .{ .availability = .{ .per_weekday = each } };
-    const weekly = try render(&test_buffer, &week);
-    try testing.expect(std.mem.find(u8, weekly, "value=\"weekly\" checked>") != null);
-    try testing.expect(std.mem.find(u8, weekly, "<li>Sunday from <input type=\"time\" name=\"d0_start\" aria-label=\"Sunday from\" value=\"09:00\">") != null);
-    try testing.expect(std.mem.find(u8, weekly, "name=\"d5_end\" aria-label=\"Friday to\" value=\"02:00\">") != null);
-    try testing.expect(std.mem.find(u8, weekly, "aria-label=\"Monday from\">") != null);
-    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, weekly, "value=\"") - tz.zones.count - 1 - 3);
-    // Monday comes first, Sunday last.
-    try testing.expect(std.mem.find(u8, weekly, "<li>Monday").? < std.mem.find(u8, weekly, "<li>Sunday").?);
+test "account page: saved windows show back in the form and in EVE time" {
+    var buffer: [page_size_max]u8 = undefined;
+    const every: Settings = .{
+        .timezone = try account.parseTimezone("America/New_York"),
+        .availability = .{ .every_day = testWindow(18 * 60, 23 * 60) },
+    };
+    const page = try renderTest(&buffer, &every, 1_773_230_400);
+    try testing.expect(std.mem.find(u8, page, "Timezone: <strong>America/New_York</strong>") != null);
+    try testing.expect(std.mem.find(u8, page, "<strong>every day, 18:00 to 23:00</strong>") != null);
+    try testing.expect(std.mem.find(u8, page, "<option value=\"America/New_York\" selected>New_York</option>") != null);
+    try testing.expect(std.mem.find(u8, page, "value=\"every\" checked>") != null);
+    try testing.expect(std.mem.find(u8, page, "name=\"every_start\" aria-label=\"Every day from\" value=\"18:00\">") != null);
+    try testing.expect(std.mem.find(u8, page, "name=\"every_end\" aria-label=\"Every day until\" value=\"23:00\">") != null);
+    // The week before the change is EST, the days after it EDT.
+    try testing.expect(std.mem.find(u8, page, "<tr><th>Sunday 2026-03-08</th><td>18:00 to 23:00</td><td>Sun 2026-03-08 22:00 to Mon 2026-03-09 03:00</td></tr>") != null);
+    try testing.expect(std.mem.find(u8, page, "<tr><th>Saturday 2026-03-14</th>") != null);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, page, " checked") + std.mem.count(u8, page, " selected"));
+    var days: [days_per_week]?Window = @splat(null);
+    days[2] = testWindow(20 * 60, 2 * 60);
+    const by_day: Settings = .{ .timezone = every.timezone, .availability = .{ .per_weekday = days } };
+    const week = try renderTest(&buffer, &by_day, 1_773_230_400);
+    try testing.expect(std.mem.find(u8, week, "<strong>per weekday</strong></p>\n<ul>\n<li>Sunday: not playing</li>") != null);
+    try testing.expect(std.mem.find(u8, week, "<li>Tuesday: 20:00 to 02:00</li>") != null);
+    try testing.expect(std.mem.find(u8, week, "value=\"weekday\" checked>") != null);
+    try testing.expect(std.mem.find(u8, week, "name=\"start2\" aria-label=\"Tuesday from\" value=\"20:00\">") != null);
+    try testing.expect(std.mem.find(u8, week, "name=\"off2\" value=\"yes\" aria-label=\"Tuesday: not playing\">") != null);
+    try testing.expect(std.mem.find(u8, week, "name=\"off3\" value=\"yes\" aria-label=\"Wednesday: not playing\" checked>") != null);
+    try testing.expectEqual(@as(usize, 7), std.mem.count(u8, week, " checked"));
+    try testing.expect(std.mem.find(u8, week, "<td>20:00 to 02:00</td><td>Wed 2026-03-11 00:00 to Wed 2026-03-11 06:00</td>") != null);
+    try testing.expectEqual(@as(usize, 6), std.mem.count(u8, week, "<td>Not playing</td><td>Not playing</td>"));
 }
 
 test "account page: the longest page fits its bound" {
-    // The longest zone selected and a window on every day.
-    var longest: []const u8 = "";
-    for (tz.zones.entries) |entry| if (entry.name.len > longest.len) {
-        longest = entry.name;
-    };
-    const busy: Settings = .{ .timezone = try account.parseTimezone(longest), .availability = .{ .per_weekday = @splat(testWindow(1, 0)) } };
-    const page = try render(&test_buffer, &busy);
-    try testing.expect(std.mem.endsWith(u8, page, "</html>\n"));
-    var small: [64]u8 = undefined;
-    try testing.expectError(error.BufferFull, blk: {
-        var writer: html.Writer = .init(&small);
-        break :blk renderZones(&writer, "");
-    });
-}
-
-test "account page: a form posted back reads as the settings it shows" {
-    const daily = try parseForm("timezone=America%2FNew_York&mode=daily&daily_start=18%3A00&daily_end=23%3A30&d1_start=&d1_end=");
-    try testing.expectEqualStrings("America/New_York", daily.timezone.slice());
-    try testing.expectEqual(account.Availability{ .every_day = testWindow(18 * 60, 23 * 60 + 30) }, daily.availability);
-    const none = try parseForm("timezone=&mode=none&daily_start=99&daily_end=");
-    try testing.expectEqual(@as(u8, 0), none.timezone.len);
-    try testing.expectEqual(account.Availability.unset, none.availability);
-    const weekly = try parseForm("timezone=UTC&mode=weekly&daily_start=&daily_end=&d1_start=&d1_end=" ++
-        "&d5_start=20:00&d5_end=02:00&d0_start=09%3a00&d0_end=12%3A00");
-    var each: [account.days_per_week]?account.Window = @splat(null);
-    each[5] = testWindow(20 * 60, 2 * 60);
-    each[0] = testWindow(9 * 60, 12 * 60);
-    try testing.expectEqual(account.Availability{ .per_weekday = each }, weekly.availability);
-    // What the page shows posts back the same.
-    var each_minute: [account.days_per_week]?account.Window = @splat(null);
-    each_minute[3] = testWindow(23 * 60 + 59, 0);
-    const shown: Settings = .{ .timezone = try account.parseTimezone("Europe/Kyiv"), .availability = .{ .per_weekday = each_minute } };
-    for ([_]Settings{ shown, daily, none, weekly }) |settings| {
-        const back = try parseForm(try postBack(try render(&test_buffer, &settings)));
-        try testing.expectEqual(settings.availability, back.availability);
-        try testing.expectEqualStrings(settings.timezone.slice(), back.timezone.slice());
+    var buffer: [page_size_max]u8 = undefined;
+    var longest_name: []const u8 = "";
+    for (tz.zones.entries) |entry| {
+        if (entry.name.len > longest_name.len) longest_name = entry.name;
     }
-}
-
-var post_buffer: [4096]u8 = undefined;
-
-/// The form body a browser posts from `page` as it stands: the selected zone, the checked
-/// mode, and every time input with its value, colons escaped.
-fn postBack(page: []const u8) ![]const u8 {
-    var length: usize = 0;
-    const select = std.mem.find(u8, page, "name=\"timezone\">").?;
-    const chosen = std.mem.findPos(u8, page, select, " selected>").?;
-    const option = std.mem.findLast(u8, page[0..chosen], "<option value=\"").? + "<option value=\"".len;
-    const zone = page[option..std.mem.findScalarPos(u8, page, option, '"').?];
-    length += (try std.fmt.bufPrint(post_buffer[length..], "timezone=", .{})).len;
-    for (zone) |byte| {
-        const piece: []const u8 = if (byte == '/') "%2F" else &.{byte};
-        length += (try std.fmt.bufPrint(post_buffer[length..], "{s}", .{piece})).len;
-    }
-    const mode_at = std.mem.find(u8, page, "\" checked>").?;
-    const mode_start = std.mem.findLast(u8, page[0..mode_at], "value=\"").? + "value=\"".len;
-    length += (try std.fmt.bufPrint(post_buffer[length..], "&mode={s}", .{page[mode_start..mode_at]})).len;
-    var at: usize = 0;
-    var inputs: u32 = 0;
-    while (std.mem.findPos(u8, page, at, "type=\"time\" name=\"")) |found| : (inputs += 1) {
-        try testing.expect(inputs < 2 + 2 * account.days_per_week);
-        const name_start = found + "type=\"time\" name=\"".len;
-        const name_end = std.mem.findScalarPos(u8, page, name_start, '"').?;
-        const tag_close = std.mem.findScalarPos(u8, page, name_end, '>').?;
-        const value_at = std.mem.find(u8, page[name_end..tag_close], "value=\"");
-        var value: []const u8 = "";
-        if (value_at) |offset| value = page[name_end + offset + 7 ..][0..5];
-        length += (try std.fmt.bufPrint(post_buffer[length..], "&{s}=", .{page[name_start..name_end]})).len;
-        if (value.len == 5) length += (try std.fmt.bufPrint(post_buffer[length..], "{s}%3A{s}", .{ value[0..2], value[3..5] })).len;
-        at = tag_close;
-    }
-    try testing.expectEqual(@as(u32, 2 + 2 * account.days_per_week), inputs);
-    return post_buffer[0..length];
-}
-
-test "account page: a form the page can't send is refused with its named error" {
-    const invalid = [_][]const u8{
-        "mode=none",                           "timezone=UTC",                      "timezone=UTC&mode=sometimes",
-        "timezone=UTC&timezone=UTC&mode=none", "timezone=UTC&mode=none&mode=daily", "timezone=UTC&mode=weekly&d1_start=10:00&d1_start=11:00",
-    };
-    for (invalid) |body| try testing.expectError(error.FormInvalid, parseForm(body));
-    const unknown = [_][]const u8{ "timezone=Mars&mode=none", "timezone=Europe%2Flondon&mode=none", "timezone=Europe%2&mode=none", "timezone=Europe%ZZLondon&mode=none", "timezone=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&mode=none" };
-    for (unknown) |body| try testing.expectError(error.TimezoneUnknown, parseForm(body));
-    const bad_times = [_][]const u8{
-        "timezone=&mode=daily&daily_start=18%3A00&daily_end=",             "timezone=&mode=daily",
-        "timezone=&mode=daily&daily_start=18%3A00&daily_end=18%3A00",      "timezone=&mode=daily&daily_start=24%3A00&daily_end=01%3A00",
-        "timezone=&mode=daily&daily_start=18%3A60&daily_end=01%3A00",      "timezone=&mode=daily&daily_start=1800&daily_end=0100",
-        "timezone=&mode=daily&daily_start=18%3A00%3A00&daily_end=01%3A00", "timezone=&mode=weekly&d2_start=&d2_end=10%3A00",
-        "timezone=&mode=daily&daily_start=1a%3A00&daily_end=01%3A00",      "timezone=&mode=daily&daily_start=18%2C00&daily_end=01%3A00",
-    };
-    for (bad_times) |body| try testing.expectError(error.AvailabilityInvalid, parseForm(body));
-    // A sign or a stray byte in an escape is refused, not read as hex.
-    try testing.expectError(error.TimezoneUnknown, parseForm("timezone=UTC%+F&mode=none"));
-    try testing.expectError(error.TimezoneUnknown, parseForm("timezone=Europe%2+London&mode=none"));
-    // The timezone is checked before the availability.
-    try testing.expectError(error.TimezoneUnknown, parseForm("timezone=Mars&mode=daily"));
+    const days: [days_per_week]?Window = @splat(testWindow(23 * 60 + 59, 23 * 60 + 58));
+    const longest: Settings = .{ .timezone = try account.parseTimezone(longest_name), .availability = .{ .per_weekday = days } };
+    const page = try renderTest(&buffer, &longest, 1_773_230_400);
+    try testing.expect(page.len <= page_size_max);
+    // The zones' part of the bound is exact: every option as the bound counts it.
+    try testing.expect(std.mem.find(u8, page, "<li>Wednesday: 23:59 to 23:58</li>") != null);
+    const select_start = std.mem.find(u8, page, "<optgroup").?;
+    const select_end = std.mem.find(u8, page, "</select>").?;
+    try testing.expectEqual(@as(usize, zones_size_max), select_end - select_start);
 }
