@@ -161,6 +161,7 @@ const Extended = enum(u8) {
     store_token,
     list_characters,
     choose_main,
+    remove_character,
     unknown,
 };
 
@@ -175,11 +176,12 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "SELECT user_id, owner_hash FROM characters WHERE character_id = $1", .kind = .find_character },
         .{ .start = "WITH created AS (INSERT INTO users", .kind = .create_user },
         .{ .start = "WITH linked AS (INSERT INTO characters", .kind = .link_alt },
-        .{ .start = "DELETE FROM characters WHERE character_id = $1 AND owner_hash = $2 AND user_id = $3", .kind = .unlink },
+        .{ .start = "WITH gone AS (DELETE FROM characters WHERE character_id = $1 AND owner_hash = $2 AND user_id = $3", .kind = .unlink },
         .{ .start = "WITH named AS (UPDATE users SET main_character_id = $2", .kind = .name_main },
         .{ .start = "INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext)", .kind = .store_token },
         .{ .start = "SELECT c.character_id, c.name, coalesce(c.character_id = u.main_character_id, false)", .kind = .list_characters },
         .{ .start = "UPDATE users u SET main_character_id = c.character_id FROM characters c", .kind = .choose_main },
+        .{ .start = "WITH owner AS (SELECT main_character_id FROM users WHERE id = $1 FOR NO KEY UPDATE) DELETE", .kind = .remove_character },
     };
     for (known) |each| {
         if (std.mem.startsWith(u8, text, each.start)) return each.kind;
@@ -291,6 +293,8 @@ pub const Users = struct {
     refuse_list: bool = false,
     /// The next `ChooseMain` is refused as canceled (57014), once.
     refuse_choose: bool = false,
+    /// The next `RemoveCharacter` is refused as canceled (57014), once.
+    refuse_remove: bool = false,
     users: [users_max]User = @splat(.{}),
     characters: [characters_max]Character = @splat(.{}),
     tokens: [characters_max]Token = @splat(.{}),
@@ -386,20 +390,56 @@ pub const Users = struct {
         return true;
     }
 
-    /// Deletes a character, and names its user's main NULL if it was that, as the
-    /// foreign key's ON DELETE SET NULL does.
+    /// Deletes a character. When it was its user's main, their remaining character that
+    /// comes first by name, byte for byte, then by ID, becomes the main, as `Unlink` does;
+    /// with none left, the main is NULL, as the foreign key's ON DELETE SET NULL leaves it.
     fn unlink(self: *Users, row: *Character) void {
         assert(row.id > 0);
         const owner_of = row.user;
         const id = row.id;
-        if (self.userRow(owner_of)) |owner| {
-            if (owner.main == id) owner.main = 0;
-        }
         // The token row goes with its character: the foreign key's ON DELETE CASCADE.
         if (self.tokenRow(id)) |token| token.* = .{};
         row.* = .{};
+        if (self.userRow(owner_of)) |owner| {
+            if (owner.main == id) owner.main = self.firstByName(owner_of);
+        }
         assert(self.characterRow(id) == null);
         assert(self.tokenRow(id) == null);
+    }
+
+    /// The ID of user `owner_of`'s character first by name, byte for byte, then by ID; 0
+    /// when they have none.
+    fn firstByName(self: *Users, owner_of: i64) i64 {
+        assert(owner_of > 0);
+        var first: ?*const Character = null;
+        for (&self.characters) |*row| {
+            if (row.id == 0 or row.user != owner_of) continue;
+            const best = first orelse {
+                first = row;
+                continue;
+            };
+            const order = std.mem.order(u8, row.nameSlice(), best.nameSlice());
+            if (order == .lt or (order == .eq and row.id < best.id)) first = row;
+        }
+        const found = first orelse return 0;
+        // No character of theirs sorts before the one found.
+        for (&self.characters) |*row| {
+            if (row.id == 0 or row.user != owner_of) continue;
+            assert(std.mem.order(u8, found.nameSlice(), row.nameSlice()) != .gt);
+        }
+        return found.id;
+    }
+
+    /// Stores a token row for character `id`, as a login's store would: for a test to see
+    /// it go with its character.
+    pub fn plantToken(self: *Users, id: i64) void {
+        assert(id > 0 and self.characterRow(id) != null);
+        assert(self.tokenRow(id) == null);
+        const row = for (&self.tokens) |*free| {
+            if (free.character == 0) break free;
+        } else unreachable; // A token row per character row: one is free.
+        row.* = .{ .character = id, .len = 1, .stores = 1 };
+        assert(self.tokenRow(id) != null);
     }
 };
 
@@ -589,7 +629,7 @@ pub const StandIn = struct {
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character => try self.bind(whole[5..]),
                     .store_token => try self.bindToken(whole[5..]),
                     else => {},
                 }
@@ -600,7 +640,7 @@ pub const StandIn = struct {
                 return switch (self.extended) {
                     .migration_read => self.read(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch => self.tokens(out),
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main => self.login(out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character => self.login(out),
                     .store_token => self.storeToken(out),
                     .unknown => {
                         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
@@ -811,7 +851,7 @@ pub const StandIn = struct {
         const text = "\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x01";
         try out.message('T', switch (kind) {
             .find_character => "\x00\x02user_id" ++ column ++ int8 ++ "owner_hash" ++ column ++ text,
-            .name_main, .choose_main => "\x00\x01name" ++ column ++ text,
+            .name_main, .choose_main, .remove_character => "\x00\x01name" ++ column ++ text,
             .list_characters => "\x00\x03character_id" ++ column ++ int8 ++ "name" ++ column ++ text ++
                 "coalesce" ++ column ++ "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01",
             else => "\x00\x01user_id" ++ column ++ int8,
@@ -824,6 +864,7 @@ pub const StandIn = struct {
             .name_main => try self.nameMain(store, out),
             .list_characters => try self.listCharacters(store, out),
             .choose_main => try self.chooseMain(store, out),
+            .remove_character => try self.removeCharacter(store, out),
             else => unreachable,
         };
         if (refused) |code| {
@@ -909,6 +950,35 @@ pub const StandIn = struct {
         try out.int(i16, 1);
         try out.int(i32, main.name_len);
         try out.bytes(main.nameSlice());
+        out.finish();
+        return null;
+    }
+
+    /// `RemoveCharacter`: the character goes, with its token, when it is one of the user's
+    /// and not their main, and its name comes back; otherwise no row and nothing changes.
+    fn removeCharacter(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
+        assert(self.state == .ready);
+        const owner_of = try self.boundId(0);
+        const id = try self.boundId(1);
+        if (store.refuse_remove) {
+            store.refuse_remove = false;
+            return "57014";
+        }
+        const user = store.userRow(owner_of) orelse return null;
+        const row = store.characterRow(id) orelse return null;
+        // `<>` against a NULL main is never true: a user with no main removes nothing.
+        if (row.user != owner_of or user.main == 0 or user.main == id) return null;
+        var name: [bound_size_max]u8 = undefined;
+        const name_len = row.name_len;
+        @memcpy(name[0..name_len], row.nameSlice());
+        const main = user.main;
+        store.unlink(row);
+        // Removing an alt never moves the main.
+        assert(user.main == main and store.characterRow(id) == null);
+        try out.begin('D');
+        try out.int(i16, 1);
+        try out.int(i32, name_len);
+        try out.bytes(name[0..name_len]);
         out.finish();
         return null;
     }

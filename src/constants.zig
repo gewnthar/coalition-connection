@@ -140,22 +140,22 @@ pub const login_lists_max: u32 = 16;
 /// the query come to under 21 KiB; src/live/login.zig checks it at compile time.
 pub const login_list_size_max: u32 = 21 * 1024;
 
-/// Main choices the login routes hold at once (src/live/login.zig): one per request to
-/// choose a main, while Postgres runs its one statement. Reason: like the lists, a choice
-/// takes milliseconds, 16 is more than a coalition makes in the same instant, and one past
-/// them is answered 503 at once.
+/// Main choices and removals the login routes hold at once (src/live/login.zig): one per
+/// request to choose a main or remove a character, while Postgres runs its one statement.
+/// Reason: like the lists, a choice takes milliseconds, 16 is more than a coalition makes
+/// in the same instant, and one past them is answered 503 at once.
 pub const login_choices_max: u32 = 16;
 
-/// The login routes' copy of one main choice: the user, the character, the main's name and
-/// the query's state. Reason: they come to under 192 bytes; src/live/login.zig checks it at
-/// compile time.
+/// The login routes' copy of one main choice or removal: the action, the user, the
+/// character, its name and the query's state. Reason: they come to under 192 bytes;
+/// src/live/login.zig checks it at compile time.
 pub const login_choice_size_max: u32 = 192;
 
 /// The characters page, written once per answer into one buffer the login routes hold.
-/// Reason: its fixed parts and 256 rows, each a name escaped at its longest with the button
-/// that makes it the main, come to under 136 KiB; src/live/login.zig checks it at compile
-/// time.
-pub const login_characters_page_size_max: u32 = 136 * 1024;
+/// Reason: its fixed parts and 256 rows, each a name escaped at its longest with the buttons
+/// that make it the main or remove it, come to under 192 KiB; src/live/login.zig checks it
+/// at compile time.
+pub const login_characters_page_size_max: u32 = 192 * 1024;
 
 /// The login routes' state for one waiting request, one per connection table entry.
 /// Reason: two tokens, a key, a code of `sso_code_size_max`, two session IDs, a session's
@@ -926,7 +926,7 @@ pub const memory_table = [_]MemoryRow{
         .size = login_list_size_max,
     },
     .{
-        .name = "Login routes' copy of a main choice, one per choice held",
+        .name = "Login routes' copy of a main choice or removal, one per choice held",
         .count = login_choices_max,
         .size = login_choice_size_max,
     },

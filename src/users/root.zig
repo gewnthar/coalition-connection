@@ -21,10 +21,11 @@
 //!
 //! The schema, migration 1: `users` numbers people from 1 and names each one's main;
 //! `characters` holds every linked character with its user, owner hash and name. A user's
-//! main must be one of their own characters (a two-column foreign key). Unlinking a main
-//! leaves the user with none rather than picking another for them; the next character
-//! linked to them becomes their main. A user left with no characters stays, so a later
-//! slice can keep their history. Each statement is one implicit transaction: `CreateUser`
+//! main must be one of their own characters (a two-column foreign key). `Unlink` of a main
+//! names the user's remaining character that comes first by name their main, in the same
+//! statement, so a user with characters always has one; a user left with none has no
+//! main, and the next character linked to them becomes it. A user left with no characters
+//! stays, so a later slice can keep their history. Each statement is one implicit transaction: `CreateUser`
 //! makes the user and links its main together, `LinkAlt` links and names a missing main
 //! together, and `Unlink` deletes only while the row holds the user and owner hash `Find`
 //! read, so a login that raced it and linked the character again is never undone.
@@ -146,9 +147,25 @@ pub const LinkAlt = query.Statement(
 );
 
 /// Unlinks the character while its row still holds the user and owner hash `Find` read.
-/// Returns the old user's ID, or no row when a racing login got there first.
+/// Returns the old user's ID, or no row when a racing login got there first. When it was
+/// the old user's main, their remaining character first by name (byte for byte, then by
+/// ID, as `ListCharacters` sorts) becomes the main in the same statement; the subquery
+/// still sees the deleted row, so it leaves it out. The foreign key's ON DELETE SET NULL
+/// runs at the statement's end and finds the main already moved; with no character left,
+/// the main is NULL. One race still leaves a NULL main beside characters: a `LinkAlt` to
+/// the same user that commits while this statement waits on the user's row, whose new
+/// character this statement's snapshot can't see. The user's next login names a main
+/// again (`NameMain`), and until then the characters page lists no main and removes
+/// nothing. A promotion that picks a character a racing `RemoveCharacter` just deleted is
+/// refused by the foreign key (23503), and the login that ran it may retry.
 pub const Unlink = query.Statement(
-    "DELETE FROM characters WHERE character_id = $1 AND owner_hash = $2 AND user_id = $3 RETURNING user_id",
+    "WITH gone AS (DELETE FROM characters WHERE character_id = $1 AND owner_hash = $2 AND user_id = $3 " ++
+        "RETURNING user_id, character_id), " ++
+        "promoted AS (UPDATE users u SET main_character_id = (SELECT c.character_id FROM characters c " ++
+        "WHERE c.user_id = g.user_id AND c.character_id <> g.character_id " ++
+        "ORDER BY c.name COLLATE \"C\", c.character_id LIMIT 1) " ++
+        "FROM gone g WHERE u.id = g.user_id AND u.main_character_id = g.character_id) " ++
+        "SELECT user_id FROM gone",
     &.{ .int8, .text, .int8 },
     &.{.int8},
 );
@@ -168,14 +185,36 @@ pub const NameMain = query.Statement(
 /// Makes character `$2` the main of user `$1`, when it is one of theirs, and returns its
 /// name. No row means it isn't theirs (or no longer is, or the user is gone): nothing
 /// changed. The join is on the user's own characters; only a login that moves the
-/// character to another user between the join and the update makes the two-column
-/// foreign key refuse it (23503), which the caller answers as a retry.
+/// character to another user, or a `RemoveCharacter` of it, between the join and the
+/// update makes the two-column foreign key refuse it (23503), which the caller answers as
+/// a retry.
 pub const ChooseMain = query.Statement(
     "UPDATE users u SET main_character_id = c.character_id FROM characters c " ++
         "WHERE u.id = $1 AND c.user_id = $1 AND c.character_id = $2 RETURNING c.name",
     &.{ .int8, .int8 },
     &.{.text},
 );
+
+/// Removes character `$2` from user `$1`, when it is one of theirs and not their main,
+/// and returns its name; its stored tokens go with it (the foreign key's ON DELETE
+/// CASCADE). No row means it isn't theirs, is their main, or the user has no main: nothing
+/// changed. A user with a main always keeps it, so the last character is never removed.
+/// The user's row is locked first, so the check reads the main as it stands once any
+/// racing `ChooseMain` or `Unlink` that changed it has committed. A `ChooseMain` of the
+/// same character that waited on that lock still sets the main to the deleted character,
+/// which the foreign key refuses (23503): that choice answers 503, and nothing changes.
+pub const RemoveCharacter = query.Statement(
+    "WITH owner AS (SELECT main_character_id FROM users WHERE id = $1 FOR NO KEY UPDATE) " ++
+        "DELETE FROM characters c USING owner o WHERE c.user_id = $1 AND c.character_id = $2 " ++
+        "AND c.character_id <> o.main_character_id RETURNING c.name",
+    &.{ .int8, .int8 },
+    &.{.text},
+);
+
+comptime {
+    // The job runs either statement with the same parameters and reads the same row.
+    assert(ChooseMain.Parameters == RemoveCharacter.Parameters);
+}
 
 /// Characters one user may have, and so the rows `ListCharacters` may return.
 pub const characters_per_user_max: u32 = constants.characters_per_user_max;
@@ -545,7 +584,7 @@ test "characterId: int8's range, and no further" {
 test "parameters: each statement's values, written as an extended query" {
     const character = testCharacter(90000001, "hashA");
     const stored = try testStored(7, "hashB");
-    var buffer: [1024]u8 = undefined;
+    var buffer: [2048]u8 = undefined;
     var writer: wire.Writer = .init(&buffer);
 
     const find = try findParameters(&character);
@@ -611,7 +650,8 @@ test "schema: the cap's trigger counts against the per-user limit and raises the
 }
 
 test "statements: the guards that keep a race from linking wrongly" {
-    try testing.expect(std.mem.endsWith(u8, Unlink.text, "WHERE character_id = $1 AND owner_hash = $2 AND user_id = $3 RETURNING user_id"));
+    try testing.expect(std.mem.find(u8, Unlink.text, "WHERE character_id = $1 AND owner_hash = $2 AND user_id = $3 " ++
+        "RETURNING user_id, character_id)") != null);
     try testing.expect(std.mem.find(u8, LinkAlt.text, "WHERE id = $2 AND main_character_id IS NULL") != null);
     try testing.expect(std.mem.startsWith(u8, CreateUser.text, "WITH created AS (INSERT INTO users (main_character_id) VALUES ($1)"));
 }
@@ -657,6 +697,29 @@ test "chooseParameters: the user and character as int8, and the update is limite
     var writer: wire.Writer = .init(&buffer);
     _ = try query.startExtended(&writer, ChooseMain, &parameters);
     try testing.expect(std.mem.find(u8, ChooseMain.text, "WHERE u.id = $1 AND c.user_id = $1 AND c.character_id = $2") != null);
+}
+
+test "RemoveCharacter: limited to the user's own characters but the main, with the user's row locked first" {
+    const parameters = try chooseParameters(7, 90000002);
+    var buffer: [1024]u8 = undefined;
+    var writer: wire.Writer = .init(&buffer);
+    _ = try query.startExtended(&writer, RemoveCharacter, &parameters);
+    try testing.expect(writer.written().len > RemoveCharacter.text.len);
+    const lock = std.mem.find(u8, RemoveCharacter.text, "WHERE id = $1 FOR NO KEY UPDATE").?;
+    const delete = std.mem.find(u8, RemoveCharacter.text, "DELETE FROM characters").?;
+    try testing.expect(lock < delete);
+    try testing.expect(std.mem.find(u8, RemoveCharacter.text, "c.user_id = $1 AND c.character_id = $2 " ++
+        "AND c.character_id <> o.main_character_id") != null);
+}
+
+test "Unlink: a main that leaves hands over to the remaining character first by name" {
+    try testing.expect(std.mem.startsWith(u8, Unlink.text, "WITH gone AS (DELETE FROM characters WHERE character_id = $1 " ++
+        "AND owner_hash = $2 AND user_id = $3 "));
+    // The promotion skips the deleted row and sorts as ListCharacters does.
+    try testing.expect(std.mem.find(u8, Unlink.text, "c.character_id <> g.character_id " ++
+        "ORDER BY c.name COLLATE \"C\", c.character_id LIMIT 1") != null);
+    try testing.expect(std.mem.find(u8, Unlink.text, "u.main_character_id = g.character_id") != null);
+    try testing.expect(std.mem.endsWith(u8, Unlink.text, "SELECT user_id FROM gone"));
 }
 
 test "listParameters: the user as int8, and ListCharacters asks for one row past the limit" {

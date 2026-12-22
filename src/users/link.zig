@@ -461,18 +461,27 @@ test "link: a character that changed accounts leaves its old user, who keeps no 
     try testing.expectEqual(@as(u32, 0), store.countOf(2));
 }
 
-test "link: a user whose main left gets the next character that logs in as main" {
+test "link: a main that changed accounts hands over to the user's next character by name" {
     var store: stand_in.Users = .{};
     const ann = testCharacter(90000001, "Ann Bee", "hashA");
-    const cid = testCharacter(90000002, "Cid Dee", "hashC");
+    const bob = testCharacter(90000002, "bob eff", "hashC");
+    const dan = testCharacter(90000003, "Dan Dee", "hashC");
     _ = try logIn(&store, &ann, null);
-    _ = try logIn(&store, &cid, 1);
-    // Ann's account sold her: a login by her new owner takes her away from user 1.
+    _ = try logIn(&store, &bob, 1);
+    _ = try logIn(&store, &dan, 1);
+    // Ann's account sold her: a login by her new owner takes her away from user 1, whose
+    // main becomes Dan, first byte for byte ("D" before "b") though linked last.
     _ = try logIn(&store, &testCharacter(90000001, "Ann Bee", "hashZ"), null);
-    try testing.expectEqual(@as(i64, 0), store.userRow(1).?.main);
-    const job = try logIn(&store, &cid, null);
-    try testing.expectEqualStrings("Cid Dee", (try linkedOf(&job)).nameSlice());
-    try testing.expectEqual(@as(i64, 90000002), store.userRow(1).?.main);
+    try testing.expectEqual(@as(i64, 90000003), store.userRow(1).?.main);
+    try testing.expectEqual(@as(u32, 2), store.countOf(1));
+    const job = try logIn(&store, &bob, null);
+    try testing.expectEqualStrings("Dan Dee", (try linkedOf(&job)).nameSlice());
+    // An alt that leaves keeps the main where it is, though another sorts before it.
+    _ = try logIn(&store, &testCharacter(90000004, "Abe Gee", "hashC"), 1);
+    _ = try logIn(&store, &testCharacter(90000005, "Bea Hay", "hashC"), 1);
+    _ = try logIn(&store, &testCharacter(90000004, "Abe Gee", "hashY"), null);
+    try testing.expectEqual(@as(i64, 90000003), store.userRow(1).?.main);
+    try testing.expectEqual(@as(u32, 3), store.countOf(1));
 }
 
 /// Deletes user 1 and its one character, as an admin would: the character first, which
