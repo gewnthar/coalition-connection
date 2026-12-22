@@ -355,7 +355,9 @@ Rules for every unit:
   directory shared without a label.
 - Secrets (the token key from [Tokens at rest](#tokens-at-rest), the origin certificate's
   key, the Ice secret and the Openfire API key) are mounted as Podman secrets readable only
-  by the service user, never baked into an image or a unit.
+  by the service user, never baked into an image or a unit. Each container mounts them on
+  a small tmpfs at `/run/secrets` that only root can write to: with crun 1.31, Podman up to
+  6.2.0 can't make their mount points on a read-only root.
 - The app's unit sets `LimitCORE=0` in `[Service]` and `Ulimit=core=0` in `[Container]`, so
   a crash doesn't write the token key to a core dump.
 - No extra Linux capabilities. Rootless containers can't bind ports below 1024 by default,
