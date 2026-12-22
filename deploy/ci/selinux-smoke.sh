@@ -131,7 +131,7 @@ check_app_role() {
     reply=$(app_role_query coalition 'select (select max(version) from schema_migrations), (select pg_get_userbyid(relowner) from pg_class where oid = (select tableoid from schema_migrations limit 1))') ||
         true
     # The version is the newest migration's: raise it with each new migration.
-    [ "$reply" = '4|coalition_app' ] || fail "the app didn't migrate the schema as its role: $reply"
+    [ "$reply" = '5|coalition_app' ] || fail "the app didn't migrate the schema as its role: $reply"
     # The token check wrote the key file's key a check value before it served.
     reply=$(app_role_query coalition 'select key_id from token_key_checks') || true
     [ "$reply" = 1 ] || fail "the app didn't write the token key's check value: $reply"

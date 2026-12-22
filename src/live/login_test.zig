@@ -50,7 +50,7 @@ const Fixture = struct {
     text_len: u32,
 
     fn setUp(self: *Fixture) !void {
-        const bytes: u64 = 4 * 1024 * 1024;
+        const bytes: u64 = 8 * 1024 * 1024;
         self.startup = .init(testing.allocator, bytes);
         self.gpa = self.startup.allocator();
         self.table = try connections.Table.initReserved(self.gpa, capacity + slots + pg_slots, slots + pg_slots);
@@ -863,13 +863,31 @@ test "login: a wait abandoned while its link is out drops the job's end, and the
 /// The planted session's Cookie line, and a request for `target` carrying it.
 const planted_cookie = "Cookie: __Host-session=" ++ planted_id ++ "\r\n";
 
-/// An alt's row on the characters page, with the buttons that make it the main and remove it.
-fn altRow(comptime name: []const u8, comptime id: []const u8) []const u8 {
+/// The form that sets a character's label, showing the label it has (escaped).
+fn labelForm(comptime id: []const u8, comptime label: []const u8) []const u8 {
+    return comptime " <form method=\"post\" action=\"/characters/label\"><input type=\"hidden\" name=\"character\" " ++
+        "value=\"" ++ id ++ "\"><input name=\"label\" aria-label=\"Account label\" value=\"" ++ label ++
+        "\"> <button type=\"submit\">Set label</button></form>";
+}
+
+/// An alt's row on the characters page, with the buttons that make it the main and remove
+/// it, and its label's form.
+fn altRowLabelled(comptime name: []const u8, comptime id: []const u8, comptime label: []const u8) []const u8 {
     return comptime "<li>" ++ name ++ " <form method=\"post\" action=\"/characters/main\">" ++
         "<button type=\"submit\" name=\"character\" value=\"" ++ id ++ "\">Make main</button></form>" ++
         " <form method=\"post\" action=\"/characters/remove\"><label><input type=\"checkbox\" name=\"confirm\" " ++
         "value=\"yes\" required> Confirm</label> <button type=\"submit\" name=\"character\" value=\"" ++ id ++
-        "\">Remove</button></form></li>\n";
+        "\">Remove</button></form>" ++ labelForm(id, label) ++ "</li>\n";
+}
+
+/// An alt's row with no label.
+fn altRow(comptime name: []const u8, comptime id: []const u8) []const u8 {
+    return altRowLabelled(name, id, "");
+}
+
+/// The main's row, with its label's form.
+fn mainRow(comptime name: []const u8, comptime id: []const u8, comptime label: []const u8) []const u8 {
+    return comptime "<li><strong>" ++ name ++ "</strong> (main)" ++ labelForm(id, label) ++ "</li>\n";
 }
 
 fn listsFree(f: *const Fixture) bool {
@@ -885,7 +903,7 @@ test "login: the characters page lists the user's characters, the main first, ei
     try testing.expect(f.world.users.link(90000002, user, "hashZ", "Zed <b>"));
     try testing.expect(f.world.users.link(90000003, user, "hashB", "Bob Cee"));
     try testing.expect(f.world.users.link(90000004, user + 1, "hashO", "Abe Other"));
-    const ascending = comptime "<ul>\n<li><strong>Ann Bee</strong> (main)</li>\n" ++ altRow("Bob Cee", "90000003") ++
+    const ascending = comptime "<ul>\n" ++ mainRow("Ann Bee", "90000001", "") ++ altRow("Bob Cee", "90000003") ++
         altRow("Zed &lt;b&gt;", "90000002") ++ "</ul>\n";
     try testing.expectEqual(http_response.Status.ok, try f.ask(0, "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
     try testing.expect(std.mem.find(u8, body(&f), ascending) != null);
@@ -903,7 +921,7 @@ test "login: the characters page lists the user's characters, the main first, ei
     @memcpy(copy[0..length.len], length);
     const kept = copy[0..length.len];
 
-    const descending = comptime "<ul>\n<li><strong>Ann Bee</strong> (main)</li>\n" ++ altRow("Zed &lt;b&gt;", "90000002") ++
+    const descending = comptime "<ul>\n" ++ mainRow("Ann Bee", "90000001", "") ++ altRow("Zed &lt;b&gt;", "90000002") ++
         altRow("Bob Cee", "90000003") ++ "</ul>\n";
     try testing.expectEqual(http_response.Status.ok, try f.ask(1, "GET /characters?sort=desc HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
     try testing.expect(std.mem.find(u8, body(&f), descending) != null);
@@ -939,7 +957,7 @@ test "login: the home page links the characters page, which lists a new user's o
     try testing.expect(std.mem.find(u8, body(&f), logout_form ++ "<p><a href=\"/characters\">Your characters</a></p>\n") != null);
     const page = try std.fmt.bufPrint(&buffer, "GET /characters HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{line});
     try testing.expectEqual(http_response.Status.ok, try f.ask(2, page));
-    try testing.expect(std.mem.find(u8, body(&f), "<ul>\n<li><strong>" ++ world_type.character_name ++ "</strong> (main)</li>\n</ul>\n") != null);
+    try testing.expect(std.mem.find(u8, body(&f), comptime "<ul>\n" ++ mainRow(world_type.character_name, std.fmt.comptimePrint("{d}", .{world_type.character_id}), "") ++ "</ul>\n") != null);
 }
 
 test "login: the characters page with no session goes home, clearing a cookie that names none" {
@@ -1214,7 +1232,7 @@ test "login: choosing a main makes it the user's main, renames the session, and 
     try testing.expectEqual(http_response.Status.ok, try f.ask(1, "GET / HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
     try testing.expect(std.mem.find(u8, body(&f), "Logged in as <strong>Bob Cee</strong>") != null);
     try testing.expectEqual(http_response.Status.ok, try f.ask(2, "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
-    const rows = comptime "<ul>\n<li><strong>Bob Cee</strong> (main)</li>\n" ++ altRow("Ann Bee", "90000001") ++ "</ul>\n";
+    const rows = comptime "<ul>\n" ++ mainRow("Bob Cee", "90000002", "") ++ altRow("Ann Bee", "90000001") ++ "</ul>\n";
     try testing.expect(std.mem.find(u8, body(&f), rows) != null);
     // Choosing the main it already is changes nothing, and still answers 303.
     try testing.expectEqual(http_response.Status.see_other, try f.ask(3, try chooseText(&buffer, site_origin, planted_cookie, "x=1&character=90000002")));
@@ -1414,7 +1432,7 @@ test "login: removing a confirmed alt takes it and its token, and the page shows
     // The session still names the main: a removal renames nothing.
     try testing.expect(std.mem.endsWith(u8, f.world.valueOf(&session.keyFor(&planted_id)).?, " Ann Bee"));
     try testing.expectEqual(http_response.Status.ok, try f.ask(1, "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
-    try testing.expect(std.mem.find(u8, body(&f), "<ul>\n<li><strong>Ann Bee</strong> (main)</li>\n</ul>\n") != null);
+    try testing.expect(std.mem.find(u8, body(&f), comptime "<ul>\n" ++ mainRow("Ann Bee", "90000001", "") ++ "</ul>\n") != null);
     // The same removal again finds nothing to remove: 400.
     try testing.expectEqual(http_response.Status.bad_request, try f.ask(2, try removeText(&buffer, site_origin, planted_cookie, "character=90000002&confirm=yes")));
     try testing.expectEqual(@as(u64, 2), f.login.counts.removals);
@@ -1484,4 +1502,102 @@ test "login: with Postgres refusing a removal, it is answered 503 and the charac
     // The retry works.
     try testing.expectEqual(http_response.Status.see_other, try f.ask(1, text));
     try testing.expectEqual(@as(u32, 1), f.world.users.countOf(user));
+}
+
+/// A label as the characters page's form posts it, with `origin` and `cookie` lines (or
+/// empty) and `form` as its body.
+fn labelText(buffer: *[512]u8, origin: []const u8, cookie: []const u8, form: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "POST /characters/label HTTP/1.1\r\nHost: a\r\n{s}{s}" ++
+        "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n{s}", .{ origin, cookie, form.len, form });
+}
+
+test "login: labelling characters groups the page by label, and an empty label clears one" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000002, user, "hashB", "Bob Cee"));
+    try testing.expect(f.world.users.link(90000003, user, "hashC", "Cid Dee"));
+    try testing.expect(f.world.users.link(90000004, user, "hashD", "Dan Eff"));
+    var buffer: [512]u8 = undefined;
+    // Decoded, trimmed and escaped on the page; the main takes one too.
+    const forms = [_][]const u8{
+        "character=90000003&label=+Account+%3C2%3E+",
+        "label=Account+1&character=90000004",
+        "character=90000001&label=Account+1",
+    };
+    for (forms) |form| {
+        try testing.expectEqual(http_response.Status.see_other, try f.ask(0, try labelText(&buffer, site_origin, planted_cookie, form)));
+        try testing.expectEqualStrings("/characters", f.field("Location: ").?);
+        try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    }
+    try testing.expectEqualStrings("Account <2>", f.world.users.characterRow(90000003).?.labelSlice().?);
+    // A label renames nothing: the session still names the main.
+    try testing.expect(std.mem.endsWith(u8, f.world.valueOf(&session.keyFor(&planted_id)).?, " Ann Bee"));
+    const grouped = comptime "<ul>\n" ++ mainRow("Ann Bee", "90000001", "Account 1") ++
+        "<li><h2>Account 1</h2></li>\n" ++ altRowLabelled("Dan Eff", "90000004", "Account 1") ++
+        "<li><h2>Account &lt;2&gt;</h2></li>\n" ++ altRowLabelled("Cid Dee", "90000003", "Account &lt;2&gt;") ++
+        "<li><h2>No label</h2></li>\n" ++ altRow("Bob Cee", "90000002") ++ "</ul>\n";
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    try testing.expect(std.mem.find(u8, body(&f), grouped) != null);
+    // An empty label, or only spaces, clears it; with no labels left after the main, no headings.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(2, try labelText(&buffer, site_origin, planted_cookie, "character=90000003&label=")));
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(2, try labelText(&buffer, site_origin, planted_cookie, "character=90000004&label=++")));
+    try testing.expect(f.world.users.characterRow(90000003).?.labelSlice() == null);
+    try testing.expect(f.world.users.characterRow(90000004).?.labelSlice() == null);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(3, "GET /characters?sort=desc HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    const plain = comptime "<ul>\n" ++ mainRow("Ann Bee", "90000001", "Account 1") ++ altRow("Dan Eff", "90000004") ++
+        altRow("Cid Dee", "90000003") ++ altRow("Bob Cee", "90000002") ++ "</ul>\n";
+    try testing.expect(std.mem.find(u8, body(&f), plain) != null);
+    try testing.expect(std.mem.find(u8, body(&f), "<h2>") == null);
+    try testing.expectEqual(@as(u64, forms.len + 2), f.login.counts.labels);
+    try testing.expectEqual(@as(u32, 0), f.login.activeCount());
+    try testing.expect(choicesFree(&f));
+}
+
+test "login: a label from another site, refused by the rules, or on no character of the user's changes nothing" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000002, user, "hashB", "Bob Cee"));
+    const other = f.world.users.newUser(90000004).?;
+    try testing.expect(f.world.users.link(90000004, other, "hashO", "Abe Other"));
+    var buffer: [512]u8 = undefined;
+    // No Origin, or another site's: 403, before the body is read.
+    for ([_][]const u8{ "", "Origin: https://evil.example\r\n" }) |origin| {
+        try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, try labelText(&buffer, origin, planted_cookie, "character=90000002&label=A")));
+    }
+    // No character, no label field, or a label the rules refuse: 400, before the cookie is read.
+    const forms = [_][]const u8{
+        "label=A",
+        "character=90000002",
+        "character=90000002&label=A&label=B",
+        "character=90000002&label=%ZZ",
+        "character=90000002&label=a%0Ab",
+        "character=90000002&label=%E2%80%AE",
+        "character=90000002&label=%FF",
+        "character=90000002&label=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    };
+    for (forms) |form| {
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(1, try labelText(&buffer, site_origin, "Cookie: __Host-session=bad\r\n", form)));
+        try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    }
+    // Another user's character, or one nobody holds: 400 after the job.
+    for ([_][]const u8{ "character=90000004&label=Mine", "character=90000009&label=Mine" }) |form| {
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(2, try labelText(&buffer, site_origin, planted_cookie, form)));
+    }
+    try testing.expect(f.world.users.characterRow(90000004).?.labelSlice() == null);
+    try testing.expect(f.world.users.characterRow(90000002).?.labelSlice() == null);
+    // Postgres refusing: 503, and the label stays as it was.
+    f.world.users.refuse_label = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(3, try labelText(&buffer, site_origin, planted_cookie, "character=90000002&label=A")));
+    try testing.expect(f.world.users.characterRow(90000002).?.labelSlice() == null);
+    // No session: home. Only POST.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(3, try labelText(&buffer, site_origin, "", "character=90000002&label=A")));
+    try testing.expectEqualStrings("/", f.field("Location: ").?);
+    try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(3, "GET /characters/label HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expectEqualStrings("POST", f.field("Allow: ").?);
+    try testing.expectEqual(@as(u64, 2 + forms.len + 2 + 2 + 1), f.login.counts.labels);
+    try testing.expect(choicesFree(&f));
 }

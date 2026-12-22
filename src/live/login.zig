@@ -44,7 +44,11 @@
 //!   when its wait ends first. Each character but the main has a button that posts it to
 //!   `/characters/main`, and one beside a required "Confirm" box that posts it to
 //!   `/characters/remove`. The main has neither: it can't be removed until another
-//!   character is made main.
+//!   character is made main. Every character, the main too, has a form that posts its
+//!   label to `/characters/label`, showing the label it has. After the main, the rows come
+//!   grouped by label (users/list.zig), each group under a heading with its label, and the
+//!   ones with none last, under "No label" once a labelled group came before; the sort
+//!   orders the names in each group.
 //!
 //!   `/characters/main` takes only a POST, from those buttons, with the character in its
 //!   form body (`character=<id>`). Like the logout it is refused 403 unless its Origin is
@@ -68,6 +72,15 @@
 //!   The session's name is the main's, which a removal never changes, so nothing is
 //!   renamed.
 //!
+//!   `/characters/label` is the same again: a POST from the characters page, refused 403
+//!   unless its Origin is the site's, then 400 unless the body names a character ID and
+//!   carries one `label` field that the label's rules take (users/label.zig: decoded from
+//!   the form, outer spaces trimmed, at most 32 code points and 128 bytes, no control or
+//!   bidirectional formatting character). After the session's lookup, the job sets the
+//!   label when the character is the user's (400 when it isn't, changing nothing), and an
+//!   empty one clears it; the browser goes to the characters page (303). Nothing is
+//!   renamed.
+//!
 //! Each waiting request is a small step machine in a fixed table: one wait per connection
 //! table entry, by the entry's index, so the server never runs out of them. A step sends one
 //! Valkey command, one exchange or one Postgres job and waits for its result under a tag
@@ -79,7 +92,7 @@
 //! EVE, a character another user holds or a user at the cap), 503 for anything that may work on a retry (Valkey,
 //! SSO or Postgres down or slow, the signing keys not loaded, every exchange or job in use,
 //! a link that lost a race), 405 for a method the route doesn't take, and 403 for a
-//! logout, a choice of main or a removal from another site. A wait still running
+//! logout, a choice of main, a removal or a label from another site. A wait still running
 //! `Settings.timeout_ns` after its request is answered 503; every step ends by itself well
 //! before (constants.zig), so this only catches a step that never ends. Every answer says Cache-Control: no-store, and
 //! every callback answer clears the login cookie but a 503 before the login was claimed,
@@ -179,6 +192,8 @@ pub const characters_path = "/characters";
 pub const choose_path = "/characters/main";
 /// Where the characters page's buttons post the character to remove.
 pub const remove_path = "/characters/remove";
+/// Where the characters page's forms post a character's label.
+pub const label_path = "/characters/label";
 /// How long a list job may run on its connection: its one statement.
 const list_timeout_ns = constants.postgres_query_timeout_ns;
 /// Where a wait's tag keeps its turn: above the 16 bits of its index.
@@ -228,7 +243,7 @@ comptime {
     assert(choices_max > 0 and choices_max <= std.math.maxInt(u8));
 }
 
-pub const Route = enum(u8) { login, callback, home, logout, characters, choose_main, remove_character };
+pub const Route = enum(u8) { login, callback, home, logout, characters, choose_main, remove_character, label_character };
 
 pub const SettingsError = authorize.SettingsError || error{
     ClientSecretEmpty,
@@ -236,7 +251,7 @@ pub const SettingsError = authorize.SettingsError || error{
     /// The secret holds a character other than a letter, a digit, `-`, `.`, `_` or `~`.
     ClientSecretInvalid,
     /// The callback URL's path is "/", "/login", "/logout", "/characters", "/characters/main",
-    /// "/characters/remove", or holds a character other
+    /// "/characters/remove", "/characters/label", or holds a character other
     /// than a letter, a digit, `/`, `-`, `.`, `_` or `~`, or a "." segment: no request
     /// could reach it.
     CallbackPathInvalid,
@@ -294,7 +309,7 @@ fn callbackPath(url: []const u8) SettingsError![]const u8 {
     const end = std.mem.findScalar(u8, rest, '?') orelse rest.len;
     if (end < start) return error.CallbackPathInvalid; // A query before any path.
     const path = rest[start..end];
-    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path, remove_path };
+    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path, remove_path, label_path };
     for (taken) |route_path| if (std.mem.eql(u8, path, route_path)) return error.CallbackPathInvalid;
     for (path, 0..) |byte, index| {
         if (byte != '/' and !isUnreserved(byte)) return error.CallbackPathInvalid;
@@ -348,8 +363,8 @@ pub const Step = enum(u8) {
     ending,
     /// `/characters`: the user's characters being read from Postgres.
     listing,
-    /// `/characters/main` or `/characters/remove`: the chosen character being made the main,
-    /// or removed, in Postgres.
+    /// `/characters/main`, `/characters/remove` or `/characters/label`: the chosen character
+    /// being made the main, removed or labelled, in Postgres.
     choosing,
     /// `/characters/main`: the session taking the new main's name, keeping its expiry.
     renaming,
@@ -368,7 +383,7 @@ pub const Answer = enum(u8) {
     not_allowed,
     /// 200: the page, naming the session's character if the wait holds one.
     page,
-    /// 403: a logout, a choice of main or a removal whose Origin isn't the site's.
+    /// 403: a logout, a choice of main, a removal or a label whose Origin isn't the site's.
     forbidden,
     /// 303 home, clearing the session's cookie: logged out.
     redirect_out,
@@ -376,7 +391,7 @@ pub const Answer = enum(u8) {
     characters_page,
     /// 303 home: no session to list characters for; the cookie goes if it named none.
     see_home,
-    /// 303 to the characters page: the main is chosen, or the character removed.
+    /// 303 to the characters page: the main is chosen, the character removed or labelled.
     see_characters,
     /// 503: something that may work on a retry failed.
     unavailable,
@@ -398,8 +413,10 @@ const Wait = struct {
     descending: bool = false,
     /// The characters page: the list slot it holds once its job ended, until released.
     listing: ?u8 = null,
-    /// A choice of main or a removal: the character it names.
+    /// A choice of main, a removal or a label: the character it names.
     chosen: u64 = 0,
+    /// A label: the label it sets, checked; empty clears it.
+    label: users.label.Label = .{},
     /// The callback's request named a session (`old_session`) to delete before the new one.
     replaces: bool = false,
     /// The name of the session's main, for the page; 0 when there is no session. A
@@ -514,6 +531,7 @@ pub const Counts = struct {
     characters: u64 = 0,
     choices: u64 = 0,
     removals: u64 = 0,
+    labels: u64 = 0,
     sessions: u64 = 0,
     refused: u64 = 0,
     unavailable: u64 = 0,
@@ -710,6 +728,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (std.mem.eql(u8, path, characters_path)) return .characters;
             if (std.mem.eql(u8, path, choose_path)) return .choose_main;
             if (std.mem.eql(u8, path, remove_path)) return .remove_character;
+            if (std.mem.eql(u8, path, label_path)) return .label_character;
             if (std.mem.eql(u8, path, self.settings.callback_path)) return .callback;
             return null;
         }
@@ -733,6 +752,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .characters => self.counts.characters += 1,
                 .choose_main => self.counts.choices += 1,
                 .remove_character => self.counts.removals += 1,
+                .label_character => self.counts.labels += 1,
             }
             wait.head = request.method == .head;
             if (!methodAllowed(route, request.method)) {
@@ -743,7 +763,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .home => self.startHome(index, request, now),
                 .logout => self.startLogout(index, request, now),
                 .characters => self.startCharacters(index, request, now),
-                .choose_main, .remove_character => self.startChoice(index, request, body, now),
+                .choose_main, .remove_character, .label_character => self.startChoice(index, request, body, now),
             }
             assert(wait.step != .free);
             return wait.step == .answered;
@@ -850,14 +870,15 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             return std.ascii.eqlIgnoreCase(origin, self.settings.origin);
         }
 
-        /// `/characters/main` or `/characters/remove`, posted with `character=<id>` from the
-        /// characters page (a removal with `confirm=yes` too): refused unless the Origin is
-        /// the site's, 400 for a character that can't be an ID or a removal not confirmed,
-        /// home at once when no session cookie names a session, or else the session's
-        /// lookup, for its user.
+        /// `/characters/main`, `/characters/remove` or `/characters/label`, posted with
+        /// `character=<id>` from the characters page (a removal with `confirm=yes` too, a
+        /// label with `label=<text>`): refused unless the Origin is the site's, 400 for a
+        /// character that can't be an ID, a removal not confirmed or a label the rules
+        /// refuse, home at once when no session cookie names a session, or else the
+        /// session's lookup, for its user.
         fn startChoice(self: *Self, index: u32, request: *const http_request.Request, body: []const u8, now: u64) void {
             const wait = &self.waits[index];
-            assert(wait.route == .choose_main or wait.route == .remove_character);
+            assert(wait.route == .choose_main or wait.route == .remove_character or wait.route == .label_character);
             assert(wait.step == .free and wait.chosen == 0 and !wait.clear_session);
             if (!self.sameOrigin(request)) return self.settle(wait, .forbidden);
             // The form's body, as a browser encodes it: "character=<digits>", and for a
@@ -867,6 +888,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (wait.route == .remove_character) {
                 const confirm = (queryValue(body, "confirm") catch null) orelse return self.settle(wait, .refused);
                 if (!std.mem.eql(u8, confirm, "yes")) return self.settle(wait, .refused);
+            }
+            if (wait.route == .label_character) {
+                // The one field a pilot types: escapes allowed, decoded by the label's rules.
+                const encoded = (formValue(body, "label") catch null) orelse return self.settle(wait, .refused);
+                wait.label = users.label.fromForm(encoded) catch return self.settle(wait, .refused);
             }
             const found = session.idFromCookies(request.header("Cookie") orelse "") catch {
                 wait.clear_session = true;
@@ -1098,7 +1124,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         /// list or choice, or home when there is none, clearing the cookie.
         fn onUserLookup(self: *Self, index: u32, result: commands.Result, now: u64) void {
             const wait = &self.waits[index];
-            assert(wait.route == .characters or wait.route == .choose_main or wait.route == .remove_character);
+            assert(wait.route == .characters or wait.route == .choose_main or
+                wait.route == .remove_character or wait.route == .label_character);
             assert(wait.step == .looking_up);
             assert(wait.tag == 0 and wait.listing == null);
             const found = session.holderOf(result) catch |err| switch (err) {
@@ -1115,7 +1142,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.step == .listing or wait.step == .answered);
         }
 
-        /// Submits the job that makes the wait's character its user's main, or removes it.
+        /// Submits the job that makes the wait's character its user's main, removes it, or
+        /// labels it.
         fn startChoosing(self: *Self, index: u32, now: u64) void {
             const wait = &self.waits[index];
             assert(wait.step == .looking_up and wait.tag == 0);
@@ -1126,8 +1154,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 if (choice.tag == null) break at;
             } else return self.finish(index, .unavailable);
             const choice = &self.choices[slot];
-            const action: choose_type.Action = if (wait.route == .remove_character) .remove else .make_main;
-            choice.job = .init(action, wait.user, wait.chosen);
+            choice.job = switch (wait.route) {
+                .choose_main => .init(.make_main, wait.user, wait.chosen),
+                .remove_character => .init(.remove, wait.user, wait.chosen),
+                .label_character => .initLabel(wait.user, wait.chosen, &wait.label),
+                else => unreachable, // onUserLookup starts a choice only for these.
+            };
             const tag = self.nextTag(index);
             storage.submitTimed(tag, choice.job.exchange(), now, list_timeout_ns) catch |err| switch (err) {
                 error.QueueFull => return self.finish(index, .unavailable),
@@ -1139,8 +1171,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         }
 
         /// Hands the end of the choice in `slot` to its wait, if it still waits: the session
-        /// renamed for the new main, the characters page after a removal, a refusal for a
-        /// character the statement couldn't act on, or a retry.
+        /// renamed for the new main, the characters page after a removal or a label, a
+        /// refusal for a character the statement couldn't act on, or a retry.
         fn onChosen(self: *Self, slot: usize, now: u64) void {
             const choice = &self.choices[slot];
             const tag = choice.tag.?;
@@ -1151,15 +1183,16 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const index = self.waitOf(tag) orelse return;
             const wait = &self.waits[index];
             assert(wait.step == .choosing);
-            assert(wait.route == .choose_main or wait.route == .remove_character);
+            assert(wait.route == .choose_main or wait.route == .remove_character or wait.route == .label_character);
             wait.tag = 0;
             // Postgres down, slow or refusing: a retry may work.
             if (!ended_well) return self.finish(index, .unavailable);
             // A character that isn't the user's, or for a removal their main: nothing changed.
             if (!job.chosen()) return self.finish(index, .refused);
             assert((job.action == .remove) == (wait.route == .remove_character));
-            // A removal leaves the main, and so the session's name, as it was.
-            if (job.action == .remove) return self.finish(index, .see_characters);
+            assert((job.action == .set_label) == (wait.route == .label_character));
+            // A removal or a label leaves the main, and so the session's name, as it was.
+            if (job.action != .make_main) return self.finish(index, .see_characters);
             const name = job.nameSlice();
             const command = session.rename(wait.key[0..session.key_len], wait.user, name, &wait.value_text);
             self.send(index, .renaming, command, now);
@@ -1620,12 +1653,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
 }
 
 /// Whether `route` takes `method`: the login and the callback GET, the pages GET and HEAD,
-/// and the logout, the choice of main and the removal POST, from their forms.
+/// and the logout, the choice of main, the removal and the label POST, from their forms.
 fn methodAllowed(route: Route, method: http_request.Method) bool {
     const allowed = switch (route) {
         .login, .callback => method == .get,
         .home, .characters => method == .get or method == .head,
-        .logout, .choose_main, .remove_character => method == .post,
+        .logout, .choose_main, .remove_character, .label_character => method == .post,
     };
     // A 405 names exactly the methods the route takes.
     assert(allowed == listsMethod(allowedMethods(route), method));
@@ -1655,10 +1688,11 @@ fn allowedMethods(route: Route) []const u8 {
     const methods: []const u8 = switch (route) {
         .login, .callback => "GET",
         .home, .characters => "GET, HEAD",
-        .logout, .choose_main, .remove_character => "POST",
+        .logout, .choose_main, .remove_character, .label_character => "POST",
     };
     // The form routes take only POST; every other route takes GET and never POST.
-    const form = route == .logout or route == .choose_main or route == .remove_character;
+    const form = route == .logout or route == .choose_main or route == .remove_character or
+        route == .label_character;
     assert(listsMethod(methods, .get) != form);
     assert(listsMethod(methods, .post) == form);
     return methods;
@@ -1749,14 +1783,25 @@ const characters_none = html.markup(
 );
 const characters_list_start = html.markup("<ul>\n");
 const characters_main_start = html.markup("<li><strong>");
-const characters_main_end = html.markup("</strong> (main)</li>\n");
+const characters_main_end = html.markup("</strong> (main)");
 const characters_alt_start = html.markup("<li>");
 const characters_choose_start = html.markup(" <form method=\"post\" action=\"/characters/main\"><button type=\"submit\" name=\"character\"");
 const characters_choose_end = html.markup(">Make main</button></form>");
 const characters_remove_start = html.markup(" <form method=\"post\" action=\"/characters/remove\">" ++
     "<label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required> Confirm</label> " ++
     "<button type=\"submit\" name=\"character\"");
-const characters_remove_end = html.markup(">Remove</button></form></li>\n");
+const characters_remove_end = html.markup(">Remove</button></form>");
+const characters_label_start = html.markup(" <form method=\"post\" action=\"/characters/label\">" ++
+    "<input type=\"hidden\" name=\"character\"");
+// No maxlength: a browser counts it in UTF-16 units, not the code points the rules count.
+const characters_label_middle = html.markup("><input name=\"label\" aria-label=\"Account label\"");
+const characters_label_end = html.markup("> <button type=\"submit\">Set label</button></form>");
+const characters_row_end = html.markup("</li>\n");
+/// A label group's heading, written before its first row after the main.
+const characters_group_start = html.markup("<li><h2>");
+const characters_group_end = html.markup("</h2></li>\n");
+/// The heading of the group with no label, once a labelled group came before it.
+const characters_group_none = html.markup("<li><h2>No label</h2></li>\n");
 /// Digits in the largest character ID, an int8 above zero.
 const character_digits_max: u32 = 19;
 const characters_list_end = html.markup("</ul>\n");
@@ -1767,13 +1812,38 @@ const characters_end = html.markup(
     \\</html>
     \\
 );
-/// The longest row: an alt's markup with its two buttons, each with the longest ID, and the
-/// longest name with every byte escaped at its longest.
-const characters_row_size_max: u32 = characters_alt_start.trusted_bytes.len +
+/// A label written into a page at its longest. Only ASCII bytes are escaped, each to at
+/// most `escape_expansion_max` bytes, and every other code point takes 2 to 4 bytes, left
+/// as they are. With `a` ASCII code points of at most `code_points_max`, the rest come to
+/// at most 4 * (code_points_max - a) bytes, so the label writes at most
+/// 6a + 4 * (code_points_max - a) bytes: at most `code_points_max` escaped at the longest,
+/// which also covers `size_max` unescaped.
+const label_escaped_max: u32 = users.label.code_points_max * html.render.escape_expansion_max;
+
+comptime {
+    // The bound above: no byte past ASCII is escaped, and a label's bytes fit it unescaped.
+    for (0x80..0x100) |byte| assert(html.render.escapedLength(&.{@as(u8, @intCast(byte))}) == 1);
+    assert(html.render.escape_expansion_max >= 4);
+    assert(users.label.size_max <= label_escaped_max);
+}
+/// The label form at its longest: the longest ID and the longest label.
+const characters_label_size_max: u32 = characters_label_start.trusted_bytes.len +
+    characters_label_middle.trusted_bytes.len + characters_label_end.trusted_bytes.len +
+    2 * " value=\"\"".len + character_digits_max + label_escaped_max;
+/// The longest group heading: the longest label, escaped.
+const characters_group_size_max: u32 = @max(
+    characters_group_start.trusted_bytes.len + label_escaped_max + characters_group_end.trusted_bytes.len,
+    characters_group_none.trusted_bytes.len,
+);
+/// The longest row: a heading of its own group, then an alt's markup with its three forms,
+/// each with the longest ID, the longest label, and the longest name with every byte
+/// escaped at its longest.
+const characters_row_size_max: u32 = characters_group_size_max + characters_alt_start.trusted_bytes.len +
     users.name_size_max * html.render.escape_expansion_max +
     characters_choose_start.trusted_bytes.len + characters_choose_end.trusted_bytes.len +
     characters_remove_start.trusted_bytes.len + characters_remove_end.trusted_bytes.len +
-    2 * (" value=\"\"".len + character_digits_max);
+    2 * (" value=\"\"".len + character_digits_max) + characters_label_size_max +
+    characters_row_end.trusted_bytes.len;
 /// The longest characters page: its fixed parts, the longer sort link, and every row at
 /// its longest.
 const characters_page_size_max: u32 = characters_start.trusted_bytes.len +
@@ -1782,6 +1852,7 @@ const characters_page_size_max: u32 = characters_start.trusted_bytes.len +
     characters_list_end.trusted_bytes.len + characters_end.trusted_bytes.len;
 
 comptime {
+    // The main's row, which has no heading of its own, is never longer than an alt's.
     assert(characters_main_start.trusted_bytes.len + characters_main_end.trusted_bytes.len <=
         characters_alt_start.trusted_bytes.len + characters_choose_start.trusted_bytes.len + characters_choose_end.trusted_bytes.len +
             characters_remove_start.trusted_bytes.len + characters_remove_end.trusted_bytes.len);
@@ -1792,8 +1863,9 @@ comptime {
 }
 
 /// Writes the characters page into `buffer`: each of `rows` in order, the main marked and
-/// every other with buttons that make it the main or remove it, every name escaped, with a link that
-/// sorts the other way.
+/// every other with buttons that make it the main or remove it, each with a form that sets
+/// its label, the rows after the main under a heading per label group, every name and
+/// label escaped, with a link that sorts the other way.
 fn renderCharacters(buffer: []u8, rows: []const users.Listed, descending: bool) html.render.Error![]const u8 {
     assert(buffer.len == characters_page_size_max);
     assert(rows.len <= users.characters_per_user_max);
@@ -1804,7 +1876,11 @@ fn renderCharacters(buffer: []u8, rows: []const users.Listed, descending: bool) 
         try writer.raw(characters_none);
     } else {
         try writer.raw(characters_list_start);
-        for (rows) |*row| try renderRow(&writer, row);
+        for (rows, 0..) |*row, at| {
+            const previous: ?*const users.Listed = if (at == 0 or rows[at - 1].main) null else &rows[at - 1];
+            if (!row.main) try renderGroup(&writer, row, previous);
+            try renderRow(&writer, row);
+        }
         try writer.raw(characters_list_end);
     }
     try writer.raw(characters_end);
@@ -1813,26 +1889,73 @@ fn renderCharacters(buffer: []u8, rows: []const users.Listed, descending: bool) 
     return written;
 }
 
-/// Writes one row of the characters page: the main marked, or an alt with its two buttons.
+/// Writes the heading of `row`'s label group when it starts one: its label, or "No label"
+/// when a labelled group came before. `previous` is the row before it, unless that was the
+/// main or there was none. Rows come grouped (users/list.zig), those with no label last.
+fn renderGroup(writer: *html.Writer, row: *const users.Listed, previous: ?*const users.Listed) html.render.Error!void {
+    assert(!row.main);
+    assert(previous == null or !previous.?.main);
+    if (previous) |before| {
+        if (before.label.eql(&row.label)) return;
+    } else if (row.label.len == 0) return; // Every row after the main has no label.
+    if (row.label.len == 0) return writer.raw(characters_group_none);
+    try writer.raw(characters_group_start);
+    try writer.text(row.label.slice());
+    try writer.raw(characters_group_end);
+}
+
+/// Writes one row of the characters page: the main marked, or an alt with its buttons;
+/// either with its label's form.
 fn renderRow(writer: *html.Writer, row: *const users.Listed) html.render.Error!void {
     assert(row.id > 0 and row.id <= std.math.maxInt(i64));
     assert(row.name_len > 0);
-    if (row.main) {
-        try writer.raw(characters_main_start);
-        try writer.text(row.nameSlice());
-        return writer.raw(characters_main_end);
-    }
-    try writer.raw(characters_alt_start);
-    try writer.text(row.nameSlice());
     var digits: [character_digits_max]u8 = undefined;
     // Digits only: nothing in them for the writer to escape.
     const id = std.fmt.bufPrint(&digits, "{d}", .{row.id}) catch unreachable;
-    try writer.raw(characters_choose_start);
+    if (row.main) {
+        try writer.raw(characters_main_start);
+        try writer.text(row.nameSlice());
+        try writer.raw(characters_main_end);
+    } else {
+        try writer.raw(characters_alt_start);
+        try writer.text(row.nameSlice());
+        try writer.raw(characters_choose_start);
+        try writer.attribute("value", id);
+        try writer.raw(characters_choose_end);
+        try writer.raw(characters_remove_start);
+        try writer.attribute("value", id);
+        try writer.raw(characters_remove_end);
+    }
+    try writer.raw(characters_label_start);
     try writer.attribute("value", id);
-    try writer.raw(characters_choose_end);
-    try writer.raw(characters_remove_start);
-    try writer.attribute("value", id);
-    try writer.raw(characters_remove_end);
+    try writer.raw(characters_label_middle);
+    try writer.attribute("value", row.label.slice());
+    try writer.raw(characters_label_end);
+    try writer.raw(characters_row_end);
+}
+
+test "login: the longest labels write within the page's bound for one" {
+    const longest = comptime [_][]const u8{
+        repeatText("\"", 32),       repeatText("&", 32),                                 repeatText("\u{1F680}", 32),
+        repeatText("\u{00E9}", 32), repeatText("\"", 16) ++ repeatText("\u{1F680}", 16),
+    };
+    for (longest) |text| {
+        const label = try users.label.parse(text);
+        try std.testing.expect(html.render.escapedLength(label.slice()) <= label_escaped_max);
+    }
+    try std.testing.expectEqual(@as(u64, label_escaped_max), html.render.escapedLength(comptime repeatText("\"", 32)));
+}
+
+/// `count` copies of `unit`, for tests.
+fn repeatText(comptime unit: []const u8, comptime count: u32) []const u8 {
+    comptime assert(count > 0);
+    comptime assert(unit.len > 0);
+    const result = comptime filled: {
+        var bytes: [unit.len * count]u8 = undefined;
+        for (0..count) |index| @memcpy(bytes[index * unit.len ..][0..unit.len], unit);
+        break :filled bytes;
+    };
+    return &result;
 }
 
 /// The character a choice of main names: an int8 above zero in plain decimal, with no sign
@@ -1854,6 +1977,30 @@ test "login: a choice of main names a character as plain decimal, an int8 above 
     try std.testing.expectEqual(@as(?u64, std.math.maxInt(i64)), characterOf("9223372036854775807"));
     const refused = [_][]const u8{ "", "0", "01", "-1", "+1", "1a", " 1", "9223372036854775808", "99999999999999999999", "1.0" };
     for (refused) |text| try std.testing.expectEqual(@as(?u64, null), characterOf(text));
+}
+
+/// The raw value of `name` in a form body ("a=1&b=2"), escapes and all, or null when it
+/// isn't there; a value named twice is an error. The caller decodes it.
+fn formValue(body: []const u8, comptime name: []const u8) error{QueryInvalid}!?[]const u8 {
+    assert(body.len <= constants.http_request_size_max);
+    assert(name.len > 0);
+    var found: ?[]const u8 = null;
+    var pairs = std.mem.splitScalar(u8, body, '&');
+    var count: u32 = 0;
+    while (pairs.next()) |pair| : (count += 1) {
+        assert(count <= body.len);
+        if (!std.mem.startsWith(u8, pair, name ++ "=")) continue;
+        if (found != null) return error.QueryInvalid;
+        found = pair[name.len + 1 ..];
+    }
+    return found;
+}
+
+test "login: a form value keeps its escapes, and one named twice is refused" {
+    try std.testing.expectEqualStrings("A%26B+C", (try formValue("character=1&label=A%26B+C", "label")).?);
+    try std.testing.expectEqualStrings("", (try formValue("label=&character=1", "label")).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), try formValue("character=1&labels=x", "label"));
+    try std.testing.expectError(error.QueryInvalid, formValue("label=a&label=b", "label"));
 }
 
 /// Writes "Basic " and base64 of "id:secret" (RFC 6749, section 2.3.1: both are unreserved
