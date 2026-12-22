@@ -45,22 +45,11 @@ comptime {
     assert(text_size_max > 0 and text_size_max <= std.math.maxInt(u8));
 }
 
-/// A group's kind, stored as its name.
+/// A group's kind, stored as its name (src/storage/groups.zig).
 pub const Kind = enum(u8) {
     open,
     request,
     hidden,
-
-    /// The kind `text` names, as stored; null for any other text.
-    pub fn parse(text: []const u8) ?Kind {
-        assert(text.len <= constants.http_request_size_max);
-        var found: ?Kind = null;
-        inline for (comptime std.enums.values(Kind)) |kind| {
-            if (std.mem.eql(u8, text, @tagName(kind))) found = kind;
-        }
-        assert(found == null or std.mem.eql(u8, text, @tagName(found.?)));
-        return found;
-    }
 };
 
 /// How one person stands to one group.
@@ -165,8 +154,9 @@ pub const Text = Bounded(text_size_max);
 pub fn parseName(text: []const u8) TextError!Name {
     const name = try parseBounded(Name, text);
     if (name.len == 0) return error.NameEmpty;
-    assert(name.len <= name_size_max);
-    assert(name.slice().len > 0);
+    // Trimming only shortens: what is kept fits in what was given.
+    assert(name.len <= text.len);
+    assert(name.bytes[0] != ' ');
     return name;
 }
 
@@ -274,15 +264,6 @@ test "groups: a hidden group takes no one but by the permission, and a leader de
     try testing.expect(allows(.remove, .hidden, admin, .leader) and !allows(.remove, .open, member, .member));
     try testing.expect(!allows(.ask, .request, .{ .standing = .member, .admin = true }, null));
     try testing.expect(allows(.join, .open, .{ .standing = .asking, .admin = false }, null));
-}
-
-test "groups: kinds parse from their stored names and nothing else" {
-    try testing.expectEqual(@as(?Kind, .open), Kind.parse("open"));
-    try testing.expectEqual(@as(?Kind, .request), Kind.parse("request"));
-    try testing.expectEqual(@as(?Kind, .hidden), Kind.parse("hidden"));
-    for ([_][]const u8{ "", "Open", "open ", "hide", "requests" }) |text| {
-        try testing.expectEqual(@as(?Kind, null), Kind.parse(text));
-    }
 }
 
 test "groups: a name is trimmed, 1 to its longest, and refuses what a label refuses" {

@@ -68,7 +68,9 @@ const groups_lock: u32 = 4_732_819;
 
 /// Migration 8. The checks repeat the app's text rules (src/access/groups.zig) on length,
 /// trimming and control characters; a name is unique ignoring case. Members and requests
-/// go with their group and their user.
+/// go with their group and their user. Making a group hidden deletes its waiting requests
+/// in a trigger, which runs once the edit holds the group's row and reads afresh, so a
+/// request an ask committed while the edit waited is deleted too.
 pub const schema_sql = std.fmt.comptimePrint(
     \\CREATE TABLE groups (
     \\    id int8 GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -126,7 +128,15 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\CREATE TRIGGER group_members_places BEFORE INSERT ON group_members
     \\    FOR EACH ROW EXECUTE FUNCTION group_places_check();
     \\CREATE TRIGGER group_requests_places BEFORE INSERT ON group_requests
-    \\    FOR EACH ROW EXECUTE FUNCTION group_places_check()
+    \\    FOR EACH ROW EXECUTE FUNCTION group_places_check();
+    \\CREATE FUNCTION groups_hidden_drop() RETURNS trigger LANGUAGE plpgsql AS $drop$
+    \\BEGIN
+    \\    DELETE FROM group_requests WHERE group_id = NEW.id;
+    \\    RETURN NULL;
+    \\END
+    \\$drop$;
+    \\CREATE TRIGGER groups_hidden AFTER UPDATE OF kind ON groups
+    \\    FOR EACH ROW WHEN (NEW.kind = 'hidden') EXECUTE FUNCTION groups_hidden_drop()
 , .{
     name_size_max,       text_size_max,        text_size_max,
     isolation_sqlstate,  groups_lock,          groups_max,
@@ -197,6 +207,14 @@ fn leaderOf(comptime group: []const u8) []const u8 {
     return "EXISTS (SELECT 1 FROM group_members l WHERE l.group_id = " ++ group ++ " AND l.user_id = $1 AND l.leader FOR SHARE)";
 }
 
+/// Whether the group shows to the actor ($1), as `rules.allows(.see, ...)` says: not hidden,
+/// or the actor is in it, or (`admin`) holds the permission. A group that doesn't show is
+/// answered as not found, so its ID tells an outsider nothing.
+fn visible(comptime admin: bool) []const u8 {
+    return "(" ++ (if (admin) "$2 OR " else "") ++ "kind <> 'hidden' OR EXISTS (SELECT 1 FROM group_members v " ++
+        "WHERE v.group_id = groups.id AND v.user_id = $1))";
+}
+
 const per_group = "'group ' || group_id";
 const named = "'group ' || id || ' ' || name";
 
@@ -207,54 +225,53 @@ const sql = struct {
         "made AS (INSERT INTO groups (name, description, kind) SELECT $3, $4, $5 FROM group_create RETURNING id, name), " ++
         logged("create", "made", "NULL", named) ++
         "SELECT true, $2, coalesce((SELECT id FROM made), 0)::int8";
-    const edit = "WITH group_edit AS (SELECT id FROM groups WHERE id = $3), ok AS (SELECT id FROM group_edit WHERE $2), " ++
+    const edit = "WITH group_edit AS (SELECT id FROM groups WHERE id = $3 AND " ++ visible(true) ++ "), ok AS (SELECT id FROM group_edit WHERE $2), " ++
         "edited AS (UPDATE groups e SET name = $4, description = $5, kind = $6 FROM ok WHERE e.id = ok.id RETURNING e.id, e.name, e.kind), " ++
-        "dropped AS (DELETE FROM group_requests r USING edited e WHERE r.group_id = e.id AND e.kind = 'hidden'), " ++
         logged("edit", "edited", "NULL", named) ++ answer("group_edit", "logged");
-    const delete = "WITH group_delete AS (SELECT id FROM groups WHERE id = $3), ok AS (SELECT id FROM group_delete WHERE $2), " ++
+    const delete = "WITH group_delete AS (SELECT id FROM groups WHERE id = $3 AND " ++ visible(true) ++ "), ok AS (SELECT id FROM group_delete WHERE $2), " ++
         "gone AS (DELETE FROM groups d USING ok WHERE d.id = ok.id RETURNING d.id, d.name), " ++
         logged("delete", "gone", "NULL", named) ++ answer("group_delete", "logged");
-    const join = "WITH group_join AS (SELECT id, kind FROM groups WHERE id = $2), ok AS (SELECT id FROM group_join WHERE kind = 'open'), " ++
+    const join = "WITH group_join AS (SELECT id, kind FROM groups WHERE id = $2 AND " ++ visible(false) ++ " FOR SHARE), ok AS (SELECT id FROM group_join WHERE kind = 'open'), " ++
         "cleared AS (DELETE FROM group_requests r USING ok WHERE r.group_id = ok.id AND r.user_id = $1), " ++
         "joined AS (INSERT INTO group_members (group_id, user_id) SELECT id, $1 FROM ok WHERE NOT EXISTS " ++
         "(SELECT 1 FROM group_members m WHERE m.group_id = ok.id AND m.user_id = $1) ON CONFLICT DO NOTHING RETURNING group_id, user_id), " ++
         logged("join", "joined", "user_id", per_group) ++ answer("group_join", "logged");
-    const ask = "WITH group_ask AS (SELECT id, kind FROM groups WHERE id = $2), ok AS (SELECT id FROM group_ask g WHERE kind = 'request' " ++
+    const ask = "WITH group_ask AS (SELECT id, kind FROM groups WHERE id = $2 AND " ++ visible(false) ++ " FOR SHARE), ok AS (SELECT id FROM group_ask g WHERE kind = 'request' " ++
         "AND NOT EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = g.id AND m.user_id = $1)), " ++
         "asked AS (INSERT INTO group_requests (group_id, user_id, note) SELECT id, $1, $3 FROM ok WHERE NOT EXISTS " ++
         "(SELECT 1 FROM group_requests r WHERE r.group_id = ok.id AND r.user_id = $1) ON CONFLICT DO NOTHING RETURNING group_id) " ++
         answer("group_ask", "asked");
-    const cancel = "WITH group_cancel AS (SELECT id FROM groups WHERE id = $2), ok AS (SELECT id FROM group_cancel), " ++
+    const cancel = "WITH group_cancel AS (SELECT id FROM groups WHERE id = $2 AND " ++ visible(false) ++ "), ok AS (SELECT id FROM group_cancel), " ++
         "gone AS (DELETE FROM group_requests r USING ok WHERE r.group_id = ok.id AND r.user_id = $1 RETURNING r.group_id) " ++
         answer("group_cancel", "gone");
-    const leave = "WITH group_leave AS (SELECT id FROM groups WHERE id = $2), ok AS (SELECT id FROM group_leave), " ++
+    const leave = "WITH group_leave AS (SELECT id FROM groups WHERE id = $2 AND " ++ visible(false) ++ "), ok AS (SELECT id FROM group_leave), " ++
         "gone AS (DELETE FROM group_members m USING ok WHERE m.group_id = ok.id AND m.user_id = $1 RETURNING m.group_id, m.user_id), " ++
         logged("leave", "gone", "user_id", per_group) ++ answer("group_leave", "logged");
-    const approve = "WITH group_approve AS (SELECT id, kind FROM groups WHERE id = $3), " ++
+    const approve = "WITH group_approve AS (SELECT id, kind FROM groups WHERE id = $3 AND " ++ visible(true) ++ " FOR SHARE), " ++
         "ok AS (SELECT id FROM group_approve g WHERE kind <> 'hidden' AND ($2 OR " ++ leaderOf("g.id") ++ ")), " ++
         "taken AS (DELETE FROM group_requests r USING ok WHERE r.group_id = ok.id AND r.user_id = $4 RETURNING r.group_id, r.user_id), " ++
         "joined AS (INSERT INTO group_members (group_id, user_id) SELECT group_id, user_id FROM taken t WHERE NOT EXISTS " ++
         "(SELECT 1 FROM group_members m WHERE m.group_id = t.group_id AND m.user_id = t.user_id) ON CONFLICT DO NOTHING RETURNING group_id, user_id), " ++
         logged("approve", "joined", "user_id", per_group) ++ answer("group_approve", "logged");
-    const refuse = "WITH group_refuse AS (SELECT id, kind FROM groups WHERE id = $3), " ++
+    const refuse = "WITH group_refuse AS (SELECT id, kind FROM groups WHERE id = $3 AND " ++ visible(true) ++ "), " ++
         "ok AS (SELECT id FROM group_refuse g WHERE kind <> 'hidden' AND ($2 OR " ++ leaderOf("g.id") ++ ")), " ++
         "gone AS (DELETE FROM group_requests r USING ok WHERE r.group_id = ok.id AND r.user_id = $4 RETURNING r.group_id, r.user_id), " ++
         logged("refuse", "gone", "user_id", per_group) ++ answer("group_refuse", "logged");
-    const add = "WITH group_add AS (SELECT id FROM groups WHERE id = $3), ok AS (SELECT id FROM group_add WHERE $2), " ++
+    const add = "WITH group_add AS (SELECT id FROM groups WHERE id = $3 AND " ++ visible(true) ++ "), ok AS (SELECT id FROM group_add WHERE $2), " ++
         "cleared AS (DELETE FROM group_requests r USING ok WHERE r.group_id = ok.id AND r.user_id = $4), " ++
         "added AS (INSERT INTO group_members (group_id, user_id) SELECT id, $4 FROM ok WHERE NOT EXISTS " ++
         "(SELECT 1 FROM group_members m WHERE m.group_id = ok.id AND m.user_id = $4) ON CONFLICT DO NOTHING RETURNING group_id, user_id), " ++
         logged("add", "added", "user_id", per_group) ++ answer("group_add", "logged");
-    const remove = "WITH group_remove AS (SELECT id FROM groups WHERE id = $3), ok AS (SELECT id FROM group_remove g WHERE $2 OR (" ++
+    const remove = "WITH group_remove AS (SELECT id FROM groups WHERE id = $3 AND " ++ visible(true) ++ "), ok AS (SELECT id FROM group_remove g WHERE $2 OR (" ++
         leaderOf("g.id") ++ " AND NOT EXISTS (SELECT 1 FROM group_members t WHERE t.group_id = g.id AND t.user_id = $4 AND t.leader))), " ++
         "gone AS (DELETE FROM group_members m USING ok WHERE m.group_id = ok.id AND m.user_id = $4 AND ($2 OR NOT m.leader) " ++
         "RETURNING m.group_id, m.user_id), " ++
         logged("remove", "gone", "user_id", per_group) ++ answer("group_remove", "logged");
-    const lead = "WITH group_lead AS (SELECT id FROM groups WHERE id = $3), ok AS (SELECT id FROM group_lead WHERE $2), " ++
+    const lead = "WITH group_lead AS (SELECT id FROM groups WHERE id = $3 AND " ++ visible(true) ++ "), ok AS (SELECT id FROM group_lead WHERE $2), " ++
         "made AS (UPDATE group_members m SET leader = true FROM ok WHERE m.group_id = ok.id AND m.user_id = $4 AND NOT m.leader " ++
         "RETURNING m.group_id, m.user_id), " ++
         logged("leader_give", "made", "user_id", per_group) ++ answer("group_lead", "logged");
-    const unlead = "WITH group_unlead AS (SELECT id FROM groups WHERE id = $3), ok AS (SELECT id FROM group_unlead WHERE $2), " ++
+    const unlead = "WITH group_unlead AS (SELECT id FROM groups WHERE id = $3 AND " ++ visible(true) ++ "), ok AS (SELECT id FROM group_unlead WHERE $2), " ++
         "made AS (UPDATE group_members m SET leader = false FROM ok WHERE m.group_id = ok.id AND m.user_id = $4 AND m.leader " ++
         "RETURNING m.group_id, m.user_id), " ++
         logged("leader_take", "made", "user_id", per_group) ++ answer("group_unlead", "logged");
@@ -303,19 +320,19 @@ pub const Change = struct {
     note: rules.Text = .{},
 
     pub fn initCreate(actor: UserId, admin: bool, name: *const rules.Name, description: *const rules.Text, kind: rules.Kind) Change {
-        assert(actor > 0 and actor <= std.math.maxInt(i64));
-        assert(name.len > 0);
+        assert(actor > 0 and name.len > 0);
+        assert(description.len <= text_size_max);
         return .{ .action = .create, .actor = actor, .admin = admin, .name = name.*, .description = description.*, .kind = kind };
     }
 
     pub fn initEdit(actor: UserId, admin: bool, group: GroupId, name: *const rules.Name, description: *const rules.Text, kind: rules.Kind) Change {
-        assert(actor > 0 and actor <= std.math.maxInt(i64));
-        assert(group > 0 and name.len > 0);
+        assert(actor > 0 and group > 0);
+        assert(name.len > 0 and description.len <= text_size_max);
         return .{ .action = .edit, .actor = actor, .admin = admin, .group = group, .name = name.*, .description = description.*, .kind = kind };
     }
 
     pub fn initDelete(actor: UserId, admin: bool, group: GroupId) Change {
-        assert(actor > 0 and actor <= std.math.maxInt(i64));
+        assert(actor > 0);
         assert(group > 0);
         return .{ .action = .delete, .actor = actor, .admin = admin, .group = group };
     }
@@ -405,8 +422,9 @@ pub const Refusal = enum(u8) {
     groups_full,
     /// The person holds `places_per_user_max` memberships and requests.
     places_full,
-    /// The person acted on isn't in Postgres.
-    user_missing,
+    /// The group, or the person who would join it or ask, left Postgres while the statement
+    /// ran: a foreign key found it gone.
+    gone,
     /// Anything else, such as a canceled statement.
     other,
 
@@ -415,7 +433,7 @@ pub const Refusal = enum(u8) {
             .{ .code = "23505", .refusal = .name_taken },
             .{ .code = groups_full_sqlstate, .refusal = .groups_full },
             .{ .code = places_full_sqlstate, .refusal = .places_full },
-            .{ .code = "23503", .refusal = .user_missing },
+            .{ .code = "23503", .refusal = .gone },
         };
         for (known) |each| {
             if (std.mem.eql(u8, sqlstate, each.code)) return each.refusal;
@@ -518,8 +536,10 @@ pub const Job = struct {
                     self.failure = error.QueryRefused;
                     return .{ .done = outcome_.status };
                 }
-                if (self.rows == 0) return self.fail(error.RowMissing);
+                // Every statement answers one row; none, though the statement ended well,
+                // leaves the connection usable.
                 self.done = true;
+                if (self.rows == 0) self.failure = error.RowMissing;
                 return .{ .done = outcome_.status };
             },
         }
@@ -572,7 +592,8 @@ test "groups: migration 8 repeats the app's limits, and the stand-in's copies ma
     try testing.expect(std.mem.find(u8, schema_sql, "AND group_id <> NEW.group_id) >= 256 THEN\n") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "USING ERRCODE = 'UG001'") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "USING ERRCODE = 'UG002'") != null);
-    try testing.expect(std.mem.endsWith(u8, schema_sql, "FOR EACH ROW EXECUTE FUNCTION group_places_check()"));
+    try testing.expect(std.mem.find(u8, schema_sql, "FOR EACH ROW EXECUTE FUNCTION group_places_check();\n") != null);
+    try testing.expect(std.mem.endsWith(u8, schema_sql, "FOR EACH ROW WHEN (NEW.kind = 'hidden') EXECUTE FUNCTION groups_hidden_drop()"));
     try testing.expectEqual(name_size_max, stand_in.group_name_size_max);
     try testing.expectEqual(text_size_max, stand_in.group_text_size_max);
     try testing.expectEqual(groups_max, stand_in.groups_max);
@@ -604,6 +625,11 @@ test "groups: every change but asking and cancelling writes its audit entry in i
         } else {
             try testing.expect(std.mem.find(u8, text, "audit_log") == null);
         }
+        // A group that doesn't show to the actor is not found, and the statements that
+        // let someone in lock the group's row, so an edit making it hidden waits for them.
+        try testing.expectEqual(action != .create, std.mem.find(u8, text, "kind <> 'hidden' OR EXISTS (SELECT 1 FROM group_members v") != null);
+        const enters = action == .join or action == .ask or action == .approve;
+        try testing.expectEqual(enters, std.mem.find(u8, text, "v.user_id = $1)) FOR SHARE)") != null);
         // A leader's role is read, and locked, by the statement that acts on it.
         const decides = action == .approve or action == .refuse or action == .remove;
         try testing.expectEqual(decides, std.mem.find(u8, text, "AND l.leader FOR SHARE)") != null);
@@ -665,22 +691,26 @@ const World = struct {
         return @intCast(world.store.newUser(main).?);
     }
 
-    /// Runs `change`; its outcome, or the failure's refusal.
-    fn run(world: *World, change: Change) !Job {
-        var job: Job = .init(&change);
-        runJob(&world.store, &world.groups, &job) catch {};
+    /// Runs `change` as `job`, which ends done: well, or refused by Postgres.
+    fn run(world: *World, change: *const Change, job: *Job) !void {
+        job.* = .init(change);
+        runJob(&world.store, &world.groups, job) catch |err| {
+            std.debug.print("groups job failed: {t}, {?}\n", .{ err, job.failure });
+            return err;
+        };
         try testing.expect(job.done);
-        return job;
     }
 
-    fn outcome(world: *World, change: Change) !Outcome {
-        const job = try world.run(change);
+    fn outcome(world: *World, change: *const Change) !Outcome {
+        var job: Job = undefined;
+        try world.run(change, &job);
         try testing.expectEqual(@as(?JobError, null), job.failure);
         return job.outcome();
     }
 
     fn create(world: *World, admin: UserId, name: []const u8, kind: rules.Kind) !GroupId {
-        const job = try world.run(.initCreate(admin, true, &(try rules.parseName(name)), &.{}, kind));
+        var job: Job = undefined;
+        try world.run(&.initCreate(admin, true, &(try rules.parseName(name)), &.{}, kind), &job);
         try testing.expectEqual(@as(?JobError, null), job.failure);
         return job.created();
     }
@@ -693,33 +723,40 @@ test "groups job: open and request groups, approval by a leader or the permissio
     const other = world.user(90000003);
     const miners = try world.create(admin, "Miners", .open);
     const logi = try world.create(admin, "Logistics", .request);
-    try testing.expectEqual(Outcome.done, try world.outcome(.initOwn(.join, pilot, miners)));
-    try testing.expectEqual(Outcome.unchanged, try world.outcome(.initOwn(.join, pilot, miners)));
-    try testing.expectEqual(Outcome.refused, try world.outcome(.initOwn(.join, pilot, logi)));
-    try testing.expectEqual(Outcome.done, try world.outcome(.initAsk(pilot, logi, &(try rules.parseText("Logi V")))));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initOwn(.join, pilot, miners)));
+    try testing.expectEqual(Outcome.unchanged, try world.outcome(&.initOwn(.join, pilot, miners)));
+    try testing.expectEqual(Outcome.refused, try world.outcome(&.initOwn(.join, pilot, logi)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initAsk(pilot, logi, &(try rules.parseText("Logi V")))));
     try testing.expectEqualStrings("Logi V", world.groups.requestRow(@intCast(logi), @intCast(pilot)).?.noteSlice());
-    try testing.expectEqual(Outcome.unchanged, try world.outcome(.initAsk(pilot, logi, &.{})));
-    try testing.expectEqual(Outcome.done, try world.outcome(.initAsk(other, logi, &.{})));
-    // A member decides nothing; the permission does, and makes a leader, who then does.
-    try testing.expectEqual(Outcome.refused, try world.outcome(.initPerson(.approve, other, false, logi, pilot)));
-    try testing.expectEqual(Outcome.done, try world.outcome(.initPerson(.approve, admin, true, logi, pilot)));
+    try testing.expectEqual(Outcome.unchanged, try world.outcome(&.initAsk(pilot, logi, &.{})));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initAsk(other, logi, &.{})));
+    // The permission approves, and makes a leader; a member who isn't one decides nothing.
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initPerson(.approve, admin, true, logi, pilot)));
     try testing.expect(world.groups.requestRow(@intCast(logi), @intCast(pilot)) == null);
-    try testing.expectEqual(Outcome.done, try world.outcome(.initPerson(.lead, admin, true, logi, pilot)));
-    try testing.expectEqual(Outcome.done, try world.outcome(.initPerson(.approve, pilot, false, logi, other)));
-    // Approving again, as after a cancel meanwhile, changes nothing and says so.
-    try testing.expectEqual(Outcome.unchanged, try world.outcome(.initPerson(.approve, pilot, false, logi, other)));
-    // A leader removes a member but not a leader; a leader who leaves is no longer one.
-    try testing.expectEqual(Outcome.refused, try world.outcome(.initPerson(.remove, other, false, logi, pilot)));
-    try testing.expectEqual(Outcome.done, try world.outcome(.initPerson(.remove, pilot, false, logi, other)));
-    try testing.expectEqual(Outcome.done, try world.outcome(.initOwn(.leave, pilot, logi)));
+    try testing.expectEqual(Outcome.refused, try world.outcome(&.initPerson(.approve, pilot, false, logi, other)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initPerson(.lead, admin, true, logi, pilot)));
+    // A request cancelled before the leader approves it: approving changes nothing, and says so.
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initOwn(.cancel, other, logi)));
+    try testing.expectEqual(Outcome.unchanged, try world.outcome(&.initPerson(.approve, pilot, false, logi, other)));
+    try testing.expect(world.groups.memberRow(@intCast(logi), @intCast(other)) == null);
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initAsk(other, logi, &.{})));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initPerson(.approve, pilot, false, logi, other)));
+    // A leader removes a member but not another leader, and a member removes nobody.
+    try testing.expectEqual(Outcome.refused, try world.outcome(&.initPerson(.remove, other, false, logi, pilot)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initPerson(.lead, admin, true, logi, other)));
+    try testing.expectEqual(Outcome.refused, try world.outcome(&.initPerson(.remove, pilot, false, logi, other)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initPerson(.unlead, admin, true, logi, other)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initPerson(.remove, pilot, false, logi, other)));
+    // A leader who leaves is no longer one.
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initOwn(.leave, pilot, logi)));
     try testing.expect(world.groups.memberRow(@intCast(logi), @intCast(pilot)) == null);
-    try testing.expectEqual(Outcome.done, try world.outcome(.initAsk(other, logi, &.{})));
-    try testing.expectEqual(Outcome.refused, try world.outcome(.initPerson(.approve, pilot, false, logi, other)));
-    try testing.expectEqual(Outcome.missing, try world.outcome(.initOwn(.join, pilot, logi + 10)));
-    try testing.expectEqual(Outcome.refused, try world.outcome(.initDelete(pilot, false, miners)));
-    try testing.expectEqual(Outcome.done, try world.outcome(.initDelete(admin, true, miners)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initAsk(other, logi, &.{})));
+    try testing.expectEqual(Outcome.refused, try world.outcome(&.initPerson(.approve, pilot, false, logi, other)));
+    try testing.expectEqual(Outcome.missing, try world.outcome(&.initOwn(.join, pilot, logi + 10)));
+    try testing.expectEqual(Outcome.refused, try world.outcome(&.initDelete(pilot, false, miners)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initDelete(admin, true, miners)));
     try testing.expect(world.groups.memberRow(@intCast(miners), @intCast(pilot)) == null);
-    try testing.expectEqual(Outcome.missing, try world.outcome(.initDelete(admin, true, miners)));
+    try testing.expectEqual(Outcome.missing, try world.outcome(&.initDelete(admin, true, miners)));
 }
 
 test "groups job: a leader whose role was taken is refused, and a hidden group drops its requests" {
@@ -728,31 +765,36 @@ test "groups job: a leader whose role was taken is refused, and a hidden group d
     const leader = world.user(90000002);
     const asker = world.user(90000003);
     const fleet = try world.create(admin, "Fleet", .request);
-    try testing.expectEqual(Outcome.done, try world.outcome(.initPerson(.add, admin, true, fleet, leader)));
-    try testing.expectEqual(Outcome.done, try world.outcome(.initPerson(.lead, admin, true, fleet, leader)));
-    try testing.expectEqual(Outcome.unchanged, try world.outcome(.initPerson(.lead, admin, true, fleet, leader)));
-    try testing.expectEqual(Outcome.refused, try world.outcome(.initPerson(.lead, leader, false, fleet, asker)));
-    try testing.expectEqual(Outcome.done, try world.outcome(.initAsk(asker, fleet, &.{})));
-    try testing.expectEqual(Outcome.done, try world.outcome(.initPerson(.unlead, admin, true, fleet, leader)));
-    try testing.expectEqual(Outcome.refused, try world.outcome(.initPerson(.refuse, leader, false, fleet, asker)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initPerson(.add, admin, true, fleet, leader)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initPerson(.lead, admin, true, fleet, leader)));
+    try testing.expectEqual(Outcome.unchanged, try world.outcome(&.initPerson(.lead, admin, true, fleet, leader)));
+    try testing.expectEqual(Outcome.refused, try world.outcome(&.initPerson(.lead, leader, false, fleet, asker)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initAsk(asker, fleet, &.{})));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initPerson(.unlead, admin, true, fleet, leader)));
+    try testing.expectEqual(Outcome.refused, try world.outcome(&.initPerson(.refuse, leader, false, fleet, asker)));
     try testing.expect(world.groups.requestRow(@intCast(fleet), @intCast(asker)) != null);
     const audits = world.store.audits;
     const name = try rules.parseName("Fleet");
-    try testing.expectEqual(Outcome.done, try world.outcome(.initEdit(admin, true, fleet, &name, &(try rules.parseText("Quiet")), .hidden)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initEdit(admin, true, fleet, &name, &(try rules.parseText("Quiet")), .hidden)));
     try testing.expectEqual(audits + 1, world.store.audits);
     try testing.expectEqualStrings("group.edit", world.store.audit_action[0..world.store.audit_action_len]);
     try testing.expect(world.groups.requestRow(@intCast(fleet), @intCast(asker)) == null);
     try testing.expectEqualStrings("Quiet", world.groups.groupRow(@intCast(fleet)).?.descriptionSlice());
-    // Nobody asks to join a hidden group or is approved into it; the permission adds.
-    try testing.expectEqual(Outcome.refused, try world.outcome(.initAsk(asker, fleet, &.{})));
-    try testing.expectEqual(Outcome.refused, try world.outcome(.initPerson(.approve, admin, true, fleet, asker)));
-    try testing.expectEqual(Outcome.done, try world.outcome(.initPerson(.add, admin, true, fleet, asker)));
+    // A hidden group is not found by anyone outside it but by the permission: nobody asks
+    // to join or is approved into it, and the permission adds.
+    try testing.expectEqual(Outcome.missing, try world.outcome(&.initAsk(asker, fleet, &.{})));
+    try testing.expectEqual(Outcome.missing, try world.outcome(&.initOwn(.join, asker, fleet)));
+    try testing.expectEqual(Outcome.missing, try world.outcome(&.initOwn(.cancel, asker, fleet)));
+    try testing.expectEqual(Outcome.unchanged, try world.outcome(&.initOwn(.cancel, leader, fleet)));
+    try testing.expectEqual(Outcome.missing, try world.outcome(&.initPerson(.approve, asker, false, fleet, asker)));
+    try testing.expectEqual(Outcome.refused, try world.outcome(&.initPerson(.approve, admin, true, fleet, asker)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initPerson(.add, admin, true, fleet, asker)));
     // Asking and cancelling write no audit entry; the rest write one each.
     const open = try world.create(admin, "Open", .request);
     const before = world.store.audits;
-    try testing.expectEqual(Outcome.done, try world.outcome(.initAsk(leader, open, &.{})));
-    try testing.expectEqual(Outcome.done, try world.outcome(.initOwn(.cancel, leader, open)));
-    try testing.expectEqual(Outcome.unchanged, try world.outcome(.initOwn(.cancel, leader, open)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initAsk(leader, open, &.{})));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initOwn(.cancel, leader, open)));
+    try testing.expectEqual(Outcome.unchanged, try world.outcome(&.initOwn(.cancel, leader, open)));
     try testing.expectEqual(before, world.store.audits);
 }
 
@@ -761,21 +803,22 @@ test "groups job: joining an open group clears the person's own request" {
     const admin = world.user(90000001);
     const pilot = world.user(90000002);
     const group = try world.create(admin, "Industry", .request);
-    try testing.expectEqual(Outcome.done, try world.outcome(.initAsk(pilot, group, &.{})));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initAsk(pilot, group, &.{})));
     const name = try rules.parseName("Industry");
-    try testing.expectEqual(Outcome.done, try world.outcome(.initEdit(admin, true, group, &name, &.{}, .open)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initEdit(admin, true, group, &name, &.{}, .open)));
     try testing.expect(world.groups.requestRow(@intCast(group), @intCast(pilot)) != null);
-    try testing.expectEqual(Outcome.done, try world.outcome(.initOwn(.join, pilot, group)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initOwn(.join, pilot, group)));
     try testing.expect(world.groups.requestRow(@intCast(group), @intCast(pilot)) == null);
     try testing.expect(world.groups.memberRow(@intCast(group), @intCast(pilot)) != null);
     try testing.expectEqual(@as(u32, 1), world.groups.counts()[1]);
 }
 
 /// Runs `change` and returns the refusal Postgres answered, checking nothing changed.
-fn refusedWith(world: *World, change: Change) !Refusal {
+fn refusedWith(world: *World, change: *const Change) !Refusal {
     const counts = world.groups.counts();
     const audits = world.store.audits;
-    const job = try world.run(change);
+    var job: Job = undefined;
+    try world.run(change, &job);
     try testing.expectEqual(@as(?JobError, error.QueryRefused), job.failure);
     try testing.expectEqual(counts, world.groups.counts());
     try testing.expectEqual(audits, world.store.audits);
@@ -788,22 +831,24 @@ test "groups job: a name taken in any case, the caps, and a missing person are r
     const pilot = world.user(90000002);
     const first = try world.create(admin, "Alpha", .open);
     const taken = try rules.parseName("ALPHA");
-    try testing.expectEqual(Refusal.name_taken, try refusedWith(&world, .initCreate(admin, true, &taken, &.{}, .open)));
+    try testing.expectEqual(Refusal.name_taken, try refusedWith(&world, &.initCreate(admin, true, &taken, &.{}, .open)));
     const second = try world.create(admin, "Beta", .request);
-    try testing.expectEqual(Refusal.name_taken, try refusedWith(&world, .initEdit(admin, true, second, &taken, &.{}, .open)));
+    try testing.expectEqual(Refusal.name_taken, try refusedWith(&world, &.initEdit(admin, true, second, &taken, &.{}, .open)));
     // Keeping its own name, in another case, is no clash.
-    try testing.expectEqual(Outcome.done, try world.outcome(.initEdit(admin, true, first, &taken, &.{}, .open)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initEdit(admin, true, first, &taken, &.{}, .open)));
     world.groups.groups_cap = 2;
-    try testing.expectEqual(Refusal.groups_full, try refusedWith(&world, .initCreate(admin, true, &(try rules.parseName("Gamma")), &.{}, .open)));
+    try testing.expectEqual(Refusal.groups_full, try refusedWith(&world, &.initCreate(admin, true, &(try rules.parseName("Gamma")), &.{}, .open)));
     // Places count memberships and requests, but not the request an approval turns into one.
     world.groups.places_per_user = 1;
-    try testing.expectEqual(Outcome.done, try world.outcome(.initAsk(pilot, second, &.{})));
-    try testing.expectEqual(Refusal.places_full, try refusedWith(&world, .initOwn(.join, pilot, first)));
-    try testing.expectEqual(Outcome.done, try world.outcome(.initPerson(.approve, admin, true, second, pilot)));
-    try testing.expectEqual(Refusal.places_full, try refusedWith(&world, .initPerson(.add, admin, true, first, pilot)));
-    try testing.expectEqual(Refusal.user_missing, try refusedWith(&world, .initPerson(.add, admin, true, first, pilot + 10)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initAsk(pilot, second, &.{})));
+    try testing.expectEqual(Refusal.places_full, try refusedWith(&world, &.initOwn(.join, pilot, first)));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initPerson(.approve, admin, true, second, pilot)));
+    try testing.expectEqual(Refusal.places_full, try refusedWith(&world, &.initPerson(.add, admin, true, first, pilot)));
+    try testing.expectEqual(Refusal.gone, try refusedWith(&world, &.initPerson(.add, admin, true, first, pilot + 10)));
     world.groups.refuse_change = true;
-    const canceled = try world.run(.initOwn(.leave, pilot, second));
+    var canceled: Job = undefined;
+    try world.run(&.initOwn(.leave, pilot, second), &canceled);
+    try testing.expectEqual(@as(?JobError, error.QueryRefused), canceled.failure);
     try testing.expectEqual(Refusal.other, canceled.refusal());
     try testing.expectEqualStrings("57014", &canceled.sqlstate.?);
     try testing.expect(world.groups.memberRow(@intCast(second), @intCast(pilot)) != null);
@@ -914,6 +959,8 @@ const Model = struct {
         const kind = model.kinds[id] orelse return .missing;
         const subject: usize = if (change.subject == 0) actor else @intCast(change.subject - 1);
         const viewer: rules.Viewer = .{ .standing = model.standing[id][actor], .admin = change.admin };
+        // A group that doesn't show to the actor is answered as not found.
+        if (!rules.allows(.see, kind, viewer, null)) return .missing;
         const target: ?rules.Standing = if (change.action == .remove) model.standing[id][subject] else null;
         if (!rules.allows(act(change.action), kind, viewer, target)) return .refused;
         switch (change.action) {
@@ -936,8 +983,9 @@ const Model = struct {
     }
 };
 
-/// A random change among `model`'s people and groups, and the name a create would take.
-fn randomChange(random: std.Random, model: *const Model) struct { Change, u8 } {
+/// A random change among `model`'s people and groups, into `change`; returns the name a
+/// create would take.
+fn randomChange(random: std.Random, model: *const Model, change: *Change) u8 {
     const action = random.enumValue(Action);
     const actor: UserId = random.intRangeAtMost(u64, 1, Model.people);
     const admin = random.boolean();
@@ -945,7 +993,7 @@ fn randomChange(random: std.Random, model: *const Model) struct { Change, u8 } {
     const subject: UserId = random.intRangeAtMost(u64, 1, Model.people);
     const kind = random.enumValue(rules.Kind);
     const name = random.uintLessThan(u8, Model.names.len);
-    const change: Change = switch (shapeOf(action)) {
+    change.* = switch (shapeOf(action)) {
         .create => .initCreate(actor, admin, &(rules.parseName(Model.names[name]) catch unreachable), &.{}, kind),
         .edit => .initEdit(actor, admin, group, &(rules.parseName(Model.names[model.name_of[group]]) catch unreachable), &.{}, kind),
         .group => .initDelete(actor, admin, group),
@@ -953,7 +1001,7 @@ fn randomChange(random: std.Random, model: *const Model) struct { Change, u8 } {
         .ask => .initAsk(actor, group, &.{}),
         .person => .initPerson(action, actor, admin, group, subject),
     };
-    return .{ change, name };
+    return name;
 }
 
 /// Whether the stand-in's rows say what the model says, group by group and person by person.
@@ -974,7 +1022,9 @@ fn expectSame(world: *World, model: *const Model) !void {
             requests += @intFromBool(request != null);
         }
     }
-    try testing.expectEqual([3]u32{ world.groups.counts()[0], members, requests }, world.groups.counts());
+    // No row the model doesn't hold: a deleted group's members and requests went with it.
+    try testing.expectEqual(members, world.groups.counts()[1]);
+    try testing.expectEqual(requests, world.groups.counts()[2]);
     try testing.expectEqual(model.audits, world.store.audits);
 }
 
@@ -988,14 +1038,17 @@ test "groups job: random changes come to what the rules and the model say" {
     var refusals: u32 = 0;
     for (0..2_000) |_| {
         if (model.next >= Model.ids_max - 1) break;
-        const change, const name = randomChange(random, &model);
+        var change: Change = undefined;
+        const name = randomChange(random, &model, &change);
         const wanted = model.apply(&change, name);
-        const job = try world.run(change);
+        var job: Job = undefined;
+        try world.run(&change, &job);
         if (wanted) |outcome| {
             try testing.expectEqual(@as(?JobError, null), job.failure);
             try testing.expectEqual(outcome, job.outcome());
             outcomes[@backingInt(outcome)] += 1;
         } else {
+            try testing.expectEqual(@as(?JobError, error.QueryRefused), job.failure);
             try testing.expectEqual(Refusal.name_taken, job.refusal());
             refusals += 1;
         }

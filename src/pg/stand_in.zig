@@ -247,9 +247,10 @@ fn bindValues(body: []const u8, values: []?[]const u8) Error!u32 {
     return @intCast(count);
 }
 
-/// Parameters a login statement binds at most, and the bytes each may hold: a leave's note
-/// at its longest, 240 bytes (users/leave.zig), the longest text a login statement binds,
-/// and a few past it, so the check below is what refuses one too long.
+/// Parameters a statement binds at most (a group edit's six, src/storage/groups.zig), and
+/// the bytes each may hold: 240, a leave's note or a group's description at its longest,
+/// the longest text a statement binds, and a few past it, so the checks below are what
+/// refuse one too long.
 const bound_max: u32 = 6;
 const bound_size_max: u32 = 248;
 /// Migration 7's limits (users/leave.zig): a leave's longest run in seconds and its note's
@@ -661,8 +662,10 @@ pub const Groups = struct {
 
     pub fn groupRow(self: *Groups, id: i64) ?*Group {
         assert(id > 0);
-        assert(self.groups_cap > 0);
-        for (&self.groups) |*row| if (row.id == id) return row;
+        for (&self.groups) |*row| if (row.id == id) {
+            assert(row.name_len > 0); // A group in use has its name.
+            return row;
+        };
         return null;
     }
 
@@ -683,7 +686,7 @@ pub const Groups = struct {
     /// Rows in use: groups, members, requests.
     pub fn counts(self: *const Groups) [3]u32 {
         var result: [3]u32 = @splat(0);
-        for (self.groups) |row| result[0] += @intFromBool(row.id != 0);
+        for (&self.groups) |*row| result[0] += @intFromBool(row.id != 0);
         for (self.members) |row| result[1] += @intFromBool(row.group != 0);
         for (self.requests) |row| result[2] += @intFromBool(row.group != 0);
         assert(result[0] <= rows_max and result[1] <= members_max);
@@ -830,6 +833,7 @@ fn groupCreate(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAn
 fn groupEdit(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnswer {
     assert(bound.action == .edit or bound.action == .delete);
     const row = groups.groupRow(bound.group) orelse return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
+    if (!groupVisible(groups, row, bound.actor, bound.admin)) return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
     if (!bound.admin) return .{ .row = .{ .found = true, .allowed = false, .changed = 0 } };
     if (bound.action == .delete) {
         groups.drop(bound.group);
@@ -857,6 +861,7 @@ fn groupSelf(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnsw
     assert(bound.subject == 0);
     const user = bound.actor;
     const row = groups.groupRow(bound.group) orelse return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
+    if (!groupVisible(groups, row, bound.actor, bound.admin)) return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
     const member = groups.memberRow(row.id, user) != null;
     const allowed = switch (bound.action) {
         .join => row.kind == .open,
@@ -896,6 +901,14 @@ fn groupSelf(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnsw
     return .{ .row = .{ .found = true, .allowed = true, .changed = changed } };
 }
 
+/// Whether `group` shows to `actor`, as each statement's first CTE reads it: not hidden,
+/// the actor in it, or (`admin`) the permission. A group that doesn't is not found.
+fn groupVisible(groups: *Groups, group: *const Groups.Group, actor: i64, admin: bool) bool {
+    assert(group.id > 0 and actor > 0);
+    assert(groups.groupRow(group.id) == group);
+    return group.kind != .hidden or admin or groups.memberRow(group.id, actor) != null;
+}
+
 /// Whether `actor` is a leader of `group`, as each statement's leader check reads it.
 fn groupLeader(groups: *Groups, group: i64, actor: i64) bool {
     assert(group > 0 and actor > 0);
@@ -909,6 +922,7 @@ fn groupDecide(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAn
     assert(bound.action == .approve or bound.action == .refuse);
     assert(bound.subject > 0);
     const row = groups.groupRow(bound.group) orelse return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
+    if (!groupVisible(groups, row, bound.actor, bound.admin)) return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
     const allowed = row.kind != .hidden and (bound.admin or groupLeader(groups, row.id, bound.actor));
     if (!allowed) return .{ .row = .{ .found = true, .allowed = false, .changed = 0 } };
     if (groups.requestRow(row.id, bound.subject) == null) return .{ .row = .{ .found = true, .allowed = true, .changed = 0 } };
@@ -919,7 +933,8 @@ fn groupDecide(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAn
             groupAudit(users, bound.actor, "group.approve");
         } else changed = 0;
     } else groupAudit(users, bound.actor, "group.refuse");
-    assert(groups.dropRequest(row.id, bound.subject));
+    const dropped = groups.dropRequest(row.id, bound.subject);
+    assert(dropped);
     return .{ .row = .{ .found = true, .allowed = true, .changed = changed } };
 }
 
@@ -929,6 +944,7 @@ fn groupManage(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAn
     assert(bound.subject > 0);
     assert(bound.action == .add or bound.action == .remove or bound.action == .lead or bound.action == .unlead);
     const row = groups.groupRow(bound.group) orelse return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
+    if (!groupVisible(groups, row, bound.actor, bound.admin)) return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
     const member = groups.memberRow(row.id, bound.subject);
     const target_leader = if (member) |held| held.leader else false;
     const allowed = bound.admin or (bound.action == .remove and groupLeader(groups, row.id, bound.actor) and !target_leader);

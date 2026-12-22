@@ -89,6 +89,10 @@
 //!                  any order, dates good or out of range, and notes at and past each limit
 //!                  with a refused character, a broken byte or a bad escape, checked against
 //!                  a model, with every outcome required to come up (see fuzz/leave_form.zig).
+//!   group_text     a group's name and a description or note: pieces with spaces, wide and
+//!                  refused characters and broken bytes, at and past each limit, checked
+//!                  against a model, with every outcome required to come up (see
+//!                  fuzz/group_text.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -114,6 +118,7 @@ const sso_keys_fuzz = @import("sso_keys.zig");
 const scram_fuzz = @import("scram.zig");
 const login_wait_fuzz = @import("login_wait.zig");
 const leave_form_fuzz = @import("leave_form.zig");
+const group_text_fuzz = @import("group_text.zig");
 
 const capacity: u32 = 16;
 const Queue = cc.BoundedQueue(u32, capacity);
@@ -1176,6 +1181,7 @@ pub fn main() FuzzError!void {
     try scram_fuzz.run(seed);
     try login_wait_fuzz.run(seed);
     try leave_form_fuzz.run(seed);
+    try group_text_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };
