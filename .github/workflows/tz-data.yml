@@ -1,0 +1,38 @@
+name: Time zone data
+
+# Rebuilds src/tz/data with tools/tz_data.sh and fails if any byte differs from what is
+# committed, so the embedded zone files are exactly what the pinned IANA release and
+# Ubuntu 24.04's zic make.
+
+on:
+  push:
+    branches: [main]
+    paths: ['src/tz/data/**', 'tools/tz_data.sh', '.github/workflows/tz-data.yml']
+  pull_request:
+    paths: ['src/tz/data/**', 'tools/tz_data.sh', '.github/workflows/tz-data.yml']
+  # Weekly as well, so an update to the runner's zic that changes its output shows up
+  # without waiting for a change to the data.
+  schedule:
+    - cron: '17 5 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  tz-data:
+    # Pinned, not ubuntu-latest: the files are byte-for-byte what this release's zic writes.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # The same pinned commit as CI's other jobs (v5.1.0), with no token left behind.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: Rebuild the zone files and compare
+        run: |
+          set -euo pipefail
+          shellcheck tools/tz_data.sh
+          tools/tz_data.sh
+          git status --porcelain -- src/tz/data
+          test -z "$(git status --porcelain -- src/tz/data)"
