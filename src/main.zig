@@ -496,6 +496,8 @@ const Outbound = struct {
             std.log.err("EVE client secret {s} or callback URL path: {t}", .{ config.eve_client_secret_file.path(), err });
             return err;
         };
+        self.login.first_admins = config.first_admins;
+        assert(self.login.first_admins.count <= cc.admin.first_admins_max);
         self.valkey_password = try readSecret("Valkey password", &config.valkey_password_file, &self.valkey_password_bytes);
         cc.valkey.driver.checkPassword(self.valkey_password) catch |err| {
             std.log.err("Valkey password {s}: {t}", .{ config.valkey_password_file.path(), err });

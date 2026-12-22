@@ -18,6 +18,7 @@ const login_wait = @import("../sessions/login_wait.zig");
 const driver_type = @import("../valkey/driver.zig");
 const tokens = @import("../tokens/root.zig");
 const stand_in = @import("../pg/stand_in.zig");
+const admin = @import("../admin/root.zig");
 const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
 
 const World = world_type.World;
@@ -1885,3 +1886,145 @@ test "login: an account wait abandoned with its job out drops the job's end, and
     try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&f.login.accounts[slot].job), 0));
     try testing.expectEqual(http_response.Status.ok, try f.ask(0, account_text));
 }
+
+// ---- The admin space -----------------------------------------------------------------------
+
+const admin_get = "GET /admin/ HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n";
+const home_get = "GET / HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n";
+const admin_link = "<p><a href=\"/admin/\">Admin</a></p>\n";
+
+/// Plants a user (Ann Bee, 90000001, with a session) and gives them an alt, 90000002, that
+/// the config names as a first admin.
+fn plantAdmin(f: *Fixture) !i64 {
+    const user = try plantUser(f);
+    try testing.expect(f.world.users.link(90000002, user, "hashB", "Bob Cee"));
+    f.login.settings.first_admins = try admin.FirstAdmins.parse("90000009, 90000002");
+    return user;
+}
+
+test "login: the admin space with no session sends the browser to log in" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, "GET /admin/ HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expectEqualStrings(login_type.login_path, f.field("Location: ").?);
+    try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
+    try testing.expectEqualStrings("no-store", f.field("Cache-Control: ").?);
+    // A cookie Valkey holds no session for, or a garbled one, is cleared on the way.
+    for ([_][]const u8{ admin_get, "GET /admin/ HTTP/1.1\r\nHost: a\r\nCookie: __Host-session=bad\r\n\r\n" }) |text| {
+        try testing.expectEqual(http_response.Status.see_other, try f.ask(1, text));
+        try testing.expectEqualStrings(login_type.login_path, f.field("Location: ").?);
+        try testing.expectEqualStrings(session.clear_cookie, f.field("Set-Cookie: ").?);
+    }
+    try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(2, "POST /admin/ HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"));
+    try testing.expectEqualStrings("GET, HEAD", f.field("Allow: ").?);
+    try testing.expectEqual(login_type.Route.admin, f.login.match("/admin/?x=1").?);
+    try testing.expectEqual(@as(?login_type.Route, null), f.login.match("/admin"));
+    try testing.expectEqual(@as(u64, 4), f.login.counts.admins);
+}
+
+test "login: a member who is no first admin gets 403, and the home page doesn't link the admin space" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    // With no first admins named, nobody is one, and no job runs: the refusal planted for
+    // the next list is still there after both.
+    f.world.users.refuse_list = true;
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, admin_get));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, home_get));
+    try testing.expect(std.mem.find(u8, body(&f), admin_link) == null);
+    try testing.expect(f.world.users.refuse_list);
+    f.world.users.refuse_list = false;
+    // Named, but none of them is this user's.
+    f.login.settings.first_admins = try admin.FirstAdmins.parse("90000002");
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(1, admin_get));
+    try testing.expectEqual(@as(usize, 0), body(&f).len);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, home_get));
+    try testing.expect(std.mem.find(u8, body(&f), admin_link) == null);
+    try testing.expect(std.mem.find(u8, body(&f), account_line) != null);
+    try testing.expect(listsFree(&f));
+}
+
+test "login: a first admin gets the menu and the home page's link, until the character is theirs no more" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantAdmin(&f);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, admin_get));
+    try testing.expectEqualStrings("text/html; charset=utf-8", f.field("Content-Type: ").?);
+    try testing.expect(std.mem.find(u8, body(&f), "<h1>Admin</h1>\n") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "<p>No admin pages yet.</p>\n") != null);
+    try testing.expect(std.mem.endsWith(u8, body(&f), "</body>\n</html>\n"));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, "HEAD /admin/ HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    try testing.expectEqual(@as(usize, 0), body(&f).len);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, home_get));
+    try testing.expect(std.mem.find(u8, body(&f), account_line ++ admin_link) != null);
+    const length = f.field("Content-Length: ").?.len;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, "HEAD / HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    try testing.expectEqual(@as(usize, 0), body(&f).len);
+    try testing.expectEqual(length, f.field("Content-Length: ").?.len);
+    // The character goes to another person (sold): the next request finds no admin.
+    const other = f.world.users.newUser(90000003).?;
+    try testing.expect(other != user);
+    f.world.users.characterRow(90000002).?.user = other;
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(2, admin_get));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, home_get));
+    try testing.expect(std.mem.find(u8, body(&f), admin_link) == null);
+    try testing.expect(listsFree(&f));
+}
+
+test "login: with Postgres refusing or stopping, the admin space is 503 and the home page drops its link" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantAdmin(&f);
+    f.world.users.refuse_list = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, admin_get));
+    try testing.expect(listsFree(&f));
+    f.world.users.refuse_list = true;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, home_get));
+    try testing.expect(std.mem.find(u8, body(&f), logged_in_line_ann) != null);
+    try testing.expect(std.mem.find(u8, body(&f), admin_link) == null);
+    try testing.expect(listsFree(&f));
+    f.storage.stop(f.now);
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(1, admin_get));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, home_get));
+    try testing.expect(std.mem.find(u8, body(&f), admin_link) == null);
+    try testing.expect(listsFree(&f));
+}
+
+const logged_in_line_ann = "<p>Logged in as <strong>Ann Bee</strong>.</p>\n";
+
+test "login: a first admin whose character is removed loses access on the next request" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantAdmin(&f);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, admin_get));
+    var buffer: [512]u8 = undefined;
+    const form = "confirm=yes&character=90000002";
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(1, try removeText(&buffer, site_origin, planted_cookie, form)));
+    try testing.expect(f.world.users.characterRow(90000002) == null);
+    // The session is the same one, unchanged: only Postgres says the access is gone.
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(2, admin_get));
+    try testing.expect(listsFree(&f));
+}
+
+test "login: every list in use answers the admin space 503, and the home page goes without its link" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantAdmin(&f);
+    for (f.login.lists) |*listing| listing.owned = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, admin_get));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, home_get));
+    try testing.expect(std.mem.find(u8, body(&f), admin_link) == null);
+    try testing.expectEqual(@as(u64, 1), f.login.counts.admin_links_dropped);
+    for (f.login.lists) |*listing| listing.owned = false;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, home_get));
+    try testing.expect(std.mem.find(u8, body(&f), admin_link) != null);
+    try testing.expectEqual(@as(u64, 1), f.login.counts.admin_links_dropped);
+}
+
+const account_line = "<p><a href=\"/account\">Your account: timezone and when you play</a></p>\n";

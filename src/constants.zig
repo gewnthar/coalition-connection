@@ -153,10 +153,11 @@ pub const login_links_max: u32 = 16;
 pub const login_link_size_max: u32 = 1152;
 
 /// Character lists the login routes hold at once (src/live/login.zig): one per characters
-/// page being read from Postgres or written out. Reason: a page holds one only for its one
-/// statement and the writing of its answer, milliseconds; 16, like the link jobs, is more
-/// pages loading in the same instant than a coalition makes, and one past them is
-/// answered 503 at once.
+/// page being read from Postgres or written out, and, once the config names first admins,
+/// one per admin page or home page reading whose characters the viewer has. Reason: a page
+/// holds one only for its one statement and the writing of its answer, milliseconds; 16,
+/// like the link jobs, is more pages loading in the same instant than a coalition makes,
+/// and one past them is answered 503 at once (the home page goes without its admin link).
 pub const login_lists_max: u32 = 16;
 
 /// The login routes' copy of one character list: every character one user may have, each
@@ -638,6 +639,15 @@ pub const config_socket_path_max: u32 = 107;
 /// argument. Reason: Linux's `PATH_MAX` is 4096 bytes including the NUL that ends a path, so
 /// no longer path can be opened, and the bound caps the scan for the argument's end.
 pub const config_file_path_max: u32 = 4095;
+
+/// Characters the config may name as the first admins (src/admin/root.zig). Reason: an
+/// install starts with a handful of leaders; 16 covers every director of a coalition's
+/// founding corporations and bounds the check run on each admin request.
+pub const admin_first_admins_max: u32 = 16;
+
+/// Pages the admin menu may list (src/admin/root.zig). Reason: the admin space's roadmap
+/// names about a dozen pages; 32 leaves room and bounds the menu's buffer.
+pub const admin_pages_max: u32 = 32;
 
 /// Fields in the config file. Reason: the file holds two today; 16 leaves room for later
 /// settings and bounds what the ZON parser is given.
