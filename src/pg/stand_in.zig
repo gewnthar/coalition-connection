@@ -163,6 +163,8 @@ const Extended = enum(u8) {
     choose_main,
     remove_character,
     set_label,
+    read_account,
+    save_account,
     unknown,
 };
 
@@ -184,6 +186,8 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "UPDATE characters SET label = $3 WHERE user_id = $1 AND character_id = $2", .kind = .set_label },
         .{ .start = "UPDATE users u SET main_character_id = c.character_id FROM characters c", .kind = .choose_main },
         .{ .start = "WITH owner AS (SELECT main_character_id FROM users WHERE id = $1 FOR NO KEY UPDATE) DELETE", .kind = .remove_character },
+        .{ .start = "SELECT timezone, availability FROM users WHERE id = $1", .kind = .read_account },
+        .{ .start = "UPDATE users SET timezone = $2, availability = $3 WHERE id = $1 RETURNING id", .kind = .save_account },
     };
     for (known) |each| {
         if (std.mem.startsWith(u8, text, each.start)) return each.kind;
@@ -249,7 +253,31 @@ pub const Users = struct {
     pub const users_max: u32 = 16;
     pub const characters_max: u32 = 32;
 
-    pub const User = struct { id: i64 = 0, main: i64 = 0 };
+    pub const User = struct {
+        id: i64 = 0,
+        main: i64 = 0,
+        /// The timezone and availability as stored (migration 6); null is NULL.
+        timezone: [bound_size_max]u8 = undefined,
+        timezone_len: ?u8 = null,
+        availability: [bound_size_max]u8 = undefined,
+        availability_len: ?u8 = null,
+
+        /// The stored timezone, or null for NULL.
+        pub fn timezoneSlice(user: *const User) ?[]const u8 {
+            assert(user.id > 0);
+            const len = user.timezone_len orelse return null;
+            assert(len <= bound_size_max);
+            return user.timezone[0..len];
+        }
+
+        /// The stored availability, or null for NULL.
+        pub fn availabilitySlice(user: *const User) ?[]const u8 {
+            assert(user.id > 0);
+            const len = user.availability_len orelse return null;
+            assert(len <= bound_size_max);
+            return user.availability[0..len];
+        }
+    };
     pub const Character = struct {
         id: i64 = 0,
         user: i64 = 0,
@@ -311,6 +339,8 @@ pub const Users = struct {
     refuse_remove: bool = false,
     /// The next `SetLabel` is refused as canceled (57014), once.
     refuse_label: bool = false,
+    /// The next `SaveAccount` is refused as canceled (57014), once.
+    refuse_account: bool = false,
     users: [users_max]User = @splat(.{}),
     characters: [characters_max]Character = @splat(.{}),
     tokens: [characters_max]Token = @splat(.{}),
@@ -654,7 +684,7 @@ pub const StandIn = struct {
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account => try self.bind(whole[5..]),
                     .store_token => try self.bindToken(whole[5..]),
                     else => {},
                 }
@@ -665,7 +695,7 @@ pub const StandIn = struct {
                 return switch (self.extended) {
                     .migration_read => self.read(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch => self.tokens(out),
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label => self.login(out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account => self.login(out),
                     .store_token => self.storeToken(out),
                     .unknown => {
                         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
@@ -880,6 +910,8 @@ pub const StandIn = struct {
             .list_characters => "\x00\x04character_id" ++ column ++ int8 ++ "name" ++ column ++ text ++
                 "coalesce" ++ column ++ "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01" ++
                 "label" ++ column ++ text,
+            .read_account => "\x00\x02timezone" ++ column ++ text ++ "availability" ++ column ++ text,
+            .save_account => "\x00\x01id" ++ column ++ int8,
             else => "\x00\x01user_id" ++ column ++ int8,
         });
         const refused: ?*const [5]u8 = switch (kind) {
@@ -892,6 +924,8 @@ pub const StandIn = struct {
             .choose_main => try self.chooseMain(store, out),
             .remove_character => try self.removeCharacter(store, out),
             .set_label => try self.setLabel(store, out),
+            .read_account => try self.readAccount(store, out),
+            .save_account => try self.saveAccount(store, out),
             else => unreachable,
         };
         if (refused) |code| {
@@ -1061,6 +1095,51 @@ pub const StandIn = struct {
         return null;
     }
 
+    /// `ReadAccount`: the user's timezone and availability, or no row for a user it
+    /// doesn't hold.
+    fn readAccount(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
+        assert(self.state == .ready);
+        const row = store.userRow(try self.boundId(0)) orelse return null;
+        assert(row.id > 0);
+        try out.begin('D');
+        try out.int(i16, 2);
+        for ([_]?[]const u8{ row.timezoneSlice(), row.availabilitySlice() }) |field| {
+            if (field) |bytes| {
+                try out.int(i32, @intCast(bytes.len));
+                try out.bytes(bytes);
+            } else try out.int(i32, -1);
+        }
+        out.finish();
+        return null;
+    }
+
+    /// `SaveAccount`: the user's timezone and availability become the bound ones (NULL
+    /// clears either) and the user's ID comes back, or no row for a user it doesn't hold.
+    /// Migration 6's checks, repeated below, refuse a value the app couldn't read back.
+    fn saveAccount(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
+        assert(self.state == .ready);
+        const id = try self.boundId(0);
+        if (store.refuse_account) {
+            store.refuse_account = false;
+            return "57014";
+        }
+        const row = store.userRow(id) orelse return null;
+        const timezone: ?[]const u8 = if (self.bound_len[1]) |len| self.bound[1][0..len] else null;
+        const availability: ?[]const u8 = if (self.bound_len[2]) |len| self.bound[2][0..len] else null;
+        if (!timezoneAllowed(timezone) or !availabilityAllowed(availability)) return "23514";
+        if (self.bound_len[1]) |len| @memcpy(row.timezone[0..len], self.bound[1][0..len]);
+        if (self.bound_len[2]) |len| @memcpy(row.availability[0..len], self.bound[2][0..len]);
+        row.timezone_len = self.bound_len[1];
+        row.availability_len = self.bound_len[2];
+        assert(row.id == id);
+        try out.begin('D');
+        try out.int(i16, 1);
+        try out.int(i32, 8);
+        try out.int(i64, row.id);
+        out.finish();
+        return null;
+    }
+
     /// The user's characters, as `ListCharacters` sorts them: the main first, then grouped
     /// by label byte for byte with those with none last, then by name byte for byte, then
     /// by ID.
@@ -1118,6 +1197,58 @@ pub const StandIn = struct {
 };
 
 /// Whether `a` comes before `b` in `ListCharacters`'s order, for a user whose main is `main`.
+/// Migration 6's timezone check (users/account.zig), which the stand-in repeats since it
+/// can't import the app: NULL, or 1 to 64 bytes of letters, digits, '/', '_', '+' and '-'.
+fn timezoneAllowed(value: ?[]const u8) bool {
+    const name = value orelse return true;
+    if (name.len == 0 or name.len > 64) return false;
+    for (name) |byte| {
+        const allowed = std.ascii.isAlphanumeric(byte) or byte == '/' or byte == '_' or byte == '+' or byte == '-';
+        if (!allowed) return false;
+    }
+    assert(name.len <= 64);
+    assert(name[0] != ' ');
+    return true;
+}
+
+/// "HHMM" with HH 00 to 23 and MM 00 to 59, as migration 6 spells a time; its minute.
+fn standInTime(text: []const u8) ?u16 {
+    assert(text.len == 4);
+    for (text) |digit| if (!std.ascii.isDigit(digit)) return null;
+    const hours: u16 = (text[0] - '0') * 10 + (text[1] - '0');
+    const minutes: u16 = (text[2] - '0') * 10 + (text[3] - '0');
+    if (hours > 23 or minutes > 59) return null;
+    assert(hours * 60 + minutes < 24 * 60);
+    return hours * 60 + minutes;
+}
+
+/// One window, "HHMM-HHMM" with different times, or "-" where a day may be off.
+fn standInItem(text: []const u8, off_allowed: bool) bool {
+    if (off_allowed and std.mem.eql(u8, text, "-")) return true;
+    if (text.len != 9 or text[4] != '-') return false;
+    const start = standInTime(text[0..4]) orelse return false;
+    const end = standInTime(text[5..9]) orelse return false;
+    assert(start < 24 * 60 and end < 24 * 60);
+    assert(text.len == 9);
+    return start != end;
+}
+
+/// Migration 6's availability check: NULL, "d " and a window, or "w " and seven items.
+fn availabilityAllowed(value: ?[]const u8) bool {
+    const text = value orelse return true;
+    if (text.len < 2 or text.len > 71) return false;
+    if (std.mem.eql(u8, text[0..2], "d ")) return standInItem(text[2..], false);
+    if (!std.mem.eql(u8, text[0..2], "w ")) return false;
+    var parts = std.mem.splitScalar(u8, text[2..], ',');
+    var count: u32 = 0;
+    while (parts.next()) |part| : (count += 1) {
+        if (count == 7 or !standInItem(part, true)) return false;
+    }
+    assert(count <= 7);
+    assert(text.len <= 71);
+    return count == 7;
+}
+
 fn listsBefore(a: *const Users.Character, b: *const Users.Character, main: i64) bool {
     assert(a.id > 0 and b.id > 0);
     assert(a.id != b.id);
