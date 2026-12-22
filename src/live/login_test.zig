@@ -1769,6 +1769,12 @@ test "login: a leave saves in the pilot's days, shows on the account page, and e
     try testing.expect(std.mem.find(u8, page, "Your note to leadership: Moving house</p>") != null);
     try testing.expect(std.mem.find(u8, page, ">End now</button>") != null);
     try testing.expect(std.mem.find(u8, page, "Timezone: <strong>Not set</strong>") != null);
+    // End now: the running leave is cleared.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(3, try leaveText(&buffer, site_origin, planted_cookie, "action=end")));
+    try testing.expectEqualStrings("/account", f.field("Location: ").?);
+    row = f.world.users.userRow(user).?;
+    try testing.expectEqual(@as(?i64, null), row.leave_start);
+    try testing.expectEqual(@as(?[]const u8, null), row.leaveNoteSlice());
     // In Tokyo (UTC+9) it is already the 6th at 14:46, so the 6th is today there too, and
     // the leave starts at Tokyo's midnight.
     const tokyo = "timezone=Asia%2FTokyo&mode=none";
@@ -1789,7 +1795,16 @@ test "login: a leave saves in the pilot's days, shows on the account page, and e
     try testing.expectEqual(@as(?i64, null), row.leave_end);
     try testing.expectEqual(http_response.Status.ok, try f.ask(1, account_text));
     try testing.expect(std.mem.find(u8, body(&f), "<p>You have no leave set.</p>") != null);
-    try testing.expectEqual(@as(u64, 3), f.login.counts.leaves);
+    // A stored leave the app refuses (a note with a control character, which the migration
+    // leaves to the app) still shows the page, without it, and the form replaces it.
+    row = f.world.users.userRow(user).?;
+    row.leave_start = leave_today * 86_400;
+    row.leave_end = (leave_today + 1) * 86_400;
+    row.leave_note[0] = '\n';
+    row.leave_note_len = 1;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, account_text));
+    try testing.expect(std.mem.find(u8, body(&f), "<p>You have no leave set.</p>") != null);
+    try testing.expectEqual(@as(u64, 4), f.login.counts.leaves);
     try testing.expect(accountsFree(&f));
 }
 

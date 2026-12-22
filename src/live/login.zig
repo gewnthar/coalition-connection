@@ -95,7 +95,7 @@
 //!   `/account/leave` takes only a POST from that form, checked the same way: "end" clears
 //!   the leave in one job; a save first reads the settings, works out the leave's instants
 //!   from its days in the saved timezone (400 when its first day is past or too far ahead),
-//!   then saves it. Either way the browser goes back to the account page (303).
+//!   then saves it. A stored leave the app refuses shows the page without it. Either way the browser goes back to the account page (303).
 //!
 //! Each waiting request is a small step machine in a fixed table: one wait per connection
 //! table entry, by the entry's index, so the server never runs out of them. A step sends one
@@ -1386,7 +1386,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const held = &self.accounts[slot];
             const tag = held.tag.?;
             const result = held.ended.?;
-            const job = held.job;
+            var job = held.job;
+            // The copy is wiped as the slot is, once its wait has taken what it needs.
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&job));
             // Wiped rather than left undefined: the next user's job starts from zeros.
             std.crypto.secureZero(u8, std.mem.asBytes(&held.job));
             held.tag = null;
@@ -1420,8 +1422,14 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             wait.account = job.settings;
             if (wait.route == .account) return self.submitAccount(index, &.{ .leave = .initRead(wait.user) }, now);
             assert(wait.route == .save_leave and wait.leave_form == .save);
-            const set = leave_form.leaveIn(&wait.leave_form.save, wait.account.timezone.slice(), self.unixNow(now)) catch {
-                return self.finish(index, .refused);
+            const set = leave_form.leaveIn(&wait.leave_form.save, wait.account.timezone.slice(), self.unixNow(now)) catch |err| switch (err) {
+                // Days the pilot's today or the storage's bounds rule out: the form's fault.
+                error.StartPast, error.StartTooLate, error.LeaveTimeInvalid, error.LeaveEndsBeforeStart, error.LeaveTooLong, error.LeaveOver => return self.finish(index, .refused),
+                // The saved form's note was checked when it was parsed.
+                error.NoteNotUtf8, error.NoteTooLong, error.NoteCharacterRefused => unreachable,
+                // A zone or a time the converter can't take: the server's fault.
+                error.ZoneUnknown, error.TimeOutOfRange, error.WindowChangesTooMany => return self.finish(index, .unavailable),
+                else => return self.finish(index, .unavailable),
             };
             self.submitAccount(index, &.{ .leave = .initSave(wait.user, &set) }, now);
         }
@@ -1434,10 +1442,14 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert((job.action == .read) == (wait.route == .account));
             const ended_well = if (result) |_| job.failure == null else |_| false;
             if (result) |_| assert(job.done or job.failure != null) else |_| {}
-            if (!ended_well) return self.finish(index, .unavailable);
-            if (!job.found()) return self.finish(index, .refused);
+            // A stored leave the app refuses still shows the page, without it, so the pilot can
+            // reach the form that replaces it.
+            // The job names its own failure, whether or not the driver's end is an error.
+            const unreadable = if (job.failure) |err| err == error.LeaveInvalid else false;
+            if (!ended_well and !unreadable) return self.finish(index, .unavailable);
+            if (!unreadable and !job.found()) return self.finish(index, .refused);
             if (job.action == .save) return self.finish(index, .see_account);
-            wait.leave = job.leave;
+            wait.leave = if (unreadable) null else job.leave;
             wait.unix_now = self.unixNow(now);
             self.finish(index, .account_page);
         }
@@ -1447,7 +1459,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(now >= self.settings.clock_start_ns);
             const seconds: i64 = @intCast((now - self.settings.clock_start_ns) / std.time.ns_per_s);
             const unix = self.settings.unix_start + seconds;
-            assert(unix >= self.settings.unix_start);
+            // The clock started after 1970, so every second it gives is too.
+            assert(unix > 0);
             return unix;
         }
 

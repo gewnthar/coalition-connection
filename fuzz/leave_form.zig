@@ -79,13 +79,16 @@ const Drawn = struct {
 
     fn slice(drawn: *const Drawn) []const u8 {
         assert(drawn.len <= drawn.text.len);
+        assert(drawn.fault != .save and drawn.fault != .end);
         return drawn.text[0..drawn.len];
     }
 
     fn add(drawn: *Drawn, text: []const u8) void {
         assert(drawn.len + text.len <= drawn.text.len);
+        const before = drawn.len;
         @memcpy(drawn.text[drawn.len..][0..text.len], text);
         drawn.len += @intCast(text.len);
+        assert(std.mem.eql(u8, drawn.text[before..drawn.len], text));
     }
 };
 
@@ -104,7 +107,7 @@ fn drawDate(random: std.Random, drawn: *Drawn, day: i64) void {
         else => {},
     }
     var buffer: [16]u8 = undefined;
-    const text = std.fmt.bufPrint(&buffer, "{d:0>4}-{d:0>2}-{d:0>2}", .{ year, month, day_of_month }) catch unreachable;
+    const text = std.mem.print(&buffer, "{d:0>4}-{d:0>2}-{d:0>2}", .{ year, month, day_of_month }) catch unreachable;
     drawn.add(text);
     const good = year == date.year and month == date.month and day_of_month == date.day;
     drawn.fault = if (good) null else .date_invalid;
@@ -123,7 +126,7 @@ fn drawDate(random: std.Random, drawn: *Drawn, day: i64) void {
         drawn.fault = .date_invalid;
     }
     assert(drawn.len <= 11);
-    assert(drawn.fault != null or (day >= day_min and day <= day_max));
+    assert(drawn.fault != null or drawn.len == 10);
 }
 
 /// A note, percent-encoded as a browser would, with the fault the model expects of it: a
@@ -284,6 +287,8 @@ fn step(random: std.Random, counts: *Counts) Error!void {
     var body: Body = .{};
     writeBody(random, &fields, &body);
     const wanted = expect(&fields);
+    assert(body.len <= body_size);
+    assert(wanted != .save or fields.start.fault == null);
     const got: Outcome = if (leave_form.parseForm(body.bytes[0..body.len])) |parsed| switch (parsed) {
         .end => .end,
         .save => |save| outcome: {
@@ -321,7 +326,10 @@ pub fn run(seed: u64) Error!void {
             return err;
         };
     }
-    assert(counts.iterations == cc.constants.fuzz_iterations_max);
+    var total: u32 = 0;
+    for (counts.outcomes) |count| total += count;
+    // Every iteration ended in exactly one outcome.
+    assert(total == counts.iterations);
     std.debug.print("fuzz leave_form: seed={d} outcomes={any} longest leave={d} longest note={d}\n", .{
         seed, counts.outcomes, counts.longest_leave, counts.longest_note,
     });

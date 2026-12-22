@@ -172,11 +172,13 @@ pub fn leaveInZone(save: *const Save, zone: *const tz.Zone, now: i64) LeaveError
     if (save.first_day < today) return error.StartPast;
     if (save.first_day - today > start_days_ahead_max) return error.StartTooLate;
     const start = try midnight(zone, save.first_day);
-    const end = try midnight(zone, save.last_day + 1);
+    // A leave of the longest days that gains an hour as the clocks go back would run past
+    // what storage keeps: it ends that hour early, late on its last day.
+    const end = @min(try midnight(zone, save.last_day + 1), start + leave.seconds_max);
     const set = try Leave.init(start, end, &save.note, now);
-    // The leave starts on its first day and ends as its last day does, in local time.
+    // The leave starts on its first day and ends as its last day does, or within it.
     assert(try localDay(zone, set.start) == save.first_day);
-    assert(try localDay(zone, set.end) == save.last_day + 1);
+    assert(try localDay(zone, set.end - 1) == save.last_day);
     return set;
 }
 
@@ -227,8 +229,8 @@ const form_part = html.markup("<form method=\"post\" action=\"" ++ save_path ++ 
     \\<input type="hidden" name="action" value="save">
     \\<p><label for="leave_start">First day</label> <input type="date" id="leave_start" name="start" required></p>
     \\<p><label for="leave_end">Last day</label> <input type="date" id="leave_end" name="end" required></p>
-    \\<p><label for="leave_note">Note to leadership, optional; leadership can read it</label><br>
-    \\<textarea id="leave_note" name="note" rows="3" cols="60" maxlength="240"></textarea></p>
+    \\<p><label for="leave_note">Note to leadership, optional, one line of up to 240 bytes; leadership can read it</label><br>
+    \\<input type="text" id="leave_note" name="note" size="60" maxlength="240"></p>
     \\<p>Days are in your timezone, or UTC (EVE time) if you have none. The first day is today
     \\or up to 90 days ahead, and a leave lasts at most 365 days. Saving replaces your leave.</p>
     \\<p><button type="submit">Save leave</button></p>
@@ -305,9 +307,11 @@ fn renderSet(writer: *html.Writer, current: *const Leave, timezone: []const u8, 
 fn dayShown(day: i64) bool {
     const low = @divFloor(tz.civil.time_min, seconds_per_day);
     const high = @divFloor(tz.civil.time_max, seconds_per_day);
-    assert(low < 0 and high > 0);
-    assert(tz.civil.year_min > 999 and tz.civil.year_max <= 9999);
-    return day >= low and day <= high;
+    const shown = day >= low and day <= high;
+    // A day shown has a year of four digits.
+    assert(!shown or tz.civil.civilFromDays(day).year >= 1000);
+    assert(!shown or tz.civil.civilFromDays(day).year <= 9999);
+    return shown;
 }
 
 /// "Mon 2026-12-21" for local day `day`.
@@ -329,10 +333,10 @@ const test_now: i64 = 1_797_940_800;
 /// The day `test_now` falls on in UTC.
 const test_today: i64 = 20_809;
 
-fn testZone(name: []const u8) !tz.Zone {
-    var zone: tz.Zone = undefined;
-    try tz.load(name, &zone);
-    return zone;
+/// Loads the built-in zone `name` into the caller's `zone`, rather than copying one out.
+fn testZone(zone: *tz.Zone, name: []const u8) !void {
+    try tz.load(name, zone);
+    try testing.expect(zone.type_count >= 1);
 }
 
 fn testSave(first_day: i64, last_day: i64) Save {
@@ -381,6 +385,16 @@ test "leave form: each form the rules refuse names its error" {
         .{ .body = "action=save&start=2026-12-22&end=2026-12-23&note=%E2%80%AE", .err = error.NoteCharacterRefused },
     };
     for (cases) |case| try testing.expectError(case.err, parseForm(case.body));
+    // Where two faults meet, the parser names the first it reaches: the action, then the
+    // first day, the last day, their span, and the note last.
+    const pairs = [_]struct { body: []const u8, err: FormError }{
+        .{ .body = "action=stop&start=2026-02-30&note=%FF", .err = error.FieldInvalid },
+        .{ .body = "action=save&start=2026-02-30&note=%FF", .err = error.DateInvalid },
+        .{ .body = "action=save&start=2026-12-22&end=2026-13-01&note=%FF", .err = error.DateInvalid },
+        .{ .body = "action=save&start=2026-12-22&end=2026-12-21&note=%FF", .err = error.EndBeforeStart },
+        .{ .body = "action=save&start=2026-12-22&end=2027-12-22", .err = error.LeaveTooLong },
+    };
+    for (pairs) |pair| try testing.expectError(pair.err, parseForm(pair.body));
     // A note of 240 bytes is taken, 241 refused, and so is one past the decode buffer.
     var body: [128 + 2 * note_field_size_max]u8 = undefined;
     const prefix = "action=save&start=2026-12-22&end=2026-12-23&note=";
@@ -393,7 +407,8 @@ test "leave form: each form the rules refuse names its error" {
 }
 
 test "leave form: the first day is today or up to 90 days ahead, in the pilot's timezone" {
-    const utc = try testZone("UTC");
+    var utc: tz.Zone = undefined;
+    try testZone(&utc, "UTC");
     const today = try leaveInZone(&testSave(test_today, test_today), &utc, test_now);
     // A leave starting today began at its midnight, and ends at the next.
     try testing.expectEqual(test_today * seconds_per_day, today.start);
@@ -403,7 +418,8 @@ test "leave form: the first day is today or up to 90 days ahead, in the pilot's 
     _ = try leaveInZone(&testSave(test_today + start_days_ahead_max, test_today + start_days_ahead_max), &utc, test_now);
     try testing.expectError(error.StartTooLate, leaveInZone(&testSave(test_today + start_days_ahead_max + 1, test_today + start_days_ahead_max + 1), &utc, test_now));
     // At 12:00 UTC it is already tomorrow in Auckland (UTC+13), so today there is past.
-    const auckland = try testZone("Pacific/Auckland");
+    var auckland: tz.Zone = undefined;
+    try testZone(&auckland, "Pacific/Auckland");
     try testing.expectEqual(test_today + 1, try localDay(&auckland, test_now));
     try testing.expectError(error.StartPast, leaveInZone(&testSave(test_today, test_today), &auckland, test_now));
     const local = try leaveIn(&testSave(test_today + 1, test_today + 1), "Pacific/Auckland", test_now);
@@ -415,7 +431,8 @@ test "leave form: the first day is today or up to 90 days ahead, in the pilot's 
 
 test "leave form: days across a clock change keep their local midnights" {
     // Berlin springs forward on 2026-03-29: a leave of the 28th and 29th runs 47 hours.
-    const berlin = try testZone("Europe/Berlin");
+    var berlin: tz.Zone = undefined;
+    try testZone(&berlin, "Europe/Berlin");
     const march_28: i64 = 20_540;
     const save = testSave(march_28, march_28 + 1);
     const spring = try leaveInZone(&save, &berlin, (march_28 - 1) * seconds_per_day);
@@ -423,7 +440,8 @@ test "leave form: days across a clock change keep their local midnights" {
     try testing.expectEqual((march_28 + 2) * seconds_per_day - 2 * 3600, spring.end);
     try testing.expectEqual(@as(i64, 47 * 3600), spring.end - spring.start);
     // Santiago skips its midnight on 2026-09-06: the leave starts as the clocks jump.
-    const santiago = try testZone("America/Santiago");
+    var santiago: tz.Zone = undefined;
+    try testZone(&santiago, "America/Santiago");
     const september_6: i64 = 20_702;
     const skipped = try tz.convert.toUtc(&santiago, september_6 * seconds_per_day);
     try testing.expect(skipped == .skipped);
@@ -433,13 +451,24 @@ test "leave form: days across a clock change keep their local midnights" {
     try testing.expectEqual(@as(i64, 23 * 3600), jump.end - jump.start);
     // The Azores set their clocks back from 01:00 to midnight on 2026-10-25, so that
     // midnight happens twice: the leave takes the earlier.
-    const azores = try testZone("Atlantic/Azores");
+    var azores: tz.Zone = undefined;
+    try testZone(&azores, "Atlantic/Azores");
     const october_25: i64 = 20_751;
     const twice = try tz.convert.toUtc(&azores, october_25 * seconds_per_day);
     try testing.expect(twice == .repeated);
     const back = try leaveInZone(&testSave(october_25, october_25), &azores, (october_25 - 1) * seconds_per_day);
     try testing.expectEqual(twice.repeated.earlier, back.start);
     try testing.expectEqual(october_25 * seconds_per_day, back.start);
+    // A longest leave, from New York's summer time into its winter time, gains an hour
+    // the storage won't keep: it ends that hour early.
+    var new_york: tz.Zone = undefined;
+    try testZone(&new_york, "America/New_York");
+    // 2027-11-07 to 2028-11-05 crosses three changes, two of them back.
+    const november_7: i64 = 21_129;
+    const longest = try leaveInZone(&testSave(november_7, november_7 + leave.days_max - 1), &new_york, november_7 * seconds_per_day);
+    try testing.expectEqual(november_7 * seconds_per_day + 4 * 3600, longest.start);
+    try testing.expectEqual(leave.seconds_max, longest.end - longest.start);
+    try testing.expectEqual(november_7 + leave.days_max - 1, try localDay(&new_york, longest.end));
     try testing.expectEqual(@as(i64, 25 * 3600), back.end - back.start);
 }
 
@@ -458,7 +487,9 @@ test "leave form: the section shows a running leave with End now, a coming one w
     try testing.expect(std.mem.find(u8, none, "<p>You have no leave set.</p>") != null);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, none, "<form "));
     const note = try leave.parseNote("Back <soon> & well");
-    const running = try leaveInZone(&.{ .first_day = test_today, .last_day = test_today + 6, .note = note }, &(try testZone("UTC")), test_now);
+    var utc: tz.Zone = undefined;
+    try testZone(&utc, "UTC");
+    const running = try leaveInZone(&.{ .first_day = test_today, .last_day = test_today + 6, .note = note }, &utc, test_now);
     const shown = try renderTest(&buffer, &running, "", test_now);
     try testing.expect(std.mem.find(u8, shown, "<p>On leave from <strong>Tue 2026-12-22</strong> to <strong>Mon 2026-12-28</strong>, the last day included.</p>") != null);
     try testing.expect(std.mem.find(u8, shown, "Your note to leadership: Back &lt;soon&gt; &amp; well</p>") != null);
