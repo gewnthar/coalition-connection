@@ -106,6 +106,15 @@
 //!   some, `/` reads the user's characters the same way and links `/admin/` only for a
 //!   person who may open it; when that read fails, the page goes without the link.
 //!
+//!   `/admin/leave` (the do-not-kick list) and `/admin/availability` (the availability
+//!   overview) are admin pages (core 64, admin/leave_list.zig and admin/availability.zig).
+//!   Once the list job shows the user holds the page's permission, the page's audit entry
+//!   is written, then the page's rows are read and written out; when the entry can't be
+//!   written, the page answers 503 and nothing of it is read. The overview takes
+//!   `in=local` for the viewer's own timezone, read from their settings first (EVE time
+//!   when they have none), and `cell=N` for the hour whose names it lists; any other value
+//!   of either is answered 400, once the session and the permission are checked.
+//!
 //! Each waiting request is a small step machine in a fixed table: one wait per connection
 //! table entry, by the entry's index, so the server never runs out of them. A step sends one
 //! Valkey command, one exchange or one Postgres job and waits for its result under a tag
@@ -189,6 +198,10 @@ const leave_form = @import("leave_form.zig");
 const form = @import("form.zig");
 const users = @import("../users/root.zig");
 const admin = @import("../admin/root.zig");
+const leave_list = admin.leave_list;
+const availability = admin.availability;
+const audit_type = @import("../storage/audit.zig");
+const tz = @import("../tz/root.zig");
 const html = @import("../html/root.zig");
 const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
 
@@ -203,6 +216,7 @@ pub const links_max = constants.login_links_max;
 pub const lists_max = constants.login_lists_max;
 pub const choices_max = constants.login_choices_max;
 pub const accounts_max = constants.login_accounts_max;
+pub const views_max = constants.admin_views_max;
 /// How long a link job may run on its connection: every statement it may send, each
 /// within the query timeout, capped at the longest deadline the driver takes for one job.
 /// Only a job of six or seven statements, each near its own timeout, can reach the cap;
@@ -289,6 +303,11 @@ comptime {
     assert(account_page.page_size_max <= characters_page_size_max);
     assert(std.mem.startsWith(u8, save_account_path, account_path ++ "/"));
     assert(std.mem.startsWith(u8, save_leave_path, account_path ++ "/"));
+    assert(@sizeOf(ViewHeld) <= constants.admin_view_size_max);
+    assert(views_max > 0 and views_max <= std.math.maxInt(u8));
+    // The admin pages are written into the characters page's buffer too.
+    assert(leave_list.page_size_max <= characters_page_size_max);
+    assert(availability.page_size_max <= characters_page_size_max);
 }
 
 pub const Route = enum(u8) { login, callback, home, logout, characters, choose_main, remove_character, label_character, account, save_account, save_leave, admin };
@@ -421,8 +440,13 @@ pub const Step = enum(u8) {
     /// `/characters/main`: the session taking the new main's name, keeping its expiry.
     renaming,
     /// `/account`, `/account/save` or `/account/leave`: the user's settings or leave being
-    /// read or saved, in Postgres.
+    /// read or saved, in Postgres; the availability overview in the viewer's timezone: their
+    /// settings being read.
     accounting,
+    /// An admin page: its audit entry being written.
+    auditing,
+    /// An admin page: its rows being read from Postgres.
+    viewing,
     /// The answer is set; the server writes it, then releases the wait.
     answered,
 };
@@ -432,7 +456,8 @@ pub const Answer = enum(u8) {
     redirect_eve,
     /// 302 home, with the session's cookie.
     redirect_home,
-    /// 400: the callback can't be this browser's login.
+    /// 400: the callback can't be this browser's login, or the availability overview's
+    /// query can't be read.
     refused,
     /// 405: the route takes another method.
     not_allowed,
@@ -455,7 +480,8 @@ pub const Answer = enum(u8) {
     see_account,
     /// 503: something that may work on a retry failed.
     unavailable,
-    /// 200: the admin menu, listing the pages the wait's permissions open.
+    /// 200: the admin menu, listing the pages the wait's permissions open, or the admin page
+    /// the wait's view holds.
     admin_page,
     /// 303 to the login: no session to open the admin space with; the cookie goes if it
     /// named none.
@@ -495,6 +521,14 @@ const Wait = struct {
     permissions: admin.Permissions = .empty,
     /// `/admin/`: the menu or the admin page the request names.
     admin_target: admin.Target = null,
+    /// An admin page: the view slot it holds once its rows are read, until released.
+    view: ?u8 = null,
+    /// The availability overview: in the viewer's timezone (`in=local`), and the hour whose
+    /// names it lists (`cell=N`).
+    local_time: bool = false,
+    cell: ?u8 = null,
+    /// The availability overview's query couldn't be read: 400 once the page would open.
+    query_invalid: bool = false,
     /// The callback's request named a session (`old_session`) to delete before the new one.
     replaces: bool = false,
     /// The name of the session's main, for the page; 0 when there is no session. A
@@ -608,6 +642,37 @@ const AccountHeld = struct {
     job: AccountJob = undefined,
 };
 
+/// An admin page view's jobs: its audit entry, then its rows.
+const AdminJob = union(enum) {
+    audit: audit_type.Write,
+    leave_list: leave_list.Job,
+    availability: availability.Job,
+};
+
+/// What an admin page view's slot runs next.
+const ViewKind = enum(u8) { audit, leave_list, availability };
+
+/// One admin page view's job, held from its submission until the driver hands its end back
+/// and, for a page's rows whose wait still waits, until that wait's page is written.
+const ViewHeld = struct {
+    tag: ?u64 = null,
+    /// The driver's end of the job, until the next tick takes it.
+    ended: ?pg_driver.JobError!void = null,
+    /// A wait answered with this view's page holds it until it is released.
+    owned: bool = false,
+    job: AdminJob = undefined,
+
+    pub fn free(held: *const ViewHeld) bool {
+        assert(held.ended == null or held.tag != null);
+        assert(!(held.owned and held.tag != null));
+        return held.tag == null and !held.owned;
+    }
+};
+
+/// The audit actions of the admin pages' views.
+const leave_list_viewed = audit_type.Action.named("admin.leave_list.viewed");
+const availability_viewed = audit_type.Action.named("admin.availability.viewed");
+
 /// One link job, held from its submission until the driver hands its end back and the
 /// login's next tick takes it, even when its wait has ended since.
 const Held = struct {
@@ -661,6 +726,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         lists: []Listing,
         choices: []Choice,
         accounts: []AccountHeld,
+        views: []ViewHeld,
         /// The characters page, and the account page, written by `response`: valid until its next call.
         characters_buffer: []u8,
         /// The Postgres driver, once `attachStorage` ran.
@@ -711,6 +777,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             errdefer gpa.free(choices);
             const accounts = try gpa.alloc(AccountHeld, accounts_max);
             errdefer gpa.free(accounts);
+            const views = try gpa.alloc(ViewHeld, views_max);
+            errdefer gpa.free(views);
             const characters_buffer = try gpa.alloc(u8, characters_page_size_max);
             errdefer gpa.free(characters_buffer);
             const sent = try gpa.alloc(Sent, driver_type.commands_max);
@@ -722,6 +790,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             @memset(lists, .{});
             @memset(choices, .{});
             @memset(accounts, .{});
+            @memset(views, .{});
             // Zeroed, so a buffer never used holds nothing either.
             for (exchanges) |*exchange| exchange.* = .{};
             var result: Self = .{
@@ -738,6 +807,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .lists = lists,
                 .choices = choices,
                 .accounts = accounts,
+                .views = views,
                 .characters_buffer = characters_buffer,
                 .sent = sent,
                 .answered = answered,
@@ -760,9 +830,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.lists) |*listing| assert(listing.free());
             for (self.choices) |choice| assert(choice.tag == null);
             for (self.accounts) |held| assert(held.tag == null);
+            for (self.views) |*held| assert(held.free());
             gpa.free(self.answered);
             gpa.free(self.sent);
             gpa.free(self.characters_buffer);
+            gpa.free(self.views);
             gpa.free(self.accounts);
             gpa.free(self.choices);
             gpa.free(self.lists);
@@ -801,6 +873,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.accounts) |held| {
                 if (held.tag == tag) return held.ended == null;
             }
+            for (self.views) |held| {
+                if (held.tag == tag) return held.ended == null;
+            }
             return false;
         }
 
@@ -820,6 +895,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 return;
             }
             for (self.accounts) |*held| {
+                if (held.tag != done.tag) continue;
+                assert(held.ended == null);
+                held.ended = done.result;
+                return;
+            }
+            for (self.views) |*held| {
                 if (held.tag != done.tag) continue;
                 assert(held.ended == null);
                 held.ended = done.result;
@@ -991,6 +1072,13 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(request.method == .get or request.method == .head);
             const end = std.mem.findScalar(u8, request.target, '?') orelse request.target.len;
             wait.admin_target = admin.find(admin.pages, request.target[0..end]) catch unreachable; // `match` found it.
+            if (wait.admin_target == admin.availability_page) {
+                const query = if (end < request.target.len) request.target[end + 1 ..] else "";
+                // Answered only once the session and the permission are checked.
+                readOverviewQuery(wait, query) catch {
+                    wait.query_invalid = true;
+                };
+            }
             self.startUserLookup(index, request, now);
         }
 
@@ -1155,13 +1243,16 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 if (held.ended != null) self.onLinked(slot, now);
             }
             for (self.lists, 0..) |*listing, slot| {
-                if (listing.ended != null) self.onListed(slot);
+                if (listing.ended != null) self.onListed(slot, now);
             }
             for (self.choices, 0..) |*choice, slot| {
                 if (choice.ended != null) self.onChosen(slot, now);
             }
             for (self.accounts, 0..) |*held, slot| {
                 if (held.ended != null) self.onAccounted(slot, now);
+            }
+            for (self.views, 0..) |*held, slot| {
+                if (held.ended != null) self.onViewed(slot, now);
             }
             // Strings in the driver's results stay valid until its next tick.
             var taken: u32 = 0;
@@ -1220,6 +1311,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const wait = &self.waits[index];
             assert(wait.step != .exchanging and wait.step != .linking and wait.step != .listing);
             assert(wait.step != .choosing and wait.step != .accounting and wait.exchange == null);
+            assert(wait.step != .auditing and wait.step != .viewing);
             wait.tag = 0;
             // Valkey down, slow or refusing: any step may work on a retry.
             const result = done.result catch return self.finish(index, .unavailable);
@@ -1268,7 +1360,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     _ = session.loggedOut(result) catch return self.finish(index, .unavailable);
                     self.finish(index, .redirect_out);
                 },
-                .free, .exchanging, .linking, .listing, .choosing, .accounting, .answered => unreachable, // `waitOf` and the asserts above.
+                .free, .exchanging, .linking, .listing, .choosing, .accounting, .auditing, .viewing, .answered => unreachable, // `waitOf` and the asserts above.
             }
         }
 
@@ -1409,7 +1501,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         fn submitAccount(self: *Self, index: u32, job: *const AccountJob, now: u64) void {
             const wait = &self.waits[index];
             assert(wait.tag == 0 and wait.user != 0);
-            assert(wait.step == .looking_up or wait.step == .accounting);
+            assert(wait.step == .looking_up or wait.step == .accounting or wait.step == .listing);
             const storage = self.storage orelse return self.finish(index, .unavailable);
             if (storage.stopping) return self.finish(index, .unavailable);
             const slot = for (self.accounts, 0..) |held, at| {
@@ -1454,7 +1546,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .settings => |*settings| self.onSettings(index, settings, result, now),
                 .leave => |*leave| self.onLeave(index, leave, result, now),
             }
-            assert(wait.step == .accounting or wait.step == .answered);
+            assert(wait.step == .accounting or wait.step == .auditing or wait.step == .answered);
         }
 
         /// A settings job's end: the account page goes on to read the leave, a settings save
@@ -1474,6 +1566,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (job.action == .save) return self.finish(index, .see_account);
             wait.account = job.settings;
             if (wait.route == .account) return self.submitAccount(index, &.{ .leave = .initRead(wait.user) }, now);
+            if (wait.route == .admin) return self.submitView(index, .audit, now);
             assert(wait.route == .save_leave and wait.leave_form == .save);
             const set = leave_form.leaveIn(&wait.leave_form.save, wait.account.timezone.slice(), self.unixNow(now)) catch |err| switch (err) {
                 // Days the pilot's today or the storage's bounds rule out: the form's fault.
@@ -1542,7 +1635,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
 
         /// Hands the list in `slot` to its wait, if it still waits: the page, or a retry.
         /// The slot is free again at once unless a wait now holds it for its page.
-        fn onListed(self: *Self, slot: usize) void {
+        fn onListed(self: *Self, slot: usize, now: u64) void {
             const listing = &self.lists[slot];
             const tag = listing.tag.?;
             assert(!listing.owned);
@@ -1559,7 +1652,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 self.freeList(slot);
                 return self.failList(index);
             }
-            if (wait.route != .characters) return self.onAdminListed(index, slot);
+            if (wait.route != .characters) return self.onAdminListed(index, slot, now);
             listing.job.order(if (wait.descending) .name_descending else .name_ascending);
             listing.owned = true;
             wait.listing = @intCast(slot);
@@ -1577,7 +1670,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
 
         /// Takes the admin permissions of the wait's user from the characters the list in
         /// `slot` read, then frees it: the admin menu or a refusal, or the home page.
-        fn onAdminListed(self: *Self, index: u32, slot: usize) void {
+        fn onAdminListed(self: *Self, index: u32, slot: usize, now: u64) void {
             const wait = &self.waits[index];
             assert(wait.route == .admin or wait.route == .home);
             assert(wait.step == .listing and wait.tag == 0);
@@ -1587,7 +1680,92 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (wait.route == .home) return self.finish(index, .page);
             // The check the router runs before any admin page: deny by default.
             const open = admin.opens(admin.pages, wait.admin_target, wait.permissions);
-            self.finish(index, if (open) .admin_page else .forbidden);
+            if (!open) return self.finish(index, .forbidden);
+            if (wait.admin_target == null) return self.finish(index, .admin_page);
+            if (wait.query_invalid) return self.finish(index, .refused);
+            // The overview in the viewer's timezone reads it first; then the audit entry,
+            // before anything of the page is read.
+            if (wait.local_time) return self.submitAccount(index, &.{ .settings = .initRead(wait.user) }, now);
+            self.submitView(index, .audit, now);
+        }
+
+        /// Submits the admin page view's next job from a free view slot, or answers 503:
+        /// the audit entry, or the page's rows once the entry is written.
+        fn submitView(self: *Self, index: u32, kind: ViewKind, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.tag == 0 and wait.user != 0);
+            assert(wait.route == .admin and wait.admin_target != null);
+            const storage = self.storage orelse return self.finish(index, .unavailable);
+            if (storage.stopping) return self.finish(index, .unavailable);
+            const slot = for (self.views, 0..) |*held, at| {
+                if (held.free()) break at;
+            } else return self.finish(index, .unavailable);
+            const held = &self.views[slot];
+            const unix = self.unixNow(now);
+            switch (kind) {
+                .audit => held.job = .{ .audit = .init(.{ .actor = wait.user, .action = actionOf(wait.admin_target.?), .subject = null, .detail = "" }) },
+                .leave_list => held.job = .{ .leave_list = .init(unix) },
+                .availability => {
+                    const week = weekFor(wait, unix) catch return self.finish(index, .unavailable);
+                    held.job = .{ .availability = .init(&week, wait.cell) };
+                },
+            }
+            const exchange = switch (held.job) {
+                inline else => |*inner| inner.exchange(),
+            };
+            const tag = self.nextTag(index);
+            storage.submitTimed(tag, exchange, now, list_timeout_ns) catch |err| switch (err) {
+                error.QueueFull => {
+                    self.freeView(slot);
+                    return self.finish(index, .unavailable);
+                },
+            };
+            held.tag = tag;
+            wait.step = if (kind == .audit) .auditing else .viewing;
+            wait.tag = tag;
+            assert(held.ended == null and !held.owned);
+        }
+
+        /// Hands the end of the view job in `slot` to its wait, if it still waits: a written
+        /// audit entry goes on to the page's rows, read rows to the page, and a failure of
+        /// either to a retry. The slot is free again at once unless a wait now holds it for
+        /// its page.
+        fn onViewed(self: *Self, slot: usize, now: u64) void {
+            const held = &self.views[slot];
+            const tag = held.tag.?;
+            const result = held.ended.?;
+            assert(!held.owned);
+            const ended_well = if (result) |_| switch (held.job) {
+                inline else => |*job| job.failure == null and job.done,
+            } else |_| false;
+            held.tag = null;
+            held.ended = null;
+            const index = self.waitOf(tag) orelse return self.freeView(slot);
+            const wait = &self.waits[index];
+            assert(wait.step == .auditing or wait.step == .viewing);
+            assert((wait.step == .auditing) == (held.job == .audit));
+            wait.tag = 0;
+            if (!ended_well) {
+                self.freeView(slot);
+                return self.finish(index, .unavailable);
+            }
+            if (wait.step == .auditing) {
+                self.freeView(slot);
+                const kind: ViewKind = if (wait.admin_target.? == admin.leave_list_page) .leave_list else .availability;
+                return self.submitView(index, kind, now);
+            }
+            held.owned = true;
+            wait.view = @intCast(slot);
+            self.finish(index, .admin_page);
+        }
+
+        /// Frees the view in `slot`, leaving none of its rows behind for the next viewer.
+        fn freeView(self: *Self, slot: usize) void {
+            const held = &self.views[slot];
+            assert(held.tag == null and held.ended == null);
+            std.crypto.secureZero(u8, std.mem.asBytes(&held.job));
+            held.* = .{};
+            assert(held.free());
         }
 
         /// Frees the list in `slot`, leaving none of its rows behind for the next user.
@@ -1944,18 +2122,27 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             return written;
         }
 
-        /// Renders the admin menu for the wait's permissions, with its headers, into the
-        /// characters page's buffer: only one page is written at a time.
+        /// Renders the admin menu for the wait's permissions, or the admin page its view
+        /// holds, with its headers, into the characters page's buffer: only one page is
+        /// written at a time.
         fn adminPage(self: *Self, wait: *const Wait, count: *u32) []const u8 {
             assert(wait.route == .admin and count.* == 1);
             assert(admin.opens(admin.pages, wait.admin_target, wait.permissions));
-            // Only the menu has a page so far; each admin page's slice writes its own here.
-            assert(wait.admin_target == null);
+            assert((wait.admin_target == null) == (wait.view == null));
             self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
             count.* = 2;
-            // The menu's fixed parts and every page fit (`admin.menu_size_max`).
-            const written = admin.renderMenu(self.characters_buffer, admin.pages, wait.permissions) catch unreachable;
-            assert(written.len > 0 and written.ptr == self.characters_buffer.ptr);
+            const buffer = self.characters_buffer;
+            // Each page's fixed parts and every value at its longest fit its `page_size_max`.
+            const slot = wait.view orelse return admin.renderMenu(buffer, admin.pages, wait.permissions) catch unreachable;
+            const written = switch (self.views[slot].job) {
+                .leave_list => |*job| leave_list.render(buffer, job),
+                .availability => |*job| availability.render(buffer, job, .{
+                    .zone_name = if (wait.local_time and wait.account.timezone.len > 0) wait.account.timezone.slice() else null,
+                    .zone_missing = wait.local_time and wait.account.timezone.len == 0,
+                }),
+                .audit => unreachable, // A view holds its page's rows once its entry is written.
+            } catch unreachable;
+            assert(written.len > 0 and written.ptr == buffer.ptr);
             return written;
         }
 
@@ -2002,10 +2189,16 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const wait = &self.waits[index];
             assert(wait.step != .free);
             assert(wait.listing == null or wait.answer == .characters_page);
+            assert(wait.view == null or wait.answer == .admin_page);
             if (wait.listing) |slot| {
                 assert(self.lists[slot].owned);
                 self.lists[slot].owned = false;
                 self.freeList(slot);
+            }
+            if (wait.view) |slot| {
+                assert(self.views[slot].owned);
+                self.views[slot].owned = false;
+                self.freeView(slot);
             }
             std.crypto.secureZero(u8, std.mem.asBytes(wait));
             wait.* = .{};
@@ -2040,11 +2233,46 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.lists) |listing| if (listing.tag != null) return false;
             for (self.choices) |choice| if (choice.tag != null) return false;
             for (self.accounts) |held| if (held.tag != null) return false;
+            for (self.views) |held| if (held.tag != null) return false;
             // A signing key fetch still out writes into the cache's buffer.
             if (self.cache.fetching) return false;
             return self.driver.finished();
         }
     };
+}
+
+/// Reads the availability overview's query into the wait: `in=local` and `cell=N`, each
+/// at most once; anything else is the request's fault.
+fn readOverviewQuery(wait: *Wait, query: []const u8) error{QueryInvalid}!void {
+    assert(wait.admin_target == admin.availability_page);
+    assert(!wait.local_time and wait.cell == null and !wait.query_invalid);
+    if (try queryValue(query, "in")) |value| {
+        if (!std.mem.eql(u8, value, "local")) return error.QueryInvalid;
+        wait.local_time = true;
+    }
+    if (try queryValue(query, "cell")) |value| {
+        wait.cell = availability.parseCell(value) catch return error.QueryInvalid;
+    }
+    assert(wait.cell == null or wait.cell.? < availability.cells);
+}
+
+/// The audit action of a view of admin page `target`.
+fn actionOf(target: u8) audit_type.Action {
+    assert(target < admin.pages.len);
+    const action = if (target == admin.leave_list_page) leave_list_viewed else availability_viewed;
+    assert(audit_type.actionValid(action.code));
+    return action;
+}
+
+/// The availability overview's week from UTC second `unix`: in the viewer's timezone when
+/// they asked for it and have one, in EVE time otherwise.
+fn weekFor(wait: *const Wait, unix: i64) (tz.LoadError || tz.convert.Error)!availability.Week {
+    assert(wait.admin_target == admin.availability_page);
+    assert(unix > 0);
+    const name = if (wait.local_time and wait.account.timezone.len > 0) wait.account.timezone.slice() else "UTC";
+    var zone: tz.Zone = undefined;
+    try tz.load(name, &zone);
+    return availability.weekFrom(&zone, unix);
 }
 
 /// The answer for a request with no session behind it: the admin space sends the browser

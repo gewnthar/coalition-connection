@@ -649,6 +649,34 @@ pub const admin_first_admins_max: u32 = 16;
 /// names about a dozen pages; 32 leaves room and bounds the menu's buffer.
 pub const admin_pages_max: u32 = 32;
 
+/// Days ahead the do-not-kick list looks for a leave starting (src/admin/leave_list.zig).
+/// Reason: leadership's decision of 2026-12-22, two weeks: enough to plan a kick round
+/// around people about to go.
+pub const admin_leave_days_ahead: u32 = 14;
+
+/// Rows the do-not-kick list shows at most (src/admin/leave_list.zig); past them the page
+/// says how many more there are. Reason: each row is a name and a note escaped at their
+/// longest, about 1.8 KiB, so 128 rows fit the characters page's buffer with room; a
+/// coalition rarely has more members leaving in the same fortnight.
+pub const admin_leave_rows_max: u32 = 128;
+
+/// Names the availability overview lists for one hour at most (src/admin/availability.zig);
+/// past them the page says how many more play then. Reason: 256 names escaped at their
+/// longest come to under 100 KiB, and a longer list is no help to someone reading it.
+pub const admin_availability_names_max: u32 = 256;
+
+/// Admin page views the login routes hold at once (src/live/login.zig): one per audit entry
+/// being written or admin page being read from Postgres or written out. Reason: only
+/// leadership opens these pages, a handful at a time; 4 covers them, and one past them is
+/// answered 503 at once.
+pub const admin_views_max: u32 = 4;
+
+/// The login routes' copy of one admin page view: an audit entry's write, the do-not-kick
+/// list's rows, or the availability overview's counts, names and one time zone. Reason: 128
+/// leave rows of under 340 bytes come to under 43 KiB; src/live/login.zig checks it at
+/// compile time.
+pub const admin_view_size_max: u32 = 44 * 1024;
+
 /// Fields in the config file. Reason: the file holds two today; 16 leaves room for later
 /// settings and bounds what the ZON parser is given.
 pub const config_fields_max: u32 = 16;
@@ -995,6 +1023,11 @@ pub const memory_table = [_]MemoryRow{
         .size = login_account_size_max,
     },
     .{
+        .name = "Login routes' copy of an admin page view, one per view held",
+        .count = admin_views_max,
+        .size = admin_view_size_max,
+    },
+    .{
         .name = "Login routes' characters page buffer, which the account page shares",
         .count = 1,
         .size = login_characters_page_size_max,
@@ -1170,7 +1203,7 @@ comptime {
         postgres_connection_wait_ns + 7 * postgres_query_timeout_ns);
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
     assert(login_lists_max > 0 and login_choices_max > 0 and login_accounts_max > 0);
-    assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max <= postgres_jobs_max);
+    assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max + admin_views_max <= postgres_jobs_max);
     assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
@@ -1414,6 +1447,7 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, login_lists_max) * login_list_size_max +
         @as(u64, login_choices_max) * login_choice_size_max +
         @as(u64, login_accounts_max) * login_account_size_max +
+        @as(u64, admin_views_max) * admin_view_size_max +
         login_characters_page_size_max +
         @as(u64, sso_exchanges_max) * (sso_exchange_request_size_max + sso_token_reply_size_max) +
         sso_keys_reply_size_max +
@@ -1425,6 +1459,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 27), rows);
+    try std.testing.expectEqual(@as(u32, 28), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

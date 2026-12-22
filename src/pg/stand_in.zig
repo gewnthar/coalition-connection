@@ -16,8 +16,8 @@
 //!   statements (src/users/root.zig) against that store, as Postgres would against the
 //!   users and characters tables, unique key and foreign keys included, and the login's
 //!   store of a sealed refresh token (src/tokens/store.zig's `Store`) into a token table
-//!   that goes with its character, as `esi_tokens` does. Any other extended query is a
-//!   syntax error.
+//!   that goes with its character, as `esi_tokens` does, and the admin pages' audit log
+//!   entries and reads (src/admin/). Any other extended query is a syntax error.
 //!
 //!   It does no I/O and imports nothing but std, so a build tool can take this file alone.
 //!   The schema's version is the caller's, so every connection to one stand-in database
@@ -167,6 +167,9 @@ const Extended = enum(u8) {
     save_account,
     read_leave,
     save_leave,
+    append_audit,
+    list_leaves,
+    list_availability,
     unknown,
 };
 
@@ -192,6 +195,9 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "UPDATE users SET timezone = $2, availability = $3 WHERE id = $1 RETURNING id", .kind = .save_account },
         .{ .start = "SELECT extract(epoch FROM leave_start)::int8 AS leave_start, extract(epoch FROM leave_end)::int8 AS leave_end, leave_note FROM users WHERE id = $1", .kind = .read_leave },
         .{ .start = "UPDATE users SET leave_start = to_timestamp($2), leave_end = to_timestamp($3), leave_note = $4 WHERE id = $1 RETURNING id", .kind = .save_leave },
+        .{ .start = "INSERT INTO audit_log (actor_user_id, action, subject_user_id, detail) VALUES ($1, $2, $3, $4) RETURNING id", .kind = .append_audit },
+        .{ .start = "SELECT c.name, (SELECT count(*) FROM characters a WHERE a.user_id = u.id), extract(epoch FROM u.leave_start)::int8", .kind = .list_leaves },
+        .{ .start = "SELECT u.timezone, u.availability, c.name FROM users u JOIN characters c ON c.user_id = u.id AND c.character_id = u.main_character_id ORDER BY u.timezone NULLS LAST, u.id", .kind = .list_availability },
     };
     for (known) |each| {
         if (std.mem.startsWith(u8, text, each.start)) return each.kind;
@@ -247,6 +253,10 @@ const bound_size_max: u32 = 248;
 pub const leave_seconds_max: i64 = 365 * 24 * 60 * 60;
 pub const leave_note_size_max: u32 = 240;
 pub const leave_time_max: i64 = 253_402_300_799;
+/// The do-not-kick list's window and its rows (src/admin/leave_list.zig), repeated for the
+/// same reason.
+pub const leave_list_days_ahead: i64 = 14;
+pub const leave_list_rows_max: u32 = 128;
 /// The token store's parameters, and the longest ciphertext it keeps: the token module's
 /// `token_size_max`, which this file can't import (a test in src/users/link.zig checks they match).
 const store_parameters: u32 = 6;
@@ -367,11 +377,46 @@ pub const Users = struct {
     refuse_account: bool = false,
     /// The next `SaveLeave` is refused as canceled (57014), once.
     refuse_leave: bool = false,
+    /// The next audit log entry is refused as canceled (57014), once.
+    refuse_audit: bool = false,
+    /// The next admin page's read (the do-not-kick list or the availability overview) is
+    /// refused as canceled (57014), once.
+    refuse_view: bool = false,
+    /// Audit log entries written, and the actor and action of the last.
+    audits: u32 = 0,
+    audit_actor: i64 = 0,
+    audit_action: [bound_size_max]u8 = undefined,
+    audit_action_len: u8 = 0,
     users: [users_max]User = @splat(.{}),
     characters: [characters_max]Character = @splat(.{}),
     tokens: [characters_max]Token = @splat(.{}),
     /// When set, every token store is refused with this SQLSTATE: a failing store.
     token_refusal: ?*const [5]u8 = null,
+
+    /// The character `id`, which must exist, read only.
+    fn characterRowConst(self: *const Users, id: i64) ?*const Character {
+        assert(id > 0);
+        for (&self.characters) |*row| if (row.id == id) {
+            assert(row.user > 0);
+            return row;
+        };
+        return null;
+    }
+
+    /// Whether user `a` comes before `b` on the do-not-kick list: by the leave's end, then
+    /// by the main's name byte for byte, then by ID.
+    fn leaveBefore(self: *const Users, a: *const User, b: *const User) bool {
+        assert(a.leave_end != null and b.leave_end != null);
+        assert(a.main > 0 and b.main > 0);
+        if (a.leave_end.? != b.leave_end.?) return a.leave_end.? < b.leave_end.?;
+        const a_name = self.characterRowConst(a.main).?.nameSlice();
+        const b_name = self.characterRowConst(b.main).?.nameSlice();
+        return switch (std.mem.order(u8, a_name, b_name)) {
+            .lt => true,
+            .gt => false,
+            .eq => a.id < b.id,
+        };
+    }
 
     pub fn userRow(self: *Users, id: i64) ?*User {
         assert(id > 0);
@@ -710,7 +755,7 @@ pub const StandIn = struct {
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability => try self.bind(whole[5..]),
                     .store_token => try self.bindToken(whole[5..]),
                     else => {},
                 }
@@ -721,7 +766,7 @@ pub const StandIn = struct {
                 return switch (self.extended) {
                     .migration_read => self.read(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch => self.tokens(out),
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave => self.login(out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability => self.login(out),
                     .store_token => self.storeToken(out),
                     .unknown => {
                         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
@@ -940,6 +985,10 @@ pub const StandIn = struct {
             .save_account, .save_leave => "\x00\x01id" ++ column ++ int8,
             .read_leave => "\x00\x03leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++
                 "leave_note" ++ column ++ text,
+            .append_audit => "\x00\x01id" ++ column ++ int8,
+            .list_leaves => "\x00\x06name" ++ column ++ text ++ "count" ++ column ++ int8 ++ "leave_start" ++ column ++ int8 ++
+                "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text ++ "total" ++ column ++ int8,
+            .list_availability => "\x00\x03timezone" ++ column ++ text ++ "availability" ++ column ++ text ++ "name" ++ column ++ text,
             else => "\x00\x01user_id" ++ column ++ int8,
         });
         const refused: ?*const [5]u8 = switch (kind) {
@@ -956,6 +1005,9 @@ pub const StandIn = struct {
             .save_account => try self.saveAccount(store, out),
             .read_leave => try self.readLeave(store, out),
             .save_leave => try self.saveLeave(store, out),
+            .append_audit => try self.appendAudit(store, out),
+            .list_leaves => try self.listLeaves(store, out),
+            .list_availability => try self.listAvailability(store, out),
             else => unreachable,
         };
         if (refused) |code| {
@@ -1220,6 +1272,106 @@ pub const StandIn = struct {
         return null;
     }
 
+    /// The audit log's INSERT: the entry is counted, its actor and action kept, and its
+    /// ID (the count) comes back. The table's checks, repeated: an actor above zero, an
+    /// action of 1 to 48 bytes of dot-separated lowercase words, a subject NULL or above
+    /// zero, a detail of at most 1024 bytes with no control character.
+    fn appendAudit(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
+        assert(self.state == .ready);
+        const actor = try self.boundId(0);
+        const action = try self.boundText(1);
+        if (store.refuse_audit) {
+            store.refuse_audit = false;
+            return "57014";
+        }
+        if (!auditActionAllowed(action)) return "23514";
+        if (self.bound_len[2] != null) _ = try self.boundId(2);
+        if (!auditDetailAllowed(try self.boundText(3))) return "23514";
+        store.audits += 1;
+        store.audit_actor = actor;
+        @memcpy(store.audit_action[0..action.len], action);
+        store.audit_action_len = @intCast(action.len);
+        try idRow(out, store.audits);
+        return null;
+    }
+
+    /// The do-not-kick list: users with a main whose leave runs at the bound second or
+    /// starts within the window, soonest back first, then by name byte for byte, then by
+    /// ID, at most the list's rows, each with how many match in all.
+    fn listLeaves(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
+        assert(self.state == .ready);
+        const now = try self.boundId(0);
+        if (store.refuse_view) {
+            store.refuse_view = false;
+            return "57014";
+        }
+        var picked: [Users.users_max]*const Users.User = undefined;
+        var count: u32 = 0;
+        for (&store.users) |*row| {
+            if (row.id == 0 or row.main == 0) continue;
+            const start = row.leave_start orelse continue;
+            if (row.leave_end.? <= now or start > now + leave_list_days_ahead * 86_400) continue;
+            var at = count;
+            while (at > 0 and store.leaveBefore(row, picked[at - 1])) : (at -= 1) picked[at] = picked[at - 1];
+            picked[at] = row;
+            count += 1;
+        }
+        assert(count <= Users.users_max);
+        for (picked[0..@min(count, leave_list_rows_max)]) |row| {
+            const name = store.characterRowConst(row.main).?.nameSlice();
+            try out.begin('D');
+            try out.int(i16, 6);
+            try out.int(i32, @intCast(name.len));
+            try out.bytes(name);
+            for ([_]i64{ store.countOf(row.id), row.leave_start.?, row.leave_end.? }) |value| {
+                try out.int(i32, 8);
+                try out.int(i64, value);
+            }
+            if (row.leaveNoteSlice()) |note| {
+                try out.int(i32, @intCast(note.len));
+                try out.bytes(note);
+            } else try out.int(i32, -1);
+            try out.int(i32, 8);
+            try out.int(i64, count);
+            out.finish();
+        }
+        return null;
+    }
+
+    /// The availability overview: every user with a main, by timezone (NULL last) byte for
+    /// byte, then by ID: their timezone, availability and main's name.
+    fn listAvailability(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
+        assert(self.state == .ready);
+        assert(self.bound_len[0] == null); // The statement binds nothing.
+        if (store.refuse_view) {
+            store.refuse_view = false;
+            return "57014";
+        }
+        var picked: [Users.users_max]*const Users.User = undefined;
+        var count: u32 = 0;
+        for (&store.users) |*row| {
+            if (row.id == 0 or row.main == 0) continue;
+            var at = count;
+            while (at > 0 and zoneBefore(row, picked[at - 1])) : (at -= 1) picked[at] = picked[at - 1];
+            picked[at] = row;
+            count += 1;
+        }
+        for (picked[0..count]) |row| {
+            const name = store.characterRowConst(row.main).?.nameSlice();
+            try out.begin('D');
+            try out.int(i16, 3);
+            for ([_]?[]const u8{ row.timezoneSlice(), row.availabilitySlice(), name }) |field| {
+                if (field) |bytes| {
+                    try out.int(i32, @intCast(bytes.len));
+                    try out.bytes(bytes);
+                } else try out.int(i32, -1);
+            }
+            out.finish();
+        }
+        assert(count <= Users.users_max);
+        return null;
+    }
+
     /// A bound int8 of any value, or null for NULL.
     fn boundSeconds(self: *const StandIn, at: u32) Error!?i64 {
         assert(at > 0 and at < bound_max); // Parameter 0 is the user's ID.
@@ -1285,6 +1437,51 @@ pub const StandIn = struct {
         self.state = .closed;
     }
 };
+
+/// The audit log's action check (src/storage/audit.zig), repeated since the stand-in can't
+/// import the app: 1 to 48 bytes matching '^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$'.
+fn auditActionAllowed(action: []const u8) bool {
+    if (action.len == 0 or action.len > 48) return false;
+    var word_start = true;
+    for (action) |byte| {
+        const letter = byte >= 'a' and byte <= 'z';
+        if (word_start) {
+            if (!letter) return false;
+            word_start = false;
+        } else if (byte == '.') {
+            word_start = true;
+        } else if (!letter and !std.ascii.isDigit(byte) and byte != '_') return false;
+    }
+    assert(action[0] >= 'a' and action[0] <= 'z');
+    return !word_start;
+}
+
+/// The audit log's detail check, repeated: at most 1024 bytes and no character
+/// '[[:cntrl:]]' matches (C0, DEL, and the C1 code points as UTF-8).
+fn auditDetailAllowed(detail: []const u8) bool {
+    if (detail.len > 1024) return false;
+    if (!std.unicode.utf8ValidateSlice(detail)) return false;
+    for (detail, 0..) |byte, index| {
+        if (byte < 0x20 or byte == 0x7f) return false;
+        if (byte == 0xc2 and detail[index + 1] <= 0x9f) return false;
+    }
+    assert(detail.len <= 1024);
+    return true;
+}
+
+/// Whether user `a` comes before `b` in `ListAvailability`'s order: by timezone byte for
+/// byte with NULL last, then by ID.
+fn zoneBefore(a: *const Users.User, b: *const Users.User) bool {
+    assert(a.id > 0 and b.id > 0);
+    assert(a.id != b.id);
+    const a_zone = a.timezoneSlice() orelse return b.timezoneSlice() == null and a.id < b.id;
+    const b_zone = b.timezoneSlice() orelse return true;
+    return switch (std.mem.order(u8, a_zone, b_zone)) {
+        .lt => true,
+        .gt => false,
+        .eq => a.id < b.id,
+    };
+}
 
 /// Whether `a` comes before `b` in `ListCharacters`'s order, for a user whose main is `main`.
 /// Migration 6's timezone check (users/account.zig), which the stand-in repeats since it

@@ -22,6 +22,9 @@
 //! Outputs:
 //!   The permissions a person holds, whether a page is open to them, and the menu's HTML.
 //!
+//!   The pages so far are the do-not-kick list (leave_list.zig) and the availability
+//!   overview (availability.zig), each viewed only after its audit entry is written.
+//!
 //! Limits (src/constants.zig):
 //!   admin_first_admins_max: characters the config may name.
 //!   admin_pages_max: pages the menu may list.
@@ -37,8 +40,8 @@ pub const pages_max: u32 = constants.admin_pages_max;
 /// The admin space's path, and its menu's.
 pub const path = "/admin/";
 
-/// Something an admin page lets a person see or do. The pages that need them (the users,
-/// groups, leave and availability pages) come with later slices.
+/// Something an admin page lets a person see or do. The pages that need the users and
+/// groups permissions come with later slices.
 pub const Permission = enum(u8) {
     users,
     groups,
@@ -58,9 +61,27 @@ pub const Page = struct {
     permission: ?Permission,
 };
 
-/// Every admin page, in menu order. The first pages come with later slices; each must
-/// name its permission and sit under `path`.
-pub const pages: []const Page = &.{};
+/// The do-not-kick list (leave_list.zig) and the availability overview (availability.zig).
+pub const leave_list_path = "/admin/leave";
+pub const availability_path = "/admin/availability";
+
+/// Every admin page, in menu order. Each must name its permission and sit under `path`.
+pub const pages: []const Page = &.{
+    .{ .path = leave_list_path, .title = "Do-not-kick list", .permission = .leave_list },
+    .{ .path = availability_path, .title = "Availability overview", .permission = .availability },
+};
+
+/// The pages' places in `pages`, as `find` names them.
+pub const leave_list_page: u8 = 0;
+pub const availability_page: u8 = 1;
+
+pub const leave_list = @import("leave_list.zig");
+pub const availability = @import("availability.zig");
+
+comptime {
+    assert(std.mem.eql(u8, pages[leave_list_page].path, leave_list_path));
+    assert(std.mem.eql(u8, pages[availability_page].path, availability_path));
+}
 
 comptime {
     assert(first_admins_max > 0 and first_admins_max <= std.math.maxInt(u8));
@@ -277,6 +298,11 @@ pub fn renderMenu(buffer: []u8, comptime table: []const Page, permissions: Permi
 
 const testing = std.testing;
 
+test {
+    _ = leave_list;
+    _ = availability;
+}
+
 /// A table as later slices will fill it, with a page that names no permission.
 const test_pages = [_]Page{
     .{ .path = "/admin/users", .title = "Users", .permission = .users },
@@ -341,6 +367,18 @@ test "admin: the router's check finds each target and opens it only with its per
     try testing.expect(!opens(&test_pages, try find(&test_pages, "/admin/unnamed"), .full));
     // The real table: every page in it names its permission (checked when it compiles).
     for (pages, 0..) |page, at| try testing.expect(opens(pages, @intCast(at), .full) == (page.permission != null));
+}
+
+test "admin: each real page opens only with its own permission" {
+    var only_leave: Permissions = .empty;
+    only_leave.insert(.leave_list);
+    var only_availability: Permissions = .empty;
+    only_availability.insert(.availability);
+    try testing.expect(opens(pages, leave_list_page, only_leave));
+    try testing.expect(!opens(pages, availability_page, only_leave));
+    try testing.expect(opens(pages, availability_page, only_availability));
+    try testing.expect(!opens(pages, leave_list_page, only_availability));
+    try testing.expectEqual(@as(Target, availability_page), try find(pages, availability_path));
 }
 
 test "admin: the menu lists only the pages the viewer may open" {
