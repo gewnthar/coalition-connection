@@ -1954,7 +1954,10 @@ test "login: a first admin gets the menu and the home page's link, until the cha
     try testing.expectEqual(http_response.Status.ok, try f.ask(0, admin_get));
     try testing.expectEqualStrings("text/html; charset=utf-8", f.field("Content-Type: ").?);
     try testing.expect(std.mem.find(u8, body(&f), "<h1>Admin</h1>\n") != null);
-    try testing.expect(std.mem.find(u8, body(&f), "<p>No admin pages yet.</p>\n") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "<li><a href=\"/admin/leave\">Do-not-kick list</a></li>\n" ++
+        "<li><a href=\"/admin/availability\">Availability overview</a></li>\n") != null);
+    // The menu is no page view: it writes no audit entry.
+    try testing.expectEqual(@as(u32, 0), f.world.users.audits);
     try testing.expect(std.mem.endsWith(u8, body(&f), "</body>\n</html>\n"));
     try testing.expectEqual(http_response.Status.ok, try f.ask(0, "HEAD /admin/ HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
     try testing.expectEqual(@as(usize, 0), body(&f).len);
@@ -2025,6 +2028,157 @@ test "login: every list in use answers the admin space 503, and the home page go
     try testing.expectEqual(http_response.Status.ok, try f.ask(0, home_get));
     try testing.expect(std.mem.find(u8, body(&f), admin_link) != null);
     try testing.expectEqual(@as(u64, 1), f.login.counts.admin_links_dropped);
+}
+
+// ---- The admin pages ------------------------------------------------------------------------
+
+const leave_get = "GET /admin/leave HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n";
+const day: i64 = 24 * 60 * 60;
+
+fn viewsFree(f: *const Fixture) bool {
+    for (f.login.views) |*held| if (!held.free()) return false;
+    return true;
+}
+
+fn availabilityGet(comptime query: []const u8) []const u8 {
+    return "GET /admin/availability" ++ query ++ " HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n";
+}
+
+/// Plants another user whose main is `name` (character `id`), with a leave from `start` to
+/// `end` days after the login's clock started, or none.
+fn plantAway(f: *Fixture, id: i64, comptime name: []const u8, start: i64, end: i64) !i64 {
+    const user = f.world.users.newUser(id).?;
+    try testing.expect(f.world.users.link(id, user, "hashZ", name));
+    const row = f.world.users.userRow(user).?;
+    row.leave_start = vectors.now + start * day;
+    row.leave_end = vectors.now + end * day;
+    return user;
+}
+
+test "login: the do-not-kick list writes its audit entry, then lists who is away, soonest back first" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    // Planted latest back first, so only the statement's order puts them right; Dee and
+    // Bea come back at the same moment and go by name.
+    _ = try plantAway(&f, 90000005, "Dee Eff", 13, 16);
+    _ = try plantAway(&f, 90000007, "Bea Fox", 12, 16);
+    _ = try plantAway(&f, 90000004, "Cee Dee", 20, 30); // Starts too late for the list.
+    _ = try plantAway(&f, 90000006, "Eve Gee", -9, 0); // Over the moment the page is read.
+    const user = try plantAdmin(&f);
+    const ann = f.world.users.userRow(user).?;
+    ann.leave_start = vectors.now - day;
+    ann.leave_end = vectors.now + 3 * day;
+    @memcpy(ann.leave_note[0..12], "Moving house");
+    ann.leave_note_len = 12;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, leave_get));
+    try testing.expectEqualStrings("text/html; charset=utf-8", f.field("Content-Type: ").?);
+    const page = body(&f);
+    const ann_row = "<tr><td>Ann Bee</td><td>2</td><td>Fri 2025-12-05 05:46</td><td>Tue 2025-12-09 05:46</td><td>Moving house</td></tr>\n";
+    const dee_row = "<tr><td>Dee Eff</td><td>1</td><td>Fri 2025-12-19 05:46</td><td>Mon 2025-12-22 05:46</td><td></td></tr>\n";
+    const bea_row = "<tr><td>Bea Fox</td><td>1</td><td>Thu 2025-12-18 05:46</td><td>Mon 2025-12-22 05:46</td><td></td></tr>\n";
+    try testing.expect(std.mem.find(u8, page, ann_row ++ bea_row ++ dee_row ++ "</table>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "Cee Dee") == null);
+    try testing.expect(std.mem.find(u8, page, "Eve Gee") == null);
+    try testing.expectEqual(@as(u32, 1), f.world.users.audits);
+    try testing.expectEqual(user, f.world.users.audit_actor);
+    try testing.expectEqualStrings("admin.leave_list.viewed", f.world.users.audit_action[0..f.world.users.audit_action_len]);
+    // A HEAD is a view too.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, "HEAD /admin/leave HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n"));
+    try testing.expectEqual(@as(usize, 0), body(&f).len);
+    try testing.expectEqual(@as(u32, 2), f.world.users.audits);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}
+
+test "login: each admin page refuses anyone without its permission, and writes no entry" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, leave_get));
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, availabilityGet("")));
+    // Named, but none of them is this user's.
+    f.login.settings.first_admins = try admin.FirstAdmins.parse("90000002");
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(1, leave_get));
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(1, availabilityGet("?cell=3")));
+    try testing.expectEqual(@as(usize, 0), body(&f).len);
+    // With no session, the browser goes to log in.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(2, "GET /admin/leave HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expectEqualStrings(login_type.login_path, f.field("Location: ").?);
+    try testing.expectEqual(@as(u32, 0), f.world.users.audits);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}
+
+test "login: an admin page answers 503 when its audit entry can't be written, and reads nothing" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantAdmin(&f);
+    f.world.users.refuse_audit = true;
+    f.world.users.refuse_view = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, leave_get));
+    try testing.expectEqual(@as(u32, 0), f.world.users.audits);
+    // The page's read never ran: the refusal planted for it is still there.
+    try testing.expect(f.world.users.refuse_view);
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, availabilityGet("")));
+    try testing.expectEqual(@as(u32, 1), f.world.users.audits);
+    try testing.expect(!f.world.users.refuse_view);
+    // Every view slot in use: 503 at once, and no entry.
+    for (f.login.views) |*held| held.owned = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(1, leave_get));
+    try testing.expectEqual(@as(u32, 1), f.world.users.audits);
+    for (f.login.views) |*held| held.owned = false;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, leave_get));
+    try testing.expectEqual(@as(u32, 2), f.world.users.audits);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}
+
+test "login: the availability overview counts each hour, in EVE time or the viewer's timezone" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantAdmin(&f);
+    const ann = f.world.users.userRow(user).?;
+    @memcpy(ann.timezone[0..13], "Europe/Berlin");
+    ann.timezone_len = 13;
+    @memcpy(ann.availability[0..11], "d 2000-2200");
+    ann.availability_len = 11;
+    _ = try plantAway(&f, 90000004, "Cee Dee", 30, 31); // No times saved: unknown.
+    // Saturday 2025-12-06 in EVE time; Ann plays 19:00 to 21:00 UTC, cell 19 and 20.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, availabilityGet("?cell=19")));
+    var page = body(&f);
+    try testing.expect(std.mem.find(u8, page, "<th>Sat 12-06</th>") != null);
+    try testing.expect(std.mem.find(u8, page, "<p>Saved no timezone or times, so not counted: 1.</p>") != null);
+    try testing.expect(std.mem.find(u8, page, "?cell=18\">0</a>") != null);
+    try testing.expect(std.mem.find(u8, page, "?cell=19\">1</a>") != null);
+    try testing.expect(std.mem.find(u8, page, "?cell=20\">1</a>") != null);
+    try testing.expect(std.mem.find(u8, page, "<h2>Sat 2025-12-06 19:00</h2>\n<ul>\n<li>Ann Bee</li>\n</ul>\n") != null);
+    try testing.expectEqualStrings("admin.availability.viewed", f.world.users.audit_action[0..f.world.users.audit_action_len]);
+    // In Ann's own timezone, the same evening is 20:00 to 22:00.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, availabilityGet("?in=local&cell=20")));
+    page = body(&f);
+    try testing.expect(std.mem.find(u8, page, "Times are in your timezone, Europe/Berlin.") != null);
+    try testing.expect(std.mem.find(u8, page, "?cell=20&amp;in=local\">1</a>") != null);
+    try testing.expect(std.mem.find(u8, page, "?cell=22&amp;in=local\">0</a>") != null);
+    try testing.expect(std.mem.find(u8, page, "<li>Ann Bee</li>") != null);
+    try testing.expectEqual(@as(u32, 2), f.world.users.audits);
+    // A viewer with no timezone gets EVE time, and says so.
+    ann.timezone_len = null;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, availabilityGet("?in=local")));
+    try testing.expect(std.mem.find(u8, body(&f), "so times are EVE time (UTC).") != null);
+    try testing.expectEqual(@as(u32, 3), f.world.users.audits);
+    // A query it can't take is the request's fault, before anything is read or written.
+    for ([_][]const u8{ availabilityGet("?cell=168"), availabilityGet("?in=utc"), availabilityGet("?cell=1&cell=2"), availabilityGet("?cell=%31") }) |text| {
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(2, text));
+    }
+    try testing.expectEqual(@as(u32, 3), f.world.users.audits);
+    // The session and the permission come first: a bad query from someone who may not see
+    // the page, or isn't logged in, gets that answer instead.
+    f.login.settings.first_admins = try admin.FirstAdmins.parse("90000009");
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(2, availabilityGet("?cell=168")));
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(3, "GET /admin/availability?cell=168 HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expectEqualStrings(login_type.login_path, f.field("Location: ").?);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
 }
 
 const account_line = "<p><a href=\"/account\">Your account: timezone and when you play</a></p>\n";
