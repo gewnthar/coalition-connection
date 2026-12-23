@@ -2671,3 +2671,129 @@ test "login: a groups page form checks its Origin, then the session, then its fi
     try testing.expect(f.world.groups.memberRow(1, ann) != null);
     try testing.expect(groupingsFree(&f));
 }
+
+// ---- The users admin pages --------------------------------------------------------------
+
+test "login: the users pages refuse anyone without the users permission, and write no entry" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expectEqual(@as(i64, 1), user);
+    f.login.settings.first_admins = try admin.FirstAdmins.parse("90000002");
+    try testing.expectEqual(login_type.Route.admin, f.login.match("/admin/users?name=a").?);
+    try testing.expectEqual(login_type.Route.admin, f.login.match("/admin/user?id=1").?);
+    // Refused for the permission before the query: one it couldn't read is 403 too.
+    for ([_][]const u8{ groupGet("/admin/users"), groupGet("/admin/user?id=1"), groupGet("/admin/user"), groupGet("/admin/users?page=x") }) |text| {
+        try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, text));
+    }
+    try testing.expectEqual(@as(u32, 0), f.world.users.audits);
+    // With no session: to the login. Neither page takes a POST.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(1, "GET /admin/user?id=1 HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expectEqualStrings("/login", f.field("Location: ").?);
+    try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(2, "POST /admin/users HTTP/1.1\r\nHost: a\r\n" ++
+        "Origin: https://auth.example.org\r\n" ++ planted_cookie ++ "Content-Length: 0\r\n\r\n"));
+    try testing.expectEqual(@as(u32, 0), f.world.users.audits);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}
+
+test "login: the people list finds each person once by the start of any character's name, ignoring case" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantAdmin(&f); // Ann Bee, with Bob Cee: user 1.
+    const dee = try plantPerson(&f, 90000004, "Dee Eff");
+    try testing.expect(f.world.users.link(90000005, dee, "hashP", "bobby Two"));
+    _ = try plantPerson(&f, 90000006, "Abe Gee");
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/users")));
+    var page = body(&f);
+    const abe_row = "name=\"id\" value=\"3\">Abe Gee</button></form></td><td>1</td></tr>\n";
+    const ann_row = "name=\"id\" value=\"1\">Ann Bee</button></form></td><td>2</td></tr>\n";
+    const dee_row = "name=\"id\" value=\"2\">Dee Eff</button></form></td><td>2</td></tr>\n";
+    try testing.expect(std.mem.find(u8, page, abe_row ++ "<tr><td><form method=\"get\" action=\"/admin/user\"><button type=\"submit\" " ++
+        ann_row ++ "<tr><td><form method=\"get\" action=\"/admin/user\"><button type=\"submit\" " ++ dee_row ++ "</table>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "Showing 1 to 3 of 3.") != null);
+    // The list writes no entry: only a person's page does.
+    try testing.expectEqual(@as(u32, 0), f.world.users.audits);
+    // "BOB" starts Bob Cee (Ann's) and bobby Two (Dee's): two people, each once.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/users?name=+BOB")));
+    page = body(&f);
+    try testing.expect(std.mem.find(u8, page, ann_row) != null and std.mem.find(u8, page, dee_row) != null);
+    try testing.expect(std.mem.find(u8, page, "Abe Gee") == null);
+    try testing.expect(std.mem.find(u8, page, "Showing 1 to 2 of 2.") != null);
+    try testing.expect(std.mem.find(u8, page, "<input name=\"name\" value=\"BOB\">") != null);
+    // Nothing typed acts as a pattern.
+    for ([_][]const u8{ groupGet("/admin/users?name=%25"), groupGet("/admin/users?name=_ob"), groupGet("/admin/users?name=ob") }) |text| {
+        try testing.expectEqual(http_response.Status.ok, try f.ask(0, text));
+        try testing.expect(std.mem.find(u8, body(&f), "No one has a character whose name starts with that.") != null);
+    }
+    // A page past the people found is not found; a query it can't take is the request's fault.
+    try testing.expectEqual(http_response.Status.not_found, try f.ask(0, groupGet("/admin/users?page=1")));
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, groupGet("/admin/users?page=512")));
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, groupGet("/admin/users?name=%0A")));
+    try testing.expectEqual(@as(u32, 0), f.world.users.audits);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}
+
+test "login: a person's page writes its entry naming them, then shows their characters, groups and leave" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantAdmin(&f);
+    try testing.expectEqual(@as(i64, 1), user);
+    f.world.users.setLabel(90000002, "Alt <account>");
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/groups/create", "name=Caps&description=&kind=open")));
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/group/member", "group=1&action=add&name=Bob+Cee")));
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/group/member", "group=1&action=lead&user=1")));
+    const ann = f.world.users.userRow(user).?;
+    ann.leave_start = vectors.now - day;
+    ann.leave_end = vectors.now + 3 * day;
+    @memcpy(ann.leave_note[0..12], "Moving house");
+    ann.leave_note_len = 12;
+    const audits = f.world.users.audits;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/user?id=1")));
+    const page = body(&f);
+    try testing.expectEqual(audits + 1, f.world.users.audits);
+    try testing.expectEqualStrings("admin.user.viewed", lastAudit(&f));
+    try testing.expectEqual(user, f.world.users.audit_actor);
+    try testing.expectEqual(user, f.world.users.audit_subject);
+    try testing.expect(std.mem.find(u8, page, "<h1>User: Ann Bee</h1>") != null);
+    try testing.expect(std.mem.find(u8, page, "<tr><td>Ann Bee</td><td>yes</td><td></td></tr>\n" ++
+        "<tr><td>Bob Cee</td><td>no</td><td>Alt &lt;account&gt;</td></tr>\n</table>\n") != null);
+    // The viewer holds the groups permission too: the group's name opens its page.
+    try testing.expect(std.mem.find(u8, page, "name=\"id\" value=\"1\">Caps</button></form></td><td>yes</td></tr>") != null);
+    try testing.expect(std.mem.find(u8, page, "<p>Away from Fri 2025-12-05 05:46 until Tue 2025-12-09 05:46, EVE time (UTC).</p>\n<p>Note: Moving house</p>") != null);
+    // Never an owner hash, a token or a form that changes anything.
+    try testing.expect(std.mem.find(u8, page, "hash") == null);
+    try testing.expect(std.mem.find(u8, page, "method=\"post\"") == null);
+    // Someone who isn't there: the entry is still written first, then the page isn't found.
+    try testing.expectEqual(http_response.Status.not_found, try f.ask(0, groupGet("/admin/user?id=77")));
+    try testing.expectEqual(audits + 2, f.world.users.audits);
+    try testing.expectEqual(@as(i64, 77), f.world.users.audit_subject);
+    // A query it can't take is the request's fault, before any entry.
+    for ([_][]const u8{ groupGet("/admin/user"), groupGet("/admin/user?id=0"), groupGet("/admin/user?id=01") }) |text| {
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, text));
+    }
+    try testing.expectEqual(audits + 2, f.world.users.audits);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}
+
+test "login: a person's page answers 503 when its entry can't be written, and reads nothing" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantAdmin(&f);
+    f.world.users.refuse_audit = true;
+    f.world.groups.refuse_read = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, groupGet("/admin/user?id=1")));
+    try testing.expectEqual(@as(u32, 0), f.world.users.audits);
+    // The person's read never ran: the refusal planted for it is still there.
+    try testing.expect(f.world.groups.refuse_read);
+    // Written, then the read refused: 503 too.
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, groupGet("/admin/user?id=1")));
+    try testing.expectEqual(@as(u32, 1), f.world.users.audits);
+    try testing.expect(!f.world.groups.refuse_read);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/user?id=1")));
+    try testing.expectEqual(@as(u32, 2), f.world.users.audits);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}

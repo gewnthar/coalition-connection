@@ -243,7 +243,7 @@ const page_end = html.markup(
 );
 
 /// Bytes of "Sun 2026-12-20 23:00".
-const moment_size: u32 = 20;
+pub const moment_size: u32 = 20;
 /// Bytes of the longest "Showing the first N of M.".
 const more_size_max: u32 = 64;
 /// Bytes of a character count, at most five digits.
