@@ -852,7 +852,8 @@ test "groups: migration 14 keeps a person out of asking for a group they are in"
     // Under the person's lock, before the count: a member's request isn't inserted, and a
     // new membership deletes the request for the same group.
     const lock = std.mem.find(u8, exclusive_sql, "FOR NO KEY UPDATE;\n").?;
-    const skip = std.mem.find(u8, exclusive_sql, "AND user_id = NEW.user_id) THEN\n            RETURN NULL;\n").?;
+    const skip = std.mem.find(u8, exclusive_sql, "IF TG_TABLE_NAME = 'group_requests' THEN\n        IF EXISTS (SELECT 1 FROM group_members " ++
+        "WHERE group_id = NEW.group_id AND user_id = NEW.user_id) THEN\n            RETURN NULL;\n        END IF;\n    ELSE\n").?;
     const drop = std.mem.find(u8, exclusive_sql, "DELETE FROM group_requests WHERE group_id = NEW.group_id AND user_id = NEW.user_id;\n").?;
     const count = std.mem.find(u8, exclusive_sql, "AND group_id <> NEW.group_id) >= 256 THEN\n").?;
     try testing.expect(lock < skip and skip < drop and drop < count);
