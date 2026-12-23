@@ -1935,7 +1935,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .settings => |*settings| self.onSettings(index, settings, result, now),
                 .leave => |*leave| self.onLeave(index, leave, result, now),
             }
-            assert(wait.step == .accounting or wait.step == .auditing or wait.step == .answered);
+            assert(wait.step == .accounting or wait.step == .auditing or wait.step == .contacting or wait.step == .answered);
         }
 
         /// A settings job's end: the account page goes on to read the leave, a settings save
@@ -3275,7 +3275,7 @@ fn allowedMethods(route: Route) []const u8 {
     // The form routes take only POST; every other route takes GET and never POST.
     const posted = route == .logout or route == .choose_main or route == .remove_character or
         route == .label_character or route == .save_account or route == .save_leave or route == .admin_form or
-        route == .group_change;
+        route == .group_change or route == .set_contact or route == .remove_contact or route == .confirm_contact;
     assert(listsMethod(methods, .get) != posted);
     assert(listsMethod(methods, .post) == posted);
     return methods;

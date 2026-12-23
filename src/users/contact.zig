@@ -57,7 +57,7 @@ pub const hash_length: u32 = std.crypto.hash.sha2.Sha256.digest_length;
 pub const token_text_length: u32 = std.base64.url_safe_no_pad.Encoder.calcSize(token_length);
 
 /// The SQLSTATE `contact_admit` raises when the person was sent today's confirmation emails.
-pub const confirmations_sqlstate = "UC001";
+pub const confirmations_sqlstate = "UE001";
 
 comptime {
     assert(address_size_max <= message.recipient_size_max);
@@ -721,7 +721,7 @@ test "contact: migration 10 keeps no address in the clear and holds three confir
     try testing.expect(std.mem.find(u8, schema_sql, "octet_length(pending_token_hash) = 32") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "confirmations BETWEEN 0 AND 3") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "IF coalesce(asked, 0) >= 3 THEN") != null);
-    try testing.expect(std.mem.find(u8, schema_sql, "USING ERRCODE = 'UC001'") != null);
+    try testing.expect(std.mem.find(u8, schema_sql, "USING ERRCODE = 'UE001'") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "FOR UPDATE;") != null);
 }
 
@@ -884,7 +884,9 @@ test "contact job: a set binds the address, the hash and the email for one user"
 
     // Each refusal names its reason; one no pilot can act on names none.
     const cases = [_]struct { code: []const u8, refusal: ?Refusal }{
-        .{ .code = "UC001", .refusal = .confirmations },
+        .{ .code = "UE001", .refusal = .confirmations },
+        // The characters cap's code is not this one's.
+        .{ .code = "UC001", .refusal = null },
         .{ .code = "UM001", .refusal = .queue_full },
         .{ .code = "UM002", .refusal = .person_cap },
         .{ .code = "UM003", .refusal = .install_cap },
@@ -958,4 +960,12 @@ test "contact job: a removal reports whether there was anything to remove" {
         try testing.expectEqual(count == 2, failed);
         if (!failed) try testing.expectEqual(count == 1, job.removed);
     }
+}
+
+test "contact: the stand-in Postgres's copies of migration 10's limits agree" {
+    const stand_in = @import("../pg/stand_in.zig");
+    try testing.expectEqual(address_size_max, stand_in.contact_address_size_max);
+    try testing.expectEqual(confirmations_daily_max, @as(u32, stand_in.contact_confirmations_max));
+    try testing.expectEqualStrings(confirmations_sqlstate, stand_in.contact_confirmations_sqlstate);
+    try testing.expectEqual(message.size_max, stand_in.mail_message_size_max);
 }
