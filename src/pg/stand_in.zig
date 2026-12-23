@@ -1064,7 +1064,7 @@ const Reader = struct {
     body: []const u8,
     position: u32 = 0,
 
-    pub fn string(self: *Reader) Error![]const u8 {
+    fn string(self: *Reader) Error![]const u8 {
         assert(self.position <= self.body.len);
         const end = std.mem.findScalarPos(u8, self.body, self.position, 0) orelse return error.Malformed;
         const value = self.body[self.position..end];
