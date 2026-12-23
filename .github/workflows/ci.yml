@@ -70,6 +70,7 @@ jobs:
           set -euo pipefail
           shellcheck tools/groups_race.sh
           zig build groups-sql --release=safe 2> "$RUNNER_TEMP/groups.sql"
+          trap 'docker rm -f groups-race > /dev/null 2>&1 || true' EXIT
           docker run -d --name groups-race -e POSTGRES_HOST_AUTH_METHOD=trust docker.io/library/postgres:18 > /dev/null
           ready=0
           for _ in $(seq 1 60); do
@@ -79,7 +80,6 @@ jobs:
           test "$ready" -eq 1
           PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d postgres" \
             sh tools/groups_race.sh "$RUNNER_TEMP/groups.sql"
-          docker rm -f groups-race > /dev/null
 
       - name: The app's image starts as its unit runs it, on epoll under the default seccomp
         run: |

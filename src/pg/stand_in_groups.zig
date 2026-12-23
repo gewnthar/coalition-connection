@@ -462,7 +462,8 @@ fn groupDecide(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAn
     if (groups.requestRow(row.id, bound.subject) == null) return .{ .row = .{ .found = true, .allowed = true, .changed = 0 } };
     var changed: i64 = 1;
     if (bound.action == .approve and groups.memberRow(row.id, bound.subject) == null) {
-        // The membership's insert deletes the request, as the places trigger does.
+        // The request goes: in Postgres, approve's own delete takes it before the insert,
+        // whose trigger then finds none; here join drops it, as that trigger would.
         if (groups.join(users, row.id, bound.subject)) |code| return .{ .refused = code };
         groupAudit(users, bound.actor, "group.approve");
     } else {

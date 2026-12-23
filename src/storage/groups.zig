@@ -151,9 +151,10 @@ pub const schema_sql = std.fmt.comptimePrint(
 /// two apart. A request for a group the person is in isn't inserted (the trigger answers
 /// null, so the statement changes nothing), and a new membership deletes the person's
 /// request for the same group. So an ask racing a join, an add or an approval leaves one
-/// row, whichever commits first. The statements that insert a member don't delete the
-/// request themselves: Postgres refuses a statement's delete of a row a trigger it fired
-/// has deleted already. Then the requests of people already members are deleted.
+/// row, whichever commits first. Join and add don't delete the request themselves:
+/// Postgres refuses a statement's delete of a row a trigger it fired has deleted already.
+/// Approve deletes the request it takes before its insert, so the trigger finds no row
+/// left. Then the requests of people already members are deleted.
 pub const exclusive_sql = std.fmt.comptimePrint(
     \\CREATE OR REPLACE FUNCTION group_places_check() RETURNS trigger LANGUAGE plpgsql AS $check$
     \\BEGIN

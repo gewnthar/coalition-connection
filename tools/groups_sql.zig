@@ -15,13 +15,14 @@ const raced = [_]groups.Action{ .ask, .join, .add, .approve };
 
 pub fn main() void {
     comptime assert(migrate.schema.len > 0);
-    comptime assert(raced.len == 4);
     inline for (migrate.schema, 0..) |migration, index| {
         comptime assert(migration.version == index + 1);
         std.debug.print("{s}\n;\n", .{migration.sql});
     }
     inline for (raced) |action| {
         const Statement = groups.StatementOf(action);
+        // tools/groups_race.sh finds each statement as one line beginning "PREPARE ".
+        comptime assert(std.mem.findScalar(u8, Statement.text, '\n') == null);
         std.debug.print("PREPARE group_{s} ({s}) AS {s};\n", .{
             @tagName(action), comptime typeNames(Statement.parameter_types), Statement.text,
         });
