@@ -343,8 +343,9 @@ const privacy_page = html.markup(
     \\<ul>
     \\<li>For each EVE character you log in with: its character ID, its name, the owner hash EVE gives it,
     \\when you added it, and the label you give it. One of them is your main.</li>
-    \\<li>For each of those characters: its corporation, alliance and faction, and when one of them last changed,
-    \\checked about once an hour from EVE's public data, for as long as the character is linked here.</li>
+    \\<li>For each of those characters: its corporation, alliance and faction, and when they were first known or
+    \\last changed, checked about once an hour from EVE's public data (once a day for a character EVE won't answer
+    \\about), for as long as the character is linked here.</li>
     \\<li>A refresh token EVE gives at each login, encrypted with a key only the server holds. Logins ask EVE
     \\for no scopes, so the token reaches nothing of yours.</li>
     \\<li>Your account: when it was made, your timezone, when you usually play, and a leave of absence with its note,
@@ -508,6 +509,6 @@ test "contact page: the privacy page is whole and fits a response" {
     try testing.expect(std.mem.startsWith(u8, page, "<!doctype html>"));
     try testing.expect(std.mem.find(u8, page, "7 days") != null);
     // The affiliation sweep's rows (src/esi/affiliation.zig): kept with the character.
-    try testing.expect(std.mem.find(u8, page, "corporation, alliance and faction, and when one of them last changed,\nchecked about once an hour") != null);
+    try testing.expect(std.mem.find(u8, page, "corporation, alliance and faction, and when they were first known or\nlast changed, checked about once an hour") != null);
     try testing.expect(privacy_page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
 }

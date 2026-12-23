@@ -61,6 +61,8 @@ const restart_in_job_per_mille: u32 = 20;
 /// A character in a request just sent is removed, or changes corporation.
 const touch_percent: u32 = 30;
 const pending_max: u32 = 32;
+/// Ticks before a lost answer's timeout: past the queue's background deadline.
+const lost_ticks: u32 = queue.background_deadline_ns / tick_ns + 10;
 
 const due_s: u64 = affiliation.due_s;
 const retry_s: u64 = affiliation.retry_s;
@@ -118,7 +120,7 @@ const Character = struct {
     stored_corporation_id: u32 = 0,
 };
 
-const Pending = struct { tag: u64, request: tls.Request, ready: u32 };
+const Pending = struct { tag: u64, request: tls.Request, ready: u32, lost: bool };
 
 const Pool = struct {
     world: *World,
@@ -128,8 +130,12 @@ const Pool = struct {
     pub fn submit(pool: *Pool, tag: u64, request: tls.Request) error{PoolFull}!void {
         assert(request.bytes.len > 0);
         if (pool.len == pending_max) return error.PoolFull;
-        pool.world.onAsked(request.bytes);
-        pool.pending[pool.len] = .{ .tag = tag, .request = request, .ready = pool.world.tick + 1 + pool.world.draw(reply_ticks_max) };
+        const w = pool.world;
+        w.onAsked(request.bytes);
+        // A lost answer times out only past the queue's deadline, which ends it first.
+        const lost = w.phase == .storm and !w.outage() and w.chance(lost_percent);
+        const delay = if (lost) lost_ticks else 1 + w.draw(reply_ticks_max);
+        pool.pending[pool.len] = .{ .tag = tag, .request = request, .ready = w.tick + delay, .lost = lost };
         pool.len += 1;
     }
 };
@@ -385,7 +391,7 @@ fn deliver(wl: *Workload) void {
         }
         wl.pool.pending[at] = wl.pool.pending[wl.pool.len - 1];
         wl.pool.len -= 1;
-        if (w.phase == .storm and !w.outage() and w.chance(lost_percent)) {
+        if (p.lost) {
             w.counts.lost += 1;
             wl.q.onDone(p.tag, error.Timeout, w.now());
         } else if (w.outage() or (w.phase == .storm and w.chance(unavailable_percent))) {

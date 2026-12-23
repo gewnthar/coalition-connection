@@ -95,12 +95,15 @@ pub fn parse(body: []const u8, asked: []const u32, seen: []bool, out: []Affiliat
 }
 
 fn orderId(key: u32, item: u32) std.math.Order {
+    assert(item >= 1 and item <= id_max);
     return std.math.order(key, item);
 }
 
 const Field = enum(u8) { character_id, corporation_id, alliance_id, faction_id };
 
 fn parseObject(reader: *json.Reader) ParseError!Affiliation {
+    // `element` took the array's opening bracket at least.
+    assert(reader.at > 0);
     reader.objectBegin() catch return error.AnswerSyntax;
     var values: [4]u32 = @splat(0);
     var name: [24]u8 = undefined;
@@ -123,11 +126,12 @@ fn parseObject(reader: *json.Reader) ParseError!Affiliation {
 }
 
 fn readId(reader: *json.Reader) ParseError!u32 {
+    const start = reader.at;
     const value = reader.integer() catch return error.AnswerSyntax;
+    // A number was taken: the reader moved past it.
+    assert(reader.at > start);
     if (value < 1 or value > id_max) return error.IdInvalid;
-    const id: u32 = @intCast(value);
-    assert(id >= 1 and id <= id_max);
-    return id;
+    return @intCast(value);
 }
 
 /// Writes `values` as comma-separated decimals into `out`, a 0 as an empty field, and

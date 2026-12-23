@@ -56,7 +56,7 @@ const ranges_max: u32 = 16;
 comptime {
     assert(std.math.log2_int_ceil(u32, ids_max) + 1 <= ranges_max);
     assert(ids_max <= std.math.maxInt(u16));
-    assert(esi_tag & queue.tag_marker == 0);
+    assert((esi_tag & queue.tag_marker) == 0);
 }
 
 /// What the store is asked to do.
@@ -134,7 +134,8 @@ pub fn Sweep(comptime Store: type, comptime Esi: type) type {
             self.answers_len = 0;
             self.missing_len = 0;
             self.counts = .{};
-            assert(self.phase == .idle and self.ticket == null);
+            assert(@intFromPtr(self.store) == @intFromPtr(store));
+            assert(self.next_at + failure_wait_ns >= now);
         }
 
         /// Starts the next read once its time has come.

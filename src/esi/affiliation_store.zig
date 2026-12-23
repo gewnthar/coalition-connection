@@ -69,8 +69,8 @@ pub fn Store(comptime Storage: type) type {
             self.failure = null;
             self.sqlstate = null;
             self.failed_total = 0;
-            assert(self.job == null);
-            assert(self.rows == 0);
+            assert(!storage.stopping);
+            assert(@intFromPtr(self.storage) == @intFromPtr(storage));
         }
 
         /// Hands `job` to the driver, or refuses it while one is out or the driver can't
@@ -86,7 +86,7 @@ pub fn Store(comptime Storage: type) type {
                 self.job = null;
                 return error.Busy;
             };
-            assert(self.job != null);
+            assert(!self.storage.stopping);
         }
 
         /// The driver ended the job under `job_tag`: its row count, or why it failed.

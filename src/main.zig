@@ -586,12 +586,12 @@ const Outbound = struct {
             return err;
         };
         assert(@intFromPtr(self.esi) != @intFromPtr(self.esi_buffers));
-        assert(self.esi_buffers.len == cc.esi.queue.out_max);
+        assert(@intFromPtr(self.esi) % @alignOf(Esi) == 0);
     }
 
     /// Frees what `openEsi` took, the buffers wiped first.
     fn closeEsi(self: *Outbound) void {
-        assert(self.esi_buffers.len == cc.esi.queue.out_max);
+        assert(self.esi.out == 0 or self.esi.outgoing == &self.outgoing);
         std.crypto.secureZero(u8, std.mem.asBytes(self.esi_buffers));
         self.gpa.destroy(self.esi);
         self.gpa.destroy(self.esi_buffers);

@@ -132,7 +132,7 @@ const pinned = struct {
     /// The ESI paged-read workload (sim/esi_pages.zig).
     const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
     /// The affiliation sweep workload (sim/affiliation.zig).
-    const affiliation: Pin = .{ .trace = 0x0d0fbdb9bada6f2d, .counts = 0x70d1f3bcb8aa9677 };
+    const affiliation: Pin = .{ .trace = 0x30fd5f53032d57f2, .counts = 0x4f7ff77790c603c5 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;

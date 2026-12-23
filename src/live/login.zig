@@ -1001,7 +1001,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             taken = 0;
             while (self.outgoing.nextDone()) |done| : (taken += 1) {
                 assert(taken < outgoing_type.requests_max);
-                if (done.tag & esi_queue.tag_marker == 0) {
+                if ((done.tag & esi_queue.tag_marker) == 0) {
                     login_callback.onExchange(self, done, now);
                 } else {
                     // Only the ESI queue submits under a marked tag.
