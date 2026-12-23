@@ -118,6 +118,47 @@ pub const Reseal = query.Statement(
     &.{.int8},
 );
 
+/// Which sealed address of `contact_addresses` (src/users/contact.zig) a contact sweep
+/// statement reads or writes: the confirmed one or the pending one.
+pub const AddressColumn = enum(u8) { confirmed, pending };
+
+/// Up to `sweep_rows_max` contact addresses in `column` sealed under the previous key
+/// ($1), after user $2, in user order: the same cursor as `SweepBatch`, by user.
+pub fn ContactSweepBatch(comptime column: AddressColumn) type {
+    const p = @tagName(column);
+    return query.Statement(
+        std.fmt.comptimePrint(
+            "SELECT user_id, {s}_version, {s}_key_id, {s}_nonce, {s}_tag, {s}_ciphertext FROM contact_addresses " ++
+                "WHERE {s}_key_id = $1 AND user_id > $2 ORDER BY user_id LIMIT {d}",
+            .{ p, p, p, p, p, p, sweep_rows_max },
+        ),
+        &.{ .int2, .int8 },
+        &.{ .int8, .int2, .int2, .bytea, .bytea, .bytea },
+    );
+}
+
+/// One swept contact address, resealed, written only while `column` still holds the
+/// nonce it was read with ($7), so an address set, confirmed or removed since the read is
+/// never overwritten with the old one. Returns the user's ID when the address moved.
+pub fn ContactReseal(comptime column: AddressColumn) type {
+    const p = @tagName(column);
+    return query.Statement(
+        std.fmt.comptimePrint(
+            "UPDATE contact_addresses SET {s}_version = $2, {s}_key_id = $3, {s}_nonce = $4, {s}_tag = $5, " ++
+                "{s}_ciphertext = $6 WHERE user_id = $1 AND {s}_nonce = $7 RETURNING user_id",
+            .{ p, p, p, p, p, p },
+        ),
+        &.{ .int8, .int2, .int2, .bytea, .bytea, .bytea, .bytea },
+        &.{.int8},
+    );
+}
+
+comptime {
+    // One set of parameters serves every reseal: `resealParameters` writes them all.
+    assert(ContactReseal(.confirmed).Parameters == Reseal.Parameters);
+    assert(ContactReseal(.pending).Parameters == Reseal.Parameters);
+}
+
 /// A row's `stored_at` in whole microseconds, as `int8`: what a login or a refresh last set
 /// it to. The re-encrypt sweep leaves it, so it names the token a row holds, not its
 /// sealing. Postgres keeps microseconds, and `extract` answers in exact numeric.

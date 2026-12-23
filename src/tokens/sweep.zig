@@ -1,5 +1,6 @@
-//! The re-encrypt sweep (roadmap core 38): after a key rotation, moves every token row from
-//! the previous key to the current one, a bounded batch at a time.
+//! The re-encrypt sweep (roadmap core 38): after a key rotation, moves every token row, then
+//! every contact address, from the previous key to the current one, a bounded batch at a
+//! time.
 //!
 //! Job:
 //!   While serving, once every `token_sweep_interval_ns`, submit one job to the Postgres
@@ -13,7 +14,13 @@
 //!   A row that doesn't open is left as it is and counted; the cursor passes it, so it never
 //!   holds up the rows after it. A batch that finds no row ends the sweep, with a warning
 //!   when some rows didn't open; otherwise every token is under the current key, and the
-//!   previous key can be retired from the key file. A job that fails (Postgres down, slow,
+//!   previous key can be retired from the key file.
+//!
+//!   The tokens come first, then the confirmed contact addresses, then the pending ones
+//!   (src/users/contact.zig), each pass with its own cursor by user and the same batch size
+//!   and pace (`ContactSweepBatch`, `ContactReseal`), each address written back only while
+//!   its column still holds the nonce it was read with. Only once all three passes are done
+//!   does the log say the previous key can be retired. A job that fails (Postgres down, slow,
 //!   or refusing) is tried again after the interval from the same cursor. A key file with
 //!   one key has nothing to move, so the sweep is finished from the start.
 //!
@@ -65,8 +72,13 @@ pub const State = enum(u8) {
 
 const Phase = enum(u8) { reading, writing, done };
 
+/// What the sweep moves now, in this order: token rows by character, then the confirmed
+/// and the pending contact addresses by user.
+pub const Pass = enum(u8) { tokens, confirmed, pending };
+
 /// One row read, and what it becomes.
 const Row = struct {
+    /// The character for a token, the user for a contact address.
     character_id: u64,
     old_nonce: [seal.nonce_length]u8,
     /// Null when the row didn't open: it stays as it is.
@@ -83,6 +95,7 @@ pub fn Sweep(comptime IO: type) type {
         state: State,
         next_at: u64,
         phase: Phase,
+        pass: Pass,
         query: query.Query,
         rows: [rows_max]Row,
         rows_count: u32,
@@ -96,7 +109,8 @@ pub fn Sweep(comptime IO: type) type {
         moved_total: u64,
         unopened_total: u64,
         batches_failed: u64,
-        /// The last character a finished batch read: the next batch starts after it.
+        /// The last character (or user) a finished batch of this pass read: the next batch
+        /// starts after it.
         after: u64,
 
         pub fn init(io_instance: *IO, keys: *const Keys, now: u64) Self {
@@ -109,6 +123,7 @@ pub fn Sweep(comptime IO: type) type {
                 .state = if (keys.count == 1) .finished else .idle,
                 .next_at = now,
                 .phase = .done,
+                .pass = .tokens,
                 .query = undefined,
                 .rows = undefined,
                 .rows_count = 0,
@@ -180,11 +195,16 @@ pub fn Sweep(comptime IO: type) type {
                 self.unopened_total += self.unopened;
                 if (self.rows_count > 0) {
                     self.after = self.rows[self.rows_count - 1].character_id;
+                } else if (self.pass != .pending) {
+                    // This pass is done: the next starts from its first row.
+                    self.pass = if (self.pass == .tokens) .confirmed else .pending;
+                    self.after = 0;
                 } else if (self.unopened_total == 0) {
                     self.state = .finished;
                     // Silent when there was nothing to move, as on every start between rotations.
                     if (self.moved_total > 0) {
-                        std.log.info("token sweep: every token is under key {d}; moved {d}", .{ self.keys.current(), self.moved_total });
+                        std.log.info("token sweep: every token and contact address is under key {d}; moved {d}; " ++
+                            "the previous key can be retired", .{ self.keys.current(), self.moved_total });
                     }
                 } else {
                     self.state = .finished;
@@ -207,7 +227,11 @@ pub fn Sweep(comptime IO: type) type {
             assert(self.keys.count == 2 and self.after <= std.math.maxInt(i64));
             // Key 1 in the file is the previous key.
             const parameters: store.SweepBatch.Parameters = .{ .{ .int2 = self.keys.ids[1] }, .{ .int8 = @intCast(self.after) } };
-            self.query = query.startExtended(writer, store.SweepBatch, &parameters) catch |err| return self.fail(err);
+            self.query = switch (self.pass) {
+                .tokens => query.startExtended(writer, store.SweepBatch, &parameters),
+                .confirmed => query.startExtended(writer, store.ContactSweepBatch(.confirmed), &parameters),
+                .pending => query.startExtended(writer, store.ContactSweepBatch(.pending), &parameters),
+            } catch |err| return self.fail(err);
             assert(writer.written().len > 0);
         }
 
@@ -258,7 +282,9 @@ pub fn Sweep(comptime IO: type) type {
             }
             entry.old_nonce = stored.nonce[0..seal.nonce_length].*;
             var sealed: seal.Sealed = undefined;
-            seal.reseal(IO, self.io, self.keys, stored, .esi_refresh, character_id, &sealed) catch |err| switch (err) {
+            // A token is bound to its character, an address to its user.
+            const kind: seal.Kind = if (self.pass == .tokens) .esi_refresh else .contact_address;
+            seal.reseal(IO, self.io, self.keys, stored, kind, character_id, &sealed) catch |err| switch (err) {
                 error.RandomUnavailable => return error.RandomUnavailable,
                 else => {
                     self.unopened += 1;
@@ -282,7 +308,11 @@ pub fn Sweep(comptime IO: type) type {
                 self.write_index += 1;
                 const sealed = if (entry.sealed) |*sealed| sealed else continue;
                 const parameters = store.resealParameters(entry.character_id, sealed, &entry.old_nonce);
-                self.query = try query.startExtended(writer, store.Reseal, &parameters);
+                self.query = try switch (self.pass) {
+                    .tokens => query.startExtended(writer, store.Reseal, &parameters),
+                    .confirmed => query.startExtended(writer, store.ContactReseal(.confirmed), &parameters),
+                    .pending => query.startExtended(writer, store.ContactReseal(.pending), &parameters),
+                };
                 return .pending;
             }
             assert(self.moved + self.unopened <= self.rows_count);
@@ -371,6 +401,75 @@ fn resealAnswer(id: i64, moved: bool) Backend {
     return backend;
 }
 
+/// Runs one batch that finds nothing, from the tick to its end at `now`.
+fn emptyBatch(sweep: *TestSweep, storage: *TestStorage, now: u64) !void {
+    assert(sweep.state == .idle);
+    storage.exchange = null;
+    sweep.tick(storage, now);
+    const exchange = storage.exchange.?;
+    var buffer: [4096]u8 = undefined;
+    var writer: wire.Writer = .init(&buffer);
+    try exchange.start(exchange.context, &writer);
+    var empty = batchRead(&.{});
+    try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try empty.feed(exchange.context, exchange.receive, &writer));
+    sweep.onDone(.{ .tag = job_tag, .result = {} }, now + 1);
+}
+
+test "sweep: contact addresses move after the tokens, bound to their user, by their own statements" {
+    var random: TestRandom = .{};
+    var keys: Keys = undefined;
+    try rotatedKeys(&keys);
+    var sweep = TestSweep.init(&random, &keys, 1);
+    var storage: TestStorage = .{};
+    try emptyBatch(&sweep, &storage, 1);
+    try testing.expectEqual(Pass.confirmed, sweep.pass);
+    storage.exchange = null;
+    sweep.tick(&storage, 2 + interval_ns);
+    const exchange = storage.exchange.?;
+    var buffer: [4096]u8 = undefined;
+    var writer: wire.Writer = .init(&buffer);
+    try exchange.start(exchange.context, &writer);
+    try testing.expect(std.mem.find(u8, writer.written(), "FROM contact_addresses WHERE confirmed_key_id = $1") != null);
+    var previous: Keys = undefined;
+    const file = keys_file.testFile(1, 1);
+    try Keys.parse(&file, &previous);
+    const user: i64 = 7;
+    var address: seal.Sealed = undefined;
+    try seal.seal(TestRandom, &random, &previous, .contact_address, @intCast(user), "pilot@example.com", &address);
+    // A token's seal under the same number doesn't open as an address: it is passed.
+    var token: seal.Sealed = undefined;
+    try seal.seal(TestRandom, &random, &previous, .esi_refresh, 8, "refresh-token", &token);
+    var read = batchRead(&.{ .{ .id = user, .sealed = address }, .{ .id = 8, .sealed = token } });
+    writer = .init(&buffer);
+    try testing.expectEqual(driver.Exchange.Step.pending, try read.feed(exchange.context, exchange.receive, &writer));
+    try testing.expect(std.mem.find(u8, writer.written(), "UPDATE contact_addresses SET confirmed_version = $2") != null);
+    try testing.expectEqual(@as(u32, 1), sweep.unopened);
+    var plain: seal.Plain = .{};
+    defer plain.wipe();
+    try seal.open(&keys, sweep.rows[0].sealed.?.stored(), .contact_address, @intCast(user), &plain);
+    try testing.expectEqualStrings("pilot@example.com", plain.slice());
+    var moved = resealAnswer(user, true);
+    try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try moved.feed(exchange.context, exchange.receive, &writer));
+    sweep.onDone(.{ .tag = job_tag, .result = {} }, 3 + interval_ns);
+    try testing.expectEqual(@as(u64, 8), sweep.after);
+    try testing.expectEqual(@as(u64, 1), sweep.moved_total);
+    // The confirmed pass ends; the pending one reads its own column from the start.
+    try emptyBatch(&sweep, &storage, 3 + 2 * interval_ns);
+    try testing.expectEqual(Pass.pending, sweep.pass);
+    try testing.expectEqual(@as(u64, 0), sweep.after);
+    storage.exchange = null;
+    sweep.tick(&storage, 4 + 3 * interval_ns);
+    const last = storage.exchange.?;
+    writer = .init(&buffer);
+    try last.start(last.context, &writer);
+    try testing.expect(std.mem.find(u8, writer.written(), "FROM contact_addresses WHERE pending_key_id = $1") != null);
+    var empty = batchRead(&.{});
+    try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try empty.feed(last.context, last.receive, &writer));
+    sweep.onDone(.{ .tag = job_tag, .result = {} }, 5 + 3 * interval_ns);
+    try testing.expectEqual(State.finished, sweep.state);
+    try testing.expectEqual(@as(u64, 1), sweep.unopened_total);
+}
+
 test "sweep: one key in the file leaves nothing to move" {
     var random: TestRandom = .{};
     var keys: Keys = undefined;
@@ -430,6 +529,14 @@ test "sweep: a batch moves its rows, and an empty batch finishes the sweep" {
     var empty = batchRead(&.{});
     try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try empty.feed(next.context, next.receive, &writer));
     sweep.onDone(.{ .tag = job_tag, .result = {} }, 6 + interval_ns);
+    // The tokens are done; the contact addresses come next, and only then is it finished.
+    try testing.expectEqual(State.idle, sweep.state);
+    try testing.expectEqual(Pass.confirmed, sweep.pass);
+    try testing.expectEqual(@as(u64, 0), sweep.after);
+    try emptyBatch(&sweep, &storage, 6 + 2 * interval_ns);
+    try testing.expectEqual(Pass.pending, sweep.pass);
+    try testing.expectEqual(State.idle, sweep.state);
+    try emptyBatch(&sweep, &storage, 7 + 3 * interval_ns);
     try testing.expectEqual(State.finished, sweep.state);
 }
 
@@ -461,6 +568,8 @@ test "sweep: a row that doesn't open is passed, never read again, and named at t
     var empty = batchRead(&.{});
     try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try empty.feed(next.context, next.receive, &writer));
     sweep.onDone(.{ .tag = job_tag, .result = {} }, 3 + interval_ns);
+    try emptyBatch(&sweep, &storage, 3 + 2 * interval_ns);
+    try emptyBatch(&sweep, &storage, 4 + 3 * interval_ns);
     try testing.expectEqual(State.finished, sweep.state);
     try testing.expectEqual(@as(u64, 1), sweep.unopened_total);
 }

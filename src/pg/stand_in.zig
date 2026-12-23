@@ -216,6 +216,8 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "SELECT version, key_id, nonce, tag, ciphertext FROM token_key_checks", .kind = .checks },
         .{ .start = "INSERT INTO token_key_checks", .kind = .insert_check },
         .{ .start = "SELECT character_id, version, key_id, nonce, tag, ciphertext FROM esi_tokens", .kind = .sweep_batch },
+        .{ .start = "SELECT user_id, confirmed_version, confirmed_key_id, confirmed_nonce, confirmed_tag, confirmed_ciphertext FROM contact_addresses", .kind = .sweep_batch },
+        .{ .start = "SELECT user_id, pending_version, pending_key_id, pending_nonce, pending_tag, pending_ciphertext FROM contact_addresses", .kind = .sweep_batch },
         .{ .start = "SELECT character_id FROM characters WHERE affiliation_due_at <= now()", .kind = .due_affiliations },
         .{ .start = "SELECT user_id, owner_hash FROM characters WHERE character_id = $1", .kind = .find_character },
         .{ .start = "WITH created AS (INSERT INTO users", .kind = .create_user },
