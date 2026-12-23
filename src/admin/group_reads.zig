@@ -158,7 +158,7 @@ pub const MainName = struct {
         return self.bytes[0..self.len];
     }
 
-    fn read(field: ?[]const u8) Error!MainName {
+    pub fn read(field: ?[]const u8) Error!MainName {
         const bytes = field orelse return .{};
         const name = try users.decodeName(bytes);
         var result: MainName = .{ .len = @intCast(name.len) };
@@ -520,7 +520,7 @@ pub fn found(job: *const PersonJob) Found {
     };
 }
 
-fn decodeGroupId(field: ?[]const u8) Error!u64 {
+pub fn decodeGroupId(field: ?[]const u8) Error!u64 {
     const bytes = field orelse return error.GroupIdInvalid;
     const id = query.decodeInt(i64, bytes) catch return error.GroupIdInvalid;
     if (id <= 0) return error.GroupIdInvalid;
@@ -528,7 +528,7 @@ fn decodeGroupId(field: ?[]const u8) Error!u64 {
     return @intCast(id);
 }
 
-fn decodeUserId(field: ?[]const u8) Error!u64 {
+pub fn decodeUserId(field: ?[]const u8) Error!u64 {
     const bytes = field orelse return error.UserIdInvalid;
     const id = query.decodeInt(i64, bytes) catch return error.UserIdInvalid;
     if (id <= 0) return error.UserIdInvalid;
@@ -537,7 +537,7 @@ fn decodeUserId(field: ?[]const u8) Error!u64 {
 }
 
 /// A group's name read back: one the app's rules take as it stands, already trimmed.
-fn decodeName(field: ?[]const u8) Error!rules.Name {
+pub fn decodeName(field: ?[]const u8) Error!rules.Name {
     const bytes = field orelse return error.TextInvalid;
     const name = try rules.parseName(bytes);
     if (name.len != bytes.len) return error.TextInvalid;
@@ -546,7 +546,7 @@ fn decodeName(field: ?[]const u8) Error!rules.Name {
 }
 
 /// A description or a note read back, as `decodeName`, possibly empty.
-fn decodeText(field: ?[]const u8) Error!rules.Text {
+pub fn decodeText(field: ?[]const u8) Error!rules.Text {
     const bytes = field orelse return error.TextInvalid;
     const text = try rules.parseText(bytes);
     if (text.len != bytes.len) return error.TextInvalid;
@@ -554,7 +554,7 @@ fn decodeText(field: ?[]const u8) Error!rules.Text {
     return text;
 }
 
-fn decodeKind(field: ?[]const u8) Error!rules.Kind {
+pub fn decodeKind(field: ?[]const u8) Error!rules.Kind {
     const bytes = field orelse return error.KindInvalid;
     const kind = std.meta.stringToEnum(rules.Kind, bytes) orelse return error.KindInvalid;
     assert(std.mem.eql(u8, @tagName(kind), bytes));
@@ -570,7 +570,7 @@ fn decodeCount(field: ?[]const u8, count_max: u64) Error!u32 {
     return @intCast(count);
 }
 
-fn decodeTotal(field: ?[]const u8, total_max: u64) Error!u64 {
+pub fn decodeTotal(field: ?[]const u8, total_max: u64) Error!u64 {
     const bytes = field orelse return error.TotalInvalid;
     const total = query.decodeInt(i64, bytes) catch return error.TotalInvalid;
     if (total < 0 or total > total_max) return error.TotalInvalid;

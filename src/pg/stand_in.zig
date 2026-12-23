@@ -585,6 +585,8 @@ pub const group_name_size_max: u32 = 64;
 pub const group_text_size_max: u32 = 240;
 pub const groups_max: u32 = 2_048;
 pub const group_places_per_user_max: u32 = 256;
+/// Rows of the pilot's groups page's capped parts (src/live/group_list.zig).
+pub const groups_page_rows_max: u32 = 64;
 pub const groups_full_sqlstate = "UG001";
 pub const group_places_full_sqlstate = "UG002";
 
@@ -768,8 +770,9 @@ pub const Groups = struct {
     }
 };
 
-/// The groups admin reads (src/admin/group_reads.zig), told apart by their first CTE's name.
-pub const GroupRead = enum(u8) { groups, group, requests, person };
+/// The groups admin reads (src/admin/group_reads.zig) and the pilot's groups page read
+/// (src/live/group_list.zig), told apart by their first CTE's name.
+pub const GroupRead = enum(u8) { groups, group, requests, person, member };
 
 fn groupReadOf(text: []const u8) ?GroupRead {
     const known = [_]struct { start: []const u8, read: GroupRead }{
@@ -777,6 +780,7 @@ fn groupReadOf(text: []const u8) ?GroupRead {
         .{ .start = "WITH admin_group AS (", .read = .group },
         .{ .start = "WITH admin_requests AS (", .read = .requests },
         .{ .start = "WITH admin_person AS (", .read = .person },
+        .{ .start = "WITH member_groups AS (", .read = .member },
     };
     assert(text.len > 0);
     for (known) |each| {
@@ -1967,6 +1971,9 @@ pub const StandIn = struct {
             .requests => "\x00\x07group_id" ++ column ++ int8 ++ "name" ++ column ++ text ++ "user_id" ++ column ++ int8 ++
                 "main" ++ column ++ text ++ "note" ++ column ++ text ++ "asked" ++ column ++ int8 ++ "total" ++ column ++ int8,
             .person => "\x00\x01user_id" ++ column ++ int8,
+            .member => "\x00\x0apart" ++ column ++ int8 ++ "at" ++ column ++ int8 ++ "group_id" ++ column ++ int8 ++
+                "name" ++ column ++ text ++ "kind" ++ column ++ text ++ "leader" ++ column ++ boolean ++
+                "user_id" ++ column ++ int8 ++ "main" ++ column ++ text ++ "text" ++ column ++ text ++ "total" ++ column ++ int8,
         });
         if (groups.refuse_read) {
             groups.refuse_read = false;
@@ -1978,6 +1985,7 @@ pub const StandIn = struct {
             .group => try self.readGroup(groups, users, out),
             .requests => try self.readRequests(groups, users, out),
             .person => try self.readPerson(users, out),
+            .member => try self.readMember(groups, users, out),
         }
         try out.message('C', "SELECT\x00");
         try out.ready();
@@ -2134,6 +2142,87 @@ pub const StandIn = struct {
             try fieldInt8(out, asked_epoch + @as(i64, request.order) * 60);
             try fieldInt8(out, count);
             out.finish();
+        }
+    }
+
+    /// One row of the pilot's groups page read: its part, its number, and its columns.
+    const MemberRow = struct {
+        group: *const Groups.Group,
+        leader: bool = false,
+        asker: ?i64 = null,
+        note: ?[]const u8 = null,
+    };
+
+    fn byName(_: void, a: MemberRow, b: MemberRow) bool {
+        assert(a.group.id > 0 and b.group.id > 0);
+        assert(a.group.name_len > 0 and b.group.name_len > 0);
+        const order = std.mem.order(u8, a.group.nameSlice(), b.group.nameSlice());
+        return order == .lt or (order == .eq and a.group.id < b.group.id);
+    }
+
+    /// The pilot's groups page read: the requests waiting on groups the pilot ($1) leads,
+    /// oldest first; their groups and their requests, by name; and the groups they may join
+    /// or ask to join, by name, from the bound offset ($2).
+    fn readMember(self: *StandIn, groups: *Groups, users: *Users, out: *Output) Error!void {
+        assert(self.group_read == .member);
+        const me = try self.boundId(0);
+        const offset = try self.boundOffset(1);
+        var rows: [4][Groups.members_max + Groups.requests_max]MemberRow = undefined;
+        var counts: [4]u32 = @splat(0);
+        var orders: [Groups.requests_max]u32 = undefined;
+        for (&groups.requests) |*request| if (request.group != 0) {
+            // Postgres deletes a group's requests with it.
+            const group = groups.groupRow(request.group) orelse continue;
+            const leads = if (groups.memberRow(request.group, me)) |member| member.leader else false;
+            if (request.user == me) {
+                rows[2][counts[2]] = .{ .group = group };
+                counts[2] += 1;
+            }
+            if (!leads or group.kind == .hidden) continue;
+            rows[0][counts[0]] = .{ .group = group, .asker = request.user, .note = request.noteSlice() };
+            orders[counts[0]] = request.order;
+            counts[0] += 1;
+        };
+        // Oldest first: a request's `order` is when it was made.
+        for (1..@max(counts[0], 1)) |start| {
+            var at = start;
+            while (at > 0 and orders[at] < orders[at - 1]) : (at -= 1) {
+                std.mem.swap(MemberRow, &rows[0][at], &rows[0][at - 1]);
+                std.mem.swap(u32, &orders[at], &orders[at - 1]);
+            }
+        }
+        for (groups.members) |member| if (member.group != 0 and member.user == me) {
+            rows[1][counts[1]] = .{ .group = groups.groupRow(member.group) orelse continue, .leader = member.leader };
+            counts[1] += 1;
+        };
+        for (&groups.groups) |*group| if (group.id != 0 and group.kind != .hidden and
+            groups.memberRow(group.id, me) == null and groups.requestRow(group.id, me) == null)
+        {
+            rows[3][counts[3]] = .{ .group = group, .note = group.descriptionSlice() };
+            counts[3] += 1;
+        };
+        assert(counts[1] + counts[2] <= Groups.members_max + Groups.requests_max);
+        for (1..4) |part| sortBy(MemberRow, rows[part][0..counts[part]], {}, byName);
+        for (0..4) |part| {
+            const first: u32 = if (part == 3) @min(offset, counts[3]) else 0;
+            const limit: u32 = if (part == 1 or part == 2) group_places_per_user_max else groups_page_rows_max;
+            const last: u32 = @min(counts[part], first +| limit);
+            for (rows[part][first..last], first..) |row, at| {
+                try out.begin('D');
+                try out.int(i16, 10);
+                try fieldInt8(out, @intCast(part));
+                try fieldInt8(out, @intCast(at + 1));
+                try fieldInt8(out, row.group.id);
+                try fieldText(out, row.group.nameSlice());
+                try fieldText(out, @tagName(row.group.kind));
+                try out.int(i32, 1);
+                try out.int(u8, @intFromBool(row.leader));
+                if (row.asker) |user| try fieldInt8(out, user) else try out.int(i32, -1);
+                try fieldText(out, if (row.asker) |user| mainNameOf(users, user) else null);
+                try fieldText(out, row.note);
+                try fieldInt8(out, counts[part]);
+                out.finish();
+            }
         }
     }
 

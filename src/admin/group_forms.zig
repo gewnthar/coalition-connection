@@ -138,7 +138,7 @@ fn parseDetails(body: []const u8) FormError!Details {
 }
 
 /// Field `name` decoded into `buffer`; a value too long for it is the form's fault.
-fn textField(body: []const u8, comptime name: []const u8, buffer: []u8) FormError![]const u8 {
+pub fn textField(body: []const u8, comptime name: []const u8, buffer: []u8) FormError![]const u8 {
     assert(buffer.len > 0);
     const encoded = (form.value(body, name) catch return error.FieldInvalid) orelse return error.FieldInvalid;
     const decoded = form.decode(encoded, buffer) catch |err| switch (err) {
@@ -149,14 +149,14 @@ fn textField(body: []const u8, comptime name: []const u8, buffer: []u8) FormErro
     return decoded;
 }
 
-fn choiceField(comptime T: type, body: []const u8, comptime name: []const u8) FormError!T {
+pub fn choiceField(comptime T: type, body: []const u8, comptime name: []const u8) FormError!T {
     const value = (form.value(body, name) catch return error.FieldInvalid) orelse return error.FieldInvalid;
     const chosen = std.meta.stringToEnum(T, value) orelse return error.ChoiceInvalid;
     assert(std.mem.eql(u8, @tagName(chosen), value));
     return chosen;
 }
 
-fn idField(body: []const u8, comptime name: []const u8) FormError!u64 {
+pub fn idField(body: []const u8, comptime name: []const u8) FormError!u64 {
     const value = (form.value(body, name) catch return error.FieldInvalid) orelse return error.FieldInvalid;
     return idOf(value);
 }
@@ -208,7 +208,7 @@ pub fn parseView(kind: ViewKind, query: []const u8) ViewError!View {
 }
 
 /// A page number: "0", or plain decimal with no leading zero.
-fn pageOf(text: []const u8) error{QueryInvalid}!u32 {
+pub fn pageOf(text: []const u8) error{QueryInvalid}!u32 {
     if (std.mem.eql(u8, text, "0")) return 0;
     if (text.len == 0 or text.len > 10 or text[0] == '0') return error.QueryInvalid;
     for (text) |byte| if (!std.ascii.isDigit(byte)) return error.QueryInvalid;

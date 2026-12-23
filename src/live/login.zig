@@ -115,6 +115,18 @@
 //!   when they have none), and `cell=N` for the hour whose names it lists; any other value
 //!   of either is answered 400, once the session and the permission are checked.
 //!
+//!   `/groups` is the pilot's groups page (core 58, src/live/groups_page.zig): like the
+//!   characters page it reads the session for its user and goes home without one, then runs
+//!   one Postgres job (src/live/group_list.zig) for that user and writes the page from it:
+//!   the requests waiting on groups they lead, their groups, their waiting requests and a
+//!   page (`?page=N`) of the groups they may join or ask to join; a page past those groups is
+//!   404. The home page links to it. `/groups/change` takes only a POST from its forms:
+//!   refused 403 unless its Origin is the site's, then the session's lookup, then 400 unless
+//!   the form is one the page's rules take. Its job makes the change for the session's user
+//!   (src/storage/groups.zig), a decision only as a leader of the group, checked by the
+//!   statement as it acts; then the browser goes back to the groups page (303), or a page
+//!   says why nothing changed.
+//!
 //! Each waiting request is a small step machine in a fixed table: one wait per connection
 //! table entry, by the entry's index, so the server never runs out of them. A step sends one
 //! Valkey command, one exchange or one Postgres job and waits for its result under a tag
@@ -195,6 +207,8 @@ const account_type = @import("../users/account.zig");
 const account_page = @import("account_page.zig");
 const leave_type = @import("../users/leave.zig");
 const leave_form = @import("leave_form.zig");
+const group_list = @import("group_list.zig");
+const groups_page = @import("groups_page.zig");
 const form = @import("form.zig");
 const users = @import("../users/root.zig");
 const admin = @import("../admin/root.zig");
@@ -221,6 +235,7 @@ pub const lists_max = constants.login_lists_max;
 pub const choices_max = constants.login_choices_max;
 pub const accounts_max = constants.login_accounts_max;
 pub const views_max = constants.admin_views_max;
+pub const groupings_max = constants.login_groups_max;
 /// How long a link job may run on its connection: every statement it may send, each
 /// within the query timeout, capped at the longest deadline the driver takes for one job.
 /// Only a job of six or seven statements, each near its own timeout, can reach the cap;
@@ -252,6 +267,9 @@ pub const save_account_path = account_page.save_path;
 pub const save_leave_path = leave_form.save_path;
 /// The admin space's menu (admin/root.zig).
 pub const admin_path = admin.path;
+/// The pilot's groups page (groups_page.zig), and where its forms post.
+pub const groups_path = groups_page.path;
+pub const change_groups_path = groups_page.change_path;
 /// How long a list job may run on its connection: its one statement.
 const list_timeout_ns = constants.postgres_query_timeout_ns;
 /// Where a wait's tag keeps its turn: above the 16 bits of its index.
@@ -296,7 +314,7 @@ comptime {
     assert(link_timeout_ns >= (link_type.statements_max - 1) * constants.postgres_query_timeout_ns);
     assert(@sizeOf(Listing) <= constants.login_list_size_max);
     assert(lists_max > 0 and lists_max <= std.math.maxInt(u8));
-    assert(characters_page_size_max <= constants.login_characters_page_size_max);
+    assert(pages_buffer_size <= constants.login_characters_page_size_max);
     // So is the admin menu.
     assert(admin.menu_size_max <= characters_page_size_max);
     assert(@sizeOf(Choice) <= constants.login_choice_size_max);
@@ -312,13 +330,18 @@ comptime {
     // The admin pages are written into the characters page's buffer too.
     assert(leave_list.page_size_max <= characters_page_size_max);
     assert(availability.page_size_max <= characters_page_size_max);
+    assert(@sizeOf(GroupHeld) <= constants.login_group_size_max);
+    assert(groupings_max > 0 and groupings_max <= std.math.maxInt(u8));
+    // The groups page and its notice are written into the characters page's buffer too.
+    assert(groups_page.notice_page_size_max <= characters_page_size_max);
+    assert(std.mem.startsWith(u8, change_groups_path, groups_path ++ "/"));
     assert(group_pages.groups_page_size_max <= characters_page_size_max);
     assert(group_pages.group_page_size_max <= characters_page_size_max);
     assert(group_pages.requests_page_size_max <= characters_page_size_max);
     assert(group_pages.notice_page_size_max <= characters_page_size_max);
 }
 
-pub const Route = enum(u8) { login, callback, home, logout, characters, choose_main, remove_character, label_character, account, save_account, save_leave, admin, admin_form };
+pub const Route = enum(u8) { login, callback, home, logout, characters, choose_main, remove_character, label_character, account, save_account, save_leave, admin, admin_form, groups, group_change };
 
 pub const SettingsError = authorize.SettingsError || error{
     ClientSecretEmpty,
@@ -326,7 +349,8 @@ pub const SettingsError = authorize.SettingsError || error{
     /// The secret holds a character other than a letter, a digit, `-`, `.`, `_` or `~`.
     ClientSecretInvalid,
     /// The callback URL's path is "/", "/login", "/logout", "/characters", "/characters/main",
-    /// "/characters/remove", "/characters/label", "/account", "/account/save", "/admin/", or holds a character other
+    /// "/characters/remove", "/characters/label", "/account", "/account/save", "/admin/", "/groups",
+    /// "/groups/change", or holds a character other
     /// than a letter, a digit, `/`, `-`, `.`, `_` or `~`, or a "." segment: no request
     /// could reach it.
     CallbackPathInvalid,
@@ -387,7 +411,7 @@ fn callbackPath(url: []const u8) SettingsError![]const u8 {
     const end = std.mem.findScalar(u8, rest, '?') orelse rest.len;
     if (end < start) return error.CallbackPathInvalid; // A query before any path.
     const path = rest[start..end];
-    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path, remove_path, label_path, account_path, save_account_path, save_leave_path, admin_path };
+    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path, remove_path, label_path, account_path, save_account_path, save_leave_path, admin_path, groups_path, change_groups_path };
     for (taken) |route_path| if (std.mem.eql(u8, path, route_path)) return error.CallbackPathInvalid;
     for (path, 0..) |byte, index| {
         if (byte != '/' and !isUnreserved(byte)) return error.CallbackPathInvalid;
@@ -455,6 +479,8 @@ pub const Step = enum(u8) {
     auditing,
     /// An admin page: its rows being read from Postgres.
     viewing,
+    /// `/groups`: its read in Postgres; `/groups/change`: its change.
+    grouping,
     /// The answer is set; the server writes it, then releases the wait.
     answered,
 };
@@ -498,8 +524,15 @@ pub const Answer = enum(u8) {
     see_admin,
     /// 200: the page that says why a groups form changed nothing.
     admin_notice,
-    /// 404: a group's page for a group that isn't there, or past its members.
+    /// 404: a group's page for a group that isn't there, or past its members; a page of the
+    /// groups page past its joinable groups.
     missing,
+    /// 200: the groups page, from the read the wait holds.
+    groups_page,
+    /// 303 to the groups page: a groups page form's change is made.
+    see_groups,
+    /// 200: the page that says why a groups page form changed nothing.
+    groups_notice,
 };
 
 const Wait = struct {
@@ -553,6 +586,13 @@ const Wait = struct {
     /// where the browser goes once it changed.
     notice: group_forms.Notice = .refused,
     location: group_forms.Location = .groups,
+    /// The groups page: the page of joinable groups it shows.
+    groups_view: u32 = 0,
+    /// A groups page form: what it asks for, once read; and why it changed nothing.
+    group_change: groups_page.Form = .{ .action = .join, .group = 1 },
+    group_notice: groups_page.Notice = .group_missing,
+    /// The groups page: the slot it holds once its read ended, until released.
+    grouping: ?u8 = null,
     /// The callback's request named a session (`old_session`) to delete before the new one.
     replaces: bool = false,
     /// The name of the session's main, for the page; 0 when there is no session. A
@@ -699,6 +739,29 @@ const ViewHeld = struct {
     }
 };
 
+/// A groups page's jobs: its read, or a form's change, which writes its own audit entry.
+const GroupJob = union(enum) {
+    list: group_list.Job,
+    change: groups_storage.Job,
+};
+
+/// One groups page job, held from its submission until the driver hands its end back and,
+/// for a read whose wait still waits, until that wait's page is written.
+const GroupHeld = struct {
+    tag: ?u64 = null,
+    /// The driver's end of the job, until the next tick takes it.
+    ended: ?pg_driver.JobError!void = null,
+    /// A wait answered with this read's page holds it until it is released.
+    owned: bool = false,
+    job: GroupJob = undefined,
+
+    pub fn free(held: *const GroupHeld) bool {
+        assert(held.ended == null or held.tag != null);
+        assert(!(held.owned and held.tag != null));
+        return held.tag == null and !held.owned;
+    }
+};
+
 /// The audit actions of the admin pages' views.
 const leave_list_viewed = audit_type.Action.named("admin.leave_list.viewed");
 const availability_viewed = audit_type.Action.named("admin.availability.viewed");
@@ -725,6 +788,8 @@ pub const Counts = struct {
     saves: u64 = 0,
     leaves: u64 = 0,
     admins: u64 = 0,
+    groups: u64 = 0,
+    group_changes: u64 = 0,
     /// Home pages sent without their admin link: the user's characters couldn't be read.
     admin_links_dropped: u64 = 0,
     sessions: u64 = 0,
@@ -757,6 +822,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         choices: []Choice,
         accounts: []AccountHeld,
         views: []ViewHeld,
+        groupings: []GroupHeld,
         /// The characters page, and the account page, written by `response`: valid until its next call.
         characters_buffer: []u8,
         /// The Postgres driver, once `attachStorage` ran.
@@ -810,7 +876,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             errdefer gpa.free(accounts);
             const views = try gpa.alloc(ViewHeld, views_max);
             errdefer gpa.free(views);
-            const characters_buffer = try gpa.alloc(u8, characters_page_size_max);
+            const groupings = try gpa.alloc(GroupHeld, groupings_max);
+            errdefer gpa.free(groupings);
+            const characters_buffer = try gpa.alloc(u8, pages_buffer_size);
             errdefer gpa.free(characters_buffer);
             const sent = try gpa.alloc(Sent, driver_type.commands_max);
             errdefer gpa.free(sent);
@@ -822,6 +890,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             @memset(choices, .{});
             @memset(accounts, .{});
             @memset(views, .{});
+            @memset(groupings, .{});
             // Zeroed, so a buffer never used holds nothing either.
             for (exchanges) |*exchange| exchange.* = .{};
             var result: Self = .{
@@ -839,17 +908,24 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .choices = choices,
                 .accounts = accounts,
                 .views = views,
+                .groupings = groupings,
                 .characters_buffer = characters_buffer,
                 .sent = sent,
                 .answered = answered,
             };
             result.basic_len = writeBasic(&result.basic, settings.sso.client_id, settings.client_secret);
-            // The scopes are the code's own: `response` writes every redirect with them.
+            checkRedirect(&result.settings, &result.url_buffer);
+            return result;
+        }
+
+        /// Checks that a redirect to EVE can be written: the scopes are the code's own, and
+        /// `response` writes every redirect with them.
+        fn checkRedirect(settings: *const Settings, buffer: *[constants.sso_authorize_url_size_max]u8) void {
+            assert(settings.callback_path.len > 1);
             const state: Token = @splat('A');
             const verifier: Token = @splat('B');
-            const checked = authorize.urlFor(&settings.sso, settings.scopes, &state, &verifier, &result.url_buffer);
+            const checked = authorize.urlFor(&settings.sso, settings.scopes, &state, &verifier, buffer);
             assert(if (checked) |_| true else |_| false);
-            return result;
         }
 
         /// Frees what `init` took, during shutdown, once `finished`.
@@ -862,9 +938,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.choices) |choice| assert(choice.tag == null);
             for (self.accounts) |held| assert(held.tag == null);
             for (self.views) |*held| assert(held.free());
+            for (self.groupings) |*held| assert(held.free());
             gpa.free(self.answered);
             gpa.free(self.sent);
             gpa.free(self.characters_buffer);
+            gpa.free(self.groupings);
             gpa.free(self.views);
             gpa.free(self.accounts);
             gpa.free(self.choices);
@@ -907,6 +985,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.views) |held| {
                 if (held.tag == tag) return held.ended == null;
             }
+            for (self.groupings) |held| {
+                if (held.tag == tag) return held.ended == null;
+            }
             return false;
         }
 
@@ -937,6 +1018,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 held.ended = done.result;
                 return;
             }
+            for (self.groupings) |*held| {
+                if (held.tag != done.tag) continue;
+                assert(held.ended == null);
+                held.ended = done.result;
+                return;
+            }
             const held = for (self.links) |*held| {
                 if (held.tag == done.tag) break held;
             } else unreachable; // `holdsJob` said so.
@@ -960,6 +1047,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (std.mem.eql(u8, path, account_path)) return .account;
             if (std.mem.eql(u8, path, save_account_path)) return .save_account;
             if (std.mem.eql(u8, path, save_leave_path)) return .save_leave;
+            if (std.mem.eql(u8, path, groups_path)) return .groups;
+            if (std.mem.eql(u8, path, change_groups_path)) return .group_change;
             if (admin.find(admin.pages, path)) |found| {
                 const at = found orelse return .admin;
                 return if (admin.isForm(at)) .admin_form else .admin;
@@ -992,6 +1081,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .save_account => self.counts.saves += 1,
                 .save_leave => self.counts.leaves += 1,
                 .admin, .admin_form => self.counts.admins += 1,
+                .groups => self.counts.groups += 1,
+                .group_change => self.counts.group_changes += 1,
             }
             wait.head = request.method == .head;
             if (!methodAllowed(route, request.method)) {
@@ -1008,6 +1099,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .save_leave => self.startSaveLeave(index, request, body, now),
                 .admin => self.startAdmin(index, request, now),
                 .admin_form => self.startAdminForm(index, request, body, now),
+                .groups => self.startGroups(index, request, now),
+                .group_change => self.startGroupChange(index, request, body, now),
             }
             assert(wait.step != .free);
             return wait.step == .answered;
@@ -1147,6 +1240,38 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.step == .looking_up or wait.step == .answered);
         }
 
+        /// `/groups`: its query is read now and judged once the session is found, then the
+        /// session's lookup, for its user; home when no cookie names a session.
+        fn startGroups(self: *Self, index: u32, request: *const http_request.Request, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.route == .groups and wait.step == .free);
+            assert(request.method == .get or request.method == .head);
+            const end = std.mem.findScalar(u8, request.target, '?') orelse request.target.len;
+            const query = if (end < request.target.len) request.target[end + 1 ..] else "";
+            wait.groups_view = groups_page.parsePage(query) catch view: {
+                wait.query_invalid = true;
+                break :view 0;
+            };
+            self.startUserLookup(index, request, now);
+            assert(wait.step == .looking_up or wait.step == .answered);
+        }
+
+        /// `/groups/change`, posted from the groups page: refused unless the Origin is the
+        /// site's, home when no cookie names a session, or else the session's lookup, for
+        /// its user. Its fields are read now and judged only once the session is found.
+        fn startGroupChange(self: *Self, index: u32, request: *const http_request.Request, body: []const u8, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.route == .group_change and wait.step == .free);
+            assert(request.method == .post);
+            if (!self.sameOrigin(request)) return self.settle(wait, .forbidden);
+            wait.group_change = groups_page.parseForm(body) catch form: {
+                wait.query_invalid = true;
+                break :form wait.group_change;
+            };
+            self.startUserLookup(index, request, now);
+            assert(wait.step == .looking_up or wait.step == .answered);
+        }
+
         /// Whether the request's Origin header is the site's: a form posted from this site.
         fn sameOrigin(self: *const Self, request: *const http_request.Request) bool {
             assert(request.method == .post);
@@ -1231,7 +1356,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         fn send(self: *Self, index: u32, step: Step, command: commands.Command, now: u64) void {
             const wait = &self.waits[index];
             assert(step != .free and step != .exchanging and step != .linking and step != .listing);
-            assert(step != .choosing and step != .accounting and step != .answered);
+            assert(step != .choosing and step != .accounting and step != .answered and step != .grouping);
             assert(wait.step != .answered and wait.tag == 0);
             // Stopped: anything that needs Valkey is answered at once.
             if (self.driver_stopped) return self.settle(wait, .unavailable);
@@ -1285,6 +1410,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .unavailable => self.counts.unavailable += 1,
                 .redirect_eve, .page, .redirect_out, .characters_page, .see_home, .see_characters => {},
                 .account_page, .see_account, .admin_page, .see_login, .see_admin, .admin_notice => {},
+                .groups_page, .see_groups, .groups_notice => {},
                 .redirect_home => self.counts.sessions += 1,
             }
         }
@@ -1318,6 +1444,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             }
             for (self.views, 0..) |*held, slot| {
                 if (held.ended != null) self.onViewed(slot, now);
+            }
+            for (self.groupings, 0..) |*held, slot| {
+                if (held.ended != null) self.onGrouped(slot);
             }
             // Strings in the driver's results stay valid until its next tick.
             var taken: u32 = 0;
@@ -1376,7 +1505,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const wait = &self.waits[index];
             assert(wait.step != .exchanging and wait.step != .linking and wait.step != .listing);
             assert(wait.step != .choosing and wait.step != .accounting and wait.exchange == null);
-            assert(wait.step != .auditing and wait.step != .viewing);
+            assert(wait.step != .auditing and wait.step != .viewing and wait.step != .grouping);
             wait.tag = 0;
             // Valkey down, slow or refusing: any step may work on a retry.
             const result = done.result catch return self.finish(index, .unavailable);
@@ -1425,7 +1554,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     _ = session.loggedOut(result) catch return self.finish(index, .unavailable);
                     self.finish(index, .redirect_out);
                 },
-                .free, .exchanging, .linking, .listing, .choosing, .accounting, .auditing, .viewing, .answered => unreachable, // `waitOf` and the asserts above.
+                .free, .exchanging, .linking, .listing, .choosing, .accounting, .auditing, .viewing, .grouping, .answered => unreachable, // `waitOf` and the asserts above.
             }
         }
 
@@ -1462,7 +1591,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.route == .characters or wait.route == .choose_main or
                 wait.route == .remove_character or wait.route == .label_character or
                 wait.route == .account or wait.route == .save_account or wait.route == .save_leave or
-                wait.route == .admin or wait.route == .admin_form);
+                wait.route == .admin or wait.route == .admin_form or wait.route == .groups or wait.route == .group_change);
             assert(wait.step == .looking_up);
             assert(wait.tag == 0 and wait.listing == null);
             const found = session.holderOf(result) catch |err| switch (err) {
@@ -1474,6 +1603,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 return self.finish(index, noSession(wait.route));
             };
             wait.user = holder.user;
+            if (wait.route == .groups or wait.route == .group_change) {
+                // The query or the form is judged only now, once the session is found.
+                if (wait.query_invalid) return self.finish(index, .refused);
+                return self.startGrouping(index, now);
+            }
             // With no first admins named, nobody holds an admin permission: no job to run.
             const admin_route = wait.route == .admin or wait.route == .admin_form;
             if (admin_route and self.settings.first_admins.count == 0) return self.finish(index, .forbidden);
@@ -1557,7 +1691,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     .save => .{ .settings = .initRead(wait.user) },
                 },
                 // `onUserLookup` starts accounting only for the three routes above.
-                .login, .callback, .home, .logout, .characters, .choose_main, .remove_character, .label_character, .admin, .admin_form => unreachable,
+                .login, .callback, .home, .logout, .characters, .choose_main, .remove_character, .label_character, .admin, .admin_form, .groups, .group_change => unreachable,
             };
             self.submitAccount(index, &job, now);
             assert(wait.step == .accounting or wait.step == .answered);
@@ -1937,6 +2071,109 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(held.free());
         }
 
+        /// Submits the groups page's read for the session's user, or a form's change, which
+        /// the user makes on their own behalf or as a leader of its group.
+        fn startGrouping(self: *Self, index: u32, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.step == .looking_up and wait.tag == 0);
+            assert(wait.user != 0 and !wait.query_invalid);
+            const storage = self.storage orelse return self.finish(index, .unavailable);
+            if (storage.stopping) return self.finish(index, .unavailable);
+            const slot = for (self.groupings, 0..) |*held, at| {
+                if (held.free()) break at;
+            } else return self.finish(index, .unavailable);
+            const held = &self.groupings[slot];
+            // The pilot is the session's user, never a field of the request.
+            held.job = switch (wait.route) {
+                .groups => .{ .list = .init(wait.user, wait.groups_view) },
+                .group_change => .{ .change = .init(&groups_page.changeOf(&wait.group_change, wait.user)) },
+                else => unreachable, // onUserLookup starts grouping only for these.
+            };
+            const exchange = switch (held.job) {
+                inline else => |*job| job.exchange(),
+            };
+            const tag = self.nextTag(index);
+            storage.submitTimed(tag, exchange, now, list_timeout_ns) catch |err| switch (err) {
+                error.QueueFull => {
+                    self.freeGrouping(slot);
+                    return self.finish(index, .unavailable);
+                },
+            };
+            held.tag = tag;
+            wait.step = .grouping;
+            wait.tag = tag;
+            assert((tag & index_mask) == index);
+        }
+
+        /// Hands the job in `slot` to its wait, if it still waits: the page, a page past the
+        /// joinable groups, back to the page once a change is made, a notice when it changed
+        /// nothing, or a retry. The slot is free again at once unless a page now holds it.
+        fn onGrouped(self: *Self, slot: usize) void {
+            const held = &self.groupings[slot];
+            const tag = held.tag.?;
+            const result = held.ended.?;
+            assert(!held.owned);
+            const ended_well = if (result) |_| switch (held.job) {
+                inline else => |*job| job.done and job.failure == null,
+            } else |_| false;
+            held.tag = null;
+            held.ended = null;
+            const index = self.waitOf(tag) orelse return self.freeGrouping(slot);
+            const wait = &self.waits[index];
+            assert(wait.step == .grouping);
+            assert((wait.route == .groups) == (held.job == .list));
+            wait.tag = 0;
+            if (held.job == .change) return self.onGroupChanged(index, slot, result);
+            // Postgres down, slow or refusing: a retry may work.
+            if (!ended_well) {
+                self.freeGrouping(slot);
+                return self.finish(index, .unavailable);
+            }
+            // A page past the joinable groups: none came back to say how many there are.
+            if (wait.groups_view > 0 and held.job.list.joinable().len == 0) {
+                self.freeGrouping(slot);
+                return self.finish(index, .missing);
+            }
+            held.owned = true;
+            wait.grouping = @intCast(slot);
+            self.finish(index, .groups_page);
+        }
+
+        /// A groups page change's end, then frees its slot: back to the page when it changed
+        /// what it asked, a notice when it changed nothing or Postgres refused it for a
+        /// reason the form can name, or a retry.
+        fn onGroupChanged(self: *Self, index: u32, slot: usize, result: pg_driver.JobError!void) void {
+            const wait = &self.waits[index];
+            assert(wait.route == .group_change and wait.step == .grouping);
+            const job = &self.groupings[slot].job.change;
+            assert(job.change.actor == wait.user and !job.change.admin);
+            const ended = if (result) |_| job.done else |_| false;
+            const notice: ?groups_page.Notice = notice: {
+                if (!ended) break :notice null;
+                if (job.failure) |err| {
+                    break :notice if (err == error.QueryRefused) groups_page.noticeOfRefusal(&wait.group_change, job.refusal()) else null;
+                }
+                const outcome = job.outcome();
+                if (outcome == .done) {
+                    self.freeGrouping(slot);
+                    return self.finish(index, .see_groups);
+                }
+                break :notice groups_page.noticeOf(&wait.group_change, outcome);
+            };
+            self.freeGrouping(slot);
+            wait.group_notice = notice orelse return self.finish(index, .unavailable);
+            self.finish(index, .groups_notice);
+        }
+
+        /// Frees the groups page job in `slot`, leaving none of its rows behind.
+        fn freeGrouping(self: *Self, slot: usize) void {
+            const held = &self.groupings[slot];
+            assert(held.tag == null and held.ended == null);
+            std.crypto.secureZero(u8, std.mem.asBytes(&held.job));
+            held.* = .{};
+            assert(held.free());
+        }
+
         /// Frees the list in `slot`, leaving none of its rows behind for the next user.
         fn freeList(self: *Self, slot: usize) void {
             const listing = &self.lists[slot];
@@ -2192,8 +2429,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .unavailable => .service_unavailable,
                 .forbidden => .forbidden,
                 .missing => .not_found,
-                .page => page: {
-                    body = self.page(wait, &count);
+                .page, .characters_page, .account_page, .admin_page, .admin_notice, .groups_page, .groups_notice => page: {
+                    body = self.pageBody(wait, &count);
                     break :page .ok;
                 },
                 .redirect_out => out: {
@@ -2202,22 +2439,10 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     count += 2;
                     break :out .see_other;
                 },
-                .characters_page => characters: {
-                    body = self.charactersPage(wait, &count);
-                    break :characters .ok;
-                },
-                .account_page => account: {
-                    body = self.accountPage(wait, &count);
-                    break :account .ok;
-                },
                 .see_account => account: {
                     self.headers[count] = .{ .name = "Location", .value = account_path };
                     count += 1;
                     break :account .see_other;
-                },
-                .admin_page => menu: {
-                    body = self.adminPage(wait, &count);
-                    break :menu .ok;
                 },
                 .see_login => self.seeOther(wait, &count, login_path),
                 .see_admin => admin_back: {
@@ -2225,9 +2450,10 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     count += 1;
                     break :admin_back .see_other;
                 },
-                .admin_notice => notice: {
-                    body = self.noticePage(wait, &count);
-                    break :notice .ok;
+                .see_groups => groups: {
+                    self.headers[count] = .{ .name = "Location", .value = groups_path };
+                    count += 1;
+                    break :groups .see_other;
                 },
                 .see_characters => characters: {
                     self.headers[count] = .{ .name = "Location", .value = characters_path };
@@ -2239,6 +2465,23 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(count <= self.headers.len);
             assert((status == .ok) == (body.len > 0));
             return .{ .status = status, .headers = self.headers[0..count], .body = body, .omit_body = wait.head };
+        }
+
+        /// The body of a 200 answer: the page the wait's answer names, with its headers.
+        fn pageBody(self: *Self, wait: *const Wait, count: *u32) []const u8 {
+            assert(count.* == 1);
+            const written = switch (wait.answer) {
+                .page => self.page(wait, count),
+                .characters_page => self.charactersPage(wait, count),
+                .account_page => self.accountPage(wait, count),
+                .admin_page => self.adminPage(wait, count),
+                .admin_notice => self.noticePage(wait, count),
+                .groups_page => self.groupsPage(wait, count),
+                .groups_notice => self.groupsNoticePage(wait, count),
+                else => unreachable, // `response` asks only for these.
+            };
+            assert(written.len > 0 and count.* >= 2);
+            return written;
         }
 
         /// A 303 to `location`, clearing the session's cookie when the wait found it named
@@ -2342,6 +2585,32 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             return written;
         }
 
+        /// Renders the groups page for the wait from the read it holds, with its headers, into
+        /// the characters page's buffer.
+        fn groupsPage(self: *Self, wait: *const Wait, count: *u32) []const u8 {
+            assert(wait.route == .groups and count.* == 1);
+            const held = &self.groupings[wait.grouping.?];
+            assert(held.owned and held.tag == null);
+            self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
+            count.* = 2;
+            // The page's fixed parts and every part at its most rows fit (`page_size_max`).
+            const written = groups_page.render(self.characters_buffer, &held.job.list, wait.groups_view) catch unreachable;
+            assert(written.len > 0 and written.ptr == self.characters_buffer.ptr);
+            return written;
+        }
+
+        /// Renders the page that says why a groups page form changed nothing, with its
+        /// headers, into the characters page's buffer.
+        fn groupsNoticePage(self: *Self, wait: *const Wait, count: *u32) []const u8 {
+            assert(wait.route == .group_change and count.* == 1);
+            assert(wait.grouping == null);
+            self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
+            count.* = 2;
+            const written = groups_page.renderNotice(self.characters_buffer, wait.group_notice) catch unreachable;
+            assert(written.len > 0 and written.ptr == self.characters_buffer.ptr);
+            return written;
+        }
+
         fn redirectEve(self: *Self, wait: *const Wait, count: *u32) http_response.Status {
             assert(wait.route == .login and count.* == 1);
             const settings = &self.settings;
@@ -2386,6 +2655,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.step != .free);
             assert(wait.listing == null or wait.answer == .characters_page);
             assert(wait.view == null or wait.answer == .admin_page);
+            assert(wait.grouping == null or wait.answer == .groups_page);
             if (wait.listing) |slot| {
                 assert(self.lists[slot].owned);
                 self.lists[slot].owned = false;
@@ -2395,6 +2665,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 assert(self.views[slot].owned);
                 self.views[slot].owned = false;
                 self.freeView(slot);
+            }
+            if (wait.grouping) |slot| {
+                assert(self.groupings[slot].owned);
+                self.groupings[slot].owned = false;
+                self.freeGrouping(slot);
             }
             std.crypto.secureZero(u8, std.mem.asBytes(wait));
             wait.* = .{};
@@ -2430,6 +2705,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.choices) |choice| if (choice.tag != null) return false;
             for (self.accounts) |held| if (held.tag != null) return false;
             for (self.views) |held| if (held.tag != null) return false;
+            for (self.groupings) |held| if (held.tag != null) return false;
             // A signing key fetch still out writes into the cache's buffer.
             if (self.cache.fetching) return false;
             return self.driver.finished();
@@ -2495,14 +2771,14 @@ fn listFailure(route: Route, user: session.UserId) Answer {
 fn methodAllowed(route: Route, method: http_request.Method) bool {
     const allowed = switch (route) {
         .login, .callback => method == .get,
-        .home, .characters, .account, .admin => method == .get or method == .head,
-        .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form => method == .post,
+        .home, .characters, .account, .admin, .groups => method == .get or method == .head,
+        .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => method == .post,
     };
     // A 405 names exactly the methods the route takes.
     assert(allowed == listsMethod(allowedMethods(route), method));
     // Only the pages answer a HEAD: the others' answers have no body to leave out.
     assert(!allowed or method != .head or route == .home or route == .characters or
-        route == .account or route == .admin);
+        route == .account or route == .admin or route == .groups);
     return allowed;
 }
 
@@ -2526,12 +2802,13 @@ fn listsMethod(list: []const u8, method: http_request.Method) bool {
 fn allowedMethods(route: Route) []const u8 {
     const methods: []const u8 = switch (route) {
         .login, .callback => "GET",
-        .home, .characters, .account, .admin => "GET, HEAD",
-        .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form => "POST",
+        .home, .characters, .account, .admin, .groups => "GET, HEAD",
+        .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => "POST",
     };
     // The form routes take only POST; every other route takes GET and never POST.
     const posted = route == .logout or route == .choose_main or route == .remove_character or
-        route == .label_character or route == .save_account or route == .save_leave or route == .admin_form;
+        route == .label_character or route == .save_account or route == .save_leave or route == .admin_form or
+        route == .group_change;
     assert(listsMethod(methods, .get) != posted);
     assert(listsMethod(methods, .post) == posted);
     return methods;
@@ -2559,6 +2836,7 @@ const page_name_end = html.markup(
     \\<form method="post" action="/logout"><button type="submit">Log out</button></form>
     \\<p><a href="/characters">Your characters</a></p>
     \\<p><a href="/account">Your account: timezone and when you play</a></p>
+    \\<p><a href="/groups">Your groups</a></p>
     \\
 );
 const page_admin_link = html.markup(
@@ -2692,6 +2970,9 @@ const characters_row_size_max: u32 = characters_group_size_max + characters_alt_
     characters_row_end.trusted_bytes.len;
 /// The longest characters page: its fixed parts, the longer sort link, and every row at
 /// its longest.
+/// The buffer the characters page and the other pages but home share: the longest of them.
+const pages_buffer_size: u32 = @max(characters_page_size_max, groups_page.page_size_max);
+
 const characters_page_size_max: u32 = characters_start.trusted_bytes.len +
     @max(characters_sort_descending.trusted_bytes.len, characters_sort_ascending.trusted_bytes.len) +
     characters_list_start.trusted_bytes.len + users.characters_per_user_max * characters_row_size_max +
