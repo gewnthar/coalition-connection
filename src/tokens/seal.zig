@@ -52,6 +52,9 @@ pub const Kind = enum(u8) {
     check = 0,
     /// A character's ESI refresh token.
     esi_refresh = 1,
+    /// A pilot's contact email address (src/users/contact.zig), bound to the user ID in
+    /// place of a character ID, confirmed or pending alike.
+    contact_address = 2,
     /// A queued email asking a pilot to confirm their contact address (src/mail/). Each
     /// kind of queued email has a kind here of its own, from 16 up, bound to the user ID in
     /// place of a character ID, so a queued message never opens as a token or as another
