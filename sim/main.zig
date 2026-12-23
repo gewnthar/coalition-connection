@@ -120,7 +120,7 @@ const pinned = struct {
     /// Added with the Postgres loop workload.
     const pg_loop: Pin = .{ .trace = 0x2d9cd44758b52031, .counts = 0x6c81265bbaa3fae7 };
     /// The ESI queue workload (sim/esi_queue.zig).
-    const esi_queue: Pin = .{ .trace = 0x630e47e542d3a740, .counts = 0xf4b03c14506a5f37 };
+    const esi_queue: Pin = .{ .trace = 0x020411f1518282d7, .counts = 0x01cea7ee5b2e96c4 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;

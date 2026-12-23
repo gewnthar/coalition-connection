@@ -300,6 +300,19 @@ pub const esi_error_limit_floor: u32 = 10;
 /// to the scheduler instead of spinning.
 pub const esi_retries_max: u32 = 3;
 
+/// Rate-limit buckets tracked, one per group and caller (a character, or the server on a
+/// public route). Reason: bounds the bucket table; when it is full, the bucket used
+/// longest ago with nothing out is dropped and learned again from the next answer.
+pub const esi_rate_limit_buckets_max: u32 = 4_096;
+
+/// Bytes kept per rate-limit bucket. Reason: sizes the bucket table's row in the memory
+/// table; src/esi/limits.zig checks its bucket fits.
+pub const esi_rate_limit_bucket_size: u32 = 64;
+
+/// Routes waiting out an older per-character limit (a 520) at once. Reason: bounds the
+/// table; when it is full, the wait that ends soonest gives way.
+pub const esi_route_waits_max: u32 = 64;
+
 /// ESI requests open at once in the queue: waiting, out, or answered and not yet taken.
 /// Reason: bounds the queue's entries and their token and body copies; a full queue is an
 /// answer the caller gets at once, so a burst never grows memory.
@@ -1167,6 +1180,11 @@ pub const memory_table = [_]MemoryRow{
         .size = esi_access_token_size_max + esi_affiliation_ids_max * @sizeOf(u32),
     },
     .{
+        .name = "ESI rate-limit buckets",
+        .count = esi_rate_limit_buckets_max,
+        .size = esi_rate_limit_bucket_size,
+    },
+    .{
         .name = "Outgoing TLS buffers, four per worker",
         .count = outgoing_workers_max * 4,
         .size = outgoing_tls_buffer_size,
@@ -1366,6 +1384,8 @@ comptime {
     assert(http_response_head_room <= http_response_size_max / 64);
     assert(esi_error_limit_floor > 0);
     assert(esi_retries_max > 0);
+    assert(esi_rate_limit_groups_max < esi_rate_limit_buckets_max);
+    assert(esi_rate_limit_buckets_max <= std.math.maxInt(u16) / 2);
     assert(sim_fault_percent_max < 100);
     assert(tick_ns > 0);
     assert(http_response_buffers_max > 0);
@@ -1651,6 +1671,7 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, esi_requests_out_max) * esi_response_size_max +
         @as(u64, esi_requests_out_max) * esi_request_size_max +
         @as(u64, esi_queue_open_max + esi_requests_out_max) * (esi_access_token_size_max + esi_affiliation_ids_max * @sizeOf(u32)) +
+        @as(u64, esi_rate_limit_buckets_max) * esi_rate_limit_bucket_size +
         @as(u64, outgoing_workers_max) * 4 * outgoing_tls_buffer_size +
         @as(u64, mail_requests_max) * (mail_request_size_max + mail_reply_size_max) +
         outgoing_ca_bundle_bytes_max +
@@ -1674,6 +1695,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 33), rows);
+    try std.testing.expectEqual(@as(u32, 34), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }
