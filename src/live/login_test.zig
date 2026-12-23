@@ -2894,12 +2894,12 @@ test "login: a pilot sets an address, confirms it from the email's link, changes
     try testing.expectEqual(http_response.Status.ok, try f.ask(0, account_text));
     try testing.expect(std.mem.find(u8, body(&f), "Waiting for you to confirm: <strong>ann@example.org</strong>") != null);
     try testing.expectEqual(http_response.Status.ok, try f.ask(2, "GET /contact?t=" ++ token ++ " HTTP/1.1\r\nHost: a\r\n\r\n"));
-    try testing.expectEqualStrings("no-referrer", f.field("Referrer-Policy: ").?);
+    try testing.expectEqualStrings("strict-origin", f.field("Referrer-Policy: ").?);
     try testing.expect(std.mem.find(u8, body(&f), "name=\"t\" value=\"" ++ token ++ "\"") != null);
     try testing.expect(f.world.users.contactRow(user).?.confirmed == null);
     // The button's POST confirms it, once.
     try testing.expectEqual(http_response.Status.ok, try f.ask(2, try confirmText(&buffer, planted_cookie, &token)));
-    try testing.expectEqualStrings("no-referrer", f.field("Referrer-Policy: ").?);
+    try testing.expectEqualStrings("strict-origin", f.field("Referrer-Policy: ").?);
     try testing.expect(std.mem.find(u8, body(&f), "Your contact email is confirmed.") != null);
     try testing.expectEqualStrings("contact.confirmed", f.world.users.audit_action[0..f.world.users.audit_action_len]);
     try testing.expectEqual(user, f.world.users.audit_subject);
@@ -2987,5 +2987,60 @@ test "login: a contact form from another site, with no session, by the wrong pil
     try testing.expectEqualStrings("POST", f.field("Allow: ").?);
     try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(3, "POST /contact HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"));
     try testing.expectEqualStrings("GET, HEAD", f.field("Allow: ").?);
+    try testing.expect(contactsFree(&f));
+}
+
+test "login: a stored address the page can't show can still be removed, and the day's cap holds" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    f.login.settings.mail_daily_max = 2;
+    const user = try plantUser(&f);
+    var buffer: [1024]u8 = undefined;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, try postText(&buffer, "/account/contact", site_origin, planted_cookie, "address=ann%40example.org")));
+    // A link that ended hides the address, but the removal stays on offer.
+    f.world.users.contactRow(user).?.live = false;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, account_text));
+    try testing.expect(std.mem.find(u8, body(&f), "Waiting for you") == null);
+    try testing.expect(std.mem.find(u8, body(&f), "action=\"/account/contact/remove\"") != null);
+    // A row the app refuses still shows the page, with only the removal.
+    f.world.users.contactRow(user).?.pending.?.len = 2;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, account_text));
+    try testing.expect(std.mem.find(u8, body(&f), "action=\"/account/contact/remove\"") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "ann@") == null);
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(1, try postText(&buffer, "/account/contact/remove", site_origin, planted_cookie, "confirm=yes")));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, account_text));
+    try testing.expect(std.mem.find(u8, body(&f), "action=\"/account/contact/remove\"") == null);
+    // The install's cap from the config reaches the queue: the third email that day is held.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, try postText(&buffer, "/account/contact", site_origin, planted_cookie, "address=bee%40example.org")));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, try postText(&buffer, "/account/contact", site_origin, planted_cookie, "address=cee%40example.org")));
+    try testing.expect(std.mem.find(u8, body(&f), "as many emails as it sends in a day") != null);
+    try testing.expectEqual(@as(u32, 2), f.world.users.contact_mails);
+    // The page buffer keeps no address once its answer is written.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, account_text));
+    try testing.expect(std.mem.find(u8, f.login.characters_buffer, "bee@example.org") == null);
+    try testing.expect(contactsFree(&f));
+}
+
+test "login: another pilot with an address of their own waiting can't confirm with someone else's link" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    f.login.settings.mail_daily_max = 300;
+    const user = try plantUser(&f);
+    var buffer: [1024]u8 = undefined;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, try postText(&buffer, "/account/contact", site_origin, planted_cookie, "address=ann%40example.org")));
+    const token = try mailedToken(&f, user, "ann@example.org");
+    const other_id: session.Id = @splat('R');
+    const other = f.world.users.newUser(90000002).?;
+    try testing.expect(f.world.users.link(90000002, other, "hashB", "Bo Cee"));
+    var value: [32]u8 = undefined;
+    f.world.put(&session.keyFor(&other_id), try std.fmt.bufPrint(&value, "{d} Bo Cee", .{other}));
+    const other_cookie = "Cookie: __Host-session=" ++ other_id ++ "\r\n";
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, try postText(&buffer, "/account/contact", site_origin, other_cookie, "address=bo%40example.org")));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, try confirmText(&buffer, other_cookie, &token)));
+    try testing.expect(std.mem.find(u8, body(&f), "This link changed nothing") != null);
+    try testing.expect(f.world.users.contactRow(other).?.confirmed == null);
+    try testing.expect(f.world.users.contactRow(user).?.confirmed == null);
     try testing.expect(contactsFree(&f));
 }

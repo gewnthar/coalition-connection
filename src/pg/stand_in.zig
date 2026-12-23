@@ -290,6 +290,8 @@ pub const characters_full_sqlstate = "UC001";
 pub const contact_address_size_max: u32 = 254;
 pub const contact_confirmations_max: u8 = 3;
 pub const contact_confirmations_sqlstate = "UE001";
+/// The emails one person is queued a day (src/constants.zig), a copy for the same reason.
+pub const mail_per_user_daily_max: u8 = 10;
 /// The mail queue's longest sealed message (src/mail/message.zig), a copy for the same reason.
 pub const mail_message_size_max: u32 = 1 + contact_address_size_max + 1 + 120 + 2 + 8 * 1024;
 
@@ -300,6 +302,8 @@ const ContactBound = struct {
     hash: [32]u8 = @splat(0),
     nonce: [24]u8 = @splat(0),
     mail: Users.SealedMail = .{},
+    /// The install's daily cap a set binds for `mail_admit`.
+    day_cap: i32 = 0,
 };
 
 fn writeSealed(out: *Output, sealed: ?Users.SealedAddress) Error!void {
@@ -349,11 +353,15 @@ fn setContact(store: *Users, bound: *const ContactBound, out: *Output) Error!?*c
         if (free.user == 0) break free;
     } else return "53100";
     if (row.user == bound.user and row.confirmations >= contact_confirmations_max) return contact_confirmations_sqlstate;
+    // `mail_admit`: the install's cap over every email queued, then the person's day.
+    if (store.contact_mails >= bound.day_cap) return "UM003";
+    if (row.user == bound.user and row.mails >= mail_per_user_daily_max) return "UM002";
     row.user = bound.user;
     row.pending = bound.sealed.?;
     row.hash = bound.hash;
     row.live = true;
     row.confirmations += 1;
+    row.mails += 1;
     store.contact_mails += 1;
     store.last_mail = bound.mail;
     try idRow(out, bound.user);
@@ -458,6 +466,8 @@ pub const Users = struct {
         hash: [32]u8 = @splat(0),
         live: bool = false,
         confirmations: u8 = 0,
+        /// Emails queued for this person today, as `mail_days` counts them.
+        mails: u8 = 0,
     };
 
     pub fn contactRow(store: *Users, user: i64) ?*Contact {
@@ -1686,6 +1696,8 @@ pub const StandIn = struct {
             if (!std.mem.eql(u8, values[7].?, values[0].?)) return error.Malformed;
             const mail_lengths = [_]usize{ 4, 2, 2, 2, 24, 16 };
             for (mail_lengths, values[8..14]) |length, value| if (value.?.len != length) return error.Malformed;
+            self.bound_contact.day_cap = std.mem.readInt(i32, values[8].?[0..4], .big);
+            if (self.bound_contact.day_cap < 1) return error.Malformed;
             const mail = values[14].?;
             if (mail.len == 0 or mail.len > mail_message_size_max) return error.Malformed;
             const held = &self.bound_contact.mail;

@@ -945,6 +945,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         page_buffer: [page_size_max]u8 = undefined,
         location_buffer: [group_forms.Location.size_max]u8 = undefined,
         headers: [4]Header = undefined,
+        /// Bytes at the start of the characters page's buffer that hold a contact address or
+        /// a one-time token: wiped once their answer is written.
+        secret_len: u32 = 0,
         counts: Counts = .{},
 
         /// Takes a wait for each of the table's `capacity` entries and the exchanges'
@@ -2026,8 +2029,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             } else return self.finish(index, .unavailable);
             const held = &self.contacts[slot];
             switch (action) {
-                .read, .read_pending, .remove => held.job = .init(action, wait.user),
-                .confirm => held.job = .initConfirm(wait.user, nonce.?),
+                .read, .read_pending, .remove => held.job.initIn(action, wait.user),
+                .confirm => held.job.initConfirmIn(wait.user, nonce.?),
                 .set => {
                     const pending = held.job.initSetInPlace(wait.user, self.settings.mail_daily_max);
                     self.sealPending(pending, wait, token_keys) catch {
@@ -2093,7 +2096,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             switch (job.action) {
                 .read => {
                     assert(wait.route == .account);
-                    if (!ended_well) {
+                    // A row the app refuses still shows the page, offering only its removal,
+                    // as an unreadable leave does.
+                    // The job names its own failure, whether or not the driver's end is an error.
+                    const unreadable = unreadableRow(job.failure);
+                    if (!ended_well and !unreadable) {
                         self.freeContact(slot);
                         return self.finish(index, .unavailable);
                     }
@@ -2150,14 +2157,26 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.route == .confirm_contact and job.action == .read_pending);
             const matches = ended_well and job.found() and job.live and
                 contact_type.tokenMatches(&wait.contact_token, &job.kept_hash);
-            const nonce = job.pending.address.nonce;
+            // The nonce is read only from a row that came back.
+            var nonce: [tokens.seal.nonce_length]u8 = @splat(0);
+            if (matches) nonce = job.pending.address.nonce;
             self.freeContact(slot);
             if (!ended_well) return self.finish(index, .unavailable);
             if (!matches) {
                 wait.contact_notice = .link_failed;
                 return self.finish(index, .contact_notice);
             }
+            assert(!std.mem.allEqual(u8, &nonce, 0));
             self.submitContact(index, .confirm, &nonce, now);
+        }
+
+        /// Whether a contact read failed on a row the app refuses, not on Postgres.
+        fn unreadableRow(failure: ?contact_type.JobError) bool {
+            const err = failure orelse return false;
+            return switch (err) {
+                error.ContactRowInvalid, error.RowInvalid, error.KeyIdInvalid, error.CharacterIdInvalid => true,
+                else => false,
+            };
         }
 
         /// Frees the contact slot `slot`, leaving nothing of its job behind.
@@ -2928,6 +2947,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             } else null;
             const written = account_page.render(self.characters_buffer, &wait.account, set, shown, wait.unix_now) catch unreachable;
             assert(written.len > 0 and written.ptr == self.characters_buffer.ptr);
+            if (shown != null) self.secret_len = @intCast(written.len);
             return written;
         }
 
@@ -2942,8 +2962,14 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             pending: *contact_type.Address,
             view: *contact_page.View,
         ) void {
-            assert(job.action == .read and job.done and job.failure == null);
+            assert(job.action == .read and (job.done or job.failure != null));
             assert(user == job.user);
+            if (job.failure != null) {
+                // An unreadable row: nothing to show, but it can be removed.
+                view.removable = true;
+                return;
+            }
+            view.removable = job.holds_any;
             const token_keys = self.token_keys.?; // The read ran, so storage was attached.
             if (job.confirmed) |*held| {
                 if (contact_type.openAddress(token_keys, held, user, confirmed)) |_| view.confirmed = confirmed.slice() else |_| {}
@@ -2964,12 +2990,19 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(count.* == 1);
             assert(wait.answer == .contact_notice or wait.answer == .confirm_page or wait.answer == .privacy_page);
             self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
-            self.headers[2] = .{ .name = "Referrer-Policy", .value = "no-referrer" };
+            // strict-origin, not no-referrer: a Referer then carries the origin alone, never
+            // the path or the token, while the button's POST keeps its Origin header, which
+            // no-referrer would send as "null" and the Origin check refuse.
+            self.headers[2] = .{ .name = "Referrer-Policy", .value = "strict-origin" };
             count.* = 3;
             const buffer = self.characters_buffer;
             const written = switch (wait.answer) {
                 .privacy_page => contact_page.renderPrivacy(),
-                .confirm_page => contact_page.renderConfirm(buffer, &wait.contact_token) catch unreachable,
+                .confirm_page => confirm: {
+                    const confirm_page = contact_page.renderConfirm(buffer, &wait.contact_token) catch unreachable;
+                    self.secret_len = @intCast(confirm_page.len);
+                    break :confirm confirm_page;
+                },
                 .contact_notice => contact_page.renderNotice(buffer, wait.contact_notice) catch unreachable,
                 else => unreachable,
             };
@@ -3092,6 +3125,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.view == null or wait.answer == .admin_page);
             assert(wait.grouping == null or wait.answer == .groups_page);
             assert(wait.contact_slot == null or wait.answer == .account_page);
+            // The page just written held an address or a token: it goes with its wait.
+            if (self.secret_len > 0) {
+                std.crypto.secureZero(u8, self.characters_buffer[0..self.secret_len]);
+                self.secret_len = 0;
+            }
             if (wait.contact_slot) |slot| {
                 assert(self.contacts[slot].owned);
                 self.contacts[slot].owned = false;
@@ -3147,6 +3185,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.accounts) |held| if (held.tag != null) return false;
             for (self.views) |held| if (held.tag != null) return false;
             for (self.groupings) |held| if (held.tag != null) return false;
+            for (self.contacts) |held| if (held.tag != null) return false;
             // A signing key fetch still out writes into the cache's buffer.
             if (self.cache.fetching) return false;
             return self.driver.finished();

@@ -819,7 +819,7 @@ test "account page: the longest page fits its bound" {
     const set = try leave.Leave.init(1_773_230_400 + 86_400, 1_773_230_400 + 2 * 86_400, &note, 1_773_230_400);
     // Both contact addresses at their longest, every byte escaped.
     const ampersands: [254]u8 = @splat('&');
-    const contact: contact_page.View = .{ .confirmed = &ampersands, .pending = &ampersands, .pending_ends = 1_773_230_400 };
+    const contact: contact_page.View = .{ .confirmed = &ampersands, .pending = &ampersands, .pending_ends = 1_773_230_400, .removable = true };
     const page = try render(&buffer, &longest, &set, &contact, 1_773_230_400);
     try testing.expect(page.len <= page_size_max);
     try testing.expectEqual(@as(usize, leave.note_size_max), std.mem.count(u8, page, "&quot;"));

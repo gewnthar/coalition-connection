@@ -40,6 +40,7 @@ const store = @import("../tokens/store.zig");
 const mail_queue = @import("../mail/queue.zig");
 const message = @import("../mail/message.zig");
 const Keys = @import("../tokens/keys.zig").Keys;
+const tz = @import("../tz/root.zig");
 
 /// Bytes of an address: RFC 5321's longest path less its angle brackets.
 pub const address_size_max: u32 = 254;
@@ -308,7 +309,7 @@ pub const Remove = query.Statement(
         "WITH contact_removed AS (UPDATE contact_addresses SET confirmed_version = NULL, confirmed_key_id = NULL, " ++
             "confirmed_nonce = NULL, confirmed_tag = NULL, confirmed_ciphertext = NULL, {s} " ++
             "WHERE user_id = $1 AND (confirmed_version IS NOT NULL OR pending_version IS NOT NULL) RETURNING user_id), " ++
-            "unsent AS (DELETE FROM mail_queue WHERE user_id = $1 AND kind = {d}), " ++
+            "unsent AS (DELETE FROM mail_queue WHERE user_id = $1 AND kind = {d} AND key_used_at IS NULL), " ++
             "{s} SELECT count(*) FROM contact_removed",
         .{ clear_pending, @backingInt(message.Kind.contact_confirm), logged("contact_removed", "'contact.removed'") },
     ),
@@ -411,8 +412,10 @@ pub const Job = struct {
     user: users.UserId,
     /// For `set`, what it stores; for `confirm`, `pending.address.nonce` names the address.
     pending: Pending = undefined,
-    /// For `read`: what came back.
+    /// For `read`: what came back, and whether the row holds any address at all, a pending
+    /// one whose link has ended included, so the page can offer to remove it.
     confirmed: ?SealedAddress = null,
+    holds_any: bool = false,
     waiting: ?SealedAddress = null,
     waiting_ends: i64 = 0,
     /// For `read_pending`: the hash kept, and whether the link still works.
@@ -426,18 +429,13 @@ pub const Job = struct {
     sqlstate: ?[5]u8 = null,
     failure: ?JobError = null,
 
-    pub fn init(action: Action, user: users.UserId) Job {
+    /// A read, a pending read or a removal, set up in place: a job is too big to pass by value.
+    pub fn initIn(job: *Job, action: Action, user: users.UserId) void {
         assert(user > 0 and user <= std.math.maxInt(i64));
         assert(action != .set and action != .confirm);
-        const job: Job = .{ .action = action, .user = user };
-        assert(job.confirmed == null and job.waiting == null);
-        return job;
-    }
-
-    pub fn initSet(user: users.UserId, pending: *const Pending) Job {
-        assert(user > 0 and user <= std.math.maxInt(i64));
-        assert(pending.day_cap >= 1 and pending.address.len >= address_size_min);
-        return .{ .action = .set, .user = user, .pending = pending.* };
+        job.* = .{ .action = action, .user = user };
+        // No field a later read of an empty answer could take is left undefined.
+        job.pending.address = .{};
     }
 
     /// A set whose `pending` the caller fills in place before `exchange`: it holds the
@@ -447,19 +445,18 @@ pub const Job = struct {
         assert(day_cap >= 1 and day_cap <= constants.mail_daily_limit);
         job.* = .{ .action = .set, .user = user };
         job.pending.day_cap = day_cap;
-        job.pending.address.len = 0;
+        job.pending.address = .{};
         job.pending.mail.len = 0;
-        assert(job.action == .set);
         return &job.pending;
     }
 
-    /// Confirms the pending address whose nonce `ReadPending` returned.
-    pub fn initConfirm(user: users.UserId, nonce: *const [seal.nonce_length]u8) Job {
+    /// Confirms the pending address whose nonce `ReadPending` returned, set up in place.
+    pub fn initConfirmIn(job: *Job, user: users.UserId, nonce: *const [seal.nonce_length]u8) void {
         assert(user > 0 and user <= std.math.maxInt(i64));
-        var job: Job = .{ .action = .confirm, .user = user };
+        // A nonce of all zeros is no nonce the read returned: seal.zig draws it at random.
+        assert(!std.mem.allEqual(u8, nonce, 0));
+        job.* = .{ .action = .confirm, .user = user };
         job.pending.address = .{ .nonce = nonce.* };
-        assert(std.mem.eql(u8, &job.pending.address.nonce, nonce));
-        return job;
     }
 
     /// The job to submit. `self` must stay put until the driver ends it.
@@ -484,6 +481,9 @@ pub const Job = struct {
         assert(self.done and self.action == .set);
         const sqlstate = self.sqlstate orelse return null;
         if (std.mem.eql(u8, &sqlstate, confirmations_sqlstate)) return .confirmations;
+        // Two first requests at once: neither had a row for contact_admit to lock, so the
+        // count's own check holds the fourth. The statement binds nothing else it checks.
+        if (std.mem.eql(u8, &sqlstate, "23514")) return .confirmations;
         const mail = mail_queue.refusal(sqlstate) orelse return null;
         return switch (mail) {
             .queue_full => .queue_full,
@@ -605,11 +605,16 @@ pub const Job = struct {
         const waiting = try decodeOptional(fields[5..10].*);
         if (waiting) |_| {
             const ends_bytes = ends orelse return error.ContactRowInvalid;
-            self.waiting_ends = query.decodeInt(i64, ends_bytes) catch return error.RowInvalid;
+            const ends_at = query.decodeInt(i64, ends_bytes) catch return error.RowInvalid;
+            // A time the page can write: after 1970 and before the calendar's end.
+            if (ends_at <= 0 or ends_at > tz.civil.time_max) return error.ContactRowInvalid;
+            self.waiting_ends = ends_at;
             if (try decodeBool(live)) self.waiting = waiting;
         } else if (ends != null or live != null) {
             return error.ContactRowInvalid;
         }
+        self.holds_any = self.confirmed != null or waiting != null;
+        assert(self.waiting == null or self.holds_any);
         assert(self.waiting == null or self.waiting_ends > 0);
     }
 
@@ -736,7 +741,8 @@ test "contact: the set stores the address and queues its email in one statement"
     try testing.expect(std.mem.find(u8, Confirm.text, "pending_nonce = $2 AND pending_ends_at > now()") != null);
     try testing.expect(std.mem.find(u8, Confirm.text, "pending_token_hash = $") == null);
     try testing.expect(std.mem.find(u8, Confirm.text, "'contact.changed' ELSE 'contact.confirmed'") != null);
-    try testing.expect(std.mem.find(u8, Remove.text, "DELETE FROM mail_queue WHERE user_id = $1 AND kind = 1") != null);
+    // Only mail never tried goes: one the sweep claimed may be on its way, and counts.
+    try testing.expect(std.mem.find(u8, Remove.text, "DELETE FROM mail_queue WHERE user_id = $1 AND kind = 1 AND key_used_at IS NULL)") != null);
     try testing.expect(std.mem.find(u8, Remove.text, "'contact.removed'") != null);
     // No audit entry carries the address: every detail is empty.
     for ([_][]const u8{ Confirm.text, Remove.text }) |text| {
@@ -813,13 +819,16 @@ test "contact job: a read gives each address, and a pending one only while its l
             [_]?[]const u8{ &ends, if (live) "\x01" else "\x00" };
         rowMessage(&backend, &fields);
         backend.end("SELECT 1\x00");
-        var job: Job = .init(.read, test_user);
+        var job: Job = undefined;
+        job.initIn(.read, test_user);
         try testing.expect(!try runJob(&job, &backend));
         try testing.expect(job.found());
         var address: Address = .{};
         try openAddress(&keys, &job.confirmed.?, test_user, &address);
         try testing.expectEqualStrings("old@example.org", address.slice());
         try testing.expectEqual(live, job.waiting != null);
+        // A link that ended hides its address, but the row still holds one to remove.
+        try testing.expect(job.holds_any);
         if (live) {
             try openAddress(&keys, &job.waiting.?, test_user, &address);
             try testing.expectEqualStrings("new@example.org", address.slice());
@@ -830,11 +839,33 @@ test "contact job: a read gives each address, and a pending one only while its l
     }
 }
 
+test "contact job: a pending address's end outside the calendar the page writes is refused" {
+    var keys = try testKeys();
+    defer keys.wipe();
+    const pending = try testSealed(&keys, "new@example.org");
+    for ([_]i64{ 0, tz.civil.time_max + 1 }) |ends_at| {
+        var backend: test_backend.Backend = .{};
+        backend.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16 });
+        var v: [2]u8 = undefined;
+        var k: [2]u8 = undefined;
+        var ends: [8]u8 = undefined;
+        std.mem.writeInt(i64, &ends, ends_at, .big);
+        const fields = @as([5]?[]const u8, @splat(null)) ++ sealedFields(&pending, &v, &k) ++ [_]?[]const u8{ &ends, "\x01" };
+        rowMessage(&backend, &fields);
+        backend.end("SELECT 1\x00");
+        var job: Job = undefined;
+        job.initIn(.read, test_user);
+        try testing.expect(try runJob(&job, &backend));
+        try testing.expectEqual(error.ContactRowInvalid, job.failure.?);
+    }
+}
+
 test "contact job: a read of no row, or of a partly NULL address, is told apart" {
     var none: test_backend.Backend = .{};
     none.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16 });
     none.end("SELECT 0\x00");
-    var job: Job = .init(.read, test_user);
+    var job: Job = undefined;
+    job.initIn(.read, test_user);
     try testing.expect(!try runJob(&job, &none));
     try testing.expect(!job.found() and job.confirmed == null and job.waiting == null);
 
@@ -849,24 +880,27 @@ test "contact job: a read of no row, or of a partly NULL address, is told apart"
     fields[2] = null;
     rowMessage(&partly, &fields);
     partly.end("SELECT 1\x00");
-    job = .init(.read, test_user);
+    job.initIn(.read, test_user);
     try testing.expect(try runJob(&job, &partly));
     try testing.expectEqual(error.ContactRowInvalid, job.failure.?);
 }
 
-fn testPending(keys: *const Keys) !Pending {
+/// Sets `job` up as a set, as the login fills it.
+fn testSet(job: *Job, keys: *const Keys) !void {
     var random: message.TestRandom = .{};
-    var pending: Pending = .{ .address = try testSealed(keys, "new@example.org"), .token_hash = @splat(9), .mail = undefined, .day_cap = 300 };
+    const pending = job.initSetInPlace(test_user, 300);
+    pending.address = try testSealed(keys, "new@example.org");
+    pending.token_hash = @splat(9);
     const mail: message.Message = .{ .recipient = "new@example.org", .subject = "Confirm", .text = "Open the link." };
     try message.sealMessage(message.TestRandom, &random, keys, .contact_confirm, test_user, &mail, &pending.mail);
-    return pending;
 }
 
 test "contact job: a set binds the address, the hash and the email for one user" {
     var keys = try testKeys();
     defer keys.wipe();
-    const pending = try testPending(&keys);
-    var job: Job = .initSet(test_user, &pending);
+    var job: Job = undefined;
+    try testSet(&job, &keys);
+    const pending = &job.pending;
     const parameters = job.setParameters((try users.listParameters(test_user))[0]);
     try testing.expectEqual(@as(i64, 7), parameters[0].?.int8);
     try testing.expectEqualSlices(u8, &pending.address.nonce, parameters[3].?.bytea);
@@ -891,6 +925,7 @@ test "contact job: a set binds the address, the hash and the email for one user"
         .{ .code = "UM002", .refusal = .person_cap },
         .{ .code = "UM003", .refusal = .install_cap },
         .{ .code = "UM004", .refusal = null },
+        .{ .code = "23514", .refusal = .confirmations },
         .{ .code = "23505", .refusal = null },
     };
     for (cases) |case| {
@@ -899,7 +934,7 @@ test "contact job: a set binds the address, the hash and the email for one user"
         const body = try std.fmt.bufPrint(&error_body, "SERROR\x00C{s}\x00Mno\x00\x00", .{case.code});
         refused.message('E', body);
         refused.message('Z', "I");
-        job = .initSet(test_user, &pending);
+        try testSet(&job, &keys);
         try testing.expect(!try runJob(&job, &refused));
         try testing.expectEqual(error.QueryRefused, job.failure.?);
         try testing.expectEqual(case.refusal, job.refusal());
@@ -910,12 +945,12 @@ test "contact job: a set binds the address, the hash and the email for one user"
 test "contact job: a set's row naming another user fails the job" {
     var keys = try testKeys();
     defer keys.wipe();
-    const pending = try testPending(&keys);
     var backend: test_backend.Backend = .{};
     backend.head(&.{20});
     backend.idRow(8);
     backend.end("SELECT 1\x00");
-    var job: Job = .initSet(test_user, &pending);
+    var job: Job = undefined;
+    try testSet(&job, &keys);
     try testing.expect(try runJob(&job, &backend));
     try testing.expectEqual(error.UserIdInvalid, job.failure.?);
 }
@@ -927,7 +962,8 @@ test "contact job: the pending read gives the hash and nonce, and confirm names 
     const nonce: [seal.nonce_length]u8 = @splat(6);
     rowMessage(&backend, &.{ &hash, &nonce, "\x01" });
     backend.end("SELECT 1\x00");
-    var job: Job = .init(.read_pending, test_user);
+    var job: Job = undefined;
+    job.initIn(.read_pending, test_user);
     try testing.expect(!try runJob(&job, &backend));
     try testing.expect(job.found() and job.live);
     try testing.expectEqualSlices(u8, &hash, &job.kept_hash);
@@ -937,14 +973,14 @@ test "contact job: the pending read gives the hash and nonce, and confirm names 
     short.head(&.{ 17, 17, 16 });
     rowMessage(&short, &.{ hash[0..31], &nonce, "\x01" });
     short.end("SELECT 1\x00");
-    job = .init(.read_pending, test_user);
+    job.initIn(.read_pending, test_user);
     try testing.expect(try runJob(&job, &short));
     try testing.expectEqual(error.ContactRowInvalid, job.failure.?);
 
     var confirmed: test_backend.Backend = .{};
     confirmed.head(&.{20});
     confirmed.end("UPDATE 0\x00");
-    job = .initConfirm(test_user, &nonce);
+    job.initConfirmIn(test_user, &nonce);
     try testing.expect(!try runJob(&job, &confirmed));
     try testing.expect(!job.found());
 }
@@ -955,7 +991,8 @@ test "contact job: a removal reports whether there was anything to remove" {
         backend.head(&.{20});
         backend.idRow(count);
         backend.end("SELECT 1\x00");
-        var job: Job = .init(.remove, test_user);
+        var job: Job = undefined;
+        job.initIn(.remove, test_user);
         const failed = try runJob(&job, &backend);
         try testing.expectEqual(count == 2, failed);
         if (!failed) try testing.expectEqual(count == 1, job.removed);
@@ -968,4 +1005,5 @@ test "contact: the stand-in Postgres's copies of migration 10's limits agree" {
     try testing.expectEqual(confirmations_daily_max, @as(u32, stand_in.contact_confirmations_max));
     try testing.expectEqualStrings(confirmations_sqlstate, stand_in.contact_confirmations_sqlstate);
     try testing.expectEqual(message.size_max, stand_in.mail_message_size_max);
+    try testing.expectEqual(constants.mail_per_user_daily_max, @as(u32, stand_in.mail_per_user_daily_max));
 }

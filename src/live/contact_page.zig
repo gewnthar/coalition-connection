@@ -120,6 +120,9 @@ pub const View = struct {
     pending: ?[]const u8 = null,
     /// When the pending address's link ends, in Unix seconds.
     pending_ends: i64 = 0,
+    /// Whether anything is stored to remove: an address shown, or one that can't be (a
+    /// pending one whose link has ended, or a row that won't open).
+    removable: bool = false,
 };
 
 const section_start = html.markup(
@@ -170,6 +173,8 @@ comptime {
 pub fn renderSection(writer: *html.Writer, view: *const View) html.render.Error!void {
     assert(view.confirmed == null or view.confirmed.?.len <= contact.address_size_max);
     assert(view.pending == null or view.pending_ends > 0);
+    // What is shown is stored, so it can be removed.
+    assert(view.removable or (view.confirmed == null and view.pending == null));
     const start = writer.len;
     try writer.raw(section_start);
     if (view.confirmed) |address| {
@@ -188,7 +193,7 @@ pub fn renderSection(writer: *html.Writer, view: *const View) html.render.Error!
         try writer.raw(pending_end);
     }
     try writer.raw(set_form);
-    if (view.confirmed != null or view.pending != null) try writer.raw(remove_form);
+    if (view.removable) try writer.raw(remove_form);
     assert(writer.len - start <= section_size_max);
 }
 
@@ -200,7 +205,7 @@ const page_head = html.markup(
     \\<head>
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1">
-    \\<meta name="referrer" content="no-referrer">
+    \\<meta name="referrer" content="strict-origin">
     \\
 );
 const confirm_start = html.markup(
@@ -233,7 +238,8 @@ pub fn renderConfirm(buffer: []u8, token: *const [contact.token_length]u8) html.
     var writer: html.Writer = .init(buffer[0..confirm_page_size_max]);
     try writer.raw(page_head);
     try writer.raw(confirm_start);
-    const text = contact.encodeToken(token);
+    var text = contact.encodeToken(token);
+    defer std.crypto.secureZero(u8, &text);
     try writer.attribute("value", &text);
     try writer.raw(confirm_end);
     const written = writer.written();
@@ -347,14 +353,18 @@ const privacy_page = html.markup(
     \\A message waiting to go is encrypted too and is dropped within a day.</li>
     \\<li>While you are logged in: a session, holding your account's number and your main's name, which ends
     \\7 days after you log in or when you log out.</li>
-    \\<li>An audit log: an entry each time an admin opens a page of your data, and each time your contact
-    \\address is confirmed, changed or removed. Entries name no address.</li>
+    \\<li>An audit log: an entry each time an admin opens a page of your data, each change to your groups
+    \\(joining, leaving, requests and their answers, leadership), and each time your contact address is confirmed,
+    \\changed or removed. Entries name no address.</li>
+    \\<li>If this site sends email: how many emails it sent you today, and how many confirmation links you asked
+    \\for today, kept even after you remove your address. Daily email counts are dropped after two days.</li>
     \\<li>The web server's access log: your IP address, the time, and the page asked for, without anything after
-    \\the "?". It is kept as long as the host keeps its logs.</li>
+    \\the "?". When the app fails to answer, the web server's error log keeps that request's whole line. Both are
+    \\kept as long as the host keeps its logs.</li>
     \\</ul>
     \\<h2>Who can see it</h2>
     \\<ul>
-    \\<li>You see all of it on your pages.</li>
+    \\<li>You see your characters, your account settings, your groups and your contact address on your pages.</li>
     \\<li>Leaders of a group see its members and the requests to join it, with their notes.</li>
     \\<li>Admins, by the permissions they hold, see people's characters, groups, availability and leave of absence.
     \\Each such view is written in the audit log.</li>
@@ -440,17 +450,23 @@ test "contact page: the section shows only the pilot's own addresses, escaped, a
     try testing.expect(std.mem.find(u8, empty, remove_path) == null);
 
     writer = .init(&buffer);
-    try renderSection(&writer, &.{ .confirmed = "a&b@c.co", .pending = "n@c.co", .pending_ends = 1_766_570_400 });
+    try renderSection(&writer, &.{ .confirmed = "a&b@c.co", .pending = "n@c.co", .pending_ends = 1_766_570_400, .removable = true });
     const both = writer.written();
     try testing.expect(std.mem.find(u8, both, "<strong>a&amp;b@c.co</strong>") != null);
     try testing.expect(std.mem.find(u8, both, "<strong>n@c.co</strong>") != null);
     try testing.expect(std.mem.find(u8, both, "before Wed 2025-12-24 10:00 UTC") != null);
     try testing.expect(std.mem.find(u8, both, remove_path) != null);
 
+    // An address stored but not shown (a link that ended) can still be removed.
+    writer = .init(&buffer);
+    try renderSection(&writer, &.{ .removable = true });
+    try testing.expect(std.mem.find(u8, writer.written(), remove_path) != null);
+    try testing.expect(std.mem.find(u8, writer.written(), "no confirmed address") != null);
+
     // The longest section fits its bound.
     const longest: [contact.address_size_max]u8 = @splat('&');
     writer = .init(&buffer);
-    try renderSection(&writer, &.{ .confirmed = &longest, .pending = &longest, .pending_ends = 1_766_570_400 });
+    try renderSection(&writer, &.{ .confirmed = &longest, .pending = &longest, .pending_ends = 1_766_570_400, .removable = true });
     try testing.expect(writer.written().len <= section_size_max);
 }
 
@@ -461,7 +477,7 @@ test "contact page: the confirmation page carries the token in a form and sends 
     const text = contact.encodeToken(&token);
     try testing.expect(std.mem.find(u8, page, "<input type=\"hidden\" name=\"t\" value=\"" ++ text ++ "\">") != null);
     try testing.expect(std.mem.find(u8, page, "<form method=\"post\" action=\"/contact/confirm\">") != null);
-    try testing.expect(std.mem.find(u8, page, "<meta name=\"referrer\" content=\"no-referrer\">") != null);
+    try testing.expect(std.mem.find(u8, page, "<meta name=\"referrer\" content=\"strict-origin\">") != null);
     try testing.expectEqual(confirm_page_size_max, @as(u32, @intCast(page.len)));
 }
 
