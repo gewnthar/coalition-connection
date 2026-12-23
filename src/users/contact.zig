@@ -784,6 +784,9 @@ test "contact: the set stores the address and queues its email in one statement"
     // Only mail never tried goes: one the sweep claimed may be on its way, and counts.
     try testing.expect(std.mem.find(u8, Remove.text, "DELETE FROM mail_queue WHERE user_id = $1 AND kind = 1 AND key_used_at IS NULL)") != null);
     try testing.expect(std.mem.find(u8, Remove.text, "'contact.removed'") != null);
+    // Removing the address turns both email choices off with it.
+    try testing.expect(std.mem.find(u8, Remove.text, "confirmed_ciphertext = NULL, pending_version = NULL") != null);
+    try testing.expect(std.mem.find(u8, Remove.text, "pending_ends_at = NULL, leadership = false, alerts = false WHERE") != null);
     // No audit entry carries the address: every detail is empty.
     for ([_][]const u8{ Confirm.text, Remove.text }) |text| {
         try testing.expect(std.mem.find(u8, text, ".user_id, '' FROM ") != null);
