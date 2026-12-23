@@ -177,6 +177,12 @@ const Extended = enum(u8) {
     group_change,
     /// A groups admin read (src/admin/group_reads.zig); `group_read` says which.
     group_read,
+    /// The contact email's statements (src/users/contact.zig).
+    read_contact,
+    set_contact,
+    read_pending,
+    confirm_contact,
+    remove_contact,
     unknown,
 };
 
@@ -205,6 +211,11 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "INSERT INTO audit_log (actor_user_id, action, subject_user_id, detail) VALUES ($1, $2, $3, $4) RETURNING id", .kind = .append_audit },
         .{ .start = "SELECT c.name, (SELECT count(*) FROM characters a WHERE a.user_id = u.id), extract(epoch FROM u.leave_start)::int8", .kind = .list_leaves },
         .{ .start = "SELECT u.timezone, u.availability, c.name FROM users u JOIN characters c ON c.user_id = u.id AND c.character_id = u.main_character_id ORDER BY u.timezone NULLS LAST, u.id", .kind = .list_availability },
+        .{ .start = "SELECT confirmed_version, confirmed_key_id, confirmed_nonce, confirmed_tag, confirmed_ciphertext, pending_version", .kind = .read_contact },
+        .{ .start = "WITH contact_admitted AS (SELECT contact_admit($1) AS who), mail_queued AS (INSERT INTO mail_queue", .kind = .set_contact },
+        .{ .start = "SELECT pending_token_hash, pending_nonce, pending_ends_at > now() FROM contact_addresses", .kind = .read_pending },
+        .{ .start = "WITH before AS (SELECT user_id, confirmed_version IS NOT NULL AS had FROM contact_addresses", .kind = .confirm_contact },
+        .{ .start = "WITH contact_removed AS (UPDATE contact_addresses SET confirmed_version = NULL", .kind = .remove_contact },
     };
     for (known) |each| {
         if (std.mem.startsWith(u8, text, each.start)) return each.kind;
@@ -274,6 +285,150 @@ pub const token_bytes_max: u32 = 512;
 pub const characters_per_user_max: u32 = 256;
 /// The SQLSTATE migration 3's trigger raises for a user at the cap (users/root.zig).
 pub const characters_full_sqlstate = "UC001";
+/// Migration 10's limits and refusal (src/users/contact.zig): copies, since the stand-in
+/// builds as a module of its own; the contact tests check they agree.
+pub const contact_address_size_max: u32 = 254;
+pub const contact_confirmations_max: u8 = 3;
+pub const contact_confirmations_sqlstate = "UE001";
+/// The emails one person is queued a day (src/constants.zig), a copy for the same reason.
+pub const mail_per_user_daily_max: u8 = 10;
+/// The mail queue's longest sealed message (src/mail/message.zig), a copy for the same reason.
+pub const mail_message_size_max: u32 = 1 + contact_address_size_max + 1 + 120 + 2 + 8 * 1024;
+
+/// A contact statement's Bind, kept for its Sync.
+const ContactBound = struct {
+    user: i64 = 0,
+    sealed: ?Users.SealedAddress = null,
+    hash: [32]u8 = @splat(0),
+    nonce: [24]u8 = @splat(0),
+    mail: Users.SealedMail = .{},
+    /// The install's daily cap a set binds for `mail_admit`.
+    day_cap: i32 = 0,
+};
+
+fn writeSealed(out: *Output, sealed: ?Users.SealedAddress) Error!void {
+    const held = sealed orelse {
+        for (0..5) |_| try out.int(i32, -1);
+        return;
+    };
+    try out.int(i32, 2);
+    try out.int(i16, held.version);
+    try out.int(i32, 2);
+    try out.int(i16, held.key_id);
+    try out.int(i32, 24);
+    try out.bytes(&held.nonce);
+    try out.int(i32, 16);
+    try out.bytes(&held.tag);
+    try out.int(i32, held.len);
+    try out.bytes(held.ciphertext[0..held.len]);
+}
+
+/// `ReadContact`: both addresses, a pending one with its end and whether its link works;
+/// no row for a user who never asked.
+fn readContact(store: *Users, user: i64, out: *Output) Error!?*const [5]u8 {
+    const row = store.contactRow(user) orelse return null;
+    try out.begin('D');
+    try out.int(i16, 12);
+    try writeSealed(out, row.confirmed);
+    try writeSealed(out, row.pending);
+    if (row.pending != null) {
+        try out.int(i32, 8);
+        try out.int(i64, 1_800_000_000);
+        try out.int(i32, 1);
+        try out.bytes(if (row.live) "\x01" else "\x00");
+    } else {
+        try out.int(i32, -1);
+        try out.int(i32, -1);
+    }
+    out.finish();
+    return null;
+}
+
+/// `SetPending`: `contact_admit`'s daily confirmations, then the pending address, its
+/// hash and a working link, and one queued email; the user's ID back. A user the store
+/// doesn't hold breaks the foreign key.
+fn setContact(store: *Users, bound: *const ContactBound, out: *Output) Error!?*const [5]u8 {
+    if (store.userRow(bound.user) == null) return "23503";
+    const row = store.contactRow(bound.user) orelse for (&store.contacts) |*free| {
+        if (free.user == 0) break free;
+    } else return "53100";
+    if (row.user == bound.user and row.confirmations >= contact_confirmations_max) return contact_confirmations_sqlstate;
+    // `mail_admit`: the install's cap over every email queued, then the person's day.
+    if (store.contact_mails >= bound.day_cap) return "UM003";
+    if (row.user == bound.user and row.mails >= mail_per_user_daily_max) return "UM002";
+    row.user = bound.user;
+    row.pending = bound.sealed.?;
+    row.hash = bound.hash;
+    row.live = true;
+    row.confirmations += 1;
+    row.mails += 1;
+    store.contact_mails += 1;
+    store.last_mail = bound.mail;
+    try idRow(out, bound.user);
+    return null;
+}
+
+/// `ReadPending`: the hash, the nonce and whether the link works; no row when nothing waits.
+fn readPending(store: *Users, user: i64, out: *Output) Error!?*const [5]u8 {
+    const row = store.contactRow(user) orelse return null;
+    const pending = row.pending orelse return null;
+    try out.begin('D');
+    try out.int(i16, 3);
+    try out.int(i32, 32);
+    try out.bytes(&row.hash);
+    try out.int(i32, 24);
+    try out.bytes(&pending.nonce);
+    try out.int(i32, 1);
+    try out.bytes(if (row.live) "\x01" else "\x00");
+    out.finish();
+    return null;
+}
+
+/// `Confirm`: the pending address becomes the confirmed one when its nonce is the bound
+/// one and its link works, with its audit entry; the user's ID back, or no row.
+fn confirmContact(store: *Users, bound: *const ContactBound, out: *Output) Error!?*const [5]u8 {
+    const row = store.contactRow(bound.user) orelse return null;
+    const pending = row.pending orelse return null;
+    if (!row.live or !std.mem.eql(u8, &pending.nonce, &bound.nonce)) return null;
+    const action: []const u8 = if (row.confirmed == null) "contact.confirmed" else "contact.changed";
+    row.confirmed = pending;
+    row.pending = null;
+    row.live = false;
+    row.hash = @splat(0);
+    contactAudit(store, bound.user, action);
+    try idRow(out, bound.user);
+    return null;
+}
+
+/// `Remove`: both addresses cleared, with its audit entry when there was one; the count.
+fn removeContact(store: *Users, user: i64, out: *Output) Error!?*const [5]u8 {
+    var count: i64 = 0;
+    if (store.contactRow(user)) |row| {
+        if (row.confirmed != null or row.pending != null) {
+            row.confirmed = null;
+            row.pending = null;
+            row.live = false;
+            row.hash = @splat(0);
+            contactAudit(store, user, "contact.removed");
+            count = 1;
+        }
+    }
+    try out.begin('D');
+    try out.int(i16, 1);
+    try out.int(i32, 8);
+    try out.int(i64, count);
+    out.finish();
+    return null;
+}
+
+fn contactAudit(store: *Users, user: i64, action: []const u8) void {
+    assert(action.len <= bound_size_max);
+    store.audits += 1;
+    store.audit_actor = user;
+    store.audit_subject = user;
+    @memcpy(store.audit_action[0..action.len], action);
+    store.audit_action_len = @intCast(action.len);
+}
 
 /// The users and characters the login's statements read and write, shared by every
 /// connection to one stand-in database. A user's main of 0 is NULL; an ID of 0 is a free
@@ -281,6 +436,47 @@ pub const characters_full_sqlstate = "UC001";
 pub const Users = struct {
     pub const users_max: u32 = 16;
     pub const characters_max: u32 = 32;
+
+    /// A contact address, sealed as the app bound it.
+    pub const SealedAddress = struct {
+        version: i16 = 0,
+        key_id: i16 = 0,
+        nonce: [24]u8 = @splat(0),
+        tag: [16]u8 = @splat(0),
+        ciphertext: [contact_address_size_max]u8 = @splat(0),
+        len: u16 = 0,
+    };
+
+    /// A queued email as a set binds it.
+    pub const SealedMail = struct {
+        kind: i16 = 0,
+        key_id: i16 = 0,
+        nonce: [24]u8 = @splat(0),
+        tag: [16]u8 = @splat(0),
+        ciphertext: [mail_message_size_max]u8 = @splat(0),
+        len: u16 = 0,
+    };
+
+    /// A person's contact email row: each address as bound, the pending token's hash,
+    /// whether its link still works (a test ends it by hand), and the day's confirmations.
+    pub const Contact = struct {
+        user: i64 = 0,
+        confirmed: ?SealedAddress = null,
+        pending: ?SealedAddress = null,
+        hash: [32]u8 = @splat(0),
+        live: bool = false,
+        confirmations: u8 = 0,
+        /// Emails queued for this person today, as `mail_days` counts them.
+        mails: u8 = 0,
+    };
+
+    pub fn contactRow(store: *Users, user: i64) ?*Contact {
+        assert(user > 0);
+        for (&store.contacts) |*row| {
+            if (row.user == user) return row;
+        }
+        return null;
+    }
 
     pub const User = struct {
         id: i64 = 0,
@@ -398,6 +594,15 @@ pub const Users = struct {
     audit_action_len: u8 = 0,
     users: [users_max]User = @splat(.{}),
     characters: [characters_max]Character = @splat(.{}),
+    /// The contact email rows (migration 10), one per user who asked; `user` 0 is free.
+    contacts: [users_max]Contact = @splat(.{}),
+    /// Confirmation emails queued, as `mail_admit` let them in.
+    contact_mails: u32 = 0,
+    /// The next contact statement is refused with this SQLSTATE, once.
+    contact_refusal: ?*const [5]u8 = null,
+    /// The last confirmation email queued, sealed as bound, so a test can open its link.
+    last_mail: SealedMail = .{},
+
     tokens: [characters_max]Token = @splat(.{}),
     /// When set, every token store is refused with this SQLSTATE: a failing store.
     token_refusal: ?*const [5]u8 = null,
@@ -1083,6 +1288,9 @@ pub const StandIn = struct {
     group_read: GroupRead = .groups,
     /// The last token store's Bind, for its Sync; `character` is 0 when none is waiting.
     bound_token: Users.Token = .{},
+    /// The last contact statement's Bind: its user, and the address and hash a set binds
+    /// or the nonce a confirmation does.
+    bound_contact: ContactBound = .{},
 
     pub fn init(options: Options, schema: *u32) StandIn {
         assert(options.password.len > 0 and options.user.len > 0);
@@ -1256,6 +1464,7 @@ pub const StandIn = struct {
                 switch (self.extended) {
                     .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
                     .store_token => try self.bindToken(whole[5..]),
+                    .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => try self.bindContact(whole[5..]),
                     else => {},
                 }
             },
@@ -1269,6 +1478,7 @@ pub const StandIn = struct {
                     .store_token => self.storeToken(out),
                     .group_change => self.groupChange(out),
                     .group_read => self.groupRead(out),
+                    .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => self.contact(out),
                     .unknown => {
                         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
                         try out.ready();
@@ -1442,6 +1652,118 @@ pub const StandIn = struct {
         } else try out.message('C', "INSERT 0 1\x00");
         try out.ready();
         assert(self.extended == .unknown and self.bound_token.character == 0);
+    }
+
+    /// Keeps a contact statement's Bind values, for its Sync: the user, then for a set the
+    /// sealed address and the token's hash, for a confirmation the nonce. The email a set
+    /// queues is only counted: nothing here opens it.
+    fn bindContact(self: *StandIn, body: []const u8) Error!void {
+        var values: [16]?[]const u8 = @splat(null);
+        const count = try bindValues(body, &values);
+        const expected: u32 = switch (self.extended) {
+            .read_contact, .read_pending, .remove_contact => 1,
+            .confirm_contact => 2,
+            .set_contact => 15,
+            else => unreachable,
+        };
+        if (count != expected) return error.Malformed;
+        for (values[0..count]) |value| if (value == null) return error.Malformed;
+        if (values[0].?.len != 8) return error.Malformed;
+        const user = std.mem.readInt(i64, values[0].?[0..8], .big);
+        if (user <= 0) return error.Malformed;
+        self.bound_contact = .{ .user = user };
+        if (self.extended == .confirm_contact) {
+            if (values[1].?.len != 24) return error.Malformed;
+            @memcpy(&self.bound_contact.nonce, values[1].?);
+        }
+        if (self.extended == .set_contact) {
+            const lengths = [_]usize{ 2, 2, 24, 16 };
+            for (lengths, values[1..5]) |length, value| if (value.?.len != length) return error.Malformed;
+            const ciphertext = values[5].?;
+            if (ciphertext.len < 3 or ciphertext.len > contact_address_size_max) return error.Malformed;
+            if (values[6].?.len != 32) return error.Malformed;
+            var sealed: Users.SealedAddress = .{
+                .version = std.mem.readInt(i16, values[1].?[0..2], .big),
+                .key_id = std.mem.readInt(i16, values[2].?[0..2], .big),
+                .len = @intCast(ciphertext.len),
+            };
+            @memcpy(&sealed.nonce, values[3].?);
+            @memcpy(&sealed.tag, values[4].?);
+            @memcpy(sealed.ciphertext[0..ciphertext.len], ciphertext);
+            self.bound_contact.sealed = sealed;
+            @memcpy(&self.bound_contact.hash, values[6].?);
+            // The email's user is the row's.
+            if (!std.mem.eql(u8, values[7].?, values[0].?)) return error.Malformed;
+            const mail_lengths = [_]usize{ 4, 2, 2, 2, 24, 16 };
+            for (mail_lengths, values[8..14]) |length, value| if (value.?.len != length) return error.Malformed;
+            self.bound_contact.day_cap = std.mem.readInt(i32, values[8].?[0..4], .big);
+            if (self.bound_contact.day_cap < 1) return error.Malformed;
+            const mail = values[14].?;
+            if (mail.len == 0 or mail.len > mail_message_size_max) return error.Malformed;
+            const held = &self.bound_contact.mail;
+            held.* = .{
+                .kind = std.mem.readInt(i16, values[9].?[0..2], .big),
+                .key_id = std.mem.readInt(i16, values[11].?[0..2], .big),
+                .len = @intCast(mail.len),
+            };
+            @memcpy(&held.nonce, values[12].?);
+            @memcpy(&held.tag, values[13].?);
+            @memcpy(held.ciphertext[0..mail.len], mail);
+        }
+        assert(self.bound_contact.user == user);
+    }
+
+    /// A contact statement, against the store: refused as a syntax error without one.
+    fn contact(self: *StandIn, out: *Output) Error!void {
+        assert(self.state == .ready);
+        const kind = self.extended;
+        self.extended = .unknown;
+        const bound = self.bound_contact;
+        self.bound_contact = .{};
+        // A Sync with no Bind of its own: Postgres would refuse the unbound portal.
+        if (bound.user == 0) return error.Malformed;
+        const store = self.users orelse {
+            try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
+            return out.ready();
+        };
+        try out.message('1', "");
+        try out.message('2', "");
+        const column = "\x00\x00\x00\x00\x00\x00\x00";
+        const int2 = "\x00\x00\x00\x15\x00\x02\xff\xff\xff\xff\x00\x01";
+        const int8 = "\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01";
+        const bytea = "\x00\x00\x00\x11\xff\xff\xff\xff\xff\xff\x00\x01";
+        const boolean = "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01";
+        const sealed = "v" ++ column ++ int2 ++ "k" ++ column ++ int2 ++ "n" ++ column ++ bytea ++ "t" ++ column ++ bytea ++ "c" ++ column ++ bytea;
+        try out.message('T', switch (kind) {
+            .read_contact => "\x00\x0c" ++ sealed ++ sealed ++ "e" ++ column ++ int8 ++ "l" ++ column ++ boolean,
+            .read_pending => "\x00\x03h" ++ column ++ bytea ++ "n" ++ column ++ bytea ++ "l" ++ column ++ boolean,
+            .remove_contact => "\x00\x01count" ++ column ++ int8,
+            else => "\x00\x01user_id" ++ column ++ int8,
+        });
+        const refused: ?*const [5]u8 = refused: {
+            if (store.contact_refusal) |code| {
+                store.contact_refusal = null;
+                break :refused code;
+            }
+            break :refused switch (kind) {
+                .read_contact => try readContact(store, bound.user, out),
+                .set_contact => try setContact(store, &bound, out),
+                .read_pending => try readPending(store, bound.user, out),
+                .confirm_contact => try confirmContact(store, &bound, out),
+                .remove_contact => try removeContact(store, bound.user, out),
+                else => unreachable,
+            };
+        };
+        if (refused) |code| {
+            try out.begin('E');
+            try out.string("SERROR");
+            try out.bytes("C");
+            try out.string(code);
+            try out.bytes("Mrefused\x00\x00");
+            out.finish();
+        } else try out.message('C', "SELECT 1\x00");
+        try out.ready();
+        assert(self.extended == .unknown);
     }
 
     /// Bound value `at`, which must be there.

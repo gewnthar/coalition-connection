@@ -71,6 +71,8 @@ pub const label = @import("label.zig");
 pub const account = @import("account.zig");
 /// The pilot's leave of absence: its stored form and the job that reads or saves it.
 pub const leave = @import("leave.zig");
+/// The pilot's contact email: migration 10, its statements and the job that runs them.
+pub const contact = @import("contact.zig");
 
 /// A user's ID, as the users table numbers them from 1.
 pub const UserId = u64;
@@ -546,6 +548,7 @@ test {
     _ = label;
     _ = account;
     _ = leave;
+    _ = contact;
 }
 
 const testing = std.testing;

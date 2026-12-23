@@ -214,6 +214,9 @@ const account_type = @import("../users/account.zig");
 const account_page = @import("account_page.zig");
 const leave_type = @import("../users/leave.zig");
 const leave_form = @import("leave_form.zig");
+const contact_type = @import("../users/contact.zig");
+const contact_page = @import("contact_page.zig");
+const mail_message = @import("../mail/message.zig");
 const group_list = @import("group_list.zig");
 const groups_page = @import("groups_page.zig");
 const form = @import("form.zig");
@@ -245,6 +248,7 @@ pub const choices_max = constants.login_choices_max;
 pub const accounts_max = constants.login_accounts_max;
 pub const views_max = constants.admin_views_max;
 pub const groupings_max = constants.login_groups_max;
+pub const contacts_max = constants.login_contacts_max;
 /// How long a link job may run on its connection: every statement it may send, each
 /// within the query timeout, capped at the longest deadline the driver takes for one job.
 /// Only a job of six or seven statements, each near its own timeout, can reach the cap;
@@ -279,6 +283,13 @@ pub const admin_path = admin.path;
 /// The pilot's groups page (groups_page.zig), and where its forms post.
 pub const groups_path = groups_page.path;
 pub const change_groups_path = groups_page.change_path;
+/// The contact email's forms (contact_page.zig), the page its link opens and where that
+/// page's button posts, and the privacy page.
+pub const set_contact_path = contact_page.set_path;
+pub const remove_contact_path = contact_page.remove_path;
+pub const confirm_page_path = contact_page.confirm_page_path;
+pub const confirm_contact_path = contact_page.confirm_path;
+pub const privacy_path = contact_page.privacy_path;
 /// How long a list job may run on its connection: its one statement.
 const list_timeout_ns = constants.postgres_query_timeout_ns;
 /// Where a wait's tag keeps its turn: above the 16 bits of its index.
@@ -353,9 +364,39 @@ comptime {
     assert(user_pages.users_page_size_max <= characters_page_size_max);
     assert(user_pages.user_page_size_max <= constants.login_characters_page_size_max);
     assert(user_pages.user_page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
+    assert(@sizeOf(ContactHeld) <= constants.login_contact_size_max);
+    assert(contacts_max > 0 and contacts_max <= std.math.maxInt(u8));
+    // The contact email's pages are written into the characters page's buffer too; the
+    // privacy page is sent as it is.
+    assert(contact_page.confirm_page_size_max <= characters_page_size_max);
+    assert(contact_page.notice_page_size_max <= characters_page_size_max);
+    assert(contact_page.privacy_page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
+    assert(std.mem.startsWith(u8, set_contact_path, account_path ++ "/"));
+    assert(std.mem.startsWith(u8, remove_contact_path, account_path ++ "/"));
 }
 
-pub const Route = enum(u8) { login, callback, home, logout, characters, choose_main, remove_character, label_character, account, save_account, save_leave, admin, admin_form, groups, group_change };
+pub const Route = enum(u8) {
+    login,
+    callback,
+    home,
+    logout,
+    characters,
+    choose_main,
+    remove_character,
+    label_character,
+    account,
+    save_account,
+    save_leave,
+    admin,
+    admin_form,
+    groups,
+    group_change,
+    set_contact,
+    remove_contact,
+    confirm_page,
+    confirm_contact,
+    privacy,
+};
 
 pub const SettingsError = authorize.SettingsError || error{
     ClientSecretEmpty,
@@ -364,7 +405,8 @@ pub const SettingsError = authorize.SettingsError || error{
     ClientSecretInvalid,
     /// The callback URL's path is "/", "/login", "/logout", "/characters", "/characters/main",
     /// "/characters/remove", "/characters/label", "/account", "/account/save", "/admin/", "/groups",
-    /// "/groups/change", or holds a character other
+    /// "/groups/change", "/account/contact", "/account/contact/remove", "/contact",
+    /// "/contact/confirm", "/privacy", or holds a character other
     /// than a letter, a digit, `/`, `-`, `.`, `_` or `~`, or a "." segment: no request
     /// could reach it.
     CallbackPathInvalid,
@@ -387,6 +429,9 @@ pub const Settings = struct {
     /// The characters whose person holds every admin permission (admin/root.zig); none
     /// unless the config names some.
     first_admins: admin.FirstAdmins = .{},
+    /// The most emails the install sends a day, which a contact email's confirmation is
+    /// queued under; 0 with email off, when no page offers a contact email.
+    mail_daily_max: u32 = 0,
 
     /// Checks every value, so a bad one stops the server before it serves a login.
     pub fn init(
@@ -425,7 +470,7 @@ fn callbackPath(url: []const u8) SettingsError![]const u8 {
     const end = std.mem.findScalar(u8, rest, '?') orelse rest.len;
     if (end < start) return error.CallbackPathInvalid; // A query before any path.
     const path = rest[start..end];
-    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path, remove_path, label_path, account_path, save_account_path, save_leave_path, admin_path, groups_path, change_groups_path };
+    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path, remove_path, label_path, account_path, save_account_path, save_leave_path, admin_path, groups_path, change_groups_path, set_contact_path, remove_contact_path, confirm_page_path, confirm_contact_path, privacy_path };
     for (taken) |route_path| if (std.mem.eql(u8, path, route_path)) return error.CallbackPathInvalid;
     for (path, 0..) |byte, index| {
         if (byte != '/' and !isUnreserved(byte)) return error.CallbackPathInvalid;
@@ -495,6 +540,9 @@ pub const Step = enum(u8) {
     viewing,
     /// `/groups`: its read in Postgres; `/groups/change`: its change.
     grouping,
+    /// `/account`: the contact email read; `/account/contact` and its removal: the change;
+    /// `/contact/confirm`: the pending token read, then the confirmation.
+    contacting,
     /// The answer is set; the server writes it, then releases the wait.
     answered,
 };
@@ -547,6 +595,12 @@ pub const Answer = enum(u8) {
     see_groups,
     /// 200: the page that says why a groups page form changed nothing.
     groups_notice,
+    /// 200: the page that says how a contact email form or a confirmation went.
+    contact_notice,
+    /// 200: the page a confirmation link opens, with its button.
+    confirm_page,
+    /// 200: the privacy page.
+    privacy_page,
 };
 
 const Wait = struct {
@@ -607,6 +661,14 @@ const Wait = struct {
     group_notice: groups_page.Notice = .group_missing,
     /// The groups page: the slot it holds once its read ended, until released.
     grouping: ?u8 = null,
+    /// The account page: the contact slot it holds once its read ended, until released.
+    contact_slot: ?u8 = null,
+    /// A contact email form: the address it sets, once read.
+    contact_address: contact_type.Address = .{},
+    /// A confirmation, and the page its link opens: the token, once read.
+    contact_token: [contact_type.token_length]u8 = @splat(0),
+    /// What a contact email form or a confirmation came to.
+    contact_notice: contact_page.Notice = .link_failed,
     /// The callback's request named a session (`old_session`) to delete before the new one.
     replaces: bool = false,
     /// The name of the session's main, for the page; 0 when there is no session. A
@@ -779,6 +841,23 @@ const GroupHeld = struct {
     }
 };
 
+/// One contact email job, held from its submission until the driver hands its end back
+/// and, for the account page's read whose wait still waits, until that page is written.
+const ContactHeld = struct {
+    tag: ?u64 = null,
+    /// The driver's end of the job, until the next tick takes it.
+    ended: ?pg_driver.JobError!void = null,
+    /// A wait answered with this read's page holds it until it is released.
+    owned: bool = false,
+    job: contact_type.Job = undefined,
+
+    pub fn free(held: *const ContactHeld) bool {
+        assert(held.ended == null or held.tag != null);
+        assert(!(held.owned and held.tag != null));
+        return held.tag == null and !held.owned;
+    }
+};
+
 /// The audit actions of the admin pages' views.
 const leave_list_viewed = audit_type.Action.named("admin.leave_list.viewed");
 const availability_viewed = audit_type.Action.named("admin.availability.viewed");
@@ -808,6 +887,9 @@ pub const Counts = struct {
     admins: u64 = 0,
     groups: u64 = 0,
     group_changes: u64 = 0,
+    /// Contact email forms, confirmation pages and confirmations; privacy pages.
+    contacts: u64 = 0,
+    privacies: u64 = 0,
     /// Home pages sent without their admin link: the user's characters couldn't be read.
     admin_links_dropped: u64 = 0,
     sessions: u64 = 0,
@@ -841,6 +923,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         accounts: []AccountHeld,
         views: []ViewHeld,
         groupings: []GroupHeld,
+        contacts: []ContactHeld,
         /// The characters page, and the account page, written by `response`: valid until its next call.
         characters_buffer: []u8,
         /// The Postgres driver, once `attachStorage` ran.
@@ -862,6 +945,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         page_buffer: [page_size_max]u8 = undefined,
         location_buffer: [group_forms.Location.size_max]u8 = undefined,
         headers: [4]Header = undefined,
+        /// Bytes at the start of the characters page's buffer that hold a contact address or
+        /// a one-time token: wiped once their answer is written.
+        secret_len: u32 = 0,
         counts: Counts = .{},
 
         /// Takes a wait for each of the table's `capacity` entries and the exchanges'
@@ -896,6 +982,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             errdefer gpa.free(views);
             const groupings = try gpa.alloc(GroupHeld, groupings_max);
             errdefer gpa.free(groupings);
+            const contacts = try gpa.alloc(ContactHeld, contacts_max);
+            errdefer gpa.free(contacts);
             const characters_buffer = try gpa.alloc(u8, pages_buffer_size);
             errdefer gpa.free(characters_buffer);
             const sent = try gpa.alloc(Sent, driver_type.commands_max);
@@ -909,6 +997,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             @memset(accounts, .{});
             @memset(views, .{});
             @memset(groupings, .{});
+            @memset(contacts, .{});
             // Zeroed, so a buffer never used holds nothing either.
             for (exchanges) |*exchange| exchange.* = .{};
             var result: Self = .{
@@ -927,6 +1016,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .accounts = accounts,
                 .views = views,
                 .groupings = groupings,
+                .contacts = contacts,
                 .characters_buffer = characters_buffer,
                 .sent = sent,
                 .answered = answered,
@@ -957,9 +1047,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.accounts) |held| assert(held.tag == null);
             for (self.views) |*held| assert(held.free());
             for (self.groupings) |*held| assert(held.free());
+            for (self.contacts) |*held| assert(held.free());
             gpa.free(self.answered);
             gpa.free(self.sent);
             gpa.free(self.characters_buffer);
+            gpa.free(self.contacts);
             gpa.free(self.groupings);
             gpa.free(self.views);
             gpa.free(self.accounts);
@@ -1006,6 +1098,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.groupings) |held| {
                 if (held.tag == tag) return held.ended == null;
             }
+            for (self.contacts) |held| {
+                if (held.tag == tag) return held.ended == null;
+            }
             return false;
         }
 
@@ -1042,6 +1137,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 held.ended = done.result;
                 return;
             }
+            for (self.contacts) |*held| {
+                if (held.tag != done.tag) continue;
+                assert(held.ended == null);
+                held.ended = done.result;
+                return;
+            }
             const held = for (self.links) |*held| {
                 if (held.tag == done.tag) break held;
             } else unreachable; // `holdsJob` said so.
@@ -1067,6 +1168,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (std.mem.eql(u8, path, save_leave_path)) return .save_leave;
             if (std.mem.eql(u8, path, groups_path)) return .groups;
             if (std.mem.eql(u8, path, change_groups_path)) return .group_change;
+            if (std.mem.eql(u8, path, set_contact_path)) return .set_contact;
+            if (std.mem.eql(u8, path, remove_contact_path)) return .remove_contact;
+            if (std.mem.eql(u8, path, confirm_page_path)) return .confirm_page;
+            if (std.mem.eql(u8, path, confirm_contact_path)) return .confirm_contact;
+            if (std.mem.eql(u8, path, privacy_path)) return .privacy;
             if (admin.find(admin.pages, path)) |found| {
                 const at = found orelse return .admin;
                 return if (admin.isForm(at)) .admin_form else .admin;
@@ -1101,6 +1207,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .admin, .admin_form => self.counts.admins += 1,
                 .groups => self.counts.groups += 1,
                 .group_change => self.counts.group_changes += 1,
+                .set_contact, .remove_contact, .confirm_page, .confirm_contact => self.counts.contacts += 1,
+                .privacy => self.counts.privacies += 1,
             }
             wait.head = request.method == .head;
             if (!methodAllowed(route, request.method)) {
@@ -1119,6 +1227,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .admin_form => self.startAdminForm(index, request, body, now),
                 .groups => self.startGroups(index, request, now),
                 .group_change => self.startGroupChange(index, request, body, now),
+                .set_contact, .remove_contact, .confirm_contact => self.startContactForm(index, request, body, now),
+                .confirm_page => self.startConfirmPage(index, request),
+                .privacy => self.settle(wait, .privacy_page),
             }
             assert(wait.step != .free);
             return wait.step == .answered;
@@ -1290,6 +1401,57 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.step == .looking_up or wait.step == .answered);
         }
 
+        /// A contact email form or a confirmation, posted from the account page or from the
+        /// page a link opens: refused unless the Origin is the site's, 404 for a set or a
+        /// confirmation with email off, then the session's lookup, for its user. Its fields
+        /// are read now and judged only once the session is found.
+        fn startContactForm(self: *Self, index: u32, request: *const http_request.Request, body: []const u8, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact);
+            assert(wait.step == .free and request.method == .post);
+            if (!self.sameOrigin(request)) return self.settle(wait, .forbidden);
+            // A removal works with email off too, so an address kept from before can go.
+            if (wait.route != .remove_contact and self.settings.mail_daily_max == 0) return self.settle(wait, .missing);
+            switch (wait.route) {
+                .set_contact => {
+                    wait.contact_address = contact_page.parseSetForm(body) catch address: {
+                        wait.query_invalid = true;
+                        break :address .{};
+                    };
+                },
+                .remove_contact => contact_page.parseRemoveForm(body) catch {
+                    wait.query_invalid = true;
+                },
+                .confirm_contact => {
+                    // A token no link carries changes nothing, in the same words as any other.
+                    wait.contact_token = contact_page.parseToken(body) catch token: {
+                        wait.query_invalid = true;
+                        break :token @splat(0);
+                    };
+                },
+                else => unreachable, // `begin` sends only these here.
+            }
+            self.startUserLookup(index, request, now);
+            assert(wait.step == .looking_up or wait.step == .answered);
+        }
+
+        /// `/contact`, the page a confirmation link opens: 404 with email off, the page that
+        /// says the link changed nothing for a token no link carries, or else the page with
+        /// its button, which confirms nothing by itself. It needs no session to be seen.
+        fn startConfirmPage(self: *Self, index: u32, request: *const http_request.Request) void {
+            const wait = &self.waits[index];
+            assert(wait.route == .confirm_page and wait.step == .free);
+            assert(request.method == .get or request.method == .head);
+            if (self.settings.mail_daily_max == 0) return self.settle(wait, .missing);
+            const end = std.mem.findScalar(u8, request.target, '?') orelse request.target.len;
+            const query = if (end < request.target.len) request.target[end + 1 ..] else "";
+            wait.contact_token = contact_page.parseToken(query) catch {
+                wait.contact_notice = .link_failed;
+                return self.settle(wait, .contact_notice);
+            };
+            self.settle(wait, .confirm_page);
+        }
+
         /// Whether the request's Origin header is the site's: a form posted from this site.
         fn sameOrigin(self: *const Self, request: *const http_request.Request) bool {
             assert(request.method == .post);
@@ -1375,6 +1537,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const wait = &self.waits[index];
             assert(step != .free and step != .exchanging and step != .linking and step != .listing);
             assert(step != .choosing and step != .accounting and step != .answered and step != .grouping);
+            assert(step != .contacting);
             assert(wait.step != .answered and wait.tag == 0);
             // Stopped: anything that needs Valkey is answered at once.
             if (self.driver_stopped) return self.settle(wait, .unavailable);
@@ -1429,6 +1592,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .redirect_eve, .page, .redirect_out, .characters_page, .see_home, .see_characters => {},
                 .account_page, .see_account, .admin_page, .see_login, .see_admin, .admin_notice => {},
                 .groups_page, .see_groups, .groups_notice => {},
+                .contact_notice, .confirm_page, .privacy_page => {},
                 .redirect_home => self.counts.sessions += 1,
             }
         }
@@ -1465,6 +1629,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             }
             for (self.groupings, 0..) |*held, slot| {
                 if (held.ended != null) self.onGrouped(slot);
+            }
+            for (self.contacts, 0..) |*held, slot| {
+                if (held.ended != null) self.onContacted(slot, now);
             }
             // Strings in the driver's results stay valid until its next tick.
             var taken: u32 = 0;
@@ -1524,6 +1691,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.step != .exchanging and wait.step != .linking and wait.step != .listing);
             assert(wait.step != .choosing and wait.step != .accounting and wait.exchange == null);
             assert(wait.step != .auditing and wait.step != .viewing and wait.step != .grouping);
+            assert(wait.step != .contacting);
             wait.tag = 0;
             // Valkey down, slow or refusing: any step may work on a retry.
             const result = done.result catch return self.finish(index, .unavailable);
@@ -1572,7 +1740,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     _ = session.loggedOut(result) catch return self.finish(index, .unavailable);
                     self.finish(index, .redirect_out);
                 },
-                .free, .exchanging, .linking, .listing, .choosing, .accounting, .auditing, .viewing, .grouping, .answered => unreachable, // `waitOf` and the asserts above.
+                .free, .exchanging, .linking, .listing, .choosing, .accounting, .auditing, .viewing, .grouping, .contacting, .answered => unreachable, // `waitOf` and the asserts above.
             }
         }
 
@@ -1609,7 +1777,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.route == .characters or wait.route == .choose_main or
                 wait.route == .remove_character or wait.route == .label_character or
                 wait.route == .account or wait.route == .save_account or wait.route == .save_leave or
-                wait.route == .admin or wait.route == .admin_form or wait.route == .groups or wait.route == .group_change);
+                wait.route == .admin or wait.route == .admin_form or wait.route == .groups or wait.route == .group_change or
+                wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact);
             assert(wait.step == .looking_up);
             assert(wait.tag == 0 and wait.listing == null);
             const found = session.holderOf(result) catch |err| switch (err) {
@@ -1621,6 +1790,10 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 return self.finish(index, noSession(wait.route));
             };
             wait.user = holder.user;
+            if (wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact) {
+                // The form's fields are judged only now, once the session is found.
+                return self.startContactChange(index, now);
+            }
             if (wait.route == .groups or wait.route == .group_change) {
                 // The query or the form is judged only now, once the session is found.
                 if (wait.query_invalid) return self.finish(index, .refused);
@@ -1710,6 +1883,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 },
                 // `onUserLookup` starts accounting only for the three routes above.
                 .login, .callback, .home, .logout, .characters, .choose_main, .remove_character, .label_character, .admin, .admin_form, .groups, .group_change => unreachable,
+                .set_contact, .remove_contact, .confirm_page, .confirm_contact, .privacy => unreachable,
             };
             self.submitAccount(index, &job, now);
             assert(wait.step == .accounting or wait.step == .answered);
@@ -1764,7 +1938,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .settings => |*settings| self.onSettings(index, settings, result, now),
                 .leave => |*leave| self.onLeave(index, leave, result, now),
             }
-            assert(wait.step == .accounting or wait.step == .auditing or wait.step == .answered);
+            assert(wait.step == .accounting or wait.step == .auditing or wait.step == .contacting or wait.step == .answered);
         }
 
         /// A settings job's end: the account page goes on to read the leave, a settings save
@@ -1815,7 +1989,203 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (job.action == .save) return self.finish(index, .see_account);
             wait.leave = if (unreadable) null else job.leave;
             wait.unix_now = self.unixNow(now);
+            // With email on, the page shows the contact email too: one more read.
+            if (self.settings.mail_daily_max > 0) return self.submitContact(index, .read, null, now);
             self.finish(index, .account_page);
+        }
+
+        /// A contact email form's or a confirmation's first job, once the session is found:
+        /// 400 for a set or a removal whose fields the rules refuse, the page that says a
+        /// confirmation changed nothing for a token no link carries, or else the job.
+        fn startContactChange(self: *Self, index: u32, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.step == .looking_up and wait.tag == 0);
+            assert(wait.user != 0);
+            if (wait.query_invalid) {
+                if (wait.route != .confirm_contact) return self.finish(index, .refused);
+                wait.contact_notice = .link_failed;
+                return self.finish(index, .contact_notice);
+            }
+            switch (wait.route) {
+                .set_contact => self.submitContact(index, .set, null, now),
+                .remove_contact => self.submitContact(index, .remove, null, now),
+                .confirm_contact => self.submitContact(index, .read_pending, null, now),
+                else => unreachable, // `onUserLookup` starts this only for these.
+            }
+        }
+
+        /// Submits a contact job for the wait at `index` from a free slot, or answers 503.
+        /// A set seals the address and its email first; a confirmation names the pending
+        /// address's `nonce`.
+        fn submitContact(self: *Self, index: u32, action: contact_type.Action, nonce: ?*const [tokens.seal.nonce_length]u8, now: u64) void {
+            const wait = &self.waits[index];
+            assert(wait.tag == 0 and wait.user != 0);
+            assert((action == .confirm) == (nonce != null));
+            const storage = self.storage orelse return self.finish(index, .unavailable);
+            if (storage.stopping) return self.finish(index, .unavailable);
+            const token_keys = self.token_keys orelse return self.finish(index, .unavailable);
+            const slot = for (self.contacts, 0..) |*held, at| {
+                if (held.free()) break at;
+            } else return self.finish(index, .unavailable);
+            const held = &self.contacts[slot];
+            switch (action) {
+                .read, .read_pending, .remove => held.job.initIn(action, wait.user),
+                .confirm => held.job.initConfirmIn(wait.user, nonce.?),
+                .set => {
+                    const pending = held.job.initSetInPlace(wait.user, self.settings.mail_daily_max);
+                    self.sealPending(pending, wait, token_keys) catch {
+                        // No nonce or token could be drawn: nothing was stored or queued.
+                        self.freeContact(slot);
+                        return self.finish(index, .unavailable);
+                    };
+                },
+            }
+            const tag = self.nextTag(index);
+            storage.submitTimed(tag, held.job.exchange(), now, list_timeout_ns) catch |err| switch (err) {
+                error.QueueFull => {
+                    self.freeContact(slot);
+                    return self.finish(index, .unavailable);
+                },
+            };
+            held.tag = tag;
+            wait.step = .contacting;
+            wait.tag = tag;
+        }
+
+        /// Draws the one-time token and fills `pending`: the token's hash, the address sealed
+        /// for the user, and the confirmation email, its link built from the site's own
+        /// origin, sealed for the queue. The token and the email's text are wiped here.
+        fn sealPending(self: *Self, pending: *contact_type.Pending, wait: *const Wait, token_keys: *const tokens.Keys) mail_message.SealError!void {
+            assert(wait.route == .set_contact and wait.contact_address.len >= contact_type.address_size_min);
+            assert(pending.day_cap >= 1);
+            var token: [contact_type.token_length]u8 = undefined;
+            defer std.crypto.secureZero(u8, &token);
+            try self.io.randomBytes(&token);
+            pending.token_hash = contact_type.hashToken(&token);
+            var sealed: tokens.Sealed = undefined;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&sealed));
+            try tokens.seal.seal(IO, self.io, token_keys, .contact_address, wait.user, wait.contact_address.slice(), &sealed);
+            pending.address = .fromSealed(&sealed);
+            var link = contact_type.encodeToken(&token);
+            defer std.crypto.secureZero(u8, &link);
+            var text: [contact_page.mail_text_size_max]u8 = undefined;
+            defer std.crypto.secureZero(u8, &text);
+            const message: mail_message.Message = .{
+                .recipient = wait.contact_address.slice(),
+                .subject = contact_page.subject,
+                .text = contact_page.confirmationText(&text, self.settings.origin, &link),
+            };
+            try mail_message.sealMessage(IO, self.io, token_keys, .contact_confirm, wait.user, &message, &pending.mail);
+            assert(pending.mail.len > 0 and pending.address.len == wait.contact_address.len);
+        }
+
+        /// Hands the end of the contact job in `slot` to its wait, if it still waits.
+        fn onContacted(self: *Self, slot: usize, now: u64) void {
+            const held = &self.contacts[slot];
+            const tag = held.tag.?;
+            const result = held.ended.?;
+            assert(!held.owned);
+            held.tag = null;
+            held.ended = null;
+            const index = self.waitOf(tag) orelse return self.freeContact(slot);
+            const wait = &self.waits[index];
+            assert(wait.step == .contacting);
+            wait.tag = 0;
+            const job = &held.job;
+            const ended_well = if (result) |_| job.done and job.failure == null else |_| false;
+            switch (job.action) {
+                .read => {
+                    assert(wait.route == .account);
+                    // A row the app refuses still shows the page, offering only its removal,
+                    // as an unreadable leave does.
+                    // The job names its own failure, whether or not the driver's end is an error.
+                    const unreadable = unreadableRow(job.failure);
+                    if (!ended_well and !unreadable) {
+                        self.freeContact(slot);
+                        return self.finish(index, .unavailable);
+                    }
+                    // The page is written from the slot: its addresses are opened only then.
+                    held.owned = true;
+                    wait.contact_slot = @intCast(slot);
+                    self.finish(index, .account_page);
+                },
+                .set => self.onContactSet(index, slot, result),
+                .remove => {
+                    assert(wait.route == .remove_contact);
+                    self.freeContact(slot);
+                    self.finish(index, if (ended_well) .see_account else .unavailable);
+                },
+                .read_pending => self.onPendingRead(index, slot, ended_well, now),
+                .confirm => {
+                    assert(wait.route == .confirm_contact);
+                    const confirmed = ended_well and job.found();
+                    self.freeContact(slot);
+                    if (!ended_well) return self.finish(index, .unavailable);
+                    wait.contact_notice = if (confirmed) .confirmed else .link_failed;
+                    self.finish(index, .contact_notice);
+                },
+            }
+        }
+
+        /// A set's end, then frees its slot: the page that says the email is on its way, the
+        /// one that says which limit held it, or a retry.
+        fn onContactSet(self: *Self, index: u32, slot: usize, result: pg_driver.JobError!void) void {
+            const wait = &self.waits[index];
+            const job = &self.contacts[slot].job;
+            assert(wait.route == .set_contact and job.action == .set);
+            const ended = if (result) |_| job.done else |_| false;
+            const refused = ended and job.failure != null and job.failure.? == error.QueryRefused;
+            const refusal = if (refused) job.refusal() else null;
+            const sent = ended and job.failure == null and job.found();
+            self.freeContact(slot);
+            if (refusal) |reason| {
+                wait.contact_notice = .fromRefusal(reason);
+                return self.finish(index, .contact_notice);
+            }
+            // Postgres down, slow, or refusing for a reason no pilot can act on.
+            if (!sent) return self.finish(index, .unavailable);
+            wait.contact_notice = .sent;
+            self.finish(index, .contact_notice);
+        }
+
+        /// A confirmation's pending read: the token is compared with the hash kept, in
+        /// constant time, and only a match whose link still works goes on to confirm. Any
+        /// other way, the page says so in the same words.
+        fn onPendingRead(self: *Self, index: u32, slot: usize, ended_well: bool, now: u64) void {
+            const wait = &self.waits[index];
+            const job = &self.contacts[slot].job;
+            assert(wait.route == .confirm_contact and job.action == .read_pending);
+            const matches = ended_well and job.found() and job.live and
+                contact_type.tokenMatches(&wait.contact_token, &job.kept_hash);
+            // The nonce is read only from a row that came back.
+            var nonce: [tokens.seal.nonce_length]u8 = @splat(0);
+            if (matches) nonce = job.pending.address.nonce;
+            self.freeContact(slot);
+            if (!ended_well) return self.finish(index, .unavailable);
+            if (!matches) {
+                wait.contact_notice = .link_failed;
+                return self.finish(index, .contact_notice);
+            }
+            assert(!std.mem.allEqual(u8, &nonce, 0));
+            self.submitContact(index, .confirm, &nonce, now);
+        }
+
+        /// Whether a contact read failed on a row the app refuses, not on Postgres.
+        fn unreadableRow(failure: ?contact_type.JobError) bool {
+            const err = failure orelse return false;
+            return switch (err) {
+                error.ContactRowInvalid, error.RowInvalid, error.KeyIdInvalid, error.CharacterIdInvalid => true,
+                else => false,
+            };
+        }
+
+        /// Frees the contact slot `slot`, leaving nothing of its job behind.
+        fn freeContact(self: *Self, slot: usize) void {
+            const held = &self.contacts[slot];
+            assert(held.tag == null and held.ended == null);
+            std.crypto.secureZero(u8, std.mem.asBytes(&held.job));
+            held.* = .{};
+            assert(held.free());
         }
 
         /// Unix seconds at monotonic time `now`, from the clock the login started with.
@@ -2455,7 +2825,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .unavailable => .service_unavailable,
                 .forbidden => .forbidden,
                 .missing => .not_found,
-                .page, .characters_page, .account_page, .admin_page, .admin_notice, .groups_page, .groups_notice => page: {
+                .page, .characters_page, .account_page, .admin_page, .admin_notice, .groups_page, .groups_notice, .contact_notice, .confirm_page, .privacy_page => page: {
                     body = self.pageBody(wait, &count);
                     break :page .ok;
                 },
@@ -2504,6 +2874,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .admin_notice => self.noticePage(wait, count),
                 .groups_page => self.groupsPage(wait, count),
                 .groups_notice => self.groupsNoticePage(wait, count),
+                .contact_notice, .confirm_page, .privacy_page => self.contactPage(wait, count),
                 else => unreachable, // `response` asks only for these.
             };
             assert(written.len > 0 and count.* >= 2);
@@ -2565,8 +2936,77 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             count.* = 2;
             // The page's fixed parts and every value at its longest fit (`page_size_max`).
             const set: ?*const leave_type.Leave = if (wait.leave) |*current| current else null;
-            const written = account_page.render(self.characters_buffer, &wait.account, set, wait.unix_now) catch unreachable;
+            var confirmed: contact_type.Address = .{};
+            var pending: contact_type.Address = .{};
+            defer confirmed.wipe();
+            defer pending.wipe();
+            var view: contact_page.View = .{};
+            const shown: ?*const contact_page.View = if (wait.contact_slot) |slot| shown: {
+                self.contactView(&self.contacts[slot].job, wait.user, &confirmed, &pending, &view);
+                break :shown &view;
+            } else null;
+            const written = account_page.render(self.characters_buffer, &wait.account, set, shown, wait.unix_now) catch unreachable;
             assert(written.len > 0 and written.ptr == self.characters_buffer.ptr);
+            if (shown != null) self.secret_len = @intCast(written.len);
+            return written;
+        }
+
+        /// The account page's contact section from the read in `job`: each address opened
+        /// for `user` into its buffer. One that won't open shows as none, so the pilot can
+        /// set another.
+        fn contactView(
+            self: *const Self,
+            job: *const contact_type.Job,
+            user: session.UserId,
+            confirmed: *contact_type.Address,
+            pending: *contact_type.Address,
+            view: *contact_page.View,
+        ) void {
+            assert(job.action == .read and (job.done or job.failure != null));
+            assert(user == job.user);
+            if (job.failure != null) {
+                // An unreadable row: nothing to show, but it can be removed.
+                view.removable = true;
+                return;
+            }
+            view.removable = job.holds_any;
+            const token_keys = self.token_keys.?; // The read ran, so storage was attached.
+            if (job.confirmed) |*held| {
+                if (contact_type.openAddress(token_keys, held, user, confirmed)) |_| view.confirmed = confirmed.slice() else |_| {}
+            }
+            if (job.waiting) |*held| {
+                if (contact_type.openAddress(token_keys, held, user, pending)) |_| {
+                    view.pending = pending.slice();
+                    view.pending_ends = job.waiting_ends;
+                } else |_| {}
+            }
+            assert(view.pending == null or view.pending_ends > 0);
+        }
+
+        /// Writes a contact email page for the wait, with its headers, into the characters
+        /// page's buffer; the privacy page is sent as it is. The pages a confirmation link
+        /// leads to send no Referer, so the token never leaves in one.
+        fn contactPage(self: *Self, wait: *const Wait, count: *u32) []const u8 {
+            assert(count.* == 1);
+            assert(wait.answer == .contact_notice or wait.answer == .confirm_page or wait.answer == .privacy_page);
+            self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
+            // strict-origin, not no-referrer: a Referer then carries the origin alone, never
+            // the path or the token, while the button's POST keeps its Origin header, which
+            // no-referrer would send as "null" and the Origin check refuse.
+            self.headers[2] = .{ .name = "Referrer-Policy", .value = "strict-origin" };
+            count.* = 3;
+            const buffer = self.characters_buffer;
+            const written = switch (wait.answer) {
+                .privacy_page => contact_page.renderPrivacy(),
+                .confirm_page => confirm: {
+                    const confirm_page = contact_page.renderConfirm(buffer, &wait.contact_token) catch unreachable;
+                    self.secret_len = @intCast(confirm_page.len);
+                    break :confirm confirm_page;
+                },
+                .contact_notice => contact_page.renderNotice(buffer, wait.contact_notice) catch unreachable,
+                else => unreachable,
+            };
+            assert(written.len > 0);
             return written;
         }
 
@@ -2684,6 +3124,17 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.listing == null or wait.answer == .characters_page);
             assert(wait.view == null or wait.answer == .admin_page);
             assert(wait.grouping == null or wait.answer == .groups_page);
+            assert(wait.contact_slot == null or wait.answer == .account_page);
+            // The page just written held an address or a token: it goes with its wait.
+            if (self.secret_len > 0) {
+                std.crypto.secureZero(u8, self.characters_buffer[0..self.secret_len]);
+                self.secret_len = 0;
+            }
+            if (wait.contact_slot) |slot| {
+                assert(self.contacts[slot].owned);
+                self.contacts[slot].owned = false;
+                self.freeContact(slot);
+            }
             if (wait.listing) |slot| {
                 assert(self.lists[slot].owned);
                 self.lists[slot].owned = false;
@@ -2734,6 +3185,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.accounts) |held| if (held.tag != null) return false;
             for (self.views) |held| if (held.tag != null) return false;
             for (self.groupings) |held| if (held.tag != null) return false;
+            for (self.contacts) |held| if (held.tag != null) return false;
             // A signing key fetch still out writes into the cache's buffer.
             if (self.cache.fetching) return false;
             return self.driver.finished();
@@ -2823,14 +3275,15 @@ fn listFailure(route: Route, user: session.UserId) Answer {
 fn methodAllowed(route: Route, method: http_request.Method) bool {
     const allowed = switch (route) {
         .login, .callback => method == .get,
-        .home, .characters, .account, .admin, .groups => method == .get or method == .head,
+        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy => method == .get or method == .head,
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => method == .post,
+        .set_contact, .remove_contact, .confirm_contact => method == .post,
     };
     // A 405 names exactly the methods the route takes.
     assert(allowed == listsMethod(allowedMethods(route), method));
     // Only the pages answer a HEAD: the others' answers have no body to leave out.
     assert(!allowed or method != .head or route == .home or route == .characters or
-        route == .account or route == .admin or route == .groups);
+        route == .account or route == .admin or route == .groups or route == .confirm_page or route == .privacy);
     return allowed;
 }
 
@@ -2854,13 +3307,14 @@ fn listsMethod(list: []const u8, method: http_request.Method) bool {
 fn allowedMethods(route: Route) []const u8 {
     const methods: []const u8 = switch (route) {
         .login, .callback => "GET",
-        .home, .characters, .account, .admin, .groups => "GET, HEAD",
+        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy => "GET, HEAD",
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => "POST",
+        .set_contact, .remove_contact, .confirm_contact => "POST",
     };
     // The form routes take only POST; every other route takes GET and never POST.
     const posted = route == .logout or route == .choose_main or route == .remove_character or
         route == .label_character or route == .save_account or route == .save_leave or route == .admin_form or
-        route == .group_change;
+        route == .group_change or route == .set_contact or route == .remove_contact or route == .confirm_contact;
     assert(listsMethod(methods, .get) != posted);
     assert(listsMethod(methods, .post) == posted);
     return methods;
@@ -2880,6 +3334,7 @@ const page_start = html.markup(
 );
 const page_logged_out = html.markup(
     \\<p><a href="/login">Log in with EVE Online</a></p>
+    \\<p><a href="/privacy">Privacy: what this site keeps about you</a></p>
     \\
 );
 const page_name_start = html.markup("<p>Logged in as <strong>");

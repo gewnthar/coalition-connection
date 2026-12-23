@@ -502,6 +502,9 @@ const Outbound = struct {
         };
         self.login.first_admins = config.first_admins;
         assert(self.login.first_admins.count <= cc.admin.first_admins_max);
+        // With email on, the account page offers a contact email, queued under this cap.
+        self.login.mail_daily_max = if (config.mail.service == .none) 0 else config.mail.daily_max;
+        assert(self.login.mail_daily_max <= cc.constants.mail_daily_limit);
         self.valkey_password = try readSecret("Valkey password", &config.valkey_password_file, &self.valkey_password_bytes);
         cc.valkey.driver.checkPassword(self.valkey_password) catch |err| {
             std.log.err("Valkey password {s}: {t}", .{ config.valkey_password_file.path(), err });

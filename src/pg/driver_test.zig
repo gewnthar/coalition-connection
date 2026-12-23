@@ -256,13 +256,13 @@ test "postgres driver: the migrator runs as a job and brings the schema to the b
     try testing.expectEqual(Migrator.version_latest, f.schema);
 }
 
-test "postgres driver: a schema one step behind, as the groups left it, runs only the mail queue's step" {
+test "postgres driver: a schema one step behind, as the mail queue left it, runs only the contact email's step" {
     const Migrator = migrate.Migrator(&migrate.schema);
-    // The newest step is the mail queue's, on top of the groups' version 8.
+    // The newest step is the contact email's, on top of the mail queue's version 9.
     const mail = migrate.schema[migrate.schema.len - 1];
-    try testing.expectEqual(@as(u32, 9), mail.version);
-    try testing.expectEqualStrings(@import("../mail/queue.zig").schema_sql, mail.sql);
-    try testing.expectEqualStrings(@import("../storage/groups.zig").schema_sql, migrate.schema[migrate.schema.len - 2].sql);
+    try testing.expectEqual(@as(u32, 10), mail.version);
+    try testing.expectEqualStrings(@import("../users/contact.zig").schema_sql, mail.sql);
+    try testing.expectEqualStrings(@import("../mail/queue.zig").schema_sql, migrate.schema[migrate.schema.len - 2].sql);
     var f: Fixture = undefined;
     try f.setUp(1);
     defer f.tearDown();

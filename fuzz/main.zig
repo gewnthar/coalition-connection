@@ -89,6 +89,11 @@
 //!                  any order, dates good or out of range, and notes at and past each limit
 //!                  with a refused character, a broken byte or a bad escape, checked against
 //!                  a model, with every outcome required to come up (see fuzz/leave_form.zig).
+//!   contact_form   the contact email's forms: addresses from pieces at and past each limit,
+//!                  with a refused byte, a second @, a space, a dot out of place or a bad
+//!                  escape, and tokens cut, lengthened or with a byte or spare bits wrong,
+//!                  checked against a model, with every outcome required to come up (see
+//!                  fuzz/contact_form.zig).
 //!   group_text     a group's name and a description or note: pieces with spaces, wide and
 //!                  refused characters and broken bytes, at and past each limit, checked
 //!                  against a model, with every outcome required to come up (see
@@ -126,6 +131,7 @@ const sso_keys_fuzz = @import("sso_keys.zig");
 const scram_fuzz = @import("scram.zig");
 const login_wait_fuzz = @import("login_wait.zig");
 const leave_form_fuzz = @import("leave_form.zig");
+const contact_form_fuzz = @import("contact_form.zig");
 const group_text_fuzz = @import("group_text.zig");
 const user_query_fuzz = @import("user_query.zig");
 const user_rows_fuzz = @import("user_rows.zig");
@@ -1191,6 +1197,7 @@ pub fn main() FuzzError!void {
     try scram_fuzz.run(seed);
     try login_wait_fuzz.run(seed);
     try leave_form_fuzz.run(seed);
+    try contact_form_fuzz.run(seed);
     try group_text_fuzz.run(seed);
     try user_query_fuzz.run(seed);
     try user_rows_fuzz.run(seed);

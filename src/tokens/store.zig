@@ -56,11 +56,14 @@ pub const schema_sql = std.fmt.comptimePrint(
     seal.nonce_length, seal.tag_length, seal.token_size_max,
 });
 
-/// Every key ID some token row or queued email is sealed under (src/mail/queue.zig): at
-/// most 256, one per int2 the tables take, since UNION drops repeats. An email past its
-/// give-up time is never opened again, only deleted, so its key doesn't count.
+/// Every key ID some token row, queued email (src/mail/queue.zig) or contact address
+/// (src/users/contact.zig) is sealed under: at most 256, one per int2 the tables take,
+/// since UNION drops repeats. An email past its give-up time is never opened again, only
+/// deleted, so its key doesn't count; nor does a pending address whose link has ended.
 pub const KeysInUse = query.Statement(
-    "SELECT DISTINCT key_id FROM esi_tokens UNION SELECT key_id FROM mail_queue WHERE give_up_at > now()",
+    "SELECT DISTINCT key_id FROM esi_tokens UNION SELECT key_id FROM mail_queue WHERE give_up_at > now() " ++
+        "UNION SELECT confirmed_key_id FROM contact_addresses WHERE confirmed_key_id IS NOT NULL " ++
+        "UNION SELECT pending_key_id FROM contact_addresses WHERE pending_ends_at > now()",
     &.{},
     &.{.int2},
 );
