@@ -1146,7 +1146,7 @@ test "login: a login stores its refresh token sealed, one row per character, rep
     try testing.expect(f.exchangesWiped());
 }
 
-// The reply's parsing is pinned by login.zig's tokenFields test; this one shows each such
+// The reply's parsing is pinned by sso/token_endpoint.zig's tokenFields test; this one shows each such
 // reply ends the login before it links.
 test "login: a reply without one refresh token is answered 503, linking and storing nothing" {
     var f: Fixture = undefined;

@@ -22,6 +22,7 @@
 //!   jwt.zig: the access token's signature and claim checks (roadmap core 19).
 //!   json.zig: the bounded JSON reader jwt.zig reads the token's header and claims with.
 //!   keys.zig: EVE's signing keys, cached, and when to fetch them again (roadmap core 19).
+//!   token_endpoint.zig: requests to EVE's token endpoint and the checks on its replies.
 //!
 //! Status: the redirect and the token checks are built, and the login routes that use them
 //! (/login, the callback and its token exchange) are in src/live/login.zig; storing tokens
@@ -35,6 +36,7 @@ pub const authorize = @import("authorize.zig");
 pub const jwt = @import("jwt.zig");
 pub const json = @import("json.zig");
 pub const keys = @import("keys.zig");
+pub const token_endpoint = @import("token_endpoint.zig");
 /// Fixed keys and tokens, for the JWT tests and its fuzz target.
 pub const jwt_vectors = @import("jwt_vectors.zig");
 
@@ -48,6 +50,7 @@ test {
     _ = jwt;
     _ = json;
     _ = keys;
+    _ = token_endpoint;
 }
 
 test "sso: stub compiles and its limits are set" {

@@ -19,10 +19,12 @@
 //!   token_keys_max: keys in the key file, the current one and the previous one.
 //!
 //!   token_sweep_rows_max, token_sweep_interval_ns: the re-encrypt sweep's batches.
+//!   token_refreshes_max, token_refresh_request_size_max: refreshes in flight at EVE.
 //!
 //! The rows live in Postgres (store.zig, migration 2). Before serving, the server checks
 //! them against the key file (check.zig); while serving, the re-encrypt sweep moves rows
-//! off the previous key (sweep.zig).
+//! off the previous key (sweep.zig). Before an ESI read, a character's token is refreshed
+//! at EVE and the new one sealed (refresh.zig).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -33,6 +35,7 @@ pub const seal = @import("seal.zig");
 pub const store = @import("store.zig");
 pub const check = @import("check.zig");
 pub const sweep = @import("sweep.zig");
+pub const refresh = @import("refresh.zig");
 
 pub const Keys = keys.Keys;
 pub const Sealed = seal.Sealed;
@@ -78,4 +81,5 @@ test {
     _ = store;
     _ = check;
     _ = sweep;
+    _ = refresh;
 }
