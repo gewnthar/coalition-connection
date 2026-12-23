@@ -49,7 +49,7 @@ pub const KeySet = std.bit_set.Static(256);
 pub const rows_max: u32 = 256;
 
 pub const Error = store.RowError || query.Error || error{
-    /// A token row is sealed under a key the key file doesn't hold.
+    /// A token row or a queued email is sealed under a key the key file doesn't hold.
     KeyInUseMissing,
     /// A key the file holds has no check value, on a database that isn't a fresh install.
     KeyCheckMissing,

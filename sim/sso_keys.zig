@@ -358,7 +358,7 @@ fn submitRequest(wl: *Workload) Error!void {
     const slot = wl.pool.slots[wl.pool.last];
     const owned = switch (wl.driver.owners[wl.pool.last]) {
         .request => |owner| owner == tag,
-        .free, .keys => false,
+        .free, .keys, .mail => false,
     };
     if (!slot.busy or !owned) return error.InvariantBroken;
     w.open[index] = slot.result;

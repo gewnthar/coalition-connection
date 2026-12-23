@@ -327,6 +327,86 @@ pub const outgoing_dns_results_max: u32 = 64;
 /// encrypts a flush into a single record.
 pub const outgoing_tls_buffer_size: u32 = std.crypto.tls.max_ciphertext_record_len;
 
+// ---- Email ---------------------------------------------------------------------------
+
+/// The longest recipient address. Reason: an address in a mail path is at most 254 bytes
+/// (RFC 5321, 4.5.3.1.3, less the angle brackets).
+pub const mail_recipient_size_max: u32 = 254;
+
+/// The longest subject. Reason: decided with the queue; a subject longer than a mail app
+/// shows in one line is cut off there anyway.
+pub const mail_subject_size_max: u32 = 120;
+
+/// The longest text. Reason: decided with the queue; a confirmation, a notice or an
+/// alert is a few hundred bytes, and 8 KiB leaves room for a leader's message.
+pub const mail_text_size_max: u32 = 8 * 1024;
+
+/// One message as it is sealed: the recipient's length byte and bytes, the subject's
+/// length byte and bytes, the text's two length bytes and bytes (src/mail/message.zig).
+pub const mail_message_size_max: u32 = 1 + mail_recipient_size_max + 1 + mail_subject_size_max + 2 + mail_text_size_max;
+
+/// Rows the queue holds at once. Reason: decided with the queue; at the most a day's cap
+/// many times over, so a full queue means the service has been down for days.
+pub const mail_queue_rows_max: u32 = 4096;
+
+/// Emails one person may be sent a day (UTC). Reason: decided with the queue; a
+/// confirmation, a few notices and alerts, and no way to flood one inbox.
+pub const mail_per_user_daily_max: u32 = 10;
+
+/// The install's daily cap when the config names none. Reason: Brevo's free plan sends
+/// 300 emails a day.
+pub const mail_daily_default: u32 = 300;
+
+/// The largest daily cap the config may set. Reason: far above any coalition's need, and
+/// small enough that counts stay well inside an int4.
+pub const mail_daily_limit: u32 = 100_000;
+
+/// Mail requests in the outgoing pool at once. Reason: the pool is shared with logins,
+/// so a slow mail service may hold at most two of its four workers.
+pub const mail_requests_max: u32 = 2;
+
+/// How often the mail sweep looks for due rows when it has nothing to write back.
+/// Reason: a confirmation should arrive within seconds; one indexed query every five
+/// seconds costs Postgres nothing.
+pub const mail_sweep_interval_ns: u64 = 5 * std.time.ns_per_s;
+
+/// Tries a message gets: the first, then one after each of `mail_retry_minutes`.
+pub const mail_tries_max: u8 = 5;
+
+/// Minutes from each try to the next when the service doesn't answer, answers 429 or
+/// answers 5xx. Reason: decided with the queue; spreads four retries over about 2.6 hours.
+pub const mail_retry_minutes = [mail_tries_max - 1]u32{ 1, 5, 30, 120 };
+
+/// Hours from queueing to giving up. Reason: every retry fits well inside it, with an
+/// hour's wait for credits or a refused key on top; a message a day late is no use, and
+/// no queued row outlives a key rotation by more than this (docs/architecture.md, "Email").
+pub const mail_give_up_hours: u32 = 24;
+
+/// Seconds an idempotency key is used for. Reason: Brevo remembers a key for 15 minutes,
+/// so a try later than that gets a new key.
+pub const mail_idempotency_seconds: u32 = 15 * 60;
+
+/// Seconds a message waits when Brevo answers not_enough_credits, and sending pauses
+/// when it refuses the key (401 or 403). Reason: decided with the queue.
+pub const mail_wait_seconds: u32 = 60 * 60;
+
+/// The longest sender name. Reason: a display name longer than this is cut off in every
+/// mail app.
+pub const mail_sender_name_size_max: u32 = 64;
+
+/// The longest API key. Reason: a Brevo key is under 100 characters.
+pub const mail_api_key_size_max: u32 = 128;
+
+/// One mail request, headers and JSON body. Reason: the body holds the text twice, once
+/// as JSON (each byte at most two) and once as escaped HTML (each byte at most six), with
+/// the subject, the addresses and the sender's name escaped at most six to a byte; 72 KiB
+/// covers that, checked at compile time in src/mail/brevo.zig.
+pub const mail_request_size_max: u32 = 72 * 1024;
+
+/// One reply from the mail service. Reason: its answers are a few hundred bytes of JSON
+/// and headers; a longer one is refused as too large and tried again.
+pub const mail_reply_size_max: u32 = 4 * 1024;
+
 // ---- HTTP and live updates -----------------------------------------------------------
 
 /// Client connections (pages and websockets). Reason: nginx sits in front; this bounds
@@ -714,9 +794,9 @@ pub const admin_views_max: u32 = 4;
 /// src/live/login.zig checks it at compile time.
 pub const admin_view_size_max: u32 = 80 * 1024;
 
-/// Fields in the config file. Reason: the file holds two today; 16 leaves room for later
-/// settings and bounds what the ZON parser is given.
-pub const config_fields_max: u32 = 16;
+/// Fields in the config file. Reason: the file holds seventeen with email set up; 24
+/// leaves room for later settings and bounds what the ZON parser is given.
+pub const config_fields_max: u32 = 24;
 
 /// Longest path of a file the config names (a secret, the CA bundle). Reason: the paths
 /// the units mount are under 64 bytes; 255 leaves room and keeps each copy in the config
@@ -1025,6 +1105,11 @@ pub const memory_table = [_]MemoryRow{
         .size = outgoing_tls_buffer_size,
     },
     .{
+        .name = "Mail request and reply, one each per mail request in flight",
+        .count = mail_requests_max,
+        .size = mail_request_size_max + mail_reply_size_max,
+    },
+    .{
         .name = "System CA bundle, read once for the outgoing workers",
         .count = 1,
         .size = outgoing_ca_bundle_bytes_max,
@@ -1186,6 +1271,10 @@ pub const sim_completion_delay_ticks_max: u32 = 16;
 pub const fuzz_iterations_max: u32 = 100_000;
 
 comptime {
+    assert(mail_requests_max >= 1 and mail_requests_max < outgoing_workers_max);
+    assert(mail_daily_default >= 1 and mail_daily_default <= mail_daily_limit);
+    assert(mail_message_size_max <= std.math.maxInt(u16));
+    assert(mail_text_size_max <= std.math.maxInt(u16));
     assert(characters_max >= users_max);
     assert(characters_per_user_max <= characters_max);
     assert(groups_per_user_max <= groups_max);
@@ -1482,6 +1571,7 @@ test "constants: the real memory table counts every planned buffer" {
         live_events_backlog_bytes_max +
         @as(u64, esi_requests_in_flight_max) * esi_response_size_max +
         @as(u64, outgoing_workers_max) * 4 * outgoing_tls_buffer_size +
+        @as(u64, mail_requests_max) * (mail_request_size_max + mail_reply_size_max) +
         outgoing_ca_bundle_bytes_max +
         connections * login_wait_size_max +
         @as(u64, valkey_commands_max) * login_command_size_max +
@@ -1502,6 +1592,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 29), rows);
+    try std.testing.expectEqual(@as(u32, 30), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

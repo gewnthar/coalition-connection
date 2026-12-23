@@ -56,8 +56,12 @@
 //! (4294967295) is refused; the server also refuses the kernel's overflow user at startup
 //! (src/overflow_user.zig), since every unmapped user shows as that one.
 //!
-//! Every field is required but `first_admins`, and unknown fields are refused, so a typo
-//! can't silently fall back to a default. `first_admins` names the characters whose person
+//! Every field is required but `first_admins` and the mail fields, and unknown fields are
+//! refused, so a typo can't silently fall back to a default. Email is off unless
+//! `mail_service` names a service ("brevo"); then `mail_sender_address`,
+//! `mail_sender_name` and `mail_api_key_file` (the file holding the service's API key) are
+//! required, and `mail_daily_max` (the most emails the install sends a day, 300 unless
+//! set) may be set. With email off, none of them may be set. `first_admins` names the characters whose person
 //! holds every admin permission until permissions come from groups: their IDs in one
 //! string, separated by commas ("2112625428, 95465499"), at most
 //! `admin_first_admins_max` of them. Without it, or with "", nobody is an admin.
@@ -82,6 +86,7 @@ const assert = std.debug.assert;
 const linux = std.os.linux;
 const constants = @import("constants.zig");
 const admin = @import("admin/root.zig");
+const mail = @import("mail/root.zig");
 const authorize = @import("sso/authorize.zig");
 
 const file_size_max = constants.config_file_size_max;
@@ -172,6 +177,20 @@ pub const ParseError = error{
     PostgresPasswordFileInvalid,
     /// The same, for the token key's file path.
     TokenKeyFileInvalid,
+    /// `mail_service` is neither "none" nor "brevo".
+    MailServiceUnknown,
+    /// Another mail field is set while `mail_service` is "none" or left out, so the file
+    /// says email is off and set up at once.
+    MailSettingsWithoutService,
+    /// The sender's address isn't one an email may be sent to (src/mail/message.zig).
+    MailSenderAddressInvalid,
+    /// The sender's name is empty, longer than `mail_sender_name_size_max`, or holds a
+    /// control character.
+    MailSenderNameInvalid,
+    /// The same as the other file paths, for the mail service's API key file.
+    MailApiKeyFileInvalid,
+    /// A daily cap of 0, or over `mail_daily_limit`.
+    MailDailyMaxInvalid,
 } || authorize.SettingsError || admin.FirstAdminsError;
 
 pub const LoadError = ReadError || ParseError || error{OutOfMemory};
@@ -216,6 +235,8 @@ pub const Config = struct {
     /// The first admins (src/admin/root.zig): characters whose person holds every admin
     /// permission. None unless the file names some.
     first_admins: admin.FirstAdmins,
+    /// Email (src/mail/): off unless the file names a service.
+    mail: Mail,
 
     pub fn socketPath(self: *const Config) []const u8 {
         assert(self.socket_path_len > 0);
@@ -233,6 +254,30 @@ pub const Config = struct {
         assert(self.eve_callback_url_len > "https://".len);
         assert(self.eve_callback_url_len <= callback_url_max);
         return self.eve_callback_url_bytes[0..self.eve_callback_url_len];
+    }
+};
+
+/// The mail settings. With `service` none, every other field is empty.
+pub const Mail = struct {
+    service: mail.Service = .none,
+    sender_address_bytes: [mail.message.recipient_size_max]u8 = @splat(0),
+    sender_address_len: u8 = 0,
+    sender_name_bytes: [constants.mail_sender_name_size_max]u8 = @splat(0),
+    sender_name_len: u8 = 0,
+    api_key_file: ?FilePath = null,
+    /// The most emails the install sends a day.
+    daily_max: u32 = constants.mail_daily_default,
+
+    pub fn senderAddress(self: *const Mail) []const u8 {
+        assert(self.service != .none);
+        assert(self.sender_address_len >= 3);
+        return self.sender_address_bytes[0..self.sender_address_len];
+    }
+
+    pub fn senderName(self: *const Mail) []const u8 {
+        assert(self.service != .none);
+        assert(self.sender_name_len > 0);
+        return self.sender_name_bytes[0..self.sender_name_len];
     }
 };
 
@@ -263,6 +308,11 @@ const FileFields = struct {
     postgres_password_file: []const u8,
     token_key_file: []const u8,
     first_admins: []const u8 = "",
+    mail_service: []const u8 = "none",
+    mail_sender_address: []const u8 = "",
+    mail_sender_name: []const u8 = "",
+    mail_api_key_file: []const u8 = "",
+    mail_daily_max: ?u32 = null,
 };
 
 /// Reads and parses the config file at `path`, using `startup` for the file buffer and the
@@ -685,6 +735,35 @@ fn findControl(bytes: []const u8) ?u32 {
     return null;
 }
 
+/// Checks the mail fields: all empty with no service, all set and valid with one.
+fn checkMail(fields: *const FileFields) ParseError!Mail {
+    const service = std.meta.stringToEnum(mail.Service, fields.mail_service) orelse return error.MailServiceUnknown;
+    if (service == .none) {
+        const others_set = fields.mail_sender_address.len > 0 or fields.mail_sender_name.len > 0 or
+            fields.mail_api_key_file.len > 0 or fields.mail_daily_max != null;
+        if (others_set) return error.MailSettingsWithoutService;
+        return .{};
+    }
+    // The sender's parts pass the same checks as a message's address and subject.
+    const probe: mail.Message = .{ .recipient = fields.mail_sender_address, .subject = fields.mail_sender_name, .text = "-" };
+    probe.check() catch |err| return switch (err) {
+        error.RecipientInvalid => error.MailSenderAddressInvalid,
+        error.SubjectInvalid, error.TextInvalid => error.MailSenderNameInvalid,
+    };
+    if (fields.mail_sender_name.len > constants.mail_sender_name_size_max) return error.MailSenderNameInvalid;
+    const key_file = filePath(fields.mail_api_key_file) orelse return error.MailApiKeyFileInvalid;
+    const daily_max = fields.mail_daily_max orelse constants.mail_daily_default;
+    if (daily_max == 0 or daily_max > constants.mail_daily_limit) return error.MailDailyMaxInvalid;
+    var settings: Mail = .{ .service = service, .api_key_file = key_file, .daily_max = daily_max };
+    settings.sender_address_len = @intCast(fields.mail_sender_address.len);
+    @memcpy(settings.sender_address_bytes[0..settings.sender_address_len], fields.mail_sender_address);
+    settings.sender_name_len = @intCast(fields.mail_sender_name.len);
+    @memcpy(settings.sender_name_bytes[0..settings.sender_name_len], fields.mail_sender_name);
+    assert(std.mem.eql(u8, settings.senderAddress(), fields.mail_sender_address));
+    assert(std.mem.eql(u8, settings.senderName(), fields.mail_sender_name));
+    return settings;
+}
+
 /// Checks each field against its limit and copies the strings out of the parser's memory.
 fn check(fields: FileFields) ParseError!Config {
     try checkSocketPath(fields.socket_path);
@@ -700,6 +779,7 @@ fn check(fields: FileFields) ParseError!Config {
     const postgres_file = filePath(fields.postgres_password_file) orelse return error.PostgresPasswordFileInvalid;
     const key_file = filePath(fields.token_key_file) orelse return error.TokenKeyFileInvalid;
     const first_admins = try admin.FirstAdmins.parse(fields.first_admins);
+    const mail_settings = try checkMail(&fields);
 
     const path = fields.socket_path;
     var config: Config = .{
@@ -718,6 +798,7 @@ fn check(fields: FileFields) ParseError!Config {
         .postgres_password_file = postgres_file,
         .token_key_file = key_file,
         .first_admins = first_admins,
+        .mail = mail_settings,
     };
     @memcpy(config.socket_path_bytes[0..path.len], path);
     @memcpy(config.eve_client_id_bytes[0..fields.eve_client_id.len], fields.eve_client_id);
@@ -802,6 +883,31 @@ test "config: a valid file parses to its values" {
     try testing.expectEqualStrings("/run/coalition-connection/app.sock", config.socketPath());
     try testing.expectEqual(@as(u32, 1024), config.connections_max);
     try testing.expectEqual(@as(linux.uid_t, 101), config.proxy_user);
+}
+
+test "config: email is off by default, and set up only as a whole" {
+    const off = try parseTest(valid_source);
+    try testing.expectEqual(mail.Service.none, off.mail.service);
+    try testing.expectEqual(@as(?FilePath, null), off.mail.api_key_file);
+    const head = ".{ .socket_path = \"/run/app.sock\", .connections_max = 1, .proxy_user = 101, " ++ test_rest;
+    const service = ", .mail_service = \"brevo\", .mail_sender_name = \"Auth\", .mail_api_key_file = \"/run/secrets/mail-api-key\"";
+    const on = try parseTest(head ++ service ++ ", .mail_sender_address = \"auth@example.org\" }");
+    try testing.expectEqual(mail.Service.brevo, on.mail.service);
+    try testing.expectEqualStrings("auth@example.org", on.mail.senderAddress());
+    try testing.expectEqualStrings("Auth", on.mail.senderName());
+    try testing.expectEqualStrings("/run/secrets/mail-api-key", on.mail.api_key_file.?.path());
+    try testing.expectEqual(@as(u32, 300), on.mail.daily_max);
+    const capped = try parseTest(head ++ service ++ ", .mail_sender_address = \"a@b\", .mail_daily_max = 50 }");
+    try testing.expectEqual(@as(u32, 50), capped.mail.daily_max);
+    const address = ", .mail_sender_address = \"auth@example.org\"";
+    try testing.expectError(error.MailServiceUnknown, parseTest(head ++ ", .mail_service = \"smtp\" }"));
+    try testing.expectError(error.MailSettingsWithoutService, parseTest(head ++ address ++ " }"));
+    try testing.expectError(error.MailSettingsWithoutService, parseTest(head ++ ", .mail_daily_max = 5 }"));
+    try testing.expectError(error.MailSenderAddressInvalid, parseTest(head ++ service ++ ", .mail_sender_address = \"auth\" }"));
+    try testing.expectError(error.MailSenderNameInvalid, parseTest(head ++ ", .mail_service = \"brevo\", .mail_sender_name = \"\", .mail_api_key_file = \"/k\"" ++ address ++ " }"));
+    try testing.expectError(error.MailApiKeyFileInvalid, parseTest(head ++ ", .mail_service = \"brevo\", .mail_sender_name = \"A\", .mail_api_key_file = \"k\"" ++ address ++ " }"));
+    try testing.expectError(error.MailDailyMaxInvalid, parseTest(head ++ service ++ address ++ ", .mail_daily_max = 0 }"));
+    try testing.expectError(error.MailDailyMaxInvalid, parseTest(head ++ service ++ address ++ ", .mail_daily_max = 100001 }"));
 }
 
 test "config: the first admins are optional, empty by default, and checked by name" {

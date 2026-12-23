@@ -52,6 +52,11 @@ pub const Kind = enum(u8) {
     check = 0,
     /// A character's ESI refresh token.
     esi_refresh = 1,
+    /// A queued email asking a pilot to confirm their contact address (src/mail/). Each
+    /// kind of queued email has a kind here of its own, from 16 up, bound to the user ID in
+    /// place of a character ID, so a queued message never opens as a token or as another
+    /// kind of message, and no token opens as a message.
+    mail_contact_confirm = 16,
 };
 
 /// A token sealed under one key: what a row stores.
@@ -185,19 +190,58 @@ fn sealUnder(
     assert(keys.find(key_id) != null);
     if (token.len == 0) return error.TokenEmpty;
     if (token.len > token_size_max) return error.TokenTooLong;
-    const key = keys.find(key_id).?;
-    var nonce: [nonce_length]u8 = undefined;
-    try io_instance.randomBytes(&nonce);
-    const ad = associatedData(keys, version, key_id, kind, character_id);
     out.* = .{
         .version = version,
         .key_id = key_id,
-        .nonce = nonce,
+        .nonce = undefined,
         .tag = undefined,
         .ciphertext = @splat(0),
         .len = @intCast(token.len),
     };
-    Aead.encrypt(out.ciphertext[0..token.len], &out.tag, token, &ad, nonce, key.*);
+    try sealParts(IO, io_instance, keys, key_id, kind, character_id, token, &out.nonce, &out.tag, out.ciphertext[0..token.len]);
+}
+
+/// Seals `plaintext` of `kind` for `subject_id` under the current key into caller-owned
+/// parts, for values longer than a token (a queued email, src/mail/). `ciphertext` is as
+/// long as `plaintext`. Returns the key ID it sealed under. Token kinds go through `seal`.
+pub fn sealBytes(
+    comptime IO: type,
+    io_instance: *IO,
+    keys: *const Keys,
+    kind: Kind,
+    subject_id: u64,
+    plaintext: []const u8,
+    nonce: *[nonce_length]u8,
+    tag: *[tag_length]u8,
+    ciphertext: []u8,
+) SealError!u8 {
+    assert(kind != .check and kind != .esi_refresh);
+    assert(ciphertext.len == plaintext.len);
+    if (plaintext.len == 0) return error.TokenEmpty;
+    const key_id = keys.current();
+    try sealParts(IO, io_instance, keys, key_id, kind, subject_id, plaintext, nonce, tag, ciphertext);
+    assert(keys.find(key_id) != null);
+    return key_id;
+}
+
+fn sealParts(
+    comptime IO: type,
+    io_instance: *IO,
+    keys: *const Keys,
+    key_id: u8,
+    kind: Kind,
+    subject_id: u64,
+    plaintext: []const u8,
+    nonce: *[nonce_length]u8,
+    tag: *[tag_length]u8,
+    ciphertext: []u8,
+) SealError!void {
+    assert(plaintext.len > 0 and ciphertext.len == plaintext.len);
+    assert(keys.find(key_id) != null);
+    const key = keys.find(key_id).?;
+    try io_instance.randomBytes(nonce);
+    const ad = associatedData(keys, version, key_id, kind, subject_id);
+    Aead.encrypt(ciphertext, tag, plaintext, &ad, nonce.*, key.*);
 }
 
 /// Opens `stored` as a token of `kind` for `character_id` into `out`. On any error `out`
@@ -208,23 +252,37 @@ pub fn open(keys: *const Keys, stored: Stored, kind: Kind, character_id: u64, ou
     // Wiped first, so no byte of an earlier token survives past this token's length.
     out.wipe();
     errdefer out.wipe();
+    const len = try openBytes(keys, stored, kind, character_id, &out.bytes);
+    out.len = @intCast(len);
+}
+
+/// Opens `stored` as a value of `kind` for `subject_id` into `out`, returning its length;
+/// a ciphertext longer than `out` is `error.CiphertextLengthWrong`. On any error the part
+/// of `out` that decryption may have written is wiped.
+pub fn openBytes(keys: *const Keys, stored: Stored, kind: Kind, subject_id: u64, out: []u8) OpenError!u32 {
+    assert(keys.count >= 1);
+    assert(out.len > 0 and out.len <= std.math.maxInt(u32));
     if (stored.version != version) return error.VersionUnknown;
     const key = keys.find(stored.key_id) orelse return error.KeyUnknown;
     if (stored.nonce.len != nonce_length) return error.NonceLengthWrong;
     if (stored.tag.len != tag_length) return error.TagLengthWrong;
     const len = stored.ciphertext.len;
-    if (len == 0 or len > token_size_max) return error.CiphertextLengthWrong;
+    if (len == 0 or len > out.len) return error.CiphertextLengthWrong;
 
-    const ad = associatedData(keys, stored.version, stored.key_id, kind, character_id);
-    try Aead.decrypt(
-        out.bytes[0..len],
+    const ad = associatedData(keys, stored.version, stored.key_id, kind, subject_id);
+    Aead.decrypt(
+        out[0..len],
         stored.ciphertext,
         stored.tag[0..tag_length].*,
         &ad,
         stored.nonce[0..nonce_length].*,
         key.*,
-    );
-    out.len = @intCast(len);
+    ) catch {
+        std.crypto.secureZero(u8, out[0..len]);
+        return error.AuthenticationFailed;
+    };
+    assert(len <= out.len);
+    return @intCast(len);
 }
 
 /// Opens `stored` under whichever key it names and seals it again under the current key:

@@ -29,7 +29,8 @@ pub const Backend = struct {
 
     /// ParseComplete, BindComplete and a RowDescription of `oids`, all binary.
     pub fn head(self: *Backend, comptime oids: []const i32) void {
-        var body: [2 + 8 * 19]u8 = undefined;
+        var body: [2 + 16 * 19]u8 = undefined;
+        assert(oids.len <= 16);
         var at: u32 = 2;
         std.mem.writeInt(i16, body[0..2], @intCast(oids.len), .big);
         for (oids) |oid| {

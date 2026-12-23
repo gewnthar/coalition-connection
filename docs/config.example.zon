@@ -3,7 +3,7 @@
 // leave this file 0664, so run it from a copy only you can write; README.md shows how,
 // with the socket moved to a directory of your own. `zig build test` starts the server
 // on such a copy of this file, so it is always one the server accepts. Every field is
-// required but first_admins, and unknown fields are refused; src/config.zig has the limits.
+// required but first_admins and the mail fields, and unknown fields are refused; src/config.zig has the limits.
 .{
     // The local socket nginx reaches, where the server listens. Its directory must be
     // owned by the server's user or root, writable by neither group nor others (so not
@@ -41,4 +41,12 @@
     // /admin/, as their character IDs in one string, separated by commas
     // ("2112625428, 95465499"), at most 16. Leave it out, or empty, for none.
     .first_admins = "",
+    // Email, off unless mail_service names a service. To send through Brevo, set all of
+    // these (deploy/README.md shows how to add the API key's secret); mail_daily_max is
+    // the most emails the install sends a day, 300 unless set (Brevo's free plan).
+    // .mail_service = "brevo",
+    // .mail_sender_address = "auth@example.org",
+    // .mail_sender_name = "Example Auth",
+    // .mail_api_key_file = "/run/secrets/mail-api-key",
+    // .mail_daily_max = 300,
 }
