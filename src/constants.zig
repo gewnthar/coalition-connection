@@ -297,7 +297,7 @@ pub const permissions_max: u32 = 512;
 /// keeps the client polite toward a shared public API.
 pub const esi_requests_in_flight_max: u32 = 32;
 
-/// Largest single ESI response body. Reason: the biggest paged routes (assets, wallet
+/// Largest single ESI reply, head and body. Reason: the biggest paged routes (assets, wallet
 /// journals) return up to 1,000 rows per page; 4 MiB holds one page with headroom.
 pub const esi_response_size_max: u32 = 4 * 1024 * 1024;
 
@@ -312,6 +312,52 @@ pub const esi_error_limit_floor: u32 = 10;
 /// Retries for one ESI request. Reason: a bounded retry loop; persistent failures go back
 /// to the scheduler instead of spinning.
 pub const esi_retries_max: u32 = 3;
+
+/// ESI requests open at once in the queue: waiting, out, or answered and not yet taken.
+/// Reason: bounds the queue's entries and their token and body copies; a full queue is an
+/// answer the caller gets at once, so a burst never grows memory.
+pub const esi_queue_open_max: u32 = 1_024;
+
+/// ESI requests in the outgoing pool at once. Reason: the pool has
+/// `outgoing_requests_max` slots; ESI never takes the last few, so logins, mail and the
+/// signing key fetch always find one.
+pub const esi_requests_out_max: u32 = 24;
+
+/// How long a request a pilot waits on may take from being queued. Reason: past this the
+/// page has given up, so the answer is no longer worth a slot.
+pub const esi_live_deadline_ns: u64 = 10 * std.time.ns_per_s;
+
+/// How long a background request may take from being queued. Reason: long enough to wait
+/// behind a burst of live requests, short enough that a stuck route is noticed.
+pub const esi_background_deadline_ns: u64 = 60 * std.time.ns_per_s;
+
+/// Live requests sent in a row before a waiting background one goes. Reason: live pages
+/// stay prompt while background reads still move under steady live load.
+pub const esi_live_streak_max: u32 = 3;
+
+/// Longest access token a request may carry. Reason: EVE's access tokens are signed JWTs
+/// of one to two kilobytes; 4 KiB leaves room for more claims.
+pub const esi_access_token_size_max: u32 = 4_096;
+
+/// Most IDs in one POST /characters/affiliation body. Reason: ESI's own limit.
+pub const esi_affiliation_ids_max: u32 = 1_000;
+
+/// Highest page number a paged ESI request may name. Reason: bounds the query string;
+/// the reads that page stay well below it.
+pub const esi_pages_max: u16 = 512;
+
+/// Largest ESI request, headers and body. Reason: an affiliation body of
+/// `esi_affiliation_ids_max` IDs of up to ten digits, and an access token in its header;
+/// src/esi/route.zig checks the worst case at compile time.
+pub const esi_request_size_max: u32 = 16 * 1024;
+
+/// The X-Compatibility-Date every ESI request sends. Reason: one date for the whole app,
+/// so ESI's answers keep the shape the parsers expect until it is moved on purpose.
+pub const esi_compatibility_date = "2026-11-19";
+
+/// The User-Agent every ESI request sends: the app's name, version and repository, as
+/// CCP asks. Reason: lets CCP reach the developer instead of blocking the app.
+pub const esi_user_agent = "coalition-connection/0.2.0-dev (+https://github.com/gewnthar/coalition-connection)";
 
 // ---- Outgoing HTTPS ------------------------------------------------------------------
 
@@ -1119,9 +1165,19 @@ pub const memory_table = [_]MemoryRow{
         .size = live_events_backlog_bytes_max,
     },
     .{
-        .name = "ESI response buffer, one per request in flight",
-        .count = esi_requests_in_flight_max,
+        .name = "ESI response buffer, one per request out",
+        .count = esi_requests_out_max,
         .size = esi_response_size_max,
+    },
+    .{
+        .name = "ESI request buffer, one per request out",
+        .count = esi_requests_out_max,
+        .size = esi_request_size_max,
+    },
+    .{
+        .name = "ESI queue entry's token and affiliation copies",
+        .count = esi_queue_open_max + esi_requests_out_max,
+        .size = esi_access_token_size_max + esi_affiliation_ids_max * @sizeOf(u32),
     },
     .{
         .name = "Outgoing TLS buffers, four per worker",
@@ -1301,6 +1357,12 @@ pub const fuzz_iterations_max: u32 = 100_000;
 
 comptime {
     assert(mail_requests_max >= 1 and mail_requests_max < outgoing_workers_max);
+    // ESI leaves a pool slot for the key fetch, mail and logins.
+    assert(esi_requests_out_max + mail_requests_max + 1 < outgoing_requests_max);
+    assert(esi_requests_out_max <= esi_queue_open_max);
+    assert(esi_live_deadline_ns < esi_background_deadline_ns);
+    assert(esi_live_streak_max >= 1);
+    assert(esi_queue_open_max + esi_requests_out_max <= std.math.maxInt(u16));
     assert(mail_daily_default >= 1 and mail_daily_default <= mail_daily_limit);
     assert(mail_message_size_max <= std.math.maxInt(u16));
     assert(mail_text_size_max <= std.math.maxInt(u16));
@@ -1603,7 +1665,9 @@ test "constants: the real memory table counts every planned buffer" {
         connections * @sizeOf(u16) +
         @as(u64, websocket_connections_max) * websocket_message_size_max +
         live_events_backlog_bytes_max +
-        @as(u64, esi_requests_in_flight_max) * esi_response_size_max +
+        @as(u64, esi_requests_out_max) * esi_response_size_max +
+        @as(u64, esi_requests_out_max) * esi_request_size_max +
+        @as(u64, esi_queue_open_max + esi_requests_out_max) * (esi_access_token_size_max + esi_affiliation_ids_max * @sizeOf(u32)) +
         @as(u64, outgoing_workers_max) * 4 * outgoing_tls_buffer_size +
         @as(u64, mail_requests_max) * (mail_request_size_max + mail_reply_size_max) +
         outgoing_ca_bundle_bytes_max +
@@ -1627,6 +1691,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 31), rows);
+    try std.testing.expectEqual(@as(u32, 33), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }
