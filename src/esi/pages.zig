@@ -9,9 +9,9 @@
 //! ends with `error.PagesChanged`. A caller treats what it was handed as one read only
 //! once `last` says the read is whole; a restart tells it to drop what it was handed.
 //!
-//! X-Pages: missing means one page; 0, unreadable or past `esi_pages_max` ends the read
-//! with `error.PagesInvalid` rather than hand over part of it as whole. A 304 for page 1
-//! without X-Pages counts the pages the caller stored with page 1's row.
+//! X-Pages: missing, 0, unreadable or past `esi_pages_max` ends the read with
+//! `error.PagesInvalid` rather than guess a count and hand over part of a read as whole.
+//! A 304 for page 1 without X-Pages counts the pages the caller stored with page 1's row.
 //!
 //! The read never calls the queue: it says which page to ask for next, and the caller
 //! queues it and brings back every answer it gets, error or not, exactly once, even after
@@ -32,7 +32,8 @@ pub const restarts_max = constants.esi_page_restarts_max;
 pub const last_modified_size_max = constants.esi_last_modified_size_max;
 
 pub const Error = error{
-    /// Page 1's X-Pages was 0, unreadable or past `pages_max`.
+    /// Page 1's X-Pages was missing, 0, unreadable or past `pages_max`, or a 304 had none
+    /// and the caller stored no count.
     PagesInvalid,
     /// The pages' Last-Modified still differed after `restarts_max` restarts.
     PagesChanged,
@@ -148,8 +149,9 @@ pub const Read = struct {
     fn first(read: *Read, response: *const answer.Response) ?Error {
         assert(read.pages == 0);
         assert(read.next_page == 1);
-        const fallback: u16 = if (response.status == 304 and read.stored_pages > 0) read.stored_pages else 1;
+        const fallback: u16 = if (response.status == 304) read.stored_pages else 0;
         const pages = if (response.headers.pages) |text| parsePages(text) orelse return error.PagesInvalid else fallback;
+        if (pages == 0) return error.PagesInvalid;
         read.pages = pages;
         read.next_page = 2;
         read.last_modified_len = 0;
@@ -264,9 +266,11 @@ test "pages: page 1 goes alone in the caller's lane, then the rest in the backgr
     try testing.expectEqual(@as(?Ask, null), read.next());
 }
 
-test "pages: a missing X-Pages is one page; 0, unreadable or too many end the read" {
+test "pages: a missing, 0, unreadable or too large X-Pages ends the read" {
     var one: Read = .init(.background, 0);
-    try expectHand(one.onAnswer(one.next().?, &reply(200, null, null)), true);
+    try expectHand(one.onAnswer(one.next().?, &reply(200, "1", null)), true);
+    var missing: Read = .init(.background, 3);
+    try testing.expectEqual(Verdict{ .failed = error.PagesInvalid }, missing.onAnswer(missing.next().?, &reply(200, null, lm_a)));
     for ([_][]const u8{ "0", "513", "", "1x", "-1", " 2", "100000", "65537" }) |text| {
         var read: Read = .init(.background, 0);
         try testing.expectEqual(Verdict{ .failed = error.PagesInvalid }, read.onAnswer(read.next().?, &reply(200, text, lm_a)));
@@ -285,7 +289,9 @@ test "pages: a 304 for page 1 counts the stored pages unless it names its own" {
     try expectHand(named.onAnswer(named.next().?, &reply(304, "2", lm_a)), false);
     try testing.expectEqual(@as(u16, 2), named.pages);
     var none: Read = .init(.live, 0);
-    try expectHand(none.onAnswer(none.next().?, &reply(304, null, lm_a)), true);
+    try testing.expectEqual(Verdict{ .failed = error.PagesInvalid }, none.onAnswer(none.next().?, &reply(304, null, lm_a)));
+    var one: Read = .init(.live, 1);
+    try expectHand(one.onAnswer(one.next().?, &reply(304, null, null)), true);
 }
 
 test "pages: a page from another version restarts the read without stored ETags, at most twice" {
