@@ -5,6 +5,7 @@ const assert = std.debug.assert;
 const testing = std.testing;
 const tls = @import("../net/tls.zig");
 const queue = @import("queue.zig");
+const route = @import("route.zig");
 
 const pending_max: u32 = 32;
 
@@ -48,6 +49,8 @@ const static = struct {
 fn fresh(room: u32) *Q {
     static.fake = .{ .room = room };
     static.q.init(&static.fake, &static.buffers);
+    // These tests are about the queue itself: no route here waits on a rate limit.
+    for (std.enums.values(route.Route)) |r| static.q.limits.assumeNoBucket(r);
     return &static.q;
 }
 
@@ -110,7 +113,7 @@ test "queue: at most out_max requests are out, however much room the pool has" {
     q.checkInvariants();
     // One answered and released frees one buffer, and one more goes.
     const length = static.fake.reply(0, ok_reply);
-    q.onDone(static.fake.tags[0], length);
+    q.onDone(static.fake.tags[0], length, q.last_now);
     const got = q.nextAnswer().?;
     const response = try got.result;
     try testing.expectEqualStrings("[42]", response.body);
@@ -160,7 +163,7 @@ test "queue: a reply after the deadline is dropped and its buffer freed" {
     try expectError(q, 3, error.DeadlinePassed);
     // Still out: the buffer stays until the pool hands it back.
     try testing.expectEqual(@as(u32, 1), q.out);
-    q.onDone(static.fake.tags[0], static.fake.reply(0, ok_reply));
+    q.onDone(static.fake.tags[0], static.fake.reply(0, ok_reply), q.last_now);
     try testing.expectEqual(@as(u32, 0), q.out);
     try testing.expectEqual(@as(u64, 1), q.counts.dropped);
     try testing.expect(q.nextAnswer() == null);
@@ -172,7 +175,7 @@ test "queue: a reply that comes before its answer is taken still waits for the c
     _ = try q.enqueue(live(3), 0);
     q.tick(1);
     q.tick(10 * s);
-    q.onDone(static.fake.tags[0], static.fake.reply(0, ok_reply));
+    q.onDone(static.fake.tags[0], static.fake.reply(0, ok_reply), q.last_now);
     // Dropped, though the caller hasn't taken its deadline answer yet.
     try testing.expectEqual(@as(u32, 1), q.out);
     try expectError(q, 3, error.DeadlinePassed);
@@ -189,14 +192,14 @@ test "queue: a caller that gave up gets no answer, wherever its request was" {
     q.cancel(waiting_out);
     q.checkInvariants();
     try testing.expectEqual(@as(u32, 0), q.open);
-    q.onDone(static.fake.tags[0], static.fake.reply(0, ok_reply));
+    q.onDone(static.fake.tags[0], static.fake.reply(0, ok_reply), q.last_now);
     try testing.expect(q.nextAnswer() == null);
     try testing.expectEqual(@as(u64, 1), q.counts.dropped);
     // Answered but not taken: cancelling drops the answer and frees the buffer.
     static.fake.room = 1;
     const answered = try q.enqueue(live(4), 2);
     q.tick(3);
-    q.onDone(static.fake.tags[1], static.fake.reply(1, ok_reply));
+    q.onDone(static.fake.tags[1], static.fake.reply(1, ok_reply), q.last_now);
     q.cancel(answered);
     q.cancel(answered);
     try testing.expect(q.nextAnswer() == null);
@@ -210,7 +213,7 @@ test "queue: a response carries its status, body and headers, and the request is
     _ = try q.enqueue(live(5), 0);
     q.tick(1);
     const request = static.fake.requests[0];
-    q.onDone(static.fake.tags[0], static.fake.reply(0, "HTTP/1.1 304 Not Modified\r\nETag: \"e\"\r\nX-Ratelimit-Group: g\r\nContent-Length: 0\r\n\r\n"));
+    q.onDone(static.fake.tags[0], static.fake.reply(0, "HTTP/1.1 304 Not Modified\r\nETag: \"e\"\r\nX-Ratelimit-Group: g\r\nContent-Length: 0\r\n\r\n"), q.last_now);
     try testing.expect(std.mem.allEqual(u8, request.bytes, 0));
     const got = q.nextAnswer().?;
     try testing.expectEqual(@as(u64, 5), got.tag);
@@ -228,8 +231,9 @@ test "queue: pool and reply errors reach the caller by name" {
     _ = try q.enqueue(live(1), 0);
     _ = try q.enqueue(live(2), 0);
     q.tick(1);
-    q.onDone(static.fake.tags[0], error.Timeout);
-    q.onDone(static.fake.tags[1], static.fake.reply(1, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nab"));
+    // Too near the deadline for a retry, so the pool's error goes to the caller.
+    q.onDone(static.fake.tags[0], error.Timeout, 9 * s + s / 2);
+    q.onDone(static.fake.tags[1], static.fake.reply(1, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nab"), q.last_now);
     try expectError(q, 1, error.Timeout);
     try expectError(q, 2, error.BodyMalformed);
     try testing.expectEqual(@as(u32, 0), q.out);
@@ -253,29 +257,32 @@ test "queue: a stray or stale tag changes nothing" {
     _ = try q.enqueue(live(1), 0);
     q.tick(1);
     const tag = static.fake.tags[0];
-    q.onDone(tag & ~queue.tag_marker, error.Timeout);
-    q.onDone(tag + (1 << 16), error.Timeout);
-    q.onDone(queue.tag_marker | 0xffff, error.Timeout);
+    q.onDone(tag & ~queue.tag_marker, error.Timeout, q.last_now);
+    q.onDone(tag + (1 << 16), error.Timeout, q.last_now);
+    q.onDone(queue.tag_marker | 0xffff, error.Timeout, q.last_now);
     try testing.expectEqual(@as(u64, 3), q.counts.stray);
     try testing.expect(q.nextAnswer() == null);
-    q.onDone(tag, error.Timeout);
+    q.onDone(tag, error.Timeout, 9 * s + s / 2);
     try expectError(q, 1, error.Timeout);
-    q.onDone(tag, error.Timeout);
+    q.onDone(tag, error.Timeout, q.last_now);
     try testing.expectEqual(@as(u64, 4), q.counts.stray);
     // A ticket from before the entry was reused names nothing.
-    const ticket = try q.enqueue(live(2), 2);
+    const ticket = try q.enqueue(live(2), 10 * s);
     try testing.expectEqual(@as(queue.Generation, 1), ticket.generation);
     q.cancel(.{ .index = ticket.index, .generation = 0 });
     try testing.expectEqual(@as(u32, 1), q.open);
     q.checkInvariants();
 }
 
-test "queue: the token copy is wiped once the request is written, or when it is cancelled" {
+test "queue: the token copy is kept for a retry while the request lasts, and wiped when it ends" {
     const q = fresh(1);
     const sent = try q.enqueue(live(1), 0);
     const cancelled = try q.enqueue(live(2), 0);
     try testing.expect(!std.mem.allEqual(u8, &q.tokens[cancelled.index], 0));
     q.tick(1);
+    try testing.expect(!std.mem.allEqual(u8, &q.tokens[sent.index], 0));
+    q.onDone(static.fake.tags[0], error.Timeout, 9 * s + s / 2);
+    try expectError(q, 1, error.Timeout);
     try testing.expect(std.mem.allEqual(u8, &q.tokens[sent.index], 0));
     try testing.expect(!std.mem.allEqual(u8, &q.tokens[cancelled.index], 0));
     q.cancel(cancelled);
@@ -298,7 +305,7 @@ test "queue: a reply length past the buffer is named, not sliced" {
     const q = fresh(1);
     _ = try q.enqueue(live(1), 0);
     q.tick(1);
-    q.onDone(static.fake.tags[0], queue.response_size_max + 1);
+    q.onDone(static.fake.tags[0], queue.response_size_max + 1, q.last_now);
     try expectError(q, 1, error.ResponseTooLarge);
     try testing.expectEqual(@as(u32, 0), q.out);
 }
@@ -313,4 +320,102 @@ test "queue: enqueue moves the clock, so a lane's head always expires first" {
     try testing.expect(q.nextAnswer() == null);
     q.tick(16 * s);
     try expectError(q, 2, error.DeadlinePassed);
+}
+
+fn freshLimited(room: u32) *Q {
+    static.fake = .{ .room = room };
+    static.q.init(&static.fake, &static.buffers);
+    return &static.q;
+}
+
+fn backgroundCharacter(tag: u64) queue.Request {
+    return .{ .tag = tag, .lane = .background, .params = .{ .route = .wallet, .subject = 7, .token = "tok.en" } };
+}
+
+const unavailable = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+
+test "queue: a 5xx goes again after 1, 4 and 16 seconds in the background, its token written each time" {
+    const q = fresh(8);
+    _ = try q.enqueue(backgroundCharacter(1), 0);
+    q.tick(1);
+    const delays = [_]u64{ 1 * s, 4 * s, 16 * s };
+    var at: u64 = 1;
+    for (delays, 0..) |delay, sent| {
+        try testing.expect(std.mem.find(u8, static.fake.requests[sent].bytes, "Bearer tok.en") != null);
+        q.onDone(static.fake.tags[sent], static.fake.reply(@intCast(sent), unavailable), at);
+        try testing.expect(q.nextAnswer() == null);
+        try testing.expectEqual(@as(u32, 0), q.out);
+        q.tick(at + delay - 1);
+        try testing.expectEqual(@as(u32, @intCast(sent + 1)), static.fake.len);
+        at += delay;
+        q.tick(at);
+        try testing.expectEqual(@as(u32, @intCast(sent + 2)), static.fake.len);
+        q.checkInvariants();
+    }
+    q.onDone(static.fake.tags[3], static.fake.reply(3, unavailable), at);
+    const got = q.nextAnswer().?;
+    try testing.expectEqual(@as(u16, 503), (try got.result).status);
+    try testing.expectEqual(@as(u64, 3), q.counts.retried);
+    q.release(got.ticket);
+    q.checkInvariants();
+}
+
+test "queue: a live request is tried again once, after a second" {
+    const q = fresh(4);
+    _ = try q.enqueue(live(1), 0);
+    q.tick(1);
+    q.onDone(static.fake.tags[0], error.Timeout, 1);
+    q.tick(1 + s);
+    try testing.expectEqual(@as(u32, 2), static.fake.len);
+    q.onDone(static.fake.tags[1], error.Timeout, 1 + s);
+    try expectError(q, 1, error.Timeout);
+    try testing.expectEqual(@as(u64, 1), q.counts.retried);
+}
+
+test "queue: a retry keeps its place by deadline, ahead of later requests" {
+    const q = fresh(1);
+    _ = try q.enqueue(backgroundCharacter(1), 0);
+    q.tick(0);
+    _ = try q.enqueue(backgroundCharacter(2), 1);
+    q.onDone(static.fake.tags[0], static.fake.reply(0, unavailable), 1);
+    static.fake.room = 1;
+    q.tick(1 + s);
+    // The pool took one: the retry, though the second request was waiting first.
+    try testing.expectEqual(@as(u32, 2), static.fake.len);
+    try testing.expectEqual(@as(u64, 1), q.entries[static.fake.tags[1] & 0xffff].tag);
+    try testing.expectEqual(@as(u32, 2), q.lanes[@backingInt(queue.Lane.background)].len + q.out);
+    q.checkInvariants();
+}
+
+test "queue: an unknown route sends one request until its answer names the group, which a dropped answer still teaches" {
+    const q = freshLimited(8);
+    const first = try q.enqueue(backgroundCharacter(1), 0);
+    _ = try q.enqueue(backgroundCharacter(2), 0);
+    _ = try q.enqueue(live(3), 0);
+    q.tick(1);
+    // The first wallet request and the skills one go; the second wallet one waits behind the probe.
+    try testing.expectEqual(@as(u32, 2), static.fake.len);
+    try testing.expectEqual(@as(u64, 3), q.entries[static.fake.tags[0] & 0xffff].tag);
+    q.cancel(first);
+    q.onDone(static.fake.tags[1], static.fake.reply(1, "HTTP/1.1 200 OK\r\nX-Ratelimit-Group: wallet\r\nX-Ratelimit-Limit: 150/15m\r\nX-Ratelimit-Remaining: 148\r\nContent-Length: 0\r\n\r\n"), 2);
+    try testing.expectEqual(@as(u64, 1), q.counts.dropped);
+    q.tick(3);
+    try testing.expectEqual(@as(u32, 3), static.fake.len);
+    try testing.expectEqual(@as(u64, 2), q.entries[static.fake.tags[2] & 0xffff].tag);
+    q.checkInvariants();
+}
+
+test "queue: a 429 closes the bucket, and the request goes again once Retry-After passes" {
+    const q = freshLimited(8);
+    _ = try q.enqueue(backgroundCharacter(1), 0);
+    q.tick(1);
+    q.onDone(static.fake.tags[0], static.fake.reply(0, "HTTP/1.1 429 Too Many Requests\r\nX-Ratelimit-Group: wallet\r\nRetry-After: 5\r\nContent-Length: 0\r\n\r\n"), 2);
+    try testing.expect(q.nextAnswer() == null);
+    q.tick(5 * s + 1);
+    try testing.expectEqual(@as(u32, 1), static.fake.len);
+    q.tick(5 * s + 2);
+    try testing.expectEqual(@as(u32, 2), static.fake.len);
+    // A 429 is not one of the counted retries.
+    try testing.expectEqual(@as(u8, 0), q.entries[static.fake.tags[1] & 0xffff].retries);
+    q.checkInvariants();
 }

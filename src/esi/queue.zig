@@ -9,12 +9,17 @@
 //!   `esi_requests_out_max` requests hold a pool slot at once, so logins, mail and the key
 //!   fetch always find one. Each request has a deadline from when it was queued; past it
 //!   the caller gets `error.DeadlinePassed`, and a reply that still comes is dropped and
-//!   its buffer freed. Nothing is retried here.
+//!   its buffer freed.
+//!
+//!   ESI's rate limits (src/esi/limits.zig) decide which waiting request may go: inside a
+//!   lane the oldest one they let through goes first. Every answer, even one whose caller
+//!   gave up, teaches them what it says. A 5xx, no answer, a 429 or a 420 puts the request
+//!   back in its lane, in its place by deadline, to go again when the limits say.
 //!
 //!   A request carries the access token its caller holds (none on a public route). The
-//!   queue copies it, writes it into the request when it goes out, and wipes both copies:
-//!   the entry's as soon as the request is written or the request ends, the request
-//!   buffer's as soon as the pool hands it back.
+//!   queue copies it, writes it into the request each time it goes out, and wipes both
+//!   copies: the entry's as soon as the request ends, the request buffer's as soon as the
+//!   pool hands it back.
 //!
 //!   A caller ends its request one of three ways: it takes an error answer; it takes an
 //!   answer with a response and calls `release` once it has read the body; or it calls
@@ -42,6 +47,7 @@ const constants = @import("../constants.zig");
 const tls = @import("../net/tls.zig");
 const route = @import("route.zig");
 const answer = @import("answer.zig");
+const rate = @import("limits.zig");
 
 pub const open_max = constants.esi_queue_open_max;
 pub const out_max = constants.esi_requests_out_max;
@@ -68,7 +74,7 @@ comptime {
     assert(out_max <= open_max);
 }
 
-pub const Lane = enum(u1) { live, background };
+pub const Lane = rate.Lane;
 
 /// An entry's generation: 47 bits, the room left in a pool tag beside the marker and the
 /// index. Even one entry reused 10,000 times a second takes over 400 years to wrap, so a
@@ -118,6 +124,8 @@ pub const Counts = struct {
     dropped: u64 = 0,
     /// Results under a tag that names no request out.
     stray: u64 = 0,
+    /// Requests put back in their lane to go again.
+    retried: u64 = 0,
 };
 
 const Entry = struct {
@@ -140,6 +148,12 @@ const Entry = struct {
     next: u16 = none,
     buffer: u8 = no_buffer,
     token_len: u16 = 0,
+    /// Retries made that count toward `esi_retries_max`.
+    retries: u8 = 0,
+    /// A retry waits in its lane until this time.
+    not_before: u64 = 0,
+    /// What the rate limits hold for the request while it is out.
+    charge: rate.Charge = .{},
     result: AnswerError!answer.Response = error.DeadlinePassed,
 };
 
@@ -166,6 +180,7 @@ pub fn Queue(comptime Outgoing: type) type {
         live_streak: u32,
         last_now: u64,
         counts: Counts,
+        limits: rate.Limits,
 
         /// Sets up the queue in place: it is too large to copy. Startup only.
         pub fn init(self: *Self, outgoing: *Outgoing, buffers: *[out_max]Buffers) void {
@@ -184,6 +199,7 @@ pub fn Queue(comptime Outgoing: type) type {
             self.live_streak = 0;
             self.last_now = 0;
             self.counts = .{};
+            self.limits.init();
             assert(self.free_len == entries_max);
             assert(self.out == 0);
         }
@@ -263,9 +279,11 @@ pub fn Queue(comptime Outgoing: type) type {
         }
 
         /// The pool's result for `tag`. A tag that names no request out is counted and
-        /// dropped.
-        pub fn onDone(self: *Self, tag: u64, result: tls.FetchError!u32) void {
+        /// dropped. Every answer read teaches the rate limits, even one whose caller gave up.
+        pub fn onDone(self: *Self, tag: u64, result: tls.FetchError!u32, now: u64) void {
             assert(self.out <= out_max);
+            assert(now >= self.last_now);
+            self.last_now = now;
             const index = self.indexOfTag(tag) orelse {
                 self.counts.stray += 1;
                 return;
@@ -275,17 +293,37 @@ pub fn Queue(comptime Outgoing: type) type {
             const buffers = &self.buffers[entry.buffer];
             entry.at_pool = false;
             std.crypto.secureZero(u8, &buffers.request);
+            const read: AnswerError!answer.Response = if (result) |length|
+                (if (length <= buffers.response.len) answer.read(buffers.response[0..length]) else error.ResponseTooLarge)
+            else |err|
+                err;
+            const caller = rate.callerOf(entry.params);
+            if (read) |*response| {
+                self.limits.onAnswer(entry.charge, entry.params.route, caller, response, now);
+            } else |_| self.limits.onFailure(entry.charge, entry.params.route, caller, now);
+            entry.charge = .{};
             if (entry.answered or !entry.alive) {
                 self.counts.dropped += 1;
                 self.settle(index);
                 return;
             }
-            entry.result = if (result) |length|
-                (if (length <= buffers.response.len) answer.read(buffers.response[0..length]) else error.ResponseTooLarge)
-            else |err|
-                err;
-            entry.answered = true;
-            self.pushReady(index);
+            // No answer at all (the pool's error) may be tried again; one that can't be
+            // read goes to the caller.
+            const status: ?u16 = if (read) |response| response.status else |_| null;
+            const tried = if (result) |_| status != null else |_| true;
+            const verdict: rate.Next = if (tried) rate.next(entry.lane, status, entry.retries, now, entry.deadline) else .deliver;
+            switch (verdict) {
+                .deliver => {
+                    entry.result = read;
+                    entry.answered = true;
+                    self.pushReady(index);
+                },
+                .retry_counted => |at| {
+                    entry.retries += 1;
+                    self.requeue(index, at);
+                },
+                .retry_after_wait => |at| self.requeue(index, at),
+            }
         }
 
         /// Takes the oldest answer waiting, or null when none is.
@@ -336,6 +374,22 @@ pub fn Queue(comptime Outgoing: type) type {
             assert(used + self.free_len == entries_max);
             assert(out == self.out and out <= out_max);
             assert(linked[0] == self.lanes[0].len and linked[1] == self.lanes[1].len);
+            self.checkCharges();
+        }
+
+        /// Every request out holds its charge, and nothing else does.
+        fn checkCharges(self: *const Self) void {
+            var buckets: u32 = 0;
+            var probes: u32 = 0;
+            for (&self.entries) |*entry| {
+                const charged = entry.charge.probe or entry.charge.bucket != rate.Charge.no_bucket;
+                assert(!charged or entry.at_pool);
+                buckets += @intFromBool(entry.charge.bucket != rate.Charge.no_bucket);
+                probes += @intFromBool(entry.charge.probe);
+            }
+            self.limits.checkInvariants();
+            assert(buckets == self.limits.bucketOut());
+            assert(probes == self.limits.probes_out);
         }
 
         fn entryOf(self: *Self, ticket: Ticket) ?*Entry {
@@ -366,17 +420,38 @@ pub fn Queue(comptime Outgoing: type) type {
             return tag_marker | (@as(u64, entry.generation) << index_bits) | index;
         }
 
+        /// Puts an entry in its lane, in its place by deadline: a new request goes last,
+        /// a retry back among the requests queued around when it was.
         fn link(self: *Self, index: u16) void {
             const entry = &self.entries[index];
             assert(!entry.linked);
             const list = &self.lanes[@backingInt(entry.lane)];
-            entry.prev = list.tail;
-            entry.next = none;
-            if (list.tail == none) list.head = index else self.entries[list.tail].next = index;
-            list.tail = index;
+            var after = list.tail;
+            var steps: u32 = 0;
+            while (after != none and self.entries[after].deadline > entry.deadline) : (steps += 1) {
+                assert(steps < list.len);
+                after = self.entries[after].prev;
+            }
+            entry.prev = after;
+            entry.next = if (after == none) list.head else self.entries[after].next;
+            if (after == none) list.head = index else self.entries[after].next = index;
+            if (entry.next == none) list.tail = index else self.entries[entry.next].prev = index;
             list.len += 1;
             entry.linked = true;
             assert(list.len <= entries_max);
+        }
+
+        /// A request out goes back to its lane to go again from `at`, and frees its buffer.
+        fn requeue(self: *Self, index: u16, at: u64) void {
+            const entry = &self.entries[index];
+            assert(entry.alive and !entry.at_pool and !entry.answered);
+            assert(self.buffer_entry[entry.buffer] == index);
+            self.buffer_entry[entry.buffer] = none;
+            entry.buffer = no_buffer;
+            self.out -= 1;
+            entry.not_before = at;
+            self.link(index);
+            self.counts.retried += 1;
         }
 
         fn unlink(self: *Self, index: u16) void {
@@ -419,6 +494,7 @@ pub fn Queue(comptime Outgoing: type) type {
             }
             if (entry.counted or entry.at_pool or entry.linked) return;
             assert(entry.buffer == no_buffer);
+            assert(!entry.charge.probe and entry.charge.bucket == rate.Charge.no_bucket);
             std.crypto.secureZero(u8, self.tokens[index][0..entry.token_len]);
             const generation = entry.generation +% 1;
             entry.* = .{ .generation = generation };
@@ -465,27 +541,45 @@ pub fn Queue(comptime Outgoing: type) type {
             var sends: u32 = 0;
             while (self.out < out_max) : (sends += 1) {
                 assert(sends < out_max);
-                const lane = self.nextLane() orelse return;
-                const index = self.lanes[@backingInt(lane)].head;
+                const index = self.pick(now) orelse return;
+                const lane = self.entries[index].lane;
                 assert(now < self.entries[index].deadline);
-                if (!self.send(index)) return;
+                if (!self.send(index, now)) return;
                 self.live_streak = if (lane == .live) @min(self.live_streak + 1, live_streak_max) else 0;
             }
         }
 
-        fn nextLane(self: *const Self) ?Lane {
-            const live = self.lanes[@backingInt(Lane.live)].len;
-            const background = self.lanes[@backingInt(Lane.background)].len;
+        /// The request to send next: live first, but after `live_streak_max` live ones in
+        /// a row a background one that may go.
+        fn pick(self: *Self, now: u64) ?u16 {
             assert(self.live_streak <= live_streak_max);
-            assert(live + background <= open_max);
-            if (live > 0 and (self.live_streak < live_streak_max or background == 0)) return .live;
-            if (background > 0) return .background;
+            assert(self.lanes[0].len + self.lanes[1].len <= open_max);
+            const live = self.firstAllowed(.live, now);
+            const background = self.firstAllowed(.background, now);
+            if (live != none and (self.live_streak < live_streak_max or background == none)) return live;
+            if (background != none) return background;
             return null;
         }
 
+        /// The oldest request in `lane` that the rate limits let go now, or `none`.
+        fn firstAllowed(self: *Self, lane: Lane, now: u64) u16 {
+            const list = &self.lanes[@backingInt(lane)];
+            var index = list.head;
+            var steps: u32 = 0;
+            while (index != none) : (steps += 1) {
+                assert(steps < list.len);
+                const entry = &self.entries[index];
+                assert(entry.linked and entry.lane == lane);
+                if (now >= entry.not_before and
+                    self.limits.allowed(entry.params.route, rate.callerOf(entry.params), lane, now)) return index;
+                index = entry.next;
+            }
+            return none;
+        }
+
         /// Writes the request into a free buffer and hands it to the pool; false when the
-        /// pool is full, leaving the request first in its lane.
-        fn send(self: *Self, index: u16) bool {
+        /// pool is full, leaving the request in its lane.
+        fn send(self: *Self, index: u16, now: u64) bool {
             const entry = &self.entries[index];
             assert(entry.linked and entry.alive);
             assert(self.out < out_max);
@@ -505,7 +599,7 @@ pub fn Queue(comptime Outgoing: type) type {
                 },
             };
             self.unlink(index);
-            std.crypto.secureZero(u8, self.tokens[index][0..entry.token_len]);
+            entry.charge = self.limits.onSend(entry.params.route, rate.callerOf(entry.params), now);
             entry.buffer = buffer;
             self.buffer_entry[buffer] = index;
             self.out += 1;

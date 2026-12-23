@@ -29,7 +29,8 @@
 //! (sim/login.zig), and a twelfth drives the Postgres pool from the loop, signing in with
 //! SCRAM, over a scripted host that goes down, restarts and slows (sim/pg_loop.zig), and a
 //! thirteenth queues ESI requests through a scripted pool that slows, refuses and answers
-//! out of order (sim/esi_queue.zig). As
+//! out of order (sim/esi_queue.zig), and a fourteenth runs it against a scripted ESI
+//! that keeps its own rate-limit windows and misbehaves (sim/esi_limits.zig). As
 //! components land, each one joins this loop as a real workload (logins, ESI polling, live
 //! updates). A failing seed replays exactly. On seed 1, the seed CI runs, each workload's
 //! trace and counts must also equal the values pinned below, so a change in what a run
@@ -52,6 +53,7 @@ const valkey_loop_workload = @import("valkey_loop.zig");
 const login_workload = @import("login.zig");
 const pg_loop_workload = @import("pg_loop.zig");
 const esi_queue_workload = @import("esi_queue.zig");
+const esi_limits_workload = @import("esi_limits.zig");
 
 const io = cc.io;
 const constants = cc.constants;
@@ -120,7 +122,9 @@ const pinned = struct {
     /// Added with the Postgres loop workload.
     const pg_loop: Pin = .{ .trace = 0x2d9cd44758b52031, .counts = 0x6c81265bbaa3fae7 };
     /// The ESI queue workload (sim/esi_queue.zig).
-    const esi_queue: Pin = .{ .trace = 0x630e47e542d3a740, .counts = 0xf4b03c14506a5f37 };
+    const esi_queue: Pin = .{ .trace = 0x020411f1518282d7, .counts = 0x01cea7ee5b2e96c4 };
+    /// The ESI rate-limit workload (sim/esi_limits.zig).
+    const esi_limits: Pin = .{ .trace = 0x35a50cec2e8943c4, .counts = 0x974d86fb6ffbe637 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -348,6 +352,7 @@ pub fn main() SimError!void {
     try runLogin(seed);
     try runPgLoop(seed);
     try runEsiQueue(seed);
+    try runEsiLimits(seed);
 }
 
 /// Runs the placeholder send workload above on its own table and prints what it did.
@@ -628,6 +633,24 @@ fn runPgLoop(seed: u64) SimError!void {
     try checkPinned(seed, "pg loop", "trace", p.trace, pinned.pg_loop.trace);
     try checkPinned(seed, "pg loop", "counts", digest(p), pinned.pg_loop.counts);
     std.debug.print("sim: pg loop trace={x:0>16} ok\n", .{p.trace});
+}
+
+/// Runs the ESI rate-limit workload (sim/esi_limits.zig) and prints what it did.
+fn runEsiLimits(seed: u64) SimError!void {
+    const e = esi_limits_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the ESI rate-limit workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: esi limits enqueued={d} refused_full={d} sent={d} answered={d} deadline={d} cancelled={d} retried={d} timeouts={d}\n", .{ e.enqueued, e.refused_full, e.sent, e.answered, e.deadline, e.cancelled, e.retried, e.timeouts });
+    std.debug.print("sim: esi limits 503 stretches={d} missing headers={d} 429={d} 420={d} floor={d} 520={d}\n", .{ e.unavailable_stretches, e.missing_stretches, e.injected_429, e.stops_420, e.floor_stops, e.waits_520 });
+    if (seed == pinned_seed) {
+        // The pinned run reaches every fault.
+        const reached = [_]u64{ e.refused_full, e.unavailable_stretches, e.missing_stretches, e.injected_429, e.stops_420, e.floor_stops, e.waits_520, e.timeouts, e.retried, e.deadline, e.cancelled };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "esi limits", "trace", e.trace, pinned.esi_limits.trace);
+    try checkPinned(seed, "esi limits", "counts", digest(e), pinned.esi_limits.counts);
+    std.debug.print("sim: esi limits trace={x:0>16} ok\n", .{e.trace});
 }
 
 /// Runs the ESI queue workload (sim/esi_queue.zig) and prints what it did.

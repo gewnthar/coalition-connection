@@ -72,6 +72,8 @@
 //!   net_reply      outgoing HTTP replies framed by the close, a length or chunks, each with
 //!                  at most one fault, checked against a model for the body or the exact
 //!                  error; cut at every byte and mutated by one (see fuzz/net_reply.zig).
+//!   esi_limits     ESI's rate-limit headers (Limit, counts, waits) against a model, and a
+//!                  bucket table driven by drawn sends and answers (see fuzz/esi_limits.zig).
 //!   sso_keys       EVE's key sets with usable and skipped keys and each set-level fault,
 //!                  through a reply and the cache's fetch, checked against a model walking
 //!                  the keys in order; the test token checked against what loaded (see
@@ -127,6 +129,7 @@ const jwt_fuzz = @import("jwt.zig");
 const users_fuzz = @import("users.zig");
 const users_list_fuzz = @import("users_list.zig");
 const net_reply_fuzz = @import("net_reply.zig");
+const esi_limits_fuzz = @import("esi_limits.zig");
 const sso_keys_fuzz = @import("sso_keys.zig");
 const scram_fuzz = @import("scram.zig");
 const login_wait_fuzz = @import("login_wait.zig");
@@ -1193,6 +1196,7 @@ pub fn main() FuzzError!void {
     try users_fuzz.run(seed);
     try users_list_fuzz.run(seed);
     try net_reply_fuzz.run(seed);
+    try esi_limits_fuzz.run(seed);
     try sso_keys_fuzz.run(seed);
     try scram_fuzz.run(seed);
     try login_wait_fuzz.run(seed);

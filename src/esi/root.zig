@@ -21,8 +21,9 @@
 //!   esi_error_limit_floor
 //!   esi_retries_max
 //!
-//! Status: the route table and the request queue (core 22) are built, with no caller yet;
-//! the rate limits, caching and pages follow (docs/roadmap.md, core 23 to core 26).
+//! Status: the route table, the request queue (core 22) and the rate limits with retries
+//! (core 23 and core 24) are built, with no caller yet; caching and pages follow
+//! (docs/roadmap.md, core 25 and core 26).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -31,6 +32,7 @@ const constants = @import("../constants.zig");
 pub const route = @import("route.zig");
 pub const answer = @import("answer.zig");
 pub const queue = @import("queue.zig");
+pub const limits = @import("limits.zig");
 
 comptime {
     assert(constants.esi_error_limit_floor > 0);
@@ -41,5 +43,6 @@ test {
     _ = route;
     _ = answer;
     _ = queue;
+    _ = limits;
     _ = @import("queue_test.zig");
 }

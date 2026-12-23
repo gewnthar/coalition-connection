@@ -5,9 +5,10 @@
 //! now and then; it answers each request after a drawn delay, and in drawn stretches ESI
 //! is slow, so replies come past their deadlines. Replies that are due come back in a
 //! drawn order: a 200 with a body, a 304, a 503, a malformed reply, a reply too large or
-//! a timeout. Callers queue live and background requests at a drawn pace, with bursts
-//! that fill the queue, give up on drawn requests wherever they are, and take answers and
-//! release bodies at a drawn pace.
+//! a timeout; a 503 or a timeout puts the request back in its lane to go again. Callers
+//! queue live and background requests at a drawn pace, with bursts that fill the queue,
+//! give up on drawn requests wherever they are, and take answers and release bodies at a
+//! drawn pace.
 //!
 //! Checked as the run goes, against a model of every ticket:
 //!   - a refused request comes only when the queue holds `open_max` requests;
@@ -276,7 +277,7 @@ fn answerDue(wl: *Workload, all: bool) void {
             },
         };
         w.fold(pending.tag ^ pick);
-        wl.q.onDone(pending.tag, result);
+        wl.q.onDone(pending.tag, result, w.now());
         // The request, and the token in it, is wiped as soon as the pool hands it back.
         if (!std.mem.allEqual(u8, pending.request.bytes, 0)) w.broken = true;
     }
@@ -334,6 +335,9 @@ fn runOnce(seed: u64, wl: *Workload) Error!Counts {
     wl.world = .{ .random = std.Random.DefaultPrng.init(seed) };
     wl.pool = .{ .world = &wl.world };
     wl.q.init(&wl.pool, &wl.buffers);
+    // Rate limits have their own workload (sim/esi_limits.zig): here no route has a bucket
+    // until an answer names one.
+    for (std.enums.values(esi.route.Route)) |r| wl.q.limits.assumeNoBucket(r);
     while (wl.world.tick < ticks_total) try step(wl);
     try drain(wl);
     const c = &wl.q.counts;
