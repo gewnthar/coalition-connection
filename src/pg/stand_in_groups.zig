@@ -183,17 +183,42 @@ pub const Groups = struct {
     }
 
     /// Makes `user` a member of `group`, as an INSERT into group_members does, after the
-    /// places trigger; the caller has checked the group exists and the user isn't in it.
+    /// places trigger, which deletes the user's request for the group (migration 14); the
+    /// caller has checked the group exists and the user isn't in it. A refused insert
+    /// changes nothing, the request included, as the statement it fails is undone whole.
     fn join(self: *Groups, users: *Users, group: i64, user: i64) ?*const [5]u8 {
         assert(self.memberRow(group, user) == null);
         assert(self.groupRow(group) != null);
         if (self.placesOf(user, group) >= self.places_per_user) return group_places_full_sqlstate;
         if (users.userRowConst(user) == null) return "23503";
         const row = free(Member, "group", &self.members) orelse return "53100";
+        _ = self.dropRequest(group, user);
         self.made += 1;
         row.* = .{ .group = group, .user = user, .order = self.made };
+        assert(self.requestRow(group, user) == null);
         return null;
     }
+
+    /// Adds `user`'s request to `group` with `note`, as an INSERT into group_requests does,
+    /// after the places trigger. The trigger skips the insert of a member's request
+    /// (migration 14): then `.skipped`, and nothing changes. The caller has checked the
+    /// group exists and the user has no request for it.
+    pub fn ask(self: *Groups, users: *Users, group: i64, user: i64, note: []const u8) AskResult {
+        assert(self.requestRow(group, user) == null);
+        assert(self.groupRow(group) != null);
+        if (self.memberRow(group, user) != null) return .skipped;
+        if (self.placesOf(user, group) >= self.places_per_user) return .{ .refused = group_places_full_sqlstate };
+        if (!groupTextAllowed(note, false)) return .{ .refused = "23514" };
+        if (users.userRowConst(user) == null) return .{ .refused = "23503" };
+        const request = free(Request, "group", &self.requests) orelse return .{ .refused = "53100" };
+        self.made += 1;
+        request.* = .{ .group = group, .user = user, .note_len = @intCast(note.len), .order = self.made };
+        @memcpy(request.note[0..request.note_len], note);
+        assert(self.requestRow(group, user) == request);
+        return .inserted;
+    }
+
+    pub const AskResult = union(enum) { inserted, skipped, refused: *const [5]u8 };
 
     /// Deletes group `id` with its members and requests, as its foreign keys cascade.
     fn drop(self: *Groups, id: i64) void {
@@ -390,17 +415,13 @@ fn groupSelf(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnsw
                 groupAudit(users, user, "group.join");
                 changed = 1;
             }
-            _ = groups.dropRequest(row.id, user);
         },
         .ask => if (groups.requestRow(row.id, user) == null) {
-            if (groups.placesOf(user, row.id) >= groups.places_per_user) return .{ .refused = group_places_full_sqlstate };
-            if (!groupTextAllowed(bound.texts[0], false)) return .{ .refused = "23514" };
-            if (users.userRowConst(user) == null) return .{ .refused = "23503" };
-            const request = Groups.free(Groups.Request, "group", &groups.requests) orelse return .{ .refused = "53100" };
-            groups.made += 1;
-            request.* = .{ .group = row.id, .user = user, .note_len = @intCast(bound.texts[0].len), .order = groups.made };
-            @memcpy(request.note[0..request.note_len], bound.texts[0]);
-            changed = 1;
+            switch (groups.ask(users, row.id, user, bound.texts[0])) {
+                .inserted => changed = 1,
+                .skipped => {},
+                .refused => |code| return .{ .refused = code },
+            }
         },
         .cancel => changed = @intFromBool(groups.dropRequest(row.id, user)),
         .leave => if (groups.memberRow(row.id, user)) |gone| {
@@ -440,14 +461,16 @@ fn groupDecide(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAn
     if (!allowed) return .{ .row = .{ .found = true, .allowed = false, .changed = 0 } };
     if (groups.requestRow(row.id, bound.subject) == null) return .{ .row = .{ .found = true, .allowed = true, .changed = 0 } };
     var changed: i64 = 1;
-    if (bound.action == .approve) {
-        if (groups.memberRow(row.id, bound.subject) == null) {
-            if (groups.join(users, row.id, bound.subject)) |code| return .{ .refused = code };
-            groupAudit(users, bound.actor, "group.approve");
-        } else changed = 0;
-    } else groupAudit(users, bound.actor, "group.refuse");
-    const dropped = groups.dropRequest(row.id, bound.subject);
-    assert(dropped);
+    if (bound.action == .approve and groups.memberRow(row.id, bound.subject) == null) {
+        // The membership's insert deletes the request, as the places trigger does.
+        if (groups.join(users, row.id, bound.subject)) |code| return .{ .refused = code };
+        groupAudit(users, bound.actor, "group.approve");
+    } else {
+        if (bound.action == .approve) changed = 0 else groupAudit(users, bound.actor, "group.refuse");
+        const dropped = groups.dropRequest(row.id, bound.subject);
+        assert(dropped);
+    }
+    assert(groups.requestRow(row.id, bound.subject) == null);
     return .{ .row = .{ .found = true, .allowed = true, .changed = changed } };
 }
 
@@ -466,11 +489,8 @@ fn groupManage(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAn
     switch (bound.action) {
         .add => if (member == null) {
             if (groups.join(users, row.id, bound.subject)) |code| return .{ .refused = code };
-            _ = groups.dropRequest(row.id, bound.subject);
             groupAudit(users, bound.actor, "group.add");
             changed = 1;
-        } else {
-            _ = groups.dropRequest(row.id, bound.subject);
         },
         .remove => if (member) |gone| {
             gone.* = .{};
