@@ -353,9 +353,10 @@ const privacy_page = html.markup(
     \\A message waiting to go is encrypted too and is dropped within a day.</li>
     \\<li>While you are logged in: a session, holding your account's number and your main's name, which ends
     \\7 days after you log in or when you log out.</li>
-    \\<li>An audit log: an entry each time an admin opens a page of your data, each change to your groups
-    \\(joining, leaving, requests and their answers, leadership), and each time your contact address is confirmed,
-    \\changed or removed. Entries name no address.</li>
+    \\<li>An audit log: an entry each time an admin opens your page, the do-not-kick list or the availability
+    \\overview; each time you join or leave a group, a request of yours is approved or refused, or an admin adds
+    \\you, removes you or changes whether you lead; and each time your contact address is confirmed, changed or
+    \\removed. Entries name no address.</li>
     \\<li>If this site sends email: how many emails it sent you today, and how many confirmation links you asked
     \\for today, kept even after you remove your address. Daily email counts are dropped after two days.</li>
     \\<li>The web server's access log: your IP address, the time, and the page asked for, without anything after
@@ -365,14 +366,18 @@ const privacy_page = html.markup(
     \\<h2>Who can see it</h2>
     \\<ul>
     \\<li>You see your characters, your account settings, your groups and your contact address on your pages.</li>
-    \\<li>Leaders of a group see its members and the requests to join it, with their notes.</li>
-    \\<li>Admins, by the permissions they hold, see people's characters, groups, availability and leave of absence.
-    \\Each such view is written in the audit log.</li>
-    \\<li>No one but you ever sees your contact address.</li>
+    \\<li>Leaders of a group see the requests to join it: your main's name and your note.</li>
+    \\<li>Admins, by the permissions they hold, see people's characters, groups, requests, availability and leave of
+    \\absence. Opening one person's page, the do-not-kick list or the availability overview is written in the audit
+    \\log; opening the list of people or a groups page is not.</li>
+    \\<li>No page shows your contact address to anyone but you.</li>
+    \\<li>The people who run this site's server can read its database and its logs. Your tokens and your contact
+    \\address are encrypted there, but the server holds the key.</li>
     \\</ul>
     \\<h2>How long, and how to remove it</h2>
     \\<ul>
-    \\<li>Everything is kept until it is removed. Audit log entries are never changed or removed.</li>
+    \\<li>Sessions, daily email counts and emails waiting to go end by themselves, as above. Everything else is kept
+    \\until it is removed. Audit log entries are never changed or removed.</li>
     \\<li>On your characters page you can remove any character but your main, with its token, and clear a label.</li>
     \\<li>On your account page you can clear your timezone, when you play and your leave of absence, and remove your
     \\contact address.</li>
