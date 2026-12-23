@@ -62,6 +62,8 @@ pub const entries_max: u32 = open_max + out_max;
 
 /// Bit 63 marks a pool tag as the queue's.
 pub const tag_marker: u64 = 1 << 63;
+
+const rate_expires_ahead_max_s: i64 = constants.esi_expires_ahead_max_s;
 /// A pool tag is the marker, then the generation, then the entry's index in these low bits.
 pub const index_bits: u6 = 16;
 
@@ -69,6 +71,8 @@ const none: u16 = std.math.maxInt(u16);
 const no_buffer: u8 = std.math.maxInt(u8);
 
 comptime {
+    // An entry keeps its ETag's length in a u8.
+    assert(route.etag_size_max <= std.math.maxInt(u8));
     assert(entries_max < none);
     assert(out_max < no_buffer);
     assert(out_max <= open_max);
@@ -228,7 +232,10 @@ pub fn Queue(comptime Outgoing: type) type {
             assert(self.open <= open_max);
             self.last_now = now;
             try route.check(request.params);
-            if (request.stored.wall < request.stored.expires) {
+            // Expires is at most a day ahead when stored: one further off came from a bad
+            // row or a clock set back, and refusing on it could stop the route for good.
+            const ahead = request.stored.expires -| request.stored.wall;
+            if (ahead > 0 and ahead <= rate_expires_ahead_max_s) {
                 self.counts.refused_early += 1;
                 return error.TooEarly;
             }

@@ -440,7 +440,11 @@ test "queue: a stored copy not yet expired is refused at once, after the paramet
     try testing.expectError(error.TooEarly, q.enqueue(stored(4, 1_000, 0), 0));
     try testing.expectError(error.QueueFull, q.enqueue(stored(5, 1_000, 1_001), 0));
     try testing.expectEqual(@as(u64, 2), q.counts.refused_early);
-    try testing.expectEqual(@as(u64, 1), q.counts.refused_full);
+    // A stored Expires more than a day ahead, or a far-off clock, is not believed.
+    try testing.expectError(error.QueueFull, q.enqueue(stored(6, 86_400 + 1, 0), 0));
+    try testing.expectError(error.TooEarly, q.enqueue(stored(7, 86_400, 0), 0));
+    try testing.expectError(error.QueueFull, q.enqueue(stored(8, std.math.maxInt(i64), std.math.minInt(i64)), 0));
+    try testing.expectEqual(@as(u64, 3), q.counts.refused_full);
     q.checkInvariants();
 }
 

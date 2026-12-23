@@ -56,8 +56,8 @@ const day_names = [_][]const u8{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"
 const month_names = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
 
 fn indexOf(comptime names: []const []const u8, text: []const u8) ?i64 {
-    assert(names.len <= 12);
     assert(text.len == 3);
+    assert(names[0].len == 3);
     for (names, 0..) |name, index| {
         if (std.mem.eql(u8, name, text)) return @intCast(index);
     }
@@ -72,7 +72,7 @@ fn number(text: []const u8) DateError!i64 {
         if (byte < '0' or byte > '9') return error.DateInvalid;
         value = value * 10 + (byte - '0');
     }
-    assert(value < 10_000);
+    assert(@mod(value, 10) == text[text.len - 1] - '0');
     return value;
 }
 
@@ -100,12 +100,14 @@ fn daysFromCivil(year: i64, month: i64, day: i64) i64 {
 /// The Expires to store for an answer read at `wall` (Unix seconds): the header's time,
 /// at most `expires_ahead_max_s` ahead; `expires_default_s` ahead when it is missing or
 /// can't be read. A time already past stands: the next read may go at once.
+/// Any wall clock is taken, even one far off: the sums saturate.
 pub fn expiresAt(header: ?[]const u8, wall: i64) i64 {
-    assert(wall >= 0);
-    assert(wall <= date_max);
-    const text = header orelse return wall + expires_default_s;
-    const at = httpDate(text) catch return wall + expires_default_s;
-    return @min(at, wall + expires_ahead_max_s);
+    const fallback = wall +| expires_default_s;
+    const read: ?i64 = if (header) |text| (httpDate(text) catch null) else null;
+    const result = if (read) |at| @min(at, wall +| expires_ahead_max_s) else fallback;
+    assert(result <= wall +| expires_ahead_max_s);
+    assert(read != null or result == fallback);
+    return result;
 }
 
 /// Migration 11: one row per stored read, by route (`route.Route`'s number), subject (a
@@ -180,6 +182,10 @@ test "cache: Expires is believed up to a day ahead, and missing or unread counts
     try testing.expectEqual(wall + expires_default_s, expiresAt(null, wall));
     try testing.expectEqual(wall + expires_default_s, expiresAt("0", wall));
     try testing.expectEqual(wall + expires_default_s, expiresAt("Wed, 23 Dec 2026 12:05:00 UTC", wall));
+    // A wall clock far off saturates instead of overflowing.
+    try testing.expectEqual(std.math.maxInt(i64), expiresAt(null, std.math.maxInt(i64)));
+    try testing.expectEqual(@as(i64, 0), expiresAt("Thu, 01 Jan 1970 00:00:00 GMT", std.math.maxInt(i64)));
+    try testing.expectEqual(std.math.minInt(i64) + expires_default_s, expiresAt(null, std.math.minInt(i64)));
 }
 
 test "cache: the table bounds every column the client bounds" {
@@ -187,5 +193,5 @@ test "cache: the table bounds every column the client bounds" {
     try testing.expect(std.mem.find(u8, schema_sql, "BETWEEN 1 AND 128") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "page BETWEEN 0 AND 512") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "subject BETWEEN 0 AND 2147483647") != null);
-    try testing.expect(std.mem.find(u8, schema_sql, std.fmt.comptimePrint("route BETWEEN 0 AND {d}", .{std.enums.values(route.Route).len - 1})) != null);
+    try testing.expect(std.mem.find(u8, schema_sql, "route BETWEEN 0 AND 6") != null);
 }

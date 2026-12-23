@@ -129,7 +129,7 @@ const pinned = struct {
     /// The ESI rate-limit workload (sim/esi_limits.zig).
     const esi_limits: Pin = .{ .trace = 0x35a50cec2e8943c4, .counts = 0x974d86fb6ffbe637 };
     /// The ESI paged-read workload (sim/esi_pages.zig).
-    const esi_pages: Pin = .{ .trace = 0xb9c18cf8b96a7841, .counts = 0x562dff460082da9c };
+    const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -648,10 +648,10 @@ fn runEsiPages(seed: u64) SimError!void {
         return err;
     };
     std.debug.print("sim: esi pages asked={d} 200={d} 304={d} errors={d} whole={d} restarts={d} stale={d}\n", .{ e.asked, e.answered_200, e.answered_304, e.answer_errors, e.reads_whole, e.restarts, e.stale });
-    std.debug.print("sim: esi pages changed={d} invalid={d} failed={d} versions={d} huge={d} process restarts={d} bad counts={d}\n", .{ e.changed, e.invalid, e.failed, e.version_changes, e.huge_versions, e.process_restarts, e.bad_counts });
+    std.debug.print("sim: esi pages changed={d} invalid={d} failed={d} versions={d} huge={d} whole huge={d} first restarts={d} process restarts={d} bad counts={d}\n", .{ e.changed, e.invalid, e.failed, e.version_changes, e.huge_versions, e.reads_whole_huge, e.restarts_first, e.process_restarts, e.bad_counts });
     if (seed == pinned_seed) {
         // The pinned run reaches every outcome.
-        const reached = [_]u64{ e.answered_304, e.answer_errors, e.reads_whole, e.restarts, e.stale, e.changed, e.invalid, e.failed, e.huge_versions, e.process_restarts, e.bad_counts };
+        const reached = [_]u64{ e.answered_304, e.answer_errors, e.reads_whole, e.restarts, e.stale, e.changed, e.invalid, e.failed, e.huge_versions, e.reads_whole_huge, e.restarts_first, e.process_restarts, e.bad_counts };
         for (reached) |count| if (count == 0) return error.InvariantBroken;
     }
     try checkPinned(seed, "esi pages", "trace", e.trace, pinned.esi_pages.trace);

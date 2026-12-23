@@ -366,9 +366,6 @@ pub const esi_page_reads_out_max: u16 = 4;
 /// with an error. Reason: data that keeps changing mid-read is tried again later.
 pub const esi_page_restarts_max: u8 = 2;
 
-/// Longest Last-Modified a paged read compares. Reason: an HTTP date is 29 bytes.
-pub const esi_last_modified_size_max: u32 = 64;
-
 /// Largest ESI request, headers and body. Reason: an affiliation body of
 /// `esi_affiliation_ids_max` IDs of up to ten digits, and an access token in its header;
 /// src/esi/route.zig checks the worst case at compile time.
