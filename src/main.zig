@@ -870,7 +870,7 @@ fn Serving(comptime IO: type) type {
             self.sweep = .init(&self.io, &outbound.token_keys, self.io.now());
             self.mail_on = outbound.mail_buffers != null;
             if (outbound.mail_buffers) |buffers| {
-                self.mail = .init(&outbound.token_keys, &outbound.mail_settings, config.mail.daily_max, &outbound.outgoing, buffers, self.io.now());
+                self.mail = .init(&outbound.token_keys, &outbound.mail_settings, self.login.settings.origin, config.mail.daily_max, &outbound.outgoing, buffers, self.io.now());
             }
             self.esi = outbound.esi;
             self.login.attachEsi(outbound.esi);

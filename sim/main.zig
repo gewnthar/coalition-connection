@@ -58,6 +58,7 @@ const esi_queue_workload = @import("esi_queue.zig");
 const esi_limits_workload = @import("esi_limits.zig");
 const esi_pages_workload = @import("esi_pages.zig");
 const affiliation_workload = @import("affiliation.zig");
+const contact_keys_workload = @import("contact_keys.zig");
 
 const io = cc.io;
 const constants = cc.constants;
@@ -133,6 +134,8 @@ const pinned = struct {
     const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
     /// The affiliation sweep workload (sim/affiliation.zig).
     const affiliation: Pin = .{ .trace = 0x30fd5f53032d57f2, .counts = 0x4f7ff77790c603c5 };
+    /// The key-rotation workload (sim/contact_keys.zig).
+    const contact_keys: Pin = .{ .trace = 0x2f1aec51a81e5aea, .counts = 0xddc80424db85ee40 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -363,6 +366,7 @@ pub fn main() SimError!void {
     try runEsiLimits(seed);
     try runEsiPages(seed);
     try runAffiliation(seed);
+    try runContactKeys(seed);
 }
 
 /// Runs the placeholder send workload above on its own table and prints what it did.
@@ -661,6 +665,25 @@ fn runAffiliation(seed: u64) SimError!void {
     try checkPinned(seed, "affiliation", "trace", a.trace, pinned.affiliation.trace);
     try checkPinned(seed, "affiliation", "counts", digest(a), pinned.affiliation.counts);
     std.debug.print("sim: affiliation trace={x:0>16} ok\n", .{a.trace});
+}
+
+/// Runs the key-rotation workload (sim/contact_keys.zig) and prints what it did.
+fn runContactKeys(seed: u64) SimError!void {
+    const c = contact_keys_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the key-rotation workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: contact keys batches={d} moved={d} missed={d} sets={d} confirms={d} removes={d} failures={d} restarts={d} finished at={d}\n", .{
+        c.batches, c.moved, c.writes_missed, c.sets, c.confirms, c.removes, c.failures, c.restarts, c.finished_at,
+    });
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ c.moved, c.writes_missed, c.sets, c.confirms, c.removes, c.failures, c.restarts, c.finishes };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "contact keys", "trace", c.trace, pinned.contact_keys.trace);
+    try checkPinned(seed, "contact keys", "counts", digest(c), pinned.contact_keys.counts);
+    std.debug.print("sim: contact keys trace={x:0>16} ok\n", .{c.trace});
 }
 
 /// Runs the ESI paged-read workload (sim/esi_pages.zig) and prints what it did.

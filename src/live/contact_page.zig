@@ -27,10 +27,13 @@ const html = @import("../html/root.zig");
 const contact = @import("../users/contact.zig");
 const form = @import("form.zig");
 const account_page = @import("account_page.zig");
+const unsubscribe = @import("../mail/unsubscribe.zig");
 
 /// Where the account page's forms post a new address and a removal.
 pub const set_path = "/account/contact";
 pub const remove_path = "/account/contact/remove";
+/// Where the account page's choices post.
+pub const choices_path = "/account/contact/choices";
 /// The page a confirmation link opens, and where its button posts.
 pub const confirm_page_path = "/contact";
 pub const confirm_path = "/contact/confirm";
@@ -69,6 +72,22 @@ pub fn parseRemoveForm(body: []const u8) FormError!void {
     assert(body.len <= constants.http_request_size_max);
     const confirm = (form.value(body, "confirm") catch return error.FieldInvalid) orelse return error.NotConfirmed;
     if (!std.mem.eql(u8, confirm, "yes")) return error.NotConfirmed;
+}
+
+/// The choices a choices form names: each box sends "on" when ticked and nothing when not.
+pub fn parseChoicesForm(body: []const u8) FormError!contact.Choices {
+    assert(body.len <= constants.http_request_size_max);
+    var choices: contact.Choices = .{};
+    inline for (.{ "leadership", "alerts" }) |name| {
+        const value = form.value(body, name) catch return error.FieldInvalid;
+        if (value) |text| {
+            if (!std.mem.eql(u8, text, "on")) return error.FieldInvalid;
+            @field(choices, name) = true;
+        }
+    }
+    // An empty form turns both off.
+    assert(body.len > 0 or !(choices.leadership or choices.alerts));
+    return choices;
 }
 
 /// The token in a confirmation form's body, or a link's query: its `t` field.
@@ -123,6 +142,8 @@ pub const View = struct {
     /// Whether anything is stored to remove: an address shown, or one that can't be (a
     /// pending one whose link has ended, or a row that won't open).
     removable: bool = false,
+    /// The choices, shown only while an address is confirmed.
+    choices: ?contact.Choices = null,
 };
 
 const section_start = html.markup(
@@ -157,11 +178,32 @@ const remove_form = html.markup(
     \\
 );
 
-/// The longest section: both addresses at their longest, every byte escaped, and both forms.
+const choices_start = html.markup(
+    \\<form method="post" action="
+++ choices_path ++
+    \\">
+    \\<p>Email me at this address about:</p>
+    \\
+);
+const leadership_box = html.markup("<p><label><input type=\"checkbox\" name=\"leadership\" value=\"on\"");
+const leadership_label = html.markup("> Messages from leadership</label></p>\n");
+const alerts_box = html.markup("<p><label><input type=\"checkbox\" name=\"alerts\" value=\"on\"");
+const alerts_label = html.markup("> Alerts</label></p>\n");
+const box_checked = html.markup(" checked");
+const choices_end = html.markup(
+    \\<p><button type="submit">Save choices</button> Every such email has a link to stop them.</p>
+    \\</form>
+    \\
+);
+const choices_size_max: u32 = choices_start.trusted_bytes.len + leadership_box.trusted_bytes.len +
+    leadership_label.trusted_bytes.len + alerts_box.trusted_bytes.len + alerts_label.trusted_bytes.len +
+    2 * box_checked.trusted_bytes.len + choices_end.trusted_bytes.len;
+
+/// The longest section: both addresses at their longest, every byte escaped, and every form.
 pub const section_size_max: u32 = section_start.trusted_bytes.len + confirmed_start.trusted_bytes.len +
     contact.address_size_max * escape + confirmed_end.trusted_bytes.len + pending_start.trusted_bytes.len +
     contact.address_size_max * escape + pending_middle.trusted_bytes.len + account_page.moment_size +
-    pending_end.trusted_bytes.len + set_form.trusted_bytes.len + remove_form.trusted_bytes.len;
+    pending_end.trusted_bytes.len + set_form.trusted_bytes.len + remove_form.trusted_bytes.len + choices_size_max;
 
 comptime {
     assert(confirmed_none.trusted_bytes.len <= confirmed_start.trusted_bytes.len + confirmed_end.trusted_bytes.len);
@@ -192,9 +234,25 @@ pub fn renderSection(writer: *html.Writer, view: *const View) html.render.Error!
         try writer.text(account_page.formatMoment(&moment, view.pending_ends));
         try writer.raw(pending_end);
     }
+    if (view.choices) |choices| try renderChoices(writer, choices);
     try writer.raw(set_form);
     if (view.removable) try writer.raw(remove_form);
     assert(writer.len - start <= section_size_max);
+}
+
+/// The choices form, each box ticked as stored.
+fn renderChoices(writer: *html.Writer, choices: contact.Choices) html.render.Error!void {
+    const start = writer.len;
+    try writer.raw(choices_start);
+    try writer.raw(leadership_box);
+    if (choices.leadership) try writer.raw(box_checked);
+    try writer.raw(leadership_label);
+    try writer.raw(alerts_box);
+    if (choices.alerts) try writer.raw(box_checked);
+    try writer.raw(alerts_label);
+    try writer.raw(choices_end);
+    assert(writer.len - start <= choices_size_max);
+    assert(writer.len > start);
 }
 
 // ---- The confirmation page ---------------------------------------------------------------
@@ -247,6 +305,50 @@ pub fn renderConfirm(buffer: []u8, token: *const [contact.token_length]u8) html.
     return written;
 }
 
+// ---- The unsubscribe page ----------------------------------------------------------------
+
+const unsubscribe_start = html.markup(
+    \\<title>Unsubscribe - Coalition Connection</title>
+    \\</head>
+    \\<body>
+    \\<h1>Unsubscribe</h1>
+    \\<p>Press the button to stop getting
+);
+// No action: the form posts back to the link the page was opened from, query and all.
+const unsubscribe_end = html.markup(
+    \\ by email. You need not be logged in.</p>
+    \\<form method="post">
+    \\<p><button type="submit">Unsubscribe</button></p>
+    \\</form>
+    \\<p>Your other email choices are on <a href="/account">your account page</a>.</p>
+    \\</body>
+    \\</html>
+    \\
+);
+const topic_words_size_max: u32 = " messages from leadership".len;
+
+pub const unsubscribe_page_size_max: u32 = page_head.trusted_bytes.len + unsubscribe_start.trusted_bytes.len +
+    topic_words_size_max + unsubscribe_end.trusted_bytes.len;
+
+/// Writes the page an unsubscribe link opens: what it turns off, and the button, which
+/// posts back to the same link. Opening it changes nothing.
+pub fn renderUnsubscribe(buffer: []u8, topic: unsubscribe.Topic) html.render.Error![]const u8 {
+    assert(buffer.len >= unsubscribe_page_size_max);
+    var writer: html.Writer = .init(buffer[0..unsubscribe_page_size_max]);
+    try writer.raw(page_head);
+    try writer.raw(unsubscribe_start);
+    const words: []const u8 = switch (topic) {
+        .leadership => " messages from leadership",
+        .alerts => " alerts",
+    };
+    assert(words.len <= topic_words_size_max);
+    try writer.text(words);
+    try writer.raw(unsubscribe_end);
+    const written = writer.written();
+    assert(std.mem.endsWith(u8, written, "</html>\n"));
+    return written;
+}
+
 // ---- How a form went ---------------------------------------------------------------------
 
 /// What a contact form or a confirmation came to, when it isn't back to the account page.
@@ -262,6 +364,11 @@ pub const Notice = enum(u8) {
     confirmed,
     /// A confirmation that changed nothing: used, late, someone else's, or no such link.
     link_failed,
+    /// An unsubscribe link posted: that topic is off.
+    unsubscribed_leadership,
+    unsubscribed_alerts,
+    /// An unsubscribe link that doesn't check out, or whose key is gone: nothing changed.
+    unsubscribe_failed,
 
     pub fn fromRefusal(refusal: contact.Refusal) Notice {
         const notice: Notice = switch (refusal) {
@@ -270,7 +377,7 @@ pub const Notice = enum(u8) {
             .install_cap => .install_cap,
             .queue_full => .queue_full,
         };
-        assert(notice != .sent and notice != .confirmed and notice != .link_failed);
+        assert(notice != .sent and notice != .confirmed and notice != .link_failed and notice != .unsubscribe_failed);
         return notice;
     }
 
@@ -279,6 +386,9 @@ pub const Notice = enum(u8) {
             .sent => "We sent a confirmation link to that address. Open it while logged in here; it works for 24 hours. Until then your old address, if any, stays.",
             .confirmed => "Your contact email is confirmed.",
             .link_failed => "This link changed nothing: it was used already, it has ended, or it was sent for another pilot. Log in as the pilot who asked, or ask for a new link from your account page.",
+            .unsubscribed_leadership => "You will get no more messages from leadership by email. You can change this on your account page.",
+            .unsubscribed_alerts => "You will get no more alerts by email. You can change this on your account page.",
+            .unsubscribe_failed => "This link no longer works. Your email choices are on your account page.",
             .confirmations => contact.Refusal.confirmations.text(),
             .person_cap => contact.Refusal.person_cap.text(),
             .install_cap => contact.Refusal.install_cap.text(),
@@ -354,12 +464,16 @@ const privacy_page = html.markup(
     \\<li>If this site sends email: your contact address, encrypted like the token, once you ask for it.
     \\Its emails go out through Brevo, a sending service, which receives the address and the email to send it.
     \\A message waiting to go is encrypted too and is dropped within a day.</li>
+    \\<li>If this site sends email: which emails you want at your confirmed address, messages from leadership and
+    \\alerts, each off until you turn it on. A message about one of them that is still waiting when you turn it off
+    \\is dropped unsent. Removing your address turns both off.</li>
     \\<li>While you are logged in: a session, holding your account's number and your main's name, which ends
     \\7 days after you log in or when you log out.</li>
     \\<li>An audit log: an entry each time an admin opens your page, the do-not-kick list or the availability
     \\overview; each time you join or leave a group, a request of yours is approved or refused, or an admin adds
-    \\you, removes you or changes whether you lead; and each time your contact address is confirmed, changed or
-    \\removed. Entries name no address.</li>
+    \\you, removes you or changes whether you lead; each time your contact address is confirmed, changed or
+    \\removed; and each time you turn one of your email choices on or off, on your account page or by its link,
+    \\naming which (removing your address turns both off under its own entry). Entries name no address.</li>
     \\<li>If this site sends email: how many emails it sent you today, and how many confirmation links you asked
     \\for today, kept even after you remove your address. Daily email counts are dropped after two days.</li>
     \\<li>The web server's access log: your IP address, the time, and the page asked for, without anything after
@@ -383,8 +497,12 @@ const privacy_page = html.markup(
     \\until it is removed. Audit log entries are never changed or removed.</li>
     \\<li>On your characters page you can remove any character but your main, with its token, its corporation,
     \\alliance and faction, and clear a label.</li>
-    \\<li>On your account page you can clear your timezone, when you play and your leave of absence, and remove your
-    \\contact address.</li>
+    \\<li>On your account page you can clear your timezone, when you play and your leave of absence, turn your email
+    \\choices off, and remove your contact address.</li>
+    \\<li>Every email about leadership's messages or alerts ends with a link that turns that one off, without
+    \\logging in. The link holds your account's number, the topic, the number of the site's key, and a code only
+    \\this site can make with that key, so nothing about it is stored. Once the site retires that key, the link
+    \\no longer works. Opening it changes nothing until you press its button; your mail app may press it for you.</li>
     \\<li>On your groups page you can leave a group or withdraw a request.</li>
     \\<li>To have everything else removed, ask the people who run this site.</li>
     \\</ul>
@@ -475,8 +593,51 @@ test "contact page: the section shows only the pilot's own addresses, escaped, a
     // The longest section fits its bound.
     const longest: [contact.address_size_max]u8 = @splat('&');
     writer = .init(&buffer);
-    try renderSection(&writer, &.{ .confirmed = &longest, .pending = &longest, .pending_ends = 1_766_570_400, .removable = true });
+    try renderSection(&writer, &.{
+        .confirmed = &longest,
+        .pending = &longest,
+        .pending_ends = 1_766_570_400,
+        .removable = true,
+        .choices = .{ .leadership = true, .alerts = true },
+    });
     try testing.expect(writer.written().len <= section_size_max);
+    try testing.expect(writer.written().len > section_size_max - 2 * contact.address_size_max * escape);
+}
+
+test "contact page: the choices show each box as stored, only when given" {
+    var buffer: [section_size_max]u8 = undefined;
+    var writer: html.Writer = .init(&buffer);
+    try renderSection(&writer, &.{ .confirmed = "a@b.co", .removable = true, .choices = .{ .alerts = true } });
+    const page = writer.written();
+    try testing.expect(std.mem.find(u8, page, "name=\"leadership\" value=\"on\"> Messages") != null);
+    try testing.expect(std.mem.find(u8, page, "name=\"alerts\" value=\"on\" checked> Alerts") != null);
+    // The choices come before the form for a new address.
+    try testing.expect(std.mem.find(u8, page, choices_path).? < std.mem.find(u8, page, set_path ++ "\"").?);
+    writer = .init(&buffer);
+    try renderSection(&writer, &.{ .confirmed = "a@b.co", .removable = true });
+    try testing.expect(std.mem.find(u8, writer.written(), choices_path) == null);
+}
+
+test "contact page: a choices form names each box at most once, with on" {
+    try testing.expectEqual(contact.Choices{}, try parseChoicesForm(""));
+    try testing.expectEqual(contact.Choices{ .leadership = true }, try parseChoicesForm("leadership=on"));
+    try testing.expectEqual(contact.Choices{ .leadership = true, .alerts = true }, try parseChoicesForm("alerts=on&leadership=on"));
+    try testing.expectEqual(contact.Choices{ .alerts = true }, try parseChoicesForm("other=x&alerts=on"));
+    try testing.expectError(error.FieldInvalid, parseChoicesForm("alerts=yes"));
+    try testing.expectError(error.FieldInvalid, parseChoicesForm("alerts=on&alerts=on"));
+    try testing.expectError(error.FieldInvalid, parseChoicesForm("leadership="));
+}
+
+test "contact page: the unsubscribe page posts back to its own link and fits its bound" {
+    var buffer: [unsubscribe_page_size_max]u8 = undefined;
+    for ([_]unsubscribe.Topic{ .leadership, .alerts }) |topic| {
+        const page = try renderUnsubscribe(&buffer, topic);
+        try testing.expect(std.mem.find(u8, page, "<meta name=\"referrer\" content=\"strict-origin\">") != null);
+        try testing.expect(std.mem.find(u8, page, "<form method=\"post\">") != null);
+        try testing.expect(std.mem.find(u8, page, "action=") == null);
+        const words = if (topic == .alerts) "stop getting alerts by email" else "stop getting messages from leadership by email";
+        try testing.expect(std.mem.find(u8, page, words) != null);
+    }
 }
 
 test "contact page: the confirmation page carries the token in a form and sends no referrer" {

@@ -85,6 +85,7 @@ const leave_type = @import("../users/leave.zig");
 const leave_form = @import("leave_form.zig");
 const contact_type = @import("../users/contact.zig");
 const contact_page = @import("contact_page.zig");
+const unsubscribe = @import("../mail/unsubscribe.zig");
 const mail_message = @import("../mail/message.zig");
 const group_list = @import("group_list.zig");
 const groups_page = @import("groups_page.zig");
@@ -176,6 +177,9 @@ pub const remove_contact_path = contact_page.remove_path;
 pub const confirm_page_path = contact_page.confirm_page_path;
 pub const confirm_contact_path = contact_page.confirm_path;
 pub const privacy_path = contact_page.privacy_path;
+/// The email choices' form, and the link that turns a topic off (src/mail/unsubscribe.zig).
+pub const choices_path = contact_page.choices_path;
+pub const unsubscribe_path = unsubscribe.path;
 /// How long a list job may run on its connection: its one statement.
 const list_timeout_ns = constants.postgres_query_timeout_ns;
 /// Where a wait's tag keeps its turn: above the 16 bits of its index.
@@ -237,6 +241,9 @@ pub const Route = enum(u8) {
     confirm_page,
     confirm_contact,
     privacy,
+    set_choices,
+    /// GET or HEAD opens the page; POST turns the topic off, with no login.
+    unsubscribe,
 };
 
 pub const Step = enum(u8) {
@@ -339,6 +346,8 @@ pub const Answer = enum(u8) {
     confirm_page,
     /// 200: the privacy page.
     privacy_page,
+    /// 200: the page an unsubscribe link opens, with its button.
+    unsubscribe_page,
 };
 
 pub const Wait = struct {
@@ -407,6 +416,10 @@ pub const Wait = struct {
     contact_token: [contact_type.token_length]u8 = @splat(0),
     /// What a contact email form or a confirmation came to.
     contact_notice: contact_page.Notice = .link_failed,
+    /// The email choices a choices form saves, once read.
+    contact_choices: contact_type.Choices = .{},
+    /// The topic an unsubscribe link turns off, once checked.
+    unsubscribe_topic: unsubscribe.Topic = .leadership,
     /// The callback's request named a session (`old_session`) to delete before the new one.
     replaces: bool = false,
     /// The name of the session's main, for the page; 0 when there is no session. A
@@ -802,6 +815,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (std.mem.eql(u8, path, confirm_page_path)) return .confirm_page;
             if (std.mem.eql(u8, path, confirm_contact_path)) return .confirm_contact;
             if (std.mem.eql(u8, path, privacy_path)) return .privacy;
+            if (std.mem.eql(u8, path, choices_path)) return .set_choices;
+            if (std.mem.eql(u8, path, unsubscribe_path)) return .unsubscribe;
             if (admin.find(admin.pages, path)) |found| {
                 const at = found orelse return .admin;
                 return if (admin.isForm(at)) .admin_form else .admin;
@@ -836,7 +851,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .admin, .admin_form => self.counts.admins += 1,
                 .groups => self.counts.groups += 1,
                 .group_change => self.counts.group_changes += 1,
-                .set_contact, .remove_contact, .confirm_page, .confirm_contact => self.counts.contacts += 1,
+                .set_contact, .remove_contact, .confirm_page, .confirm_contact, .set_choices, .unsubscribe => self.counts.contacts += 1,
                 .privacy => self.counts.privacies += 1,
             }
             wait.head = request.method == .head;
@@ -856,8 +871,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .admin_form => login_admin.startAdminForm(self, index, request, body, now),
                 .groups => login_groups.startGroups(self, index, request, now),
                 .group_change => login_groups.startGroupChange(self, index, request, body, now),
-                .set_contact, .remove_contact, .confirm_contact => login_contact.startContactForm(self, index, request, body, now),
+                .set_contact, .remove_contact, .confirm_contact, .set_choices => login_contact.startContactForm(self, index, request, body, now),
                 .confirm_page => login_contact.startConfirmPage(self, index, request),
+                .unsubscribe => login_contact.startUnsubscribe(self, index, request, now),
                 .privacy => self.settle(wait, .privacy_page),
             }
             assert(wait.step != .free);
@@ -950,7 +966,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .redirect_eve, .page, .redirect_out, .characters_page, .see_home, .see_characters => {},
                 .account_page, .see_account, .admin_page, .see_login, .see_admin, .admin_notice => {},
                 .groups_page, .see_groups, .groups_notice => {},
-                .contact_notice, .confirm_page, .privacy_page => {},
+                .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page => {},
                 .redirect_home => self.counts.sessions += 1,
             }
         }
@@ -1117,7 +1133,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 wait.route == .remove_character or wait.route == .label_character or
                 wait.route == .account or wait.route == .save_account or wait.route == .save_leave or
                 wait.route == .admin or wait.route == .admin_form or wait.route == .groups or wait.route == .group_change or
-                wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact);
+                wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact or
+                wait.route == .set_choices);
             assert(wait.step == .looking_up);
             assert(wait.tag == 0 and wait.listing == null);
             const found = session.holderOf(result) catch |err| switch (err) {
@@ -1129,7 +1146,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 return self.finish(index, noSession(wait.route));
             };
             wait.user = holder.user;
-            if (wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact) {
+            if (wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact or
+                wait.route == .set_choices)
+            {
                 // The form's fields are judged only now, once the session is found.
                 return login_contact.startContactChange(self, index, now);
             }
@@ -1262,7 +1281,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .unavailable => .service_unavailable,
                 .forbidden => .forbidden,
                 .missing => .not_found,
-                .page, .characters_page, .account_page, .admin_page, .admin_notice, .groups_page, .groups_notice, .contact_notice, .confirm_page, .privacy_page => page: {
+                .page, .characters_page, .account_page, .admin_page, .admin_notice, .groups_page, .groups_notice, .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page => page: {
                     body = self.pageBody(wait, &count);
                     break :page .ok;
                 },
@@ -1311,7 +1330,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .admin_notice => login_admin.noticePage(self, wait, count),
                 .groups_page => login_groups.groupsPage(self, wait, count),
                 .groups_notice => login_groups.groupsNoticePage(self, wait, count),
-                .contact_notice, .confirm_page, .privacy_page => login_contact.contactPage(self, wait, count),
+                .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page => login_contact.contactPage(self, wait, count),
                 else => unreachable, // `response` asks only for these.
             };
             assert(written.len > 0 and count.* >= 2);
@@ -1449,19 +1468,21 @@ fn methodAllowed(route: Route, method: http_request.Method) bool {
         .login, .callback => method == .get,
         .home, .characters, .account, .admin, .groups, .confirm_page, .privacy => method == .get or method == .head,
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => method == .post,
-        .set_contact, .remove_contact, .confirm_contact => method == .post,
+        .set_contact, .remove_contact, .confirm_contact, .set_choices => method == .post,
+        .unsubscribe => method == .get or method == .head or method == .post,
     };
     // A 405 names exactly the methods the route takes.
     assert(allowed == listsMethod(allowedMethods(route), method));
     // Only the pages answer a HEAD: the others' answers have no body to leave out.
     assert(!allowed or method != .head or route == .home or route == .characters or
-        route == .account or route == .admin or route == .groups or route == .confirm_page or route == .privacy);
+        route == .account or route == .admin or route == .groups or route == .confirm_page or route == .privacy or
+        route == .unsubscribe);
     return allowed;
 }
 
 /// Whether an Allow field's value ("GET, HEAD") names `method`.
 fn listsMethod(list: []const u8, method: http_request.Method) bool {
-    assert(list.len > 0 and list.len <= "GET, HEAD".len);
+    assert(list.len > 0 and list.len <= "GET, HEAD, POST".len);
     const tag = @tagName(method);
     var name: ["options".len]u8 = undefined;
     assert(tag.len <= name.len);
@@ -1481,14 +1502,17 @@ fn allowedMethods(route: Route) []const u8 {
         .login, .callback => "GET",
         .home, .characters, .account, .admin, .groups, .confirm_page, .privacy => "GET, HEAD",
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => "POST",
-        .set_contact, .remove_contact, .confirm_contact => "POST",
+        .set_contact, .remove_contact, .confirm_contact, .set_choices => "POST",
+        // The page opens on GET; mail apps post to the same link (RFC 8058).
+        .unsubscribe => "GET, HEAD, POST",
     };
     // The form routes take only POST; every other route takes GET and never POST.
     const posted = route == .logout or route == .choose_main or route == .remove_character or
         route == .label_character or route == .save_account or route == .save_leave or route == .admin_form or
-        route == .group_change or route == .set_contact or route == .remove_contact or route == .confirm_contact;
-    assert(listsMethod(methods, .get) != posted);
-    assert(listsMethod(methods, .post) == posted);
+        route == .group_change or route == .set_contact or route == .remove_contact or route == .confirm_contact or
+        route == .set_choices;
+    assert(route == .unsubscribe or listsMethod(methods, .get) != posted);
+    assert(listsMethod(methods, .post) == (posted or route == .unsubscribe));
     return methods;
 }
 

@@ -73,6 +73,8 @@ pub const account = @import("account.zig");
 pub const leave = @import("leave.zig");
 /// The pilot's contact email: migration 10, its statements and the job that runs them.
 pub const contact = @import("contact.zig");
+/// The pilot's email choices: migration 13 and their statements.
+pub const contact_choices = @import("contact_choices.zig");
 
 /// A user's ID, as the users table numbers them from 1.
 pub const UserId = u64;
@@ -549,6 +551,7 @@ test {
     _ = account;
     _ = leave;
     _ = contact;
+    _ = contact_choices;
 }
 
 const testing = std.testing;

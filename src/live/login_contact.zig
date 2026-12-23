@@ -11,6 +11,7 @@ const tokens = @import("../tokens/root.zig");
 const contact_type = @import("../users/contact.zig");
 const contact_page = @import("contact_page.zig");
 const mail_message = @import("../mail/message.zig");
+const unsubscribe = @import("../mail/unsubscribe.zig");
 const contacts_max = constants.login_contacts_max;
 const set_contact_path = contact_page.set_path;
 const remove_contact_path = contact_page.remove_path;
@@ -45,7 +46,8 @@ pub const ContactHeld = struct {
 /// are read now and judged only once the session is found.
 pub fn startContactForm(self: anytype, index: u32, request: *const http_request.Request, body: []const u8, now: u64) void {
     const wait = &self.waits[index];
-    assert(wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact);
+    assert(wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact or
+        wait.route == .set_choices);
     assert(wait.step == .free and request.method == .post);
     if (!self.sameOrigin(request)) return self.settle(wait, .forbidden);
     // A removal works with email off too, so an address kept from before can go.
@@ -59,6 +61,12 @@ pub fn startContactForm(self: anytype, index: u32, request: *const http_request.
         },
         .remove_contact => contact_page.parseRemoveForm(body) catch {
             wait.query_invalid = true;
+        },
+        .set_choices => {
+            wait.contact_choices = contact_page.parseChoicesForm(body) catch choices: {
+                wait.query_invalid = true;
+                break :choices .{};
+            };
         },
         .confirm_contact => {
             // A token no link carries changes nothing, in the same words as any other.
@@ -90,6 +98,37 @@ pub fn startConfirmPage(self: anytype, index: u32, request: *const http_request.
     self.settle(wait, .confirm_page);
 }
 
+/// `/unsubscribe`: no session, and no Origin check, since a mail app posts to the link
+/// itself (RFC 8058); the link's HMAC is what allows it, checked in constant time under
+/// its key, which must still be in the file. A link that doesn't check out changes
+/// nothing, opened or posted, and always gets the same page. Opening one that does shows
+/// the page with its button; posting it turns its topic off, whatever the body says. It
+/// works with email off too, so a link from before still turns its topic off.
+pub fn startUnsubscribe(self: anytype, index: u32, request: *const http_request.Request, now: u64) void {
+    const wait = &self.waits[index];
+    assert(wait.route == .unsubscribe and wait.step == .free);
+    assert(request.method == .get or request.method == .head or request.method == .post);
+    // No session names a user here: only a link that checks out does.
+    assert(wait.user == 0);
+    const token_keys = self.token_keys orelse return self.settle(wait, .unavailable);
+    const end = std.mem.findScalar(u8, request.target, '?') orelse request.target.len;
+    const query = if (end < request.target.len) request.target[end + 1 ..] else "";
+    const link = unsubscribe.parse(query) orelse return unsubscribeFailed(self, wait);
+    if (!unsubscribe.verify(token_keys, &link)) return unsubscribeFailed(self, wait);
+    wait.unsubscribe_topic = link.topic;
+    if (request.method != .post) return self.settle(wait, .unsubscribe_page);
+    wait.user = link.user;
+    // Answered here, not through `finish`: `begin` is still starting this wait.
+    if (!submitted(self, index, .turn_off, null, now)) return self.settle(wait, .unavailable);
+}
+
+fn unsubscribeFailed(self: anytype, wait: *Wait) void {
+    assert(wait.route == .unsubscribe);
+    assert(wait.step == .free and wait.user == 0);
+    wait.contact_notice = .unsubscribe_failed;
+    self.settle(wait, .contact_notice);
+}
+
 /// A contact email form's or a confirmation's first job, once the session is found:
 /// 400 for a set or a removal whose fields the rules refuse, the page that says a
 /// confirmation changed nothing for a token no link carries, or else the job.
@@ -106,33 +145,44 @@ pub fn startContactChange(self: anytype, index: u32, now: u64) void {
         .set_contact => submitContact(self, index, .set, null, now),
         .remove_contact => submitContact(self, index, .remove, null, now),
         .confirm_contact => submitContact(self, index, .read_pending, null, now),
+        .set_choices => submitContact(self, index, .choose, null, now),
         else => unreachable, // `onUserLookup` starts this only for these.
     }
 }
 
 /// Submits a contact job for the wait at `index` from a free slot, or answers 503.
 /// A set seals the address and its email first; a confirmation names the pending
-/// address's `nonce`.
-pub fn submitContact(self: anytype, index: u32, action: contact_type.Action, nonce: ?*const [tokens.seal.nonce_length]u8, now: u64) void {
+/// token's `kept` hash.
+pub fn submitContact(self: anytype, index: u32, action: contact_type.Action, kept: ?*const [contact_type.hash_length]u8, now: u64) void {
+    assert(self.waits[index].tag == 0);
+    assert(self.waits[index].user != 0);
+    if (!submitted(self, index, action, kept, now)) return self.finish(index, .unavailable);
+}
+
+/// Submits the contact job, or returns false having answered nothing: no storage, no
+/// free slot, no random bytes, or a full line.
+fn submitted(self: anytype, index: u32, action: contact_type.Action, kept: ?*const [contact_type.hash_length]u8, now: u64) bool {
     const wait = &self.waits[index];
     assert(wait.tag == 0 and wait.user != 0);
-    assert((action == .confirm) == (nonce != null));
-    const storage = self.storage orelse return self.finish(index, .unavailable);
-    if (storage.stopping) return self.finish(index, .unavailable);
-    const token_keys = self.token_keys orelse return self.finish(index, .unavailable);
+    assert((action == .confirm) == (kept != null));
+    const storage = self.storage orelse return false;
+    if (storage.stopping) return false;
+    const token_keys = self.token_keys orelse return false;
     const slot = for (self.contacts, 0..) |*held, at| {
         if (held.free()) break at;
-    } else return self.finish(index, .unavailable);
+    } else return false;
     const held = &self.contacts[slot];
     switch (action) {
         .read, .read_pending, .remove => held.job.initIn(action, wait.user),
-        .confirm => held.job.initConfirmIn(wait.user, nonce.?),
+        .confirm => held.job.initConfirmIn(wait.user, kept.?),
+        .choose => held.job.initChooseIn(wait.user, wait.contact_choices),
+        .turn_off => held.job.initTurnOffIn(wait.user, wait.unsubscribe_topic),
         .set => {
             const pending = held.job.initSetInPlace(wait.user, self.settings.mail_daily_max);
             sealPending(self, pending, wait, token_keys) catch {
                 // No nonce or token could be drawn: nothing was stored or queued.
                 freeContact(self, slot);
-                return self.finish(index, .unavailable);
+                return false;
             };
         },
     }
@@ -140,12 +190,13 @@ pub fn submitContact(self: anytype, index: u32, action: contact_type.Action, non
     storage.submitTimed(tag, held.job.exchange(), now, list_timeout_ns) catch |err| switch (err) {
         error.QueueFull => {
             freeContact(self, slot);
-            return self.finish(index, .unavailable);
+            return false;
         },
     };
     held.tag = tag;
     wait.step = .contacting;
     wait.tag = tag;
+    return true;
 }
 
 /// Draws the one-time token and fills `pending`: the token's hash, the address sealed
@@ -206,10 +257,22 @@ pub fn onContacted(self: anytype, slot: usize, now: u64) void {
             self.finish(index, .account_page);
         },
         .set => onContactSet(self, index, slot, result),
-        .remove => {
-            assert(wait.route == .remove_contact);
+        .remove, .choose => {
+            assert(wait.route == .remove_contact or wait.route == .set_choices);
             freeContact(self, slot);
             self.finish(index, if (ended_well) .see_account else .unavailable);
+        },
+        .turn_off => {
+            assert(wait.route == .unsubscribe);
+            const topic = job.topic;
+            freeContact(self, slot);
+            if (!ended_well) return self.finish(index, .unavailable);
+            // Already off, or never on: the same words, since the topic is off either way.
+            wait.contact_notice = switch (topic) {
+                .leadership => .unsubscribed_leadership,
+                .alerts => .unsubscribed_alerts,
+            };
+            self.finish(index, .contact_notice);
         },
         .read_pending => onPendingRead(self, index, slot, ended_well, now),
         .confirm => {
@@ -253,17 +316,17 @@ pub fn onPendingRead(self: anytype, index: u32, slot: usize, ended_well: bool, n
     assert(wait.route == .confirm_contact and job.action == .read_pending);
     const matches = ended_well and job.found() and job.live and
         contact_type.tokenMatches(&wait.contact_token, &job.kept_hash);
-    // The nonce is read only from a row that came back.
-    var nonce: [tokens.seal.nonce_length]u8 = @splat(0);
-    if (matches) nonce = job.pending.address.nonce;
+    // The hash is read only from a row that came back.
+    var kept: [contact_type.hash_length]u8 = @splat(0);
+    if (matches) kept = job.kept_hash;
     freeContact(self, slot);
     if (!ended_well) return self.finish(index, .unavailable);
     if (!matches) {
         wait.contact_notice = .link_failed;
         return self.finish(index, .contact_notice);
     }
-    assert(!std.mem.allEqual(u8, &nonce, 0));
-    submitContact(self, index, .confirm, &nonce, now);
+    assert(!std.mem.allEqual(u8, &kept, 0));
+    submitContact(self, index, .confirm, &kept, now);
 }
 
 /// Whether a contact read failed on a row the app refuses, not on Postgres.
@@ -303,6 +366,8 @@ pub fn contactView(
         return;
     }
     view.removable = job.holds_any;
+    // The choices go with a confirmed address, even one that won't open here.
+    if (job.confirmed != null) view.choices = job.choices;
     const token_keys = self.token_keys.?; // The read ran, so storage was attached.
     if (job.confirmed) |*held| {
         if (contact_type.openAddress(token_keys, held, user, confirmed)) |_| view.confirmed = confirmed.slice() else |_| {}
@@ -321,7 +386,8 @@ pub fn contactView(
 /// leads to send no Referer, so the token never leaves in one.
 pub fn contactPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     assert(count.* == 1);
-    assert(wait.answer == .contact_notice or wait.answer == .confirm_page or wait.answer == .privacy_page);
+    assert(wait.answer == .contact_notice or wait.answer == .confirm_page or wait.answer == .privacy_page or
+        wait.answer == .unsubscribe_page);
     self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
     // strict-origin, not no-referrer: a Referer then carries the origin alone, never
     // the path or the token, while the button's POST keeps its Origin header, which
@@ -337,6 +403,7 @@ pub fn contactPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
             break :confirm confirm_page;
         },
         .contact_notice => contact_page.renderNotice(buffer, wait.contact_notice) catch unreachable,
+        .unsubscribe_page => contact_page.renderUnsubscribe(buffer, wait.unsubscribe_topic) catch unreachable,
         else => unreachable,
     };
     assert(written.len > 0);
@@ -350,6 +417,8 @@ comptime {
     // privacy page is sent as it is.
     assert(contact_page.confirm_page_size_max <= characters_page_size_max);
     assert(contact_page.notice_page_size_max <= characters_page_size_max);
+    assert(contact_page.unsubscribe_page_size_max <= characters_page_size_max);
+    assert(std.mem.startsWith(u8, contact_page.choices_path, account_path ++ "/"));
     assert(contact_page.privacy_page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
     assert(std.mem.startsWith(u8, set_contact_path, account_path ++ "/"));
     assert(std.mem.startsWith(u8, remove_contact_path, account_path ++ "/"));

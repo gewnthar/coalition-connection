@@ -522,9 +522,10 @@ pub const mail_api_key_size_max: u32 = 128;
 
 /// One mail request, headers and JSON body. Reason: the body holds the text twice, once
 /// as JSON (each byte at most two) and once as escaped HTML (each byte at most six), with
-/// the subject, the addresses and the sender's name escaped at most six to a byte; 72 KiB
-/// covers that, checked at compile time in src/mail/brevo.zig.
-pub const mail_request_size_max: u32 = 72 * 1024;
+/// the subject, the addresses and the sender's name escaped at most six to a byte, and a
+/// message with a topic's unsubscribe link in its text and its headers; 76 KiB covers
+/// that, checked at compile time in src/mail/brevo.zig.
+pub const mail_request_size_max: u32 = 76 * 1024;
 
 /// One reply from the mail service. Reason: its answers are a few hundred bytes of JSON
 /// and headers; a longer one is refused as too large and tried again.

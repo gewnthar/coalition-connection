@@ -13,8 +13,8 @@
 //!   one statement (`SetPending`, with src/mail/queue.zig's insert as one of its CTEs), so
 //!   neither happens without the other. Confirming is two statements: `ReadPending` reads
 //!   the token's hash, which the caller compares in constant time, then `Confirm` moves the
-//!   pending address into place, guarded by the pending address's nonce so a newer request
-//!   in between changes nothing. Removing clears both addresses and the token, and drops
+//!   pending address into place, guarded by that hash so a newer request in between changes
+//!   nothing, while the re-encrypt sweep giving the address a new nonce doesn't stop it. Removing clears both addresses and the token, and drops
 //!   any confirmation email still queued. Confirming and removing write their audit entry
 //!   in the same statement, without the address.
 //!
@@ -41,6 +41,8 @@ const mail_queue = @import("../mail/queue.zig");
 const message = @import("../mail/message.zig");
 const Keys = @import("../tokens/keys.zig").Keys;
 const tz = @import("../tz/root.zig");
+const choices = @import("contact_choices.zig");
+const Topic = @import("../mail/unsubscribe.zig").Topic;
 
 /// Bytes of an address: RFC 5321's longest path less its angle brackets.
 pub const address_size_max: u32 = 254;
@@ -229,14 +231,14 @@ const pending_fields = "pending_version, pending_key_id, pending_nonce, pending_
 const sealed_types = [_]query.Type{ .int2, .int2, .bytea, .bytea, .bytea };
 
 /// User `$1`'s confirmed address and their pending one with its end in Unix seconds, each
-/// NULL when there is none; a pending address whose link has ended reads as none. No row
-/// when they never asked for one.
+/// NULL when there is none, then their two choices (contact_choices.zig); a pending
+/// address whose link has ended reads as none. No row when they never asked for one.
 pub const ReadContact = query.Statement(
     "SELECT " ++ confirmed_fields ++ ", " ++ pending_fields ++
-        ", extract(epoch FROM pending_ends_at)::int8, pending_ends_at > now() " ++
+        ", extract(epoch FROM pending_ends_at)::int8, pending_ends_at > now(), leadership, alerts " ++
         "FROM contact_addresses WHERE user_id = $1",
     &.{.int8},
-    &(sealed_types ++ sealed_types ++ [_]query.Type{ .int8, .bool }),
+    &(sealed_types ++ sealed_types ++ [_]query.Type{ .int8, .bool, .bool, .bool }),
 );
 
 /// The parameter at which `SetPending`'s mail insert starts.
@@ -285,8 +287,8 @@ fn logged(comptime rows: []const u8, comptime action: []const u8) []const u8 {
         rows ++ ".user_id, " ++ action ++ ", " ++ rows ++ ".user_id, '' FROM " ++ rows ++ ")";
 }
 
-/// Makes user `$1`'s pending address their confirmed one, when its nonce is still `$2` and
-/// its link still works, and writes "contact.confirmed" (no address before) or
+/// Makes user `$1`'s pending address their confirmed one, when its token's hash is still
+/// `$2` and its link still works, and writes "contact.confirmed" (no address before) or
 /// "contact.changed" in the audit log. Returns the user's ID, or no row.
 pub const Confirm = query.Statement(
     "WITH before AS (SELECT user_id, confirmed_version IS NOT NULL AS had FROM contact_addresses " ++
@@ -294,24 +296,24 @@ pub const Confirm = query.Statement(
         "contact_confirmed AS (UPDATE contact_addresses SET confirmed_version = pending_version, " ++
         "confirmed_key_id = pending_key_id, confirmed_nonce = pending_nonce, confirmed_tag = pending_tag, " ++
         "confirmed_ciphertext = pending_ciphertext, " ++ clear_pending ++ " " ++
-        "WHERE user_id = $1 AND pending_nonce = $2 AND pending_ends_at > now() RETURNING user_id), " ++
+        "WHERE user_id = $1 AND pending_token_hash = $2 AND pending_ends_at > now() RETURNING user_id), " ++
         logged("contact_confirmed", "(SELECT CASE WHEN had THEN 'contact.changed' ELSE 'contact.confirmed' END FROM before)") ++
         " SELECT user_id FROM contact_confirmed",
     &.{ .int8, .bytea },
     &.{.int8},
 );
 
-/// Clears user `$1`'s addresses and token, drops any confirmation email still queued for
-/// them, and writes "contact.removed" in the audit log when there was an address. Returns
-/// how many rows it cleared: 0 or 1.
+/// Clears user `$1`'s addresses and token, turns both choices off, drops any confirmation
+/// email still queued for them, and writes "contact.removed" in the audit log when there
+/// was an address. Returns how many rows it cleared: 0 or 1.
 pub const Remove = query.Statement(
     std.fmt.comptimePrint(
         "WITH contact_removed AS (UPDATE contact_addresses SET confirmed_version = NULL, confirmed_key_id = NULL, " ++
-            "confirmed_nonce = NULL, confirmed_tag = NULL, confirmed_ciphertext = NULL, {s} " ++
+            "confirmed_nonce = NULL, confirmed_tag = NULL, confirmed_ciphertext = NULL, {s}, {s} " ++
             "WHERE user_id = $1 AND (confirmed_version IS NOT NULL OR pending_version IS NOT NULL) RETURNING user_id), " ++
             "unsent AS (DELETE FROM mail_queue WHERE user_id = $1 AND kind = {d} AND key_used_at IS NULL), " ++
             "{s} SELECT count(*) FROM contact_removed",
-        .{ clear_pending, @backingInt(message.Kind.contact_confirm), logged("contact_removed", "'contact.removed'") },
+        .{ clear_pending, choices.both_off, @backingInt(message.Kind.contact_confirm), logged("contact_removed", "'contact.removed'") },
     ),
     &.{.int8},
     &.{.int8},
@@ -392,7 +394,13 @@ pub const JobError = users.Error || query.Error || RowError || error{
     QueryRefused,
 };
 
-pub const Action = enum(u8) { read, set, read_pending, confirm, remove };
+pub const Action = enum(u8) { read, set, read_pending, confirm, remove, choose, turn_off };
+
+/// A pilot's two choices (contact_choices.zig).
+pub const Choices = struct {
+    leadership: bool = false,
+    alerts: bool = false,
+};
 
 /// What `SetPending` stores and queues, sealed by the caller.
 pub const Pending = struct {
@@ -423,8 +431,13 @@ pub const Job = struct {
     live: bool = false,
     query: query.Query = undefined,
     rows: u8 = 0,
-    /// For `remove`: whether there was anything to remove.
+    /// For `remove`: whether there was anything to remove. For `choose` and `turn_off`:
+    /// whether the row changed (`choose`: was saved).
     removed: bool = false,
+    /// For `read`, the choices read back; for `choose`, the choices to save.
+    choices: Choices = .{},
+    /// For `turn_off`, the topic to turn off.
+    topic: Topic = .leadership,
     done: bool = false,
     sqlstate: ?[5]u8 = null,
     failure: ?JobError = null,
@@ -450,13 +463,31 @@ pub const Job = struct {
         return &job.pending;
     }
 
-    /// Confirms the pending address whose nonce `ReadPending` returned, set up in place.
-    pub fn initConfirmIn(job: *Job, user: users.UserId, nonce: *const [seal.nonce_length]u8) void {
+    /// Saves `wanted` as the user's choices, set up in place.
+    pub fn initChooseIn(job: *Job, user: users.UserId, wanted: Choices) void {
         assert(user > 0 and user <= std.math.maxInt(i64));
-        // A nonce of all zeros is no nonce the read returned: seal.zig draws it at random.
-        assert(!std.mem.allEqual(u8, nonce, 0));
+        job.* = .{ .action = .choose, .user = user, .choices = wanted };
+        job.pending.address = .{};
+    }
+
+    /// Turns `topic` off for the user, set up in place.
+    pub fn initTurnOffIn(job: *Job, user: users.UserId, topic: Topic) void {
+        assert(user > 0 and user <= std.math.maxInt(i64));
+        job.* = .{ .action = .turn_off, .user = user, .topic = topic };
+        job.pending.address = .{};
+    }
+
+    /// Confirms the pending address whose token's hash `ReadPending` returned, set up in
+    /// place. The hash, not the sealed address's nonce, names it: the re-encrypt sweep
+    /// (src/tokens/sweep.zig) may give the address a new nonce between the two statements,
+    /// but never a new token, and a newer request in between always does.
+    pub fn initConfirmIn(job: *Job, user: users.UserId, kept_hash: *const [hash_length]u8) void {
+        assert(user > 0 and user <= std.math.maxInt(i64));
+        // A hash of all zeros is no SHA-256 a read returned.
+        assert(!std.mem.allEqual(u8, kept_hash, 0));
         job.* = .{ .action = .confirm, .user = user };
-        job.pending.address = .{ .nonce = nonce.* };
+        job.pending.address = .{};
+        job.pending.token_hash = kept_hash.*;
     }
 
     /// The job to submit. `self` must stay put until the driver ends it.
@@ -511,7 +542,14 @@ pub const Job = struct {
             .read => return query.startExtended(writer, ReadContact, &.{id}),
             .read_pending => return query.startExtended(writer, ReadPending, &.{id}),
             .remove => return query.startExtended(writer, Remove, &.{id}),
-            .confirm => return query.startExtended(writer, Confirm, &.{ id, .{ .bytea = &self.pending.address.nonce } }),
+            .choose => return query.startExtended(writer, choices.SetChoices, &.{
+                id, .{ .bool = self.choices.leadership }, .{ .bool = self.choices.alerts },
+            }),
+            .turn_off => return switch (self.topic) {
+                .leadership => query.startExtended(writer, choices.TurnOff(.leadership), &.{id}),
+                .alerts => query.startExtended(writer, choices.TurnOff(.alerts), &.{id}),
+            },
+            .confirm => return query.startExtended(writer, Confirm, &.{ id, .{ .bytea = &self.pending.token_hash } }),
             .set => {
                 const parameters = self.setParameters(id);
                 return query.startExtended(writer, SetPending, &parameters);
@@ -583,7 +621,7 @@ pub const Job = struct {
                 const id = query.decodeInt(i64, bytes) catch return error.UserIdInvalid;
                 if (id <= 0 or @as(u64, @intCast(id)) != self.user) return error.UserIdInvalid;
             },
-            .remove => {
+            .remove, .choose, .turn_off => {
                 const bytes = (try row.field()) orelse return error.RowInvalid;
                 const count = query.decodeInt(i64, bytes) catch return error.RowInvalid;
                 if (count < 0 or count > 1) return error.ContactRowInvalid;
@@ -601,6 +639,7 @@ pub const Job = struct {
         for (&fields) |*field| field.* = try row.field();
         const ends = try row.field();
         const live = try row.field();
+        self.choices = .{ .leadership = try decodeBool(try row.field()), .alerts = try decodeBool(try row.field()) };
         self.confirmed = try decodeOptional(fields[0..5].*);
         const waiting = try decodeOptional(fields[5..10].*);
         if (waiting) |_| {
@@ -737,13 +776,17 @@ test "contact: the set stores the address and queues its email in one statement"
     try testing.expect(std.mem.find(u8, SetPending.text, "now() + interval '24 hours'") != null);
     try testing.expect(std.mem.find(u8, SetPending.text, "$16") == null);
     try testing.expectEqual(@as(usize, 15), SetPending.parameter_types.len);
-    // Confirming is guarded by the nonce, not the token: the token is compared in the app.
-    try testing.expect(std.mem.find(u8, Confirm.text, "pending_nonce = $2 AND pending_ends_at > now()") != null);
-    try testing.expect(std.mem.find(u8, Confirm.text, "pending_token_hash = $") == null);
+    // Confirming is guarded by the hash the read returned, which the token was compared
+    // with in the app, not by the sealed address's nonce, which the re-encrypt sweep changes.
+    try testing.expect(std.mem.find(u8, Confirm.text, "pending_token_hash = $2 AND pending_ends_at > now()") != null);
+    try testing.expect(std.mem.find(u8, Confirm.text, "AND pending_nonce") == null);
     try testing.expect(std.mem.find(u8, Confirm.text, "'contact.changed' ELSE 'contact.confirmed'") != null);
     // Only mail never tried goes: one the sweep claimed may be on its way, and counts.
     try testing.expect(std.mem.find(u8, Remove.text, "DELETE FROM mail_queue WHERE user_id = $1 AND kind = 1 AND key_used_at IS NULL)") != null);
     try testing.expect(std.mem.find(u8, Remove.text, "'contact.removed'") != null);
+    // Removing the address turns both email choices off with it.
+    try testing.expect(std.mem.find(u8, Remove.text, "confirmed_ciphertext = NULL, pending_version = NULL") != null);
+    try testing.expect(std.mem.find(u8, Remove.text, "pending_ends_at = NULL, leadership = false, alerts = false WHERE") != null);
     // No audit entry carries the address: every detail is empty.
     for ([_][]const u8{ Confirm.text, Remove.text }) |text| {
         try testing.expect(std.mem.find(u8, text, ".user_id, '' FROM ") != null);
@@ -808,7 +851,7 @@ test "contact job: a read gives each address, and a pending one only while its l
     const pending = try testSealed(&keys, "new@example.org");
     for ([_]bool{ true, false }) |live| {
         var backend: test_backend.Backend = .{};
-        backend.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16 });
+        backend.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16, 16, 16 });
         var v1: [2]u8 = undefined;
         var k1: [2]u8 = undefined;
         var v2: [2]u8 = undefined;
@@ -816,13 +859,14 @@ test "contact job: a read gives each address, and a pending one only while its l
         var ends: [8]u8 = undefined;
         std.mem.writeInt(i64, &ends, 1_800_000_000, .big);
         const fields = sealedFields(&confirmed, &v1, &k1) ++ sealedFields(&pending, &v2, &k2) ++
-            [_]?[]const u8{ &ends, if (live) "\x01" else "\x00" };
+            [_]?[]const u8{ &ends, if (live) "\x01" else "\x00", "\x00", "\x01" };
         rowMessage(&backend, &fields);
         backend.end("SELECT 1\x00");
         var job: Job = undefined;
         job.initIn(.read, test_user);
         try testing.expect(!try runJob(&job, &backend));
         try testing.expect(job.found());
+        try testing.expect(!job.choices.leadership and job.choices.alerts);
         var address: Address = .{};
         try openAddress(&keys, &job.confirmed.?, test_user, &address);
         try testing.expectEqualStrings("old@example.org", address.slice());
@@ -845,12 +889,12 @@ test "contact job: a pending address's end outside the calendar the page writes 
     const pending = try testSealed(&keys, "new@example.org");
     for ([_]i64{ 0, tz.civil.time_max + 1 }) |ends_at| {
         var backend: test_backend.Backend = .{};
-        backend.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16 });
+        backend.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16, 16, 16 });
         var v: [2]u8 = undefined;
         var k: [2]u8 = undefined;
         var ends: [8]u8 = undefined;
         std.mem.writeInt(i64, &ends, ends_at, .big);
-        const fields = @as([5]?[]const u8, @splat(null)) ++ sealedFields(&pending, &v, &k) ++ [_]?[]const u8{ &ends, "\x01" };
+        const fields = @as([5]?[]const u8, @splat(null)) ++ sealedFields(&pending, &v, &k) ++ [_]?[]const u8{ &ends, "\x01", "\x00", "\x00" };
         rowMessage(&backend, &fields);
         backend.end("SELECT 1\x00");
         var job: Job = undefined;
@@ -862,7 +906,7 @@ test "contact job: a pending address's end outside the calendar the page writes 
 
 test "contact job: a read of no row, or of a partly NULL address, is told apart" {
     var none: test_backend.Backend = .{};
-    none.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16 });
+    none.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16, 16, 16 });
     none.end("SELECT 0\x00");
     var job: Job = undefined;
     job.initIn(.read, test_user);
@@ -873,15 +917,67 @@ test "contact job: a read of no row, or of a partly NULL address, is told apart"
     defer keys.wipe();
     const confirmed = try testSealed(&keys, "old@example.org");
     var partly: test_backend.Backend = .{};
-    partly.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16 });
+    partly.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16, 16, 16 });
     var v: [2]u8 = undefined;
     var k: [2]u8 = undefined;
-    var fields = sealedFields(&confirmed, &v, &k) ++ @as([7]?[]const u8, @splat(null));
+    var fields = sealedFields(&confirmed, &v, &k) ++ @as([7]?[]const u8, @splat(null)) ++ [_]?[]const u8{ "\x00", "\x00" };
     fields[2] = null;
     rowMessage(&partly, &fields);
     partly.end("SELECT 1\x00");
     job.initIn(.read, test_user);
     try testing.expect(try runJob(&job, &partly));
+    try testing.expectEqual(error.ContactRowInvalid, job.failure.?);
+}
+
+test "contact job: a choice read back that isn't a bool is refused" {
+    var keys = try testKeys();
+    defer keys.wipe();
+    const confirmed = try testSealed(&keys, "old@example.org");
+    for ([_]?[]const u8{ null, "\x02", "" }) |choice| {
+        var backend: test_backend.Backend = .{};
+        backend.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16, 16, 16 });
+        var v: [2]u8 = undefined;
+        var k: [2]u8 = undefined;
+        const fields = sealedFields(&confirmed, &v, &k) ++ @as([7]?[]const u8, @splat(null)) ++ [_]?[]const u8{ "\x01", choice };
+        rowMessage(&backend, &fields);
+        backend.end("SELECT 1\x00");
+        var job: Job = undefined;
+        job.initIn(.read, test_user);
+        try testing.expect(try runJob(&job, &backend));
+        try testing.expectEqual(error.RowInvalid, job.failure.?);
+    }
+}
+
+test "contact job: a choices save and a turn-off bind their values and read their count" {
+    const cases = [_]struct { choose: bool, count: i64 }{
+        .{ .choose = true, .count = 1 },  .{ .choose = true, .count = 0 },
+        .{ .choose = false, .count = 1 }, .{ .choose = false, .count = 0 },
+    };
+    for (cases) |case| {
+        var job: Job = undefined;
+        if (case.choose) job.initChooseIn(test_user, .{ .leadership = true }) else job.initTurnOffIn(test_user, .alerts);
+        var backend: test_backend.Backend = .{};
+        backend.head(&.{20});
+        backend.idRow(case.count);
+        backend.end("SELECT 1\x00");
+        var buffer: [4096]u8 = undefined;
+        var writer: wire.Writer = .init(&buffer);
+        const exchange = job.exchange();
+        try exchange.start(exchange.context, &writer);
+        const sql = if (case.choose) choices.SetChoices.text else choices.TurnOff(.alerts).text;
+        try testing.expect(std.mem.find(u8, writer.written(), sql) != null);
+        _ = try backend.feed(exchange.context, exchange.receive, &writer);
+        try testing.expect(job.done and job.failure == null);
+        try testing.expectEqual(case.count == 1, job.removed);
+    }
+    // A count past one row is refused.
+    var job: Job = undefined;
+    job.initTurnOffIn(test_user, .leadership);
+    var backend: test_backend.Backend = .{};
+    backend.head(&.{20});
+    backend.idRow(2);
+    backend.end("SELECT 1\x00");
+    try testing.expect(try runJob(&job, &backend));
     try testing.expectEqual(error.ContactRowInvalid, job.failure.?);
 }
 
@@ -980,7 +1076,7 @@ test "contact job: the pending read gives the hash and nonce, and confirm names 
     var confirmed: test_backend.Backend = .{};
     confirmed.head(&.{20});
     confirmed.end("UPDATE 0\x00");
-    job.initConfirmIn(test_user, &nonce);
+    job.initConfirmIn(test_user, &hash);
     try testing.expect(!try runJob(&job, &confirmed));
     try testing.expect(!job.found());
 }

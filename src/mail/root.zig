@@ -28,10 +28,12 @@ pub const message = @import("message.zig");
 pub const queue = @import("queue.zig");
 pub const brevo = @import("brevo.zig");
 pub const sender = @import("sender.zig");
+pub const unsubscribe = @import("unsubscribe.zig");
 
 pub const Kind = message.Kind;
 pub const Message = message.Message;
 pub const Sender = sender.Sender;
+pub const Topic = unsubscribe.Topic;
 
 /// Which service sends the install's email, from the config.
 pub const Service = enum {
@@ -45,5 +47,6 @@ test {
     _ = queue;
     _ = brevo;
     _ = sender;
+    _ = unsubscribe;
     _ = @import("sender_test.zig");
 }
