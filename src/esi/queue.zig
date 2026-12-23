@@ -56,7 +56,8 @@ pub const entries_max: u32 = open_max + out_max;
 
 /// Bit 63 marks a pool tag as the queue's.
 pub const tag_marker: u64 = 1 << 63;
-const index_bits: u6 = 16;
+/// A pool tag is the marker, then the generation, then the entry's index in these low bits.
+pub const index_bits: u6 = 16;
 
 const none: u16 = std.math.maxInt(u16);
 const no_buffer: u8 = std.math.maxInt(u8);
@@ -183,8 +184,8 @@ pub fn Queue(comptime Outgoing: type) type {
             self.live_streak = 0;
             self.last_now = 0;
             self.counts = .{};
-            assert(self.free[self.free_len - 1] == 0);
-            assert(self.lanes[0].head == none);
+            assert(self.free_len == entries_max);
+            assert(self.out == 0);
         }
 
         /// Queues a request, or refuses it at once: bad parameters by name, a full queue
@@ -192,6 +193,7 @@ pub fn Queue(comptime Outgoing: type) type {
         pub fn enqueue(self: *Self, request: Request, now: u64) EnqueueError!Ticket {
             assert(now >= self.last_now);
             assert(self.open <= open_max);
+            self.last_now = now;
             try route.check(request.params);
             if (self.open == open_max) {
                 self.counts.refused_full += 1;
@@ -226,7 +228,8 @@ pub fn Queue(comptime Outgoing: type) type {
         }
 
         /// The caller gave up: no answer for `ticket` comes after this. A ticket already
-        /// ended changes nothing.
+        /// ended changes nothing. An answer already waiting keeps its place in `open` until
+        /// `nextAnswer` passes over it, so the ready ring can never overflow.
         pub fn cancel(self: *Self, ticket: Ticket) void {
             const entry = self.entryOf(ticket) orelse return;
             assert(entry.used);
@@ -238,7 +241,8 @@ pub fn Queue(comptime Outgoing: type) type {
             self.settle(ticket.index);
         }
 
-        /// Ends a request whose answer held a response, once the caller has read it.
+        /// Ends a request whose answer held a response, once the caller has read it. A
+        /// ticket that holds no response is the caller's bug, and fails an assertion.
         pub fn release(self: *Self, ticket: Ticket) void {
             const entry = self.entryOf(ticket).?;
             assert(entry.alive and entry.taken);
@@ -276,7 +280,10 @@ pub fn Queue(comptime Outgoing: type) type {
                 self.settle(index);
                 return;
             }
-            entry.result = if (result) |length| answer.read(buffers.response[0..length]) else |err| err;
+            entry.result = if (result) |length|
+                (if (length <= buffers.response.len) answer.read(buffers.response[0..length]) else error.ResponseTooLarge)
+            else |err|
+                err;
             entry.answered = true;
             self.pushReady(index);
         }
@@ -314,7 +321,7 @@ pub fn Queue(comptime Outgoing: type) type {
             var used: u32 = 0;
             var ready: u32 = 0;
             var linked = [2]u32{ 0, 0 };
-            for (self.entries) |entry| {
+            for (&self.entries) |*entry| {
                 used += @intFromBool(entry.used);
                 open += @intFromBool(entry.counted);
                 ready += @intFromBool(entry.in_ready);
@@ -340,7 +347,8 @@ pub fn Queue(comptime Outgoing: type) type {
         }
 
         fn indexOfTag(self: *Self, tag: u64) ?u16 {
-            if (tag & tag_marker == 0) return null;
+            assert(self.out <= out_max);
+            if ((tag & tag_marker) == 0) return null;
             const index = tag & ((1 << index_bits) - 1);
             const generation = (tag >> index_bits) & std.math.maxInt(Generation);
             if (index >= entries_max) return null;
@@ -354,9 +362,8 @@ pub fn Queue(comptime Outgoing: type) type {
         fn poolTag(self: *const Self, index: u16) u64 {
             const entry = &self.entries[index];
             assert(entry.used and entry.at_pool);
-            const tag = tag_marker | (@as(u64, entry.generation) << index_bits) | index;
-            assert(tag & tag_marker != 0);
-            return tag;
+            assert(index < entries_max);
+            return tag_marker | (@as(u64, entry.generation) << index_bits) | index;
         }
 
         fn link(self: *Self, index: u16) void {
@@ -369,7 +376,7 @@ pub fn Queue(comptime Outgoing: type) type {
             list.tail = index;
             list.len += 1;
             entry.linked = true;
-            assert(list.head != none);
+            assert(list.len <= entries_max);
         }
 
         fn unlink(self: *Self, index: u16) void {
@@ -440,6 +447,7 @@ pub fn Queue(comptime Outgoing: type) type {
         }
 
         fn expireOut(self: *Self, now: u64) void {
+            assert(now >= self.last_now);
             for (self.buffer_entry) |index| {
                 if (index == none) continue;
                 const entry = &self.entries[index];
@@ -469,6 +477,7 @@ pub fn Queue(comptime Outgoing: type) type {
             const live = self.lanes[@backingInt(Lane.live)].len;
             const background = self.lanes[@backingInt(Lane.background)].len;
             assert(self.live_streak <= live_streak_max);
+            assert(live + background <= open_max);
             if (live > 0 and (self.live_streak < live_streak_max or background == 0)) return .live;
             if (background > 0) return .background;
             return null;
@@ -479,6 +488,7 @@ pub fn Queue(comptime Outgoing: type) type {
         fn send(self: *Self, index: u16) bool {
             const entry = &self.entries[index];
             assert(entry.linked and entry.alive);
+            assert(self.out < out_max);
             const buffer: u8 = @intCast(std.mem.findScalar(u16, &self.buffer_entry, none).?);
             const buffers = &self.buffers[buffer];
             var params = entry.params;

@@ -638,7 +638,7 @@ fn runEsiQueue(seed: u64) SimError!void {
     };
     std.debug.print("sim: esi enqueued={d} refused_full={d} sent={d} pool_full={d} slow={d} ticks={d}\n", .{ e.enqueued, e.refused_full, e.sent, e.pool_full, e.slow_stretches, e.ticks });
     std.debug.print("sim: esi ok={d} deadline={d} error={d} cancelled={d} dropped={d}\n", .{ e.answered_ok, e.answered_deadline, e.answered_error, e.cancelled, e.dropped });
-    assert(e.answered_ok + e.answered_deadline + e.answered_error + e.cancelled == e.enqueued);
+    if (e.answered_ok + e.answered_deadline + e.answered_error + e.cancelled != e.enqueued) return error.InvariantBroken;
     if (seed == pinned_seed) {
         // The pinned run reaches every outcome.
         const reached = [_]u64{ e.refused_full, e.pool_full, e.answered_ok, e.answered_deadline, e.answered_error, e.cancelled, e.dropped, e.slow_stretches };

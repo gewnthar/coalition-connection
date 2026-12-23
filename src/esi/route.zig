@@ -112,8 +112,11 @@ pub fn check(params: Params) ParamError!void {
     }
 }
 
-fn tokenValid(token: []const u8) bool {
+comptime {
     assert(token_size_max > 0);
+}
+
+fn tokenValid(token: []const u8) bool {
     if (token.len == 0 or token.len > token_size_max) return false;
     for (token) |byte| {
         const ok = std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_' or byte == '.';

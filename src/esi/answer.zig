@@ -62,9 +62,10 @@ pub fn read(bytes: []u8) Error!Response {
     // reply.parse found the head's end, so it is there.
     const head_end = std.mem.find(u8, bytes, "\r\n\r\n").?;
     const status_end = std.mem.find(u8, bytes[0 .. head_end + 2], "\r\n").?;
-    assert(status_end <= head_end);
     const headers = try readHeaders(bytes[status_end + 2 .. head_end + 2]);
-    assert(parsed.body.len <= bytes.len);
+    // The body follows the head, decoded in place.
+    assert(parsed.body.len + head_end + 4 <= bytes.len);
+    assert(parsed.status >= 100 and parsed.status <= 999);
     return .{ .status = parsed.status, .body = parsed.body, .headers = headers };
 }
 
@@ -81,21 +82,19 @@ fn readHeaders(head: []const u8) Error!Headers {
         try keep(&headers, rest[0..line_end]);
         rest = rest[line_end + 2 ..];
     }
-    assert(rest.len == 0);
     return headers;
 }
 
 fn keep(headers: *Headers, line: []const u8) Error!void {
     // reply.parse refused a line without a name and a colon.
     const colon = std.mem.findScalar(u8, line, ':') orelse return error.ReplyMalformed;
-    assert(colon < line.len);
+    assert(line.len > 0);
     const name = line[0..colon];
     const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
     inline for (@typeInfo(Headers).@"struct".field_names, 0..) |field_name, index| {
         if (std.ascii.eqlIgnoreCase(name, names[index])) {
             if (@field(headers, field_name) != null) return error.HeaderRepeated;
             @field(headers, field_name) = value;
-            assert(@field(headers, field_name).?.len == value.len);
             return;
         }
     }

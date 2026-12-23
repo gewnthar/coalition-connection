@@ -269,3 +269,48 @@ test "queue: a stray or stale tag changes nothing" {
     try testing.expectEqual(@as(u32, 1), q.open);
     q.checkInvariants();
 }
+
+test "queue: the token copy is wiped once the request is written, or when it is cancelled" {
+    const q = fresh(1);
+    const sent = try q.enqueue(live(1), 0);
+    const cancelled = try q.enqueue(live(2), 0);
+    try testing.expect(!std.mem.allEqual(u8, &q.tokens[cancelled.index], 0));
+    q.tick(1);
+    try testing.expect(std.mem.allEqual(u8, &q.tokens[sent.index], 0));
+    try testing.expect(!std.mem.allEqual(u8, &q.tokens[cancelled.index], 0));
+    q.cancel(cancelled);
+    try testing.expect(std.mem.allEqual(u8, &q.tokens[cancelled.index], 0));
+    try testing.expect(q.entries[cancelled.index].generation == cancelled.generation + 1);
+}
+
+test "queue: the background lane is first come, first served" {
+    const q = fresh(3);
+    _ = try q.enqueue(background(7), 0);
+    _ = try q.enqueue(background(8), 1);
+    _ = try q.enqueue(background(9), 2);
+    q.tick(3);
+    for ([_]u64{ 7, 8, 9 }, 0..) |tag, at| {
+        try testing.expectEqual(tag, q.entries[static.fake.tags[at] & 0xffff].tag);
+    }
+}
+
+test "queue: a reply length past the buffer is named, not sliced" {
+    const q = fresh(1);
+    _ = try q.enqueue(live(1), 0);
+    q.tick(1);
+    q.onDone(static.fake.tags[0], queue.response_size_max + 1);
+    try expectError(q, 1, error.ResponseTooLarge);
+    try testing.expectEqual(@as(u32, 0), q.out);
+}
+
+test "queue: enqueue moves the clock, so a lane's head always expires first" {
+    const q = fresh(0);
+    _ = try q.enqueue(live(1), 5 * s);
+    try testing.expectEqual(5 * s, q.last_now);
+    _ = try q.enqueue(live(2), 6 * s);
+    q.tick(15 * s);
+    try expectError(q, 1, error.DeadlinePassed);
+    try testing.expect(q.nextAnswer() == null);
+    q.tick(16 * s);
+    try expectError(q, 2, error.DeadlinePassed);
+}

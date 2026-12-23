@@ -284,7 +284,7 @@ pub const permissions_max: u32 = 512;
 /// keeps the client polite toward a shared public API.
 pub const esi_requests_in_flight_max: u32 = 32;
 
-/// Largest single ESI response body. Reason: the biggest paged routes (assets, wallet
+/// Largest single ESI reply, head and body. Reason: the biggest paged routes (assets, wallet
 /// journals) return up to 1,000 rows per page; 4 MiB holds one page with headroom.
 pub const esi_response_size_max: u32 = 4 * 1024 * 1024;
 
@@ -1152,8 +1152,8 @@ pub const memory_table = [_]MemoryRow{
         .size = live_events_backlog_bytes_max,
     },
     .{
-        .name = "ESI response buffer, one per request in flight",
-        .count = esi_requests_in_flight_max,
+        .name = "ESI response buffer, one per request out",
+        .count = esi_requests_out_max,
         .size = esi_response_size_max,
     },
     .{
@@ -1648,7 +1648,7 @@ test "constants: the real memory table counts every planned buffer" {
         connections * @sizeOf(u16) +
         @as(u64, websocket_connections_max) * websocket_message_size_max +
         live_events_backlog_bytes_max +
-        @as(u64, esi_requests_in_flight_max) * esi_response_size_max +
+        @as(u64, esi_requests_out_max) * esi_response_size_max +
         @as(u64, esi_requests_out_max) * esi_request_size_max +
         @as(u64, esi_queue_open_max + esi_requests_out_max) * (esi_access_token_size_max + esi_affiliation_ids_max * @sizeOf(u32)) +
         @as(u64, outgoing_workers_max) * 4 * outgoing_tls_buffer_size +

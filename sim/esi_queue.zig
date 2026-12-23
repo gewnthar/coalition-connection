@@ -131,10 +131,10 @@ const World = struct {
     }
 
     fn ticketOfTag(w: *World, tag: u64) ?*Ticket {
-        const index = tag & 0xffff;
-        if (tag & queue.tag_marker == 0 or index >= queue.entries_max) return null;
+        const index = tag & ((1 << queue.index_bits) - 1);
+        if ((tag & queue.tag_marker) == 0 or index >= queue.entries_max) return null;
         const ticket = &w.tickets[@intCast(index)];
-        const generation = (tag >> 16) & std.math.maxInt(queue.Generation);
+        const generation = (tag >> queue.index_bits) & std.math.maxInt(queue.Generation);
         if (!ticket.held or ticket.generation != generation) return null;
         return ticket;
     }
@@ -201,7 +201,8 @@ fn cancelOne(wl: *Workload) void {
     const w = &wl.world;
     const index: u16 = @intCast(w.draw(queue.entries_max));
     const slot = &w.tickets[index];
-    if (!slot.held) return;
+    // A caller holding a body releases it; giving up is for a request still unanswered.
+    if (!slot.held or slot.holding) return;
     wl.q.cancel(.{ .index = index, .generation = slot.generation });
     w.fold(slot.tag ^ 0xc);
     slot.* = .{};
@@ -276,6 +277,8 @@ fn answerDue(wl: *Workload, all: bool) void {
         };
         w.fold(pending.tag ^ pick);
         wl.q.onDone(pending.tag, result);
+        // The request, and the token in it, is wiped as soon as the pool hands it back.
+        if (!std.mem.allEqual(u8, pending.request.bytes, 0)) w.broken = true;
     }
 }
 
