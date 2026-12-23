@@ -158,7 +158,7 @@ const World = struct {
 fn lastModifiedText(version: u32, buffer: *[29]u8) []const u8 {
     assert(version < versions_max);
     const seconds = 12 * 3600 + version;
-    const text = std.fmt.bufPrint(buffer, "Wed, 23 Dec 2026 {d:0>2}:{d:0>2}:{d:0>2} GMT", .{ seconds / 3600, seconds / 60 % 60, seconds % 60 }) catch unreachable;
+    const text = std.fmt.bufPrint(buffer, "Wed, 23 Dec 2026 {d:0>2}:{d:0>2}:{d:0>2} GMT", .{ seconds / 3600, (seconds / 60) % 60, seconds % 60 }) catch unreachable;
     assert(text.len == buffer.len);
     return text;
 }
