@@ -13,8 +13,8 @@
 //!   one statement (`SetPending`, with src/mail/queue.zig's insert as one of its CTEs), so
 //!   neither happens without the other. Confirming is two statements: `ReadPending` reads
 //!   the token's hash, which the caller compares in constant time, then `Confirm` moves the
-//!   pending address into place, guarded by the pending address's nonce so a newer request
-//!   in between changes nothing. Removing clears both addresses and the token, and drops
+//!   pending address into place, guarded by that hash so a newer request in between changes
+//!   nothing, while the re-encrypt sweep giving the address a new nonce doesn't stop it. Removing clears both addresses and the token, and drops
 //!   any confirmation email still queued. Confirming and removing write their audit entry
 //!   in the same statement, without the address.
 //!
@@ -287,8 +287,8 @@ fn logged(comptime rows: []const u8, comptime action: []const u8) []const u8 {
         rows ++ ".user_id, " ++ action ++ ", " ++ rows ++ ".user_id, '' FROM " ++ rows ++ ")";
 }
 
-/// Makes user `$1`'s pending address their confirmed one, when its nonce is still `$2` and
-/// its link still works, and writes "contact.confirmed" (no address before) or
+/// Makes user `$1`'s pending address their confirmed one, when its token's hash is still
+/// `$2` and its link still works, and writes "contact.confirmed" (no address before) or
 /// "contact.changed" in the audit log. Returns the user's ID, or no row.
 pub const Confirm = query.Statement(
     "WITH before AS (SELECT user_id, confirmed_version IS NOT NULL AS had FROM contact_addresses " ++
@@ -296,7 +296,7 @@ pub const Confirm = query.Statement(
         "contact_confirmed AS (UPDATE contact_addresses SET confirmed_version = pending_version, " ++
         "confirmed_key_id = pending_key_id, confirmed_nonce = pending_nonce, confirmed_tag = pending_tag, " ++
         "confirmed_ciphertext = pending_ciphertext, " ++ clear_pending ++ " " ++
-        "WHERE user_id = $1 AND pending_nonce = $2 AND pending_ends_at > now() RETURNING user_id), " ++
+        "WHERE user_id = $1 AND pending_token_hash = $2 AND pending_ends_at > now() RETURNING user_id), " ++
         logged("contact_confirmed", "(SELECT CASE WHEN had THEN 'contact.changed' ELSE 'contact.confirmed' END FROM before)") ++
         " SELECT user_id FROM contact_confirmed",
     &.{ .int8, .bytea },
@@ -479,13 +479,17 @@ pub const Job = struct {
         assert(job.topic == topic);
     }
 
-    /// Confirms the pending address whose nonce `ReadPending` returned, set up in place.
-    pub fn initConfirmIn(job: *Job, user: users.UserId, nonce: *const [seal.nonce_length]u8) void {
+    /// Confirms the pending address whose token's hash `ReadPending` returned, set up in
+    /// place. The hash, not the sealed address's nonce, names it: the re-encrypt sweep
+    /// (src/tokens/sweep.zig) may give the address a new nonce between the two statements,
+    /// but never a new token, and a newer request in between always does.
+    pub fn initConfirmIn(job: *Job, user: users.UserId, kept_hash: *const [hash_length]u8) void {
         assert(user > 0 and user <= std.math.maxInt(i64));
-        // A nonce of all zeros is no nonce the read returned: seal.zig draws it at random.
-        assert(!std.mem.allEqual(u8, nonce, 0));
+        // A hash of all zeros is no SHA-256 a read returned.
+        assert(!std.mem.allEqual(u8, kept_hash, 0));
         job.* = .{ .action = .confirm, .user = user };
-        job.pending.address = .{ .nonce = nonce.* };
+        job.pending.address = .{};
+        job.pending.token_hash = kept_hash.*;
     }
 
     /// The job to submit. `self` must stay put until the driver ends it.
@@ -547,7 +551,7 @@ pub const Job = struct {
                 .leadership => query.startExtended(writer, choices.TurnOff(.leadership), &.{id}),
                 .alerts => query.startExtended(writer, choices.TurnOff(.alerts), &.{id}),
             },
-            .confirm => return query.startExtended(writer, Confirm, &.{ id, .{ .bytea = &self.pending.address.nonce } }),
+            .confirm => return query.startExtended(writer, Confirm, &.{ id, .{ .bytea = &self.pending.token_hash } }),
             .set => {
                 const parameters = self.setParameters(id);
                 return query.startExtended(writer, SetPending, &parameters);
@@ -774,9 +778,10 @@ test "contact: the set stores the address and queues its email in one statement"
     try testing.expect(std.mem.find(u8, SetPending.text, "now() + interval '24 hours'") != null);
     try testing.expect(std.mem.find(u8, SetPending.text, "$16") == null);
     try testing.expectEqual(@as(usize, 15), SetPending.parameter_types.len);
-    // Confirming is guarded by the nonce, not the token: the token is compared in the app.
-    try testing.expect(std.mem.find(u8, Confirm.text, "pending_nonce = $2 AND pending_ends_at > now()") != null);
-    try testing.expect(std.mem.find(u8, Confirm.text, "pending_token_hash = $") == null);
+    // Confirming is guarded by the hash the read returned, which the token was compared
+    // with in the app, not by the sealed address's nonce, which the re-encrypt sweep changes.
+    try testing.expect(std.mem.find(u8, Confirm.text, "pending_token_hash = $2 AND pending_ends_at > now()") != null);
+    try testing.expect(std.mem.find(u8, Confirm.text, "AND pending_nonce") == null);
     try testing.expect(std.mem.find(u8, Confirm.text, "'contact.changed' ELSE 'contact.confirmed'") != null);
     // Only mail never tried goes: one the sweep claimed may be on its way, and counts.
     try testing.expect(std.mem.find(u8, Remove.text, "DELETE FROM mail_queue WHERE user_id = $1 AND kind = 1 AND key_used_at IS NULL)") != null);
@@ -1070,7 +1075,7 @@ test "contact job: the pending read gives the hash and nonce, and confirm names 
     var confirmed: test_backend.Backend = .{};
     confirmed.head(&.{20});
     confirmed.end("UPDATE 0\x00");
-    job.initConfirmIn(test_user, &nonce);
+    job.initConfirmIn(test_user, &hash);
     try testing.expect(!try runJob(&job, &confirmed));
     try testing.expect(!job.found());
 }

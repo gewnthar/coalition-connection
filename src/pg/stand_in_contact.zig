@@ -22,7 +22,6 @@ pub const ContactBound = struct {
     user: i64 = 0,
     sealed: ?Users.SealedAddress = null,
     hash: [32]u8 = @splat(0),
-    nonce: [24]u8 = @splat(0),
     mail: Users.SealedMail = .{},
     /// The install's daily cap a set binds for `mail_admit`.
     day_cap: i32 = 0,
@@ -155,12 +154,12 @@ fn readPending(store: *Users, user: i64, out: *Output) Error!?*const [5]u8 {
     return null;
 }
 
-/// `Confirm`: the pending address becomes the confirmed one when its nonce is the bound
+/// `Confirm`: the pending address becomes the confirmed one when its token's hash is the bound
 /// one and its link works, with its audit entry; the user's ID back, or no row.
 fn confirmContact(store: *Users, bound: *const ContactBound, out: *Output) Error!?*const [5]u8 {
     const row = store.contactRow(bound.user) orelse return null;
     const pending = row.pending orelse return null;
-    if (!row.live or !std.mem.eql(u8, &pending.nonce, &bound.nonce)) return null;
+    if (!row.live or !std.mem.eql(u8, &row.hash, &bound.hash)) return null;
     const action: []const u8 = if (row.confirmed == null) "contact.confirmed" else "contact.changed";
     row.confirmed = pending;
     row.pending = null;
@@ -200,7 +199,7 @@ fn contactAudit(store: *Users, user: i64, action: []const u8) void {
 }
 
 /// Keeps a contact statement's Bind values, for its Sync: the user, then for a set the
-/// sealed address and the token's hash, for a confirmation the nonce. The email a set
+/// sealed address and the token's hash, for a confirmation the hash. The email a set
 /// queues is only counted: nothing here opens it.
 pub fn bindContact(self: anytype, body: []const u8) Error!void {
     var values: [16]?[]const u8 = @splat(null);
@@ -224,8 +223,8 @@ pub fn bindContact(self: anytype, body: []const u8) Error!void {
         self.bound_contact.alerts = values[2].?[0] == 1;
     }
     if (self.extended == .confirm_contact) {
-        if (values[1].?.len != 24) return error.Malformed;
-        @memcpy(&self.bound_contact.nonce, values[1].?);
+        if (values[1].?.len != 32) return error.Malformed;
+        @memcpy(&self.bound_contact.hash, values[1].?);
     }
     if (self.extended == .set_contact) {
         const lengths = [_]usize{ 2, 2, 24, 16 };

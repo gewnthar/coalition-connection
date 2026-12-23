@@ -150,19 +150,19 @@ pub fn startContactChange(self: anytype, index: u32, now: u64) void {
 
 /// Submits a contact job for the wait at `index` from a free slot, or answers 503.
 /// A set seals the address and its email first; a confirmation names the pending
-/// address's `nonce`.
-pub fn submitContact(self: anytype, index: u32, action: contact_type.Action, nonce: ?*const [tokens.seal.nonce_length]u8, now: u64) void {
+/// token's `kept` hash.
+pub fn submitContact(self: anytype, index: u32, action: contact_type.Action, kept: ?*const [contact_type.hash_length]u8, now: u64) void {
     assert(self.waits[index].tag == 0);
-    if (!submitted(self, index, action, nonce, now)) return self.finish(index, .unavailable);
+    if (!submitted(self, index, action, kept, now)) return self.finish(index, .unavailable);
     assert(self.waits[index].step == .contacting);
 }
 
 /// Submits the contact job, or returns false having answered nothing: no storage, no
 /// free slot, no random bytes, or a full line.
-fn submitted(self: anytype, index: u32, action: contact_type.Action, nonce: ?*const [tokens.seal.nonce_length]u8, now: u64) bool {
+fn submitted(self: anytype, index: u32, action: contact_type.Action, kept: ?*const [contact_type.hash_length]u8, now: u64) bool {
     const wait = &self.waits[index];
     assert(wait.tag == 0 and wait.user != 0);
-    assert((action == .confirm) == (nonce != null));
+    assert((action == .confirm) == (kept != null));
     const storage = self.storage orelse return false;
     if (storage.stopping) return false;
     const token_keys = self.token_keys orelse return false;
@@ -172,7 +172,7 @@ fn submitted(self: anytype, index: u32, action: contact_type.Action, nonce: ?*co
     const held = &self.contacts[slot];
     switch (action) {
         .read, .read_pending, .remove => held.job.initIn(action, wait.user),
-        .confirm => held.job.initConfirmIn(wait.user, nonce.?),
+        .confirm => held.job.initConfirmIn(wait.user, kept.?),
         .choose => held.job.initChooseIn(wait.user, wait.contact_choices),
         .turn_off => held.job.initTurnOffIn(wait.user, wait.unsubscribe_topic),
         .set => {
@@ -314,17 +314,17 @@ pub fn onPendingRead(self: anytype, index: u32, slot: usize, ended_well: bool, n
     assert(wait.route == .confirm_contact and job.action == .read_pending);
     const matches = ended_well and job.found() and job.live and
         contact_type.tokenMatches(&wait.contact_token, &job.kept_hash);
-    // The nonce is read only from a row that came back.
-    var nonce: [tokens.seal.nonce_length]u8 = @splat(0);
-    if (matches) nonce = job.pending.address.nonce;
+    // The hash is read only from a row that came back.
+    var kept: [contact_type.hash_length]u8 = @splat(0);
+    if (matches) kept = job.kept_hash;
     freeContact(self, slot);
     if (!ended_well) return self.finish(index, .unavailable);
     if (!matches) {
         wait.contact_notice = .link_failed;
         return self.finish(index, .contact_notice);
     }
-    assert(!std.mem.allEqual(u8, &nonce, 0));
-    submitContact(self, index, .confirm, &nonce, now);
+    assert(!std.mem.allEqual(u8, &kept, 0));
+    submitContact(self, index, .confirm, &kept, now);
 }
 
 /// Whether a contact read failed on a row the app refuses, not on Postgres.
