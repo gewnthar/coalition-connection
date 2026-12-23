@@ -43,6 +43,7 @@ const driver = @import("../pg/driver.zig");
 const tls = @import("../net/tls.zig");
 const seal = @import("../tokens/seal.zig");
 const Keys = @import("../tokens/keys.zig").Keys;
+const unsubscribe = @import("unsubscribe.zig");
 const message = @import("message.zig");
 const queue = @import("queue.zig");
 const brevo = @import("brevo.zig");
@@ -103,6 +104,8 @@ const Row = struct {
     tag: [seal.tag_length]u8,
     ciphertext: [message.size_max]u8,
     len: u16,
+    /// Null for a message with no topic; one with a topic carries its unsubscribe link.
+    topic: ?unsubscribe.Topic,
 
     fn stored(row: *const Row) seal.Stored {
         assert(row.len > 0 and row.len <= message.size_max);
@@ -131,6 +134,8 @@ pub fn Sender(comptime IO: type, comptime Outgoing: type) type {
 
         keys: *const Keys,
         settings: *const brevo.Settings,
+        /// The site's origin ("https://host"), which unsubscribe links are written for.
+        origin: []const u8,
         day_cap: u32,
         outgoing: *Outgoing,
         buffers: *[requests_max]Buffers,
@@ -158,6 +163,7 @@ pub fn Sender(comptime IO: type, comptime Outgoing: type) type {
         pub fn init(
             keys: *const Keys,
             settings: *const brevo.Settings,
+            origin: []const u8,
             day_cap: u32,
             outgoing: *Outgoing,
             buffers: *[requests_max]Buffers,
@@ -165,9 +171,11 @@ pub fn Sender(comptime IO: type, comptime Outgoing: type) type {
         ) Self {
             assert(keys.count >= 1);
             assert(day_cap >= 1 and day_cap <= constants.mail_daily_limit);
+            assert(std.mem.startsWith(u8, origin, "https://") and origin.len <= constants.sso_callback_url_size_max);
             return .{
                 .keys = keys,
                 .settings = settings,
+                .origin = origin,
                 .day_cap = day_cap,
                 .outgoing = outgoing,
                 .buffers = buffers,
@@ -299,7 +307,12 @@ pub fn Sender(comptime IO: type, comptime Outgoing: type) type {
                 return;
             };
             const buffers = &self.buffers[index];
-            const len = brevo.writeRequest(self.settings, &opened, &row.key, &buffers.request);
+            var url_buffer: [unsubscribe.url_size_max]u8 = undefined;
+            const url: ?[]const u8 = if (row.topic) |topic|
+                unsubscribe.writeUrl(&url_buffer, self.keys, self.origin, row.user_id, topic)
+            else
+                null;
+            const len = brevo.writeRequest(self.settings, &opened, &row.key, url, &buffers.request);
             std.crypto.secureZero(u8, &self.plain);
             const request: tls.Request = .{ .host = .brevo, .bytes = buffers.request[0..len], .response = &buffers.reply };
             self.outgoing.submitMail(index, request) catch |err| {
@@ -394,11 +407,11 @@ pub fn Sender(comptime IO: type, comptime Outgoing: type) type {
                     assert(row.columns == 1);
                     const kind = try queue.decodeExpired(try row.field());
                     self.counts.expired += 1;
-                    std.log.warn("mail: dropped a kind {d} message past its give-up time", .{kind});
+                    std.log.warn("mail: dropped a kind {d} message past its give-up time or no longer wanted", .{kind});
                 },
                 .claim => {
-                    assert(row.columns == 9);
-                    var fields: [9]?[]const u8 = undefined;
+                    assert(row.columns == queue.claimed_columns);
+                    var fields: [queue.claimed_columns]?[]const u8 = undefined;
                     for (&fields) |*field| field.* = try row.field();
                     const id = try queue.decodeClaimedId(fields[0]);
                     const claimed = queue.decodeClaimed(fields) catch |err| {
@@ -458,6 +471,7 @@ pub fn Sender(comptime IO: type, comptime Outgoing: type) type {
                 .tag = stored.tag[0..seal.tag_length].*,
                 .ciphertext = undefined,
                 .len = @intCast(stored.ciphertext.len),
+                .topic = claimed.topic,
             };
             @memcpy(row.ciphertext[0..stored.ciphertext.len], stored.ciphertext);
             assert(self.claimed <= self.claim_limit);

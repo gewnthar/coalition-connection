@@ -99,7 +99,7 @@ pub fn startAccounting(self: anytype, index: u32, now: u64) void {
         },
         // `onUserLookup` starts accounting only for the three routes above.
         .login, .callback, .home, .logout, .characters, .choose_main, .remove_character, .label_character, .admin, .admin_form, .groups, .group_change => unreachable,
-        .set_contact, .remove_contact, .confirm_page, .confirm_contact, .privacy => unreachable,
+        .set_contact, .remove_contact, .confirm_page, .confirm_contact, .privacy, .set_choices, .unsubscribe => unreachable,
     };
     submitAccount(self, index, &job, now);
     assert(wait.step == .accounting or wait.step == .answered);

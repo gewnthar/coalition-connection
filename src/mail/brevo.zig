@@ -5,7 +5,9 @@
 //!   Write POST https://api.brevo.com/v3/smtp/email with the api-key header and a JSON body
 //!   naming the sender, the one recipient, the subject, the text as textContent and as
 //!   minimal escaped htmlContent (Brevo requires htmlContent without a template), and the
-//!   row's idempotency key in the body's headers. Read the answer as an `Outcome`: 201 or
+//!   row's idempotency key in the body's headers. A message with a topic carries its
+//!   unsubscribe link there too, as List-Unsubscribe with List-Unsubscribe-Post:
+//!   List-Unsubscribe=One-Click (RFC 8058); if Brevo drops them, the link in the text works. Read the answer as an `Outcome`: 201 or
 //!   202 is sent, and so is an answer that names a duplicate (Brevo already took a request
 //!   with this key); no answer, 429 or 5xx tries again; 400 drops the message, except
 //!   not_enough_credits, which waits; 401 or 403 means the key is refused.
@@ -24,6 +26,7 @@
 //!   mail_sender_name_size_max.
 
 const std = @import("std");
+const unsubscribe = @import("unsubscribe.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const tls = @import("../net/tls.zig");
@@ -50,7 +53,14 @@ const head_size_max: u32 = head_start.len + api_key_size_max + head_end.len + 10
 /// the fixed keys and the HTML wrapper.
 const body_size_max: u32 = 256 + 2 * sender_name_size_max + 2 * message.recipient_size_max +
     2 * message.recipient_size_max + 2 * message.subject_size_max + 2 * message.text_size_max +
-    html_open.len + 6 * message.text_size_max + html_close.len + queue.uuid_text_length;
+    html_open.len + 6 * message.text_size_max + html_close.len + queue.uuid_text_length +
+    unsubscribe_headers_size_max;
+
+/// The unsubscribe headers at their longest: the fixed words, and the URL escaped at most
+/// two to a byte.
+const unsubscribe_head = ",\"List-Unsubscribe\":\"<";
+const unsubscribe_tail = ">\",\"List-Unsubscribe-Post\":\"List-Unsubscribe=One-Click\"";
+const unsubscribe_headers_size_max: u32 = unsubscribe_head.len + 2 * unsubscribe.url_size_max + unsubscribe_tail.len;
 
 comptime {
     assert(head_size_max + body_size_max <= request_size_max);
@@ -115,19 +125,21 @@ pub const Settings = struct {
     }
 };
 
-/// Writes the request for `mail` with `idempotency_key` into `out`; returns its length.
+/// Writes the request for `mail` with `idempotency_key`, and the unsubscribe link of a
+/// message with a topic, into `out`; returns its length.
 /// The body goes in first, past the head's room, so the head can name its length; then
 /// it moves up behind the head.
 pub fn writeRequest(
     settings: *const Settings,
     mail: *const message.Message,
     idempotency_key: *const [queue.uuid_text_length]u8,
+    unsubscribe_url: ?[]const u8,
     out: *[request_size_max]u8,
 ) u32 {
     assert(queue.uuidValid(idempotency_key));
     assert(mail.encodedLength() > 0);
     var body: std.Io.Writer = .fixed(out[head_size_max..]);
-    writeBody(&body, settings, mail, idempotency_key) catch unreachable;
+    writeBody(&body, settings, mail, idempotency_key, unsubscribe_url) catch unreachable;
     const body_len: u32 = @intCast(body.end);
     assert(body_len <= body_size_max);
     var head: std.Io.Writer = .fixed(out[0..head_size_max]);
@@ -143,6 +155,7 @@ fn writeBody(
     settings: *const Settings,
     mail: *const message.Message,
     idempotency_key: *const [queue.uuid_text_length]u8,
+    unsubscribe_url: ?[]const u8,
 ) std.Io.Writer.Error!void {
     assert(settings.sender_address_len > 0);
     assert(mail.text.len > 0);
@@ -160,7 +173,14 @@ fn writeBody(
     try writeHtml(w, mail.text);
     try w.writeAll(html_close ++ "\",\"headers\":{\"idempotencyKey\":\"");
     try w.writeAll(idempotency_key);
-    try w.writeAll("\"}}");
+    try w.writeAll("\"");
+    if (unsubscribe_url) |url| {
+        assert(url.len > 0 and url.len <= unsubscribe.url_size_max);
+        try w.writeAll(unsubscribe_head);
+        try writeJson(w, url);
+        try w.writeAll(unsubscribe_tail);
+    }
+    try w.writeAll("}}");
 }
 
 /// A JSON string's contents. The text is UTF-8 with no control character but a newline
@@ -277,7 +297,7 @@ test "brevo: the request names the key, the sender, one recipient and the idempo
     const settings = try testSettings();
     const mail: message.Message = .{ .recipient = "pilot@example.org", .subject = "Hi \"you\"", .text = "a<b> & 'c'\n\\d\te" };
     var out: [request_size_max]u8 = undefined;
-    const len = writeRequest(&settings, &mail, key, &out);
+    const len = writeRequest(&settings, &mail, key, null, &out);
     const text = out[0..len];
     try testing.expect(std.mem.startsWith(u8, text, "POST /v3/smtp/email HTTP/1.1\r\nHost: api.brevo.com\r\napi-key: xkeysib-0123456789abcdef\r\n"));
     const split = std.mem.find(u8, text, "\r\n\r\n").?;
@@ -300,6 +320,23 @@ test "brevo: the request names the key, the sender, one recipient and the idempo
     try testing.expectEqual(@as(usize, 1), parsed.to.len);
 }
 
+test "brevo: a message with a topic carries its unsubscribe link as one-click headers" {
+    const settings = try testSettings();
+    const mail: message.Message = .{ .recipient = "pilot@example.org", .subject = "News", .text = "Hello" };
+    var out: [request_size_max]u8 = undefined;
+    const url = "https://auth.example.org/unsubscribe?u=7&t=alerts&k=1&m=00";
+    const len = writeRequest(&settings, &mail, key, url, &out);
+    const body = out[std.mem.find(u8, out[0..len], "\r\n\r\n").? + 4 .. len];
+    try testing.expect(std.mem.endsWith(u8, body, "\"headers\":{\"idempotencyKey\":\"" ++ key ++
+        "\",\"List-Unsubscribe\":\"<" ++ url ++ ">\",\"List-Unsubscribe-Post\":\"List-Unsubscribe=One-Click\"}}"));
+    var scratch: [4096]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+    const Headers = struct { @"List-Unsubscribe": []const u8, @"List-Unsubscribe-Post": []const u8 };
+    const Parsed = struct { headers: Headers };
+    const parsed = try std.json.parseFromSliceLeaky(Parsed, fixed.allocator(), body, .{ .ignore_unknown_fields = true });
+    try testing.expectEqualStrings("<" ++ url ++ ">", parsed.headers.@"List-Unsubscribe");
+}
+
 test "brevo: the longest message fits the request buffer" {
     const long_key: [api_key_size_max]u8 = @splat('k');
     var long_address: [message.recipient_size_max]u8 = @splat('a');
@@ -314,8 +351,10 @@ test "brevo: the longest message fits the request buffer" {
     const mail: message.Message = .{ .recipient = &recipient, .subject = &subject, .text = &text };
     try mail.check();
     var out: [request_size_max]u8 = undefined;
-    const len = writeRequest(&settings, &mail, key, &out);
-    try testing.expect(len > 8 * message.text_size_max);
+    var url: [unsubscribe.url_size_max]u8 = @splat('"');
+    @memcpy(url[0.."https://".len], "https://");
+    const len = writeRequest(&settings, &mail, key, &url, &out);
+    try testing.expect(len > 8 * message.text_size_max + 2 * unsubscribe.url_size_max);
     try testing.expect(len <= request_size_max);
 }
 

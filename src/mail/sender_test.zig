@@ -99,6 +99,7 @@ const TestStorage = struct {
     }
 };
 
+const unsubscribe = @import("unsubscribe.zig");
 const Sender = sender_type.Sender(message.TestRandom, TestOutgoing);
 
 /// A queued row in the model, as migration 9 keeps it.
@@ -112,6 +113,7 @@ const ModelRow = struct {
     key: u64,
     key_used: ?u64 = null,
     sealed: message.Sealed,
+    topic: ?unsubscribe.Topic = null,
 };
 
 const rows_model_max: u32 = 64;
@@ -128,6 +130,14 @@ const Model = struct {
     sent_rows: u32 = 0,
     dropped_rows: u32 = 0,
     expired_rows: u32 = 0,
+    /// Users whose choice for every topic is off, by user ID, as migration 13 keeps them.
+    topics_off: [rows_model_max + 1]bool = @splat(false),
+
+    /// Whether `row` is still wanted, as the queue's `wanted` judges it.
+    fn wanted(self: *const Model, row: *const ModelRow) bool {
+        if (row.topic == null) return true;
+        return row.user_id <= rows_model_max and !self.topics_off[row.user_id];
+    }
 
     fn add(self: *Model, random: *message.TestRandom, keys: *const Keys, user_id: u64, recipient: []const u8, now: u64) !u64 {
         assert(self.count < rows_model_max);
@@ -194,7 +204,7 @@ const Model = struct {
         var index: u32 = 0;
         while (index < self.count and dropped < queue.expire_rows_max) {
             const row = self.rows[index];
-            const over = row.give_up <= now or (row.tries >= queue.tries_max and row.next_try <= now);
+            const over = row.give_up <= now or (row.tries >= queue.tries_max and row.next_try <= now) or !self.wanted(&row);
             if (over and std.mem.findScalar(u64, held, row.id) == null) {
                 kindRow(backend, @backingInt(row.kind));
                 self.remove(index);
@@ -206,13 +216,13 @@ const Model = struct {
     }
 
     fn claim(self: *Model, held: []const u64, limit: u32, day_cap: u32, now: u64, backend: *Backend) void {
-        backend.head(&.{ 20, 20, 21, 25, 21, 21, 17, 17, 17 });
+        backend.head(&.{ 20, 20, 21, 25, 21, 21, 17, 17, 17, 21 });
         var room = @min(limit, day_cap -| self.sent_today);
         // Due rows in next-try order: the model holds few rows, so a pick of the earliest each time.
         while (room > 0) : (room -= 1) {
             var best: ?u32 = null;
             for (self.rows[0..self.count], 0..) |row, index| {
-                const due = row.next_try <= now and row.give_up > now and row.tries < queue.tries_max;
+                const due = row.next_try <= now and row.give_up > now and row.tries < queue.tries_max and self.wanted(&row);
                 if (!due or std.mem.findScalar(u64, held, row.id) != null) continue;
                 if (best == null or row.next_try < self.rows[best.?].next_try) best = @intCast(index);
             }
@@ -250,7 +260,7 @@ fn keyText(key: u64) [queue.uuid_text_length]u8 {
 }
 
 fn claimedRow(backend: *Backend, row: *const ModelRow) void {
-    var body: [2 + 9 * 4 + 8 + 8 + 2 + 36 + 2 + 2 + 24 + 16 + 512]u8 = undefined;
+    var body: [2 + 10 * 4 + 8 + 8 + 2 + 36 + 2 + 2 + 24 + 16 + 512 + 2]u8 = undefined;
     var id: [8]u8 = undefined;
     var user: [8]u8 = undefined;
     var kind: [2]u8 = undefined;
@@ -260,7 +270,9 @@ fn claimedRow(backend: *Backend, row: *const ModelRow) void {
     const key = keyText(row.key);
     const version: [2]u8 = .{ 0, 1 };
     const key_id: [2]u8 = .{ 0, row.sealed.key_id };
-    const values = [_][]const u8{ &id, &user, &kind, &key, &version, &key_id, &row.sealed.nonce, &row.sealed.tag, row.sealed.ciphertextSlice() };
+    var topic: [2]u8 = undefined;
+    std.mem.writeInt(i16, &topic, if (row.topic) |t| @backingInt(t) else 0, .big);
+    const values = [_][]const u8{ &id, &user, &kind, &key, &version, &key_id, &row.sealed.nonce, &row.sealed.tag, row.sealed.ciphertextSlice(), &topic };
     std.mem.writeInt(i16, body[0..2], values.len, .big);
     var at: u32 = 2;
     for (values) |value| {
@@ -298,7 +310,7 @@ const World = struct {
     fn restart(world: *World, day_cap: u32, now: u64) void {
         world.outgoing.drop();
         world.storage = .{};
-        world.sender = Sender.init(&world.keys, &world.settings, day_cap, &world.outgoing, &world.buffers, now);
+        world.sender = Sender.init(&world.keys, &world.settings, "https://auth.example.org", day_cap, &world.outgoing, &world.buffers, now);
     }
 
     /// Ticks once, and runs the job it submitted, if any, to its end against the model.
@@ -352,6 +364,38 @@ test "sender: a queued message is sent once, its row deleted and counted, and it
     try testing.expectEqual(@as(u32, 0), world.model.count);
     try testing.expectEqual(@as(u32, 1), world.model.sent_today);
     try testing.expectEqual(@as(u64, 1), world.sender.counts.sent);
+}
+
+test "sender: a message with a topic carries its link, and once its choice goes off it is dropped unsent" {
+    const world = try World.init(300);
+    const first = try world.model.add(&world.random, &world.keys, 7, "pilot@example.org", 1);
+    world.model.rows[world.model.find(first).?].topic = .alerts;
+    _ = try world.model.add(&world.random, &world.keys, 8, "other@example.org", 1);
+    try world.step(1);
+    try testing.expectEqual(@as(u32, 2), world.outgoing.submitted);
+    // The link names the row's user and topic, under the current key, and checks out.
+    const body = world.body(0);
+    const start = std.mem.find(u8, body, "\"List-Unsubscribe\":\"<https://auth.example.org/unsubscribe?").? + "\"List-Unsubscribe\":\"<".len;
+    const end = start + std.mem.findScalar(u8, body[start..], '>').?;
+    const query = body[start..end][std.mem.findScalar(u8, body[start..end], '?').? + 1 ..];
+    const link = unsubscribe.parse(query).?;
+    try testing.expectEqual(@as(u64, 7), link.user);
+    try testing.expectEqual(unsubscribe.Topic.alerts, link.topic);
+    try testing.expect(unsubscribe.verify(&world.keys, &link));
+    try testing.expect(std.mem.find(u8, body, "List-Unsubscribe-Post") != null);
+    // A message with no topic carries none.
+    try testing.expect(std.mem.find(u8, world.body(1), "List-Unsubscribe") == null);
+
+    // Both get no answer; the pilot turns alerts off before the next try.
+    world.outgoing.answer(0, error.Timeout);
+    world.outgoing.answer(1, error.Timeout);
+    try world.step(2);
+    world.model.topics_off[7] = true;
+    try world.step(2 + 2 * minute);
+    try testing.expectEqual(@as(u32, 3), world.outgoing.submitted);
+    try testing.expectEqual(@as(u32, 1), world.model.count);
+    try testing.expectEqual(@as(u32, 1), world.model.expired_rows);
+    try testing.expectEqual(@as(u64, 8), world.model.rows[0].user_id);
 }
 
 test "sender: no answer, 429 or 5xx writes nothing, and a retry keeps the key for fifteen minutes" {

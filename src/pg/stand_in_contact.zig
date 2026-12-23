@@ -26,6 +26,9 @@ pub const ContactBound = struct {
     mail: Users.SealedMail = .{},
     /// The install's daily cap a set binds for `mail_admit`.
     day_cap: i32 = 0,
+    /// The choices a choices save binds.
+    leadership: bool = false,
+    alerts: bool = false,
 };
 
 fn writeSealed(out: *Output, sealed: ?Users.SealedAddress) Error!void {
@@ -50,7 +53,7 @@ fn writeSealed(out: *Output, sealed: ?Users.SealedAddress) Error!void {
 fn readContact(store: *Users, user: i64, out: *Output) Error!?*const [5]u8 {
     const row = store.contactRow(user) orelse return null;
     try out.begin('D');
-    try out.int(i16, 12);
+    try out.int(i16, 14);
     try writeSealed(out, row.confirmed);
     try writeSealed(out, row.pending);
     if (row.pending != null) {
@@ -62,7 +65,53 @@ fn readContact(store: *Users, user: i64, out: *Output) Error!?*const [5]u8 {
         try out.int(i32, -1);
         try out.int(i32, -1);
     }
+    for ([_]bool{ row.leadership, row.alerts }) |choice| {
+        try out.int(i32, 1);
+        try out.bytes(if (choice) "\x01" else "\x00");
+    }
     out.finish();
+    return null;
+}
+
+/// One count row: what `Remove`, `SetChoices` and `TurnOff` return.
+fn countRow(out: *Output, count: i64) Error!void {
+    assert(count >= 0 and count <= 1);
+    try out.begin('D');
+    try out.int(i16, 1);
+    try out.int(i32, 8);
+    try out.int(i64, count);
+    out.finish();
+}
+
+/// `SetChoices`: both choices saved while an address is confirmed, an audit entry when
+/// one changed; the count.
+fn setChoices(store: *Users, bound: *const ContactBound, out: *Output) Error!?*const [5]u8 {
+    var count: i64 = 0;
+    if (store.contactRow(bound.user)) |row| {
+        if (row.confirmed != null) {
+            const changed = row.leadership != bound.leadership or row.alerts != bound.alerts;
+            row.leadership = bound.leadership;
+            row.alerts = bound.alerts;
+            if (changed) contactAudit(store, bound.user, "contact.choice");
+            count = 1;
+        }
+    }
+    try countRow(out, count);
+    return null;
+}
+
+/// `TurnOff`: the topic off when it was on, with its audit entry; the count.
+fn turnOff(store: *Users, user: i64, leadership: bool, out: *Output) Error!?*const [5]u8 {
+    var count: i64 = 0;
+    if (store.contactRow(user)) |row| {
+        const choice = if (leadership) &row.leadership else &row.alerts;
+        if (choice.*) {
+            choice.* = false;
+            contactAudit(store, user, "contact.choice");
+            count = 1;
+        }
+    }
+    try countRow(out, count);
     return null;
 }
 
@@ -131,15 +180,13 @@ fn removeContact(store: *Users, user: i64, out: *Output) Error!?*const [5]u8 {
             row.pending = null;
             row.live = false;
             row.hash = @splat(0);
+            row.leadership = false;
+            row.alerts = false;
             contactAudit(store, user, "contact.removed");
             count = 1;
         }
     }
-    try out.begin('D');
-    try out.int(i16, 1);
-    try out.int(i32, 8);
-    try out.int(i64, count);
-    out.finish();
+    try countRow(out, count);
     return null;
 }
 
@@ -159,8 +206,9 @@ pub fn bindContact(self: anytype, body: []const u8) Error!void {
     var values: [16]?[]const u8 = @splat(null);
     const count = try bindValues(body, &values);
     const expected: u32 = switch (self.extended) {
-        .read_contact, .read_pending, .remove_contact => 1,
+        .read_contact, .read_pending, .remove_contact, .turn_off_leadership, .turn_off_alerts => 1,
         .confirm_contact => 2,
+        .set_choices => 3,
         .set_contact => 15,
         else => unreachable,
     };
@@ -170,6 +218,11 @@ pub fn bindContact(self: anytype, body: []const u8) Error!void {
     const user = std.mem.readInt(i64, values[0].?[0..8], .big);
     if (user <= 0) return error.Malformed;
     self.bound_contact = .{ .user = user };
+    if (self.extended == .set_choices) {
+        for (values[1..3]) |value| if (value.?.len != 1 or value.?[0] > 1) return error.Malformed;
+        self.bound_contact.leadership = values[1].?[0] == 1;
+        self.bound_contact.alerts = values[2].?[0] == 1;
+    }
     if (self.extended == .confirm_contact) {
         if (values[1].?.len != 24) return error.Malformed;
         @memcpy(&self.bound_contact.nonce, values[1].?);
@@ -233,9 +286,10 @@ pub fn contact(self: anytype, out: *Output) Error!void {
     const boolean = "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01";
     const sealed = "v" ++ column ++ int2 ++ "k" ++ column ++ int2 ++ "n" ++ column ++ bytea ++ "t" ++ column ++ bytea ++ "c" ++ column ++ bytea;
     try out.message('T', switch (kind) {
-        .read_contact => "\x00\x0c" ++ sealed ++ sealed ++ "e" ++ column ++ int8 ++ "l" ++ column ++ boolean,
+        .read_contact => "\x00\x0e" ++ sealed ++ sealed ++ "e" ++ column ++ int8 ++ "l" ++ column ++ boolean ++
+            "d" ++ column ++ boolean ++ "a" ++ column ++ boolean,
         .read_pending => "\x00\x03h" ++ column ++ bytea ++ "n" ++ column ++ bytea ++ "l" ++ column ++ boolean,
-        .remove_contact => "\x00\x01count" ++ column ++ int8,
+        .remove_contact, .set_choices, .turn_off_leadership, .turn_off_alerts => "\x00\x01count" ++ column ++ int8,
         else => "\x00\x01user_id" ++ column ++ int8,
     });
     const refused: ?*const [5]u8 = refused: {
@@ -249,6 +303,9 @@ pub fn contact(self: anytype, out: *Output) Error!void {
             .read_pending => try readPending(store, bound.user, out),
             .confirm_contact => try confirmContact(store, &bound, out),
             .remove_contact => try removeContact(store, bound.user, out),
+            .set_choices => try setChoices(store, &bound, out),
+            .turn_off_leadership => try turnOff(store, bound.user, true, out),
+            .turn_off_alerts => try turnOff(store, bound.user, false, out),
             else => unreachable,
         };
     };

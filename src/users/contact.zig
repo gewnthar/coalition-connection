@@ -41,6 +41,8 @@ const mail_queue = @import("../mail/queue.zig");
 const message = @import("../mail/message.zig");
 const Keys = @import("../tokens/keys.zig").Keys;
 const tz = @import("../tz/root.zig");
+const choices = @import("contact_choices.zig");
+const Topic = @import("../mail/unsubscribe.zig").Topic;
 
 /// Bytes of an address: RFC 5321's longest path less its angle brackets.
 pub const address_size_max: u32 = 254;
@@ -229,14 +231,14 @@ const pending_fields = "pending_version, pending_key_id, pending_nonce, pending_
 const sealed_types = [_]query.Type{ .int2, .int2, .bytea, .bytea, .bytea };
 
 /// User `$1`'s confirmed address and their pending one with its end in Unix seconds, each
-/// NULL when there is none; a pending address whose link has ended reads as none. No row
-/// when they never asked for one.
+/// NULL when there is none, then their two choices (contact_choices.zig); a pending
+/// address whose link has ended reads as none. No row when they never asked for one.
 pub const ReadContact = query.Statement(
     "SELECT " ++ confirmed_fields ++ ", " ++ pending_fields ++
-        ", extract(epoch FROM pending_ends_at)::int8, pending_ends_at > now() " ++
+        ", extract(epoch FROM pending_ends_at)::int8, pending_ends_at > now(), leadership, alerts " ++
         "FROM contact_addresses WHERE user_id = $1",
     &.{.int8},
-    &(sealed_types ++ sealed_types ++ [_]query.Type{ .int8, .bool }),
+    &(sealed_types ++ sealed_types ++ [_]query.Type{ .int8, .bool, .bool, .bool }),
 );
 
 /// The parameter at which `SetPending`'s mail insert starts.
@@ -301,17 +303,17 @@ pub const Confirm = query.Statement(
     &.{.int8},
 );
 
-/// Clears user `$1`'s addresses and token, drops any confirmation email still queued for
-/// them, and writes "contact.removed" in the audit log when there was an address. Returns
-/// how many rows it cleared: 0 or 1.
+/// Clears user `$1`'s addresses and token, turns both choices off, drops any confirmation
+/// email still queued for them, and writes "contact.removed" in the audit log when there
+/// was an address. Returns how many rows it cleared: 0 or 1.
 pub const Remove = query.Statement(
     std.fmt.comptimePrint(
         "WITH contact_removed AS (UPDATE contact_addresses SET confirmed_version = NULL, confirmed_key_id = NULL, " ++
-            "confirmed_nonce = NULL, confirmed_tag = NULL, confirmed_ciphertext = NULL, {s} " ++
+            "confirmed_nonce = NULL, confirmed_tag = NULL, confirmed_ciphertext = NULL, {s}, {s} " ++
             "WHERE user_id = $1 AND (confirmed_version IS NOT NULL OR pending_version IS NOT NULL) RETURNING user_id), " ++
             "unsent AS (DELETE FROM mail_queue WHERE user_id = $1 AND kind = {d} AND key_used_at IS NULL), " ++
             "{s} SELECT count(*) FROM contact_removed",
-        .{ clear_pending, @backingInt(message.Kind.contact_confirm), logged("contact_removed", "'contact.removed'") },
+        .{ clear_pending, choices.both_off, @backingInt(message.Kind.contact_confirm), logged("contact_removed", "'contact.removed'") },
     ),
     &.{.int8},
     &.{.int8},
@@ -392,7 +394,13 @@ pub const JobError = users.Error || query.Error || RowError || error{
     QueryRefused,
 };
 
-pub const Action = enum(u8) { read, set, read_pending, confirm, remove };
+pub const Action = enum(u8) { read, set, read_pending, confirm, remove, choose, turn_off };
+
+/// A pilot's two choices (contact_choices.zig).
+pub const Choices = struct {
+    leadership: bool = false,
+    alerts: bool = false,
+};
 
 /// What `SetPending` stores and queues, sealed by the caller.
 pub const Pending = struct {
@@ -423,8 +431,13 @@ pub const Job = struct {
     live: bool = false,
     query: query.Query = undefined,
     rows: u8 = 0,
-    /// For `remove`: whether there was anything to remove.
+    /// For `remove`: whether there was anything to remove. For `choose` and `turn_off`:
+    /// whether the row changed (`choose`: was saved).
     removed: bool = false,
+    /// For `read`, the choices read back; for `choose`, the choices to save.
+    choices: Choices = .{},
+    /// For `turn_off`, the topic to turn off.
+    topic: Topic = .leadership,
     done: bool = false,
     sqlstate: ?[5]u8 = null,
     failure: ?JobError = null,
@@ -448,6 +461,22 @@ pub const Job = struct {
         job.pending.address = .{};
         job.pending.mail.len = 0;
         return &job.pending;
+    }
+
+    /// Saves `wanted` as the user's choices, set up in place.
+    pub fn initChooseIn(job: *Job, user: users.UserId, wanted: Choices) void {
+        assert(user > 0 and user <= std.math.maxInt(i64));
+        job.* = .{ .action = .choose, .user = user, .choices = wanted };
+        job.pending.address = .{};
+        assert(job.choices.alerts == wanted.alerts);
+    }
+
+    /// Turns `topic` off for the user, set up in place.
+    pub fn initTurnOffIn(job: *Job, user: users.UserId, topic: Topic) void {
+        assert(user > 0 and user <= std.math.maxInt(i64));
+        job.* = .{ .action = .turn_off, .user = user, .topic = topic };
+        job.pending.address = .{};
+        assert(job.topic == topic);
     }
 
     /// Confirms the pending address whose nonce `ReadPending` returned, set up in place.
@@ -511,6 +540,13 @@ pub const Job = struct {
             .read => return query.startExtended(writer, ReadContact, &.{id}),
             .read_pending => return query.startExtended(writer, ReadPending, &.{id}),
             .remove => return query.startExtended(writer, Remove, &.{id}),
+            .choose => return query.startExtended(writer, choices.SetChoices, &.{
+                id, .{ .bool = self.choices.leadership }, .{ .bool = self.choices.alerts },
+            }),
+            .turn_off => return switch (self.topic) {
+                .leadership => query.startExtended(writer, choices.TurnOff(.leadership), &.{id}),
+                .alerts => query.startExtended(writer, choices.TurnOff(.alerts), &.{id}),
+            },
             .confirm => return query.startExtended(writer, Confirm, &.{ id, .{ .bytea = &self.pending.address.nonce } }),
             .set => {
                 const parameters = self.setParameters(id);
@@ -583,7 +619,7 @@ pub const Job = struct {
                 const id = query.decodeInt(i64, bytes) catch return error.UserIdInvalid;
                 if (id <= 0 or @as(u64, @intCast(id)) != self.user) return error.UserIdInvalid;
             },
-            .remove => {
+            .remove, .choose, .turn_off => {
                 const bytes = (try row.field()) orelse return error.RowInvalid;
                 const count = query.decodeInt(i64, bytes) catch return error.RowInvalid;
                 if (count < 0 or count > 1) return error.ContactRowInvalid;
@@ -601,6 +637,7 @@ pub const Job = struct {
         for (&fields) |*field| field.* = try row.field();
         const ends = try row.field();
         const live = try row.field();
+        self.choices = .{ .leadership = try decodeBool(try row.field()), .alerts = try decodeBool(try row.field()) };
         self.confirmed = try decodeOptional(fields[0..5].*);
         const waiting = try decodeOptional(fields[5..10].*);
         if (waiting) |_| {
@@ -808,7 +845,7 @@ test "contact job: a read gives each address, and a pending one only while its l
     const pending = try testSealed(&keys, "new@example.org");
     for ([_]bool{ true, false }) |live| {
         var backend: test_backend.Backend = .{};
-        backend.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16 });
+        backend.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16, 16, 16 });
         var v1: [2]u8 = undefined;
         var k1: [2]u8 = undefined;
         var v2: [2]u8 = undefined;
@@ -816,13 +853,14 @@ test "contact job: a read gives each address, and a pending one only while its l
         var ends: [8]u8 = undefined;
         std.mem.writeInt(i64, &ends, 1_800_000_000, .big);
         const fields = sealedFields(&confirmed, &v1, &k1) ++ sealedFields(&pending, &v2, &k2) ++
-            [_]?[]const u8{ &ends, if (live) "\x01" else "\x00" };
+            [_]?[]const u8{ &ends, if (live) "\x01" else "\x00", "\x00", "\x01" };
         rowMessage(&backend, &fields);
         backend.end("SELECT 1\x00");
         var job: Job = undefined;
         job.initIn(.read, test_user);
         try testing.expect(!try runJob(&job, &backend));
         try testing.expect(job.found());
+        try testing.expect(!job.choices.leadership and job.choices.alerts);
         var address: Address = .{};
         try openAddress(&keys, &job.confirmed.?, test_user, &address);
         try testing.expectEqualStrings("old@example.org", address.slice());
@@ -845,12 +883,12 @@ test "contact job: a pending address's end outside the calendar the page writes 
     const pending = try testSealed(&keys, "new@example.org");
     for ([_]i64{ 0, tz.civil.time_max + 1 }) |ends_at| {
         var backend: test_backend.Backend = .{};
-        backend.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16 });
+        backend.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16, 16, 16 });
         var v: [2]u8 = undefined;
         var k: [2]u8 = undefined;
         var ends: [8]u8 = undefined;
         std.mem.writeInt(i64, &ends, ends_at, .big);
-        const fields = @as([5]?[]const u8, @splat(null)) ++ sealedFields(&pending, &v, &k) ++ [_]?[]const u8{ &ends, "\x01" };
+        const fields = @as([5]?[]const u8, @splat(null)) ++ sealedFields(&pending, &v, &k) ++ [_]?[]const u8{ &ends, "\x01", "\x00", "\x00" };
         rowMessage(&backend, &fields);
         backend.end("SELECT 1\x00");
         var job: Job = undefined;
@@ -862,7 +900,7 @@ test "contact job: a pending address's end outside the calendar the page writes 
 
 test "contact job: a read of no row, or of a partly NULL address, is told apart" {
     var none: test_backend.Backend = .{};
-    none.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16 });
+    none.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16, 16, 16 });
     none.end("SELECT 0\x00");
     var job: Job = undefined;
     job.initIn(.read, test_user);
@@ -873,15 +911,67 @@ test "contact job: a read of no row, or of a partly NULL address, is told apart"
     defer keys.wipe();
     const confirmed = try testSealed(&keys, "old@example.org");
     var partly: test_backend.Backend = .{};
-    partly.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16 });
+    partly.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16, 16, 16 });
     var v: [2]u8 = undefined;
     var k: [2]u8 = undefined;
-    var fields = sealedFields(&confirmed, &v, &k) ++ @as([7]?[]const u8, @splat(null));
+    var fields = sealedFields(&confirmed, &v, &k) ++ @as([7]?[]const u8, @splat(null)) ++ [_]?[]const u8{ "\x00", "\x00" };
     fields[2] = null;
     rowMessage(&partly, &fields);
     partly.end("SELECT 1\x00");
     job.initIn(.read, test_user);
     try testing.expect(try runJob(&job, &partly));
+    try testing.expectEqual(error.ContactRowInvalid, job.failure.?);
+}
+
+test "contact job: a choice read back that isn't a bool is refused" {
+    var keys = try testKeys();
+    defer keys.wipe();
+    const confirmed = try testSealed(&keys, "old@example.org");
+    for ([_]?[]const u8{ null, "\x02", "" }) |choice| {
+        var backend: test_backend.Backend = .{};
+        backend.head(&.{ 21, 21, 17, 17, 17, 21, 21, 17, 17, 17, 20, 16, 16, 16 });
+        var v: [2]u8 = undefined;
+        var k: [2]u8 = undefined;
+        const fields = sealedFields(&confirmed, &v, &k) ++ @as([7]?[]const u8, @splat(null)) ++ [_]?[]const u8{ "\x01", choice };
+        rowMessage(&backend, &fields);
+        backend.end("SELECT 1\x00");
+        var job: Job = undefined;
+        job.initIn(.read, test_user);
+        try testing.expect(try runJob(&job, &backend));
+        try testing.expectEqual(error.RowInvalid, job.failure.?);
+    }
+}
+
+test "contact job: a choices save and a turn-off bind their values and read their count" {
+    const cases = [_]struct { choose: bool, count: i64 }{
+        .{ .choose = true, .count = 1 },  .{ .choose = true, .count = 0 },
+        .{ .choose = false, .count = 1 }, .{ .choose = false, .count = 0 },
+    };
+    for (cases) |case| {
+        var job: Job = undefined;
+        if (case.choose) job.initChooseIn(test_user, .{ .leadership = true }) else job.initTurnOffIn(test_user, .alerts);
+        var backend: test_backend.Backend = .{};
+        backend.head(&.{20});
+        backend.idRow(case.count);
+        backend.end("SELECT 1\x00");
+        var buffer: [4096]u8 = undefined;
+        var writer: wire.Writer = .init(&buffer);
+        const exchange = job.exchange();
+        try exchange.start(exchange.context, &writer);
+        const sql = if (case.choose) choices.SetChoices.text else choices.TurnOff(.alerts).text;
+        try testing.expect(std.mem.find(u8, writer.written(), sql) != null);
+        _ = try backend.feed(exchange.context, exchange.receive, &writer);
+        try testing.expect(job.done and job.failure == null);
+        try testing.expectEqual(case.count == 1, job.removed);
+    }
+    // A count past one row is refused.
+    var job: Job = undefined;
+    job.initTurnOffIn(test_user, .leadership);
+    var backend: test_backend.Backend = .{};
+    backend.head(&.{20});
+    backend.idRow(2);
+    backend.end("SELECT 1\x00");
+    try testing.expect(try runJob(&job, &backend));
     try testing.expectEqual(error.ContactRowInvalid, job.failure.?);
 }
 

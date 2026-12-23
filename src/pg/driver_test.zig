@@ -256,13 +256,13 @@ test "postgres driver: the migrator runs as a job and brings the schema to the b
     try testing.expectEqual(Migrator.version_latest, f.schema);
 }
 
-test "postgres driver: a schema one step behind, as the ESI reads left it, runs only the affiliations' step" {
+test "postgres driver: a schema one step behind, as the affiliations left it, runs only the email choices' step" {
     const Migrator = migrate.Migrator(&migrate.schema);
-    // The newest step is the characters' affiliations, on top of the ESI reads' version 11.
+    // The newest step is the email choices, on top of the affiliations' version 12.
     const mail = migrate.schema[migrate.schema.len - 1];
-    try testing.expectEqual(@as(u32, 12), mail.version);
-    try testing.expectEqualStrings(@import("../esi/affiliation.zig").schema_sql, mail.sql);
-    try testing.expectEqualStrings(@import("../esi/cache.zig").schema_sql, migrate.schema[migrate.schema.len - 2].sql);
+    try testing.expectEqual(@as(u32, 13), mail.version);
+    try testing.expectEqualStrings(@import("../users/contact_choices.zig").schema_sql, mail.sql);
+    try testing.expectEqualStrings(@import("../esi/affiliation.zig").schema_sql, migrate.schema[migrate.schema.len - 2].sql);
     var f: Fixture = undefined;
     try f.setUp(1);
     defer f.tearDown();

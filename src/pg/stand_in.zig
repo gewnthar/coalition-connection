@@ -203,6 +203,10 @@ const Extended = enum(u8) {
     read_pending,
     confirm_contact,
     remove_contact,
+    /// The email choices' statements (src/users/contact_choices.zig).
+    set_choices,
+    turn_off_leadership,
+    turn_off_alerts,
     /// The affiliation sweep's read of due characters (src/esi/affiliation.zig).
     due_affiliations,
     unknown,
@@ -241,6 +245,9 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "SELECT pending_token_hash, pending_nonce, pending_ends_at > now() FROM contact_addresses", .kind = .read_pending },
         .{ .start = "WITH before AS (SELECT user_id, confirmed_version IS NOT NULL AS had FROM contact_addresses", .kind = .confirm_contact },
         .{ .start = "WITH contact_removed AS (UPDATE contact_addresses SET confirmed_version = NULL", .kind = .remove_contact },
+        .{ .start = "WITH before AS (SELECT user_id, leadership, alerts FROM contact_addresses WHERE user_id = $1 AND confirmed_version IS NOT NULL", .kind = .set_choices },
+        .{ .start = "WITH before AS (SELECT user_id, leadership, alerts FROM contact_addresses WHERE user_id = $1 AND leadership FOR", .kind = .turn_off_leadership },
+        .{ .start = "WITH before AS (SELECT user_id, leadership, alerts FROM contact_addresses WHERE user_id = $1 AND alerts FOR", .kind = .turn_off_alerts },
     };
     for (known) |each| {
         if (std.mem.startsWith(u8, text, each.start)) return each.kind;
@@ -358,6 +365,9 @@ pub const Users = struct {
         confirmations: u8 = 0,
         /// Emails queued for this person today, as `mail_days` counts them.
         mails: u8 = 0,
+        /// The two email choices, as migration 13 keeps them.
+        leadership: bool = false,
+        alerts: bool = false,
     };
 
     pub fn contactRow(store: *Users, user: i64) ?*Contact {
@@ -879,6 +889,7 @@ pub const StandIn = struct {
                     .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
                     .store_token => try stand_in_login.bindToken(self, whole[5..]),
                     .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => try stand_in_contact.bindContact(self, whole[5..]),
+                    .set_choices, .turn_off_leadership, .turn_off_alerts => try stand_in_contact.bindContact(self, whole[5..]),
                     else => {},
                 }
             },
@@ -893,6 +904,7 @@ pub const StandIn = struct {
                     .group_change => stand_in_groups.groupChange(self, out),
                     .group_read => stand_in_groups.groupRead(self, out),
                     .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => stand_in_contact.contact(self, out),
+                    .set_choices, .turn_off_leadership, .turn_off_alerts => stand_in_contact.contact(self, out),
                     .unknown => {
                         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
                         try out.ready();
