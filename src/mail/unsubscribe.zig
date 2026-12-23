@@ -120,6 +120,26 @@ pub fn writeUrl(out: *[url_size_max]u8, keys: *const Keys, origin: []const u8, u
     return written;
 }
 
+/// The words before the link at the end of a message with a topic, and after it.
+const footer_head = "\n\n-- \nTo stop these emails, open this link: ";
+const footer_tail = "\nYour other email choices are on your account page.\n";
+/// The longest footer.
+pub const footer_size_max: u32 = footer_head.len + url_size_max + footer_tail.len;
+
+/// Writes `text` with the link for `user` and `topic` at its end into `out`, for a
+/// message with a topic: every one carries its link in its text, so it works even when
+/// the sending service drops the List-Unsubscribe header. Returns it, or null when it
+/// wouldn't fit.
+pub fn withLink(out: []u8, text: []const u8, keys: *const Keys, origin: []const u8, user: u64, topic: Topic) ?[]const u8 {
+    assert(text.len > 0);
+    assert(out.len >= footer_size_max);
+    var url_buffer: [url_size_max]u8 = undefined;
+    const url = writeUrl(&url_buffer, keys, origin, user, topic);
+    const written = std.fmt.bufPrint(out, "{s}" ++ footer_head ++ "{s}" ++ footer_tail, .{ text, url }) catch return null;
+    assert(std.mem.endsWith(u8, written, footer_tail));
+    return written;
+}
+
 /// Writes `link`'s query, as `parse` reads it, into `out`; returns it.
 pub fn writeQuery(out: *[query_size_max]u8, link: *const Link) []const u8 {
     assert(link.user > 0 and link.user <= std.math.maxInt(i64));
@@ -300,6 +320,20 @@ test "unsubscribe: queries out of order, with extra fields or odd numbers, don't
         "u=1&t=alerts&k=0",
     };
     for (bad) |query| try testing.expect(parse(query) == null);
+}
+
+test "unsubscribe: a message's text ends with its link, or doesn't fit" {
+    var keys: Keys = undefined;
+    try testKeys(&.{1}, &keys);
+    var out: [256 + footer_size_max]u8 = undefined;
+    const text = withLink(&out, "Fleet at 19:00.", &keys, "https://a.example", 5, .alerts).?;
+    try testing.expect(std.mem.startsWith(u8, text, "Fleet at 19:00.\n\n-- \nTo stop these emails, open this link: https://a.example/unsubscribe?u=5&t=alerts&k=1&m="));
+    const start = std.mem.find(u8, text, "?").? + 1;
+    const end = start + std.mem.findScalar(u8, text[start..], '\n').?;
+    try testing.expect(verify(&keys, &parse(text[start..end]).?));
+    var tight: [footer_size_max]u8 = undefined;
+    const long: [footer_size_max]u8 = @splat('x');
+    try testing.expectEqual(@as(?[]const u8, null), withLink(&tight, &long, &keys, "https://a.example", 5, .alerts));
 }
 
 test "unsubscribe: topics read back from a row" {

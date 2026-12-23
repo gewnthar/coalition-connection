@@ -85,7 +85,9 @@ pub fn parseChoicesForm(body: []const u8) FormError!contact.Choices {
             @field(choices, name) = true;
         }
     }
-    assert(@intFromBool(choices.leadership) + @intFromBool(choices.alerts) <= 2);
+    // A box ticked was named once, with "on": `form.value` refuses a name given twice.
+    assert(!choices.leadership or std.mem.find(u8, body, "leadership=on") != null);
+    assert(!choices.alerts or std.mem.find(u8, body, "alerts=on") != null);
     return choices;
 }
 
@@ -463,12 +465,16 @@ const privacy_page = html.markup(
     \\<li>If this site sends email: your contact address, encrypted like the token, once you ask for it.
     \\Its emails go out through Brevo, a sending service, which receives the address and the email to send it.
     \\A message waiting to go is encrypted too and is dropped within a day.</li>
+    \\<li>If this site sends email: which emails you want at your confirmed address, messages from leadership and
+    \\alerts, each off until you turn it on. A message about one of them that is still waiting when you turn it off
+    \\is dropped unsent. Removing your address turns both off.</li>
     \\<li>While you are logged in: a session, holding your account's number and your main's name, which ends
     \\7 days after you log in or when you log out.</li>
     \\<li>An audit log: an entry each time an admin opens your page, the do-not-kick list or the availability
     \\overview; each time you join or leave a group, a request of yours is approved or refused, or an admin adds
-    \\you, removes you or changes whether you lead; and each time your contact address is confirmed, changed or
-    \\removed. Entries name no address.</li>
+    \\you, removes you or changes whether you lead; each time your contact address is confirmed, changed or
+    \\removed; and each time one of your email choices is turned on or off, naming which. Entries name no
+    \\address.</li>
     \\<li>If this site sends email: how many emails it sent you today, and how many confirmation links you asked
     \\for today, kept even after you remove your address. Daily email counts are dropped after two days.</li>
     \\<li>The web server's access log: your IP address, the time, and the page asked for, without anything after
@@ -492,8 +498,11 @@ const privacy_page = html.markup(
     \\until it is removed. Audit log entries are never changed or removed.</li>
     \\<li>On your characters page you can remove any character but your main, with its token, its corporation,
     \\alliance and faction, and clear a label.</li>
-    \\<li>On your account page you can clear your timezone, when you play and your leave of absence, and remove your
-    \\contact address.</li>
+    \\<li>On your account page you can clear your timezone, when you play and your leave of absence, turn your email
+    \\choices off, and remove your contact address.</li>
+    \\<li>Every email about leadership's messages or alerts ends with a link that turns that one off, without
+    \\logging in. The link holds your account's number, the topic, and a code only this site can make, so nothing
+    \\about it is stored. Opening it changes nothing until you press its button; your mail app may press it for you.</li>
     \\<li>On your groups page you can leave a group or withdraw a request.</li>
     \\<li>To have everything else removed, ask the people who run this site.</li>
     \\</ul>
@@ -584,8 +593,51 @@ test "contact page: the section shows only the pilot's own addresses, escaped, a
     // The longest section fits its bound.
     const longest: [contact.address_size_max]u8 = @splat('&');
     writer = .init(&buffer);
-    try renderSection(&writer, &.{ .confirmed = &longest, .pending = &longest, .pending_ends = 1_766_570_400, .removable = true });
+    try renderSection(&writer, &.{
+        .confirmed = &longest,
+        .pending = &longest,
+        .pending_ends = 1_766_570_400,
+        .removable = true,
+        .choices = .{ .leadership = true, .alerts = true },
+    });
     try testing.expect(writer.written().len <= section_size_max);
+    try testing.expect(writer.written().len > section_size_max - 2 * contact.address_size_max * escape);
+}
+
+test "contact page: the choices show each box as stored, only when given" {
+    var buffer: [section_size_max]u8 = undefined;
+    var writer: html.Writer = .init(&buffer);
+    try renderSection(&writer, &.{ .confirmed = "a@b.co", .removable = true, .choices = .{ .alerts = true } });
+    const page = writer.written();
+    try testing.expect(std.mem.find(u8, page, "name=\"leadership\" value=\"on\"> Messages") != null);
+    try testing.expect(std.mem.find(u8, page, "name=\"alerts\" value=\"on\" checked> Alerts") != null);
+    // The choices come before the form for a new address.
+    try testing.expect(std.mem.find(u8, page, choices_path).? < std.mem.find(u8, page, set_path ++ "\"").?);
+    writer = .init(&buffer);
+    try renderSection(&writer, &.{ .confirmed = "a@b.co", .removable = true });
+    try testing.expect(std.mem.find(u8, writer.written(), choices_path) == null);
+}
+
+test "contact page: a choices form names each box at most once, with on" {
+    try testing.expectEqual(contact.Choices{}, try parseChoicesForm(""));
+    try testing.expectEqual(contact.Choices{ .leadership = true }, try parseChoicesForm("leadership=on"));
+    try testing.expectEqual(contact.Choices{ .leadership = true, .alerts = true }, try parseChoicesForm("alerts=on&leadership=on"));
+    try testing.expectEqual(contact.Choices{ .alerts = true }, try parseChoicesForm("other=x&alerts=on"));
+    try testing.expectError(error.FieldInvalid, parseChoicesForm("alerts=yes"));
+    try testing.expectError(error.FieldInvalid, parseChoicesForm("alerts=on&alerts=on"));
+    try testing.expectError(error.FieldInvalid, parseChoicesForm("leadership="));
+}
+
+test "contact page: the unsubscribe page posts back to its own link and fits its bound" {
+    var buffer: [unsubscribe_page_size_max]u8 = undefined;
+    for ([_]unsubscribe.Topic{ .leadership, .alerts }) |topic| {
+        const page = try renderUnsubscribe(&buffer, topic);
+        try testing.expect(std.mem.find(u8, page, "<meta name=\"referrer\" content=\"strict-origin\">") != null);
+        try testing.expect(std.mem.find(u8, page, "<form method=\"post\">") != null);
+        try testing.expect(std.mem.find(u8, page, "action=") == null);
+        const words = if (topic == .alerts) "stop getting alerts by email" else "stop getting messages from leadership by email";
+        try testing.expect(std.mem.find(u8, page, words) != null);
+    }
 }
 
 test "contact page: the confirmation page carries the token in a form and sends no referrer" {

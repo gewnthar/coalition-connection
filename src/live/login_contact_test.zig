@@ -19,18 +19,18 @@ const site_origin = login_characters_test.site_origin;
 const contact = @import("../users/contact.zig");
 const mail_message = @import("../mail/message.zig");
 
-fn contactsFree(f: *const Fixture) bool {
+pub fn contactsFree(f: *const Fixture) bool {
     for (f.login.contacts) |*held| if (!held.free()) return false;
     return true;
 }
 
-fn postText(buffer: *[1024]u8, path: []const u8, origin: []const u8, cookie: []const u8, form: []const u8) ![]const u8 {
+pub fn postText(buffer: *[1024]u8, path: []const u8, origin: []const u8, cookie: []const u8, form: []const u8) ![]const u8 {
     return std.mem.print(buffer, "POST {s} HTTP/1.1\r\nHost: a\r\n{s}{s}" ++
         "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n{s}", .{ path, origin, cookie, form.len, form });
 }
 
 /// The token in the last confirmation email the stand-in queued, opened as the sweep would.
-fn mailedToken(f: *Fixture, user: i64, recipient: []const u8) !contact.TokenText {
+pub fn mailedToken(f: *Fixture, user: i64, recipient: []const u8) !contact.TokenText {
     const mail = &f.world.users.last_mail;
     try testing.expectEqual(@as(i16, 1), mail.kind);
     var plain: [mail_message.size_max]u8 = undefined;
@@ -43,7 +43,7 @@ fn mailedToken(f: *Fixture, user: i64, recipient: []const u8) !contact.TokenText
     return opened.text[at..][0..contact.token_text_length].*;
 }
 
-fn confirmText(buffer: *[1024]u8, cookie: []const u8, token: []const u8) ![]const u8 {
+pub fn confirmText(buffer: *[1024]u8, cookie: []const u8, token: []const u8) ![]const u8 {
     var form: [64]u8 = undefined;
     return postText(buffer, "/contact/confirm", site_origin, cookie, try std.mem.print(&form, "t={s}", .{token}));
 }
