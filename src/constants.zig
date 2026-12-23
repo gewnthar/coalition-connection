@@ -355,6 +355,26 @@ pub const esi_access_token_size_max: u32 = 4_096;
 /// Most IDs in one POST /characters/affiliation body. Reason: ESI's own limit.
 pub const esi_affiliation_ids_max: u32 = 1_000;
 
+/// Seconds after an affiliation answer before the character is asked about again, at the
+/// soonest. Reason: ESI caches the route for an hour, so asking sooner learns nothing.
+pub const affiliation_due_s: u32 = 3_600;
+
+/// Seconds a character ESI refused, or left out of an answer, waits before it is asked
+/// about again. Reason: a bad ID stays bad; a day keeps it from costing a split every pass.
+pub const affiliation_retry_s: u32 = 86_400;
+
+/// Time between the affiliation sweep's reads of due characters while no batch is out.
+/// Reason: a new character is checked within seconds, at one small query each pass.
+pub const affiliation_sweep_interval_ns: u64 = 5 * std.time.ns_per_s;
+
+/// Time the affiliation sweep waits after a failure. Reason: ESI or Postgres being down
+/// is not fixed by asking again at once.
+pub const affiliation_failure_wait_ns: u64 = 60 * std.time.ns_per_s;
+
+/// Most ESI requests one affiliation batch makes, splitting around a refused ID.
+/// Reason: one bad ID among 1,000 is found in at most 21 (one, then two per halving).
+pub const affiliation_requests_max: u32 = 24;
+
 /// Highest page number a paged ESI request may name. Reason: bounds the query string;
 /// the reads that page stay well below it.
 pub const esi_pages_max: u16 = 512;
@@ -1402,6 +1422,10 @@ comptime {
     assert(esi_expires_default_s <= esi_expires_ahead_max_s);
     assert(esi_live_deadline_ns < esi_background_deadline_ns);
     assert(esi_live_streak_max >= 1);
+    assert(affiliation_due_s < affiliation_retry_s);
+    assert(affiliation_sweep_interval_ns < affiliation_failure_wait_ns);
+    // A batch must be able to split down to one ID: 1 + 2 * ceil(log2(ids_max)).
+    assert(affiliation_requests_max >= 1 + 2 * std.math.log2_int_ceil(u32, esi_affiliation_ids_max));
     assert(esi_queue_open_max + esi_requests_out_max <= std.math.maxInt(u16));
     assert(mail_daily_default >= 1 and mail_daily_default <= mail_daily_limit);
     assert(mail_message_size_max <= std.math.maxInt(u16));

@@ -63,6 +63,7 @@ const io = @import("../io/root.zig");
 const http_request = @import("http_request.zig");
 const http_response = @import("http_response.zig");
 const outgoing_type = @import("outgoing.zig");
+const esi_queue = @import("../esi/queue.zig");
 const authorize = @import("../sso/authorize.zig");
 const keys = @import("../sso/keys.zig");
 const jwt = @import("../sso/jwt.zig");
@@ -180,7 +181,12 @@ const list_timeout_ns = constants.postgres_query_timeout_ns;
 /// Where a wait's tag keeps its turn: above the 16 bits of its index.
 const index_bits = 16;
 pub const index_mask: u64 = std.math.maxInt(u16);
-const serial_max: u64 = std.math.maxInt(u48);
+/// A tag never sets bit 63, which marks the ESI queue's pool tags (`esi_queue.tag_marker`).
+const serial_max: u64 = std.math.maxInt(u47);
+
+comptime {
+    assert(((serial_max << index_bits) | index_mask) < esi_queue.tag_marker);
+}
 
 const basic_size_max = token_endpoint.basic_size_max;
 const exchange_head = token_endpoint.head;
@@ -517,6 +523,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         pub const Driver = driver_type.Driver(IO);
         pub const Outgoing = outgoing_type.Outgoing(Pool);
         pub const Storage = pg_driver.Driver(IO);
+        /// The server's one ESI queue, over the same outgoing pool.
+        pub const Esi = esi_queue.Queue(Outgoing);
 
         io: *IO,
         driver: *Driver,
@@ -538,6 +546,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         characters_buffer: []u8,
         /// The Postgres driver, once `attachStorage` ran.
         storage: ?*Storage = null,
+        /// The ESI queue, once `attachEsi` ran: its pool results come back through the
+        /// login's drain of the outgoing side, and it is ticked on every pass.
+        esi: ?*Esi = null,
         /// The keys a refresh token is sealed under, once `attachStorage` ran; the caller's.
         token_keys: ?*const tokens.Keys = null,
         /// One per command the driver holds at most.
@@ -681,6 +692,14 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(token_keys.count > 0);
             self.storage = storage;
             self.token_keys = token_keys;
+        }
+
+        /// Hands the login the server's ESI queue, during startup: a pool result under a tag
+        /// with `esi_queue.tag_marker` set goes to it, and it is ticked after the drain.
+        pub fn attachEsi(self: *Self, esi: *Esi) void {
+            assert(self.esi == null and self.active == 0);
+            assert(esi.outgoing == self.outgoing);
+            self.esi = esi;
         }
 
         /// Whether the job the driver ended under `tag` is this login's.
@@ -908,7 +927,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
 
         pub fn nextTag(self: *Self, index: u32) u64 {
             assert(index < self.waits.len);
-            assert(self.serial < serial_max); // 2^48 steps: centuries of logins.
+            assert(self.serial < serial_max); // 2^47 steps: centuries of logins.
             self.serial += 1;
             const tag = (self.serial << index_bits) | index;
             assert((tag & index_mask) == index and tag != 0);
@@ -982,8 +1001,14 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             taken = 0;
             while (self.outgoing.nextDone()) |done| : (taken += 1) {
                 assert(taken < outgoing_type.requests_max);
-                login_callback.onExchange(self, done, now);
+                if (done.tag & esi_queue.tag_marker == 0) {
+                    login_callback.onExchange(self, done, now);
+                } else {
+                    // Only the ESI queue submits under a marked tag.
+                    self.esi.?.onDone(done.tag, done.result, now);
+                }
             }
+            if (self.esi) |esi| esi.tick(now);
             self.expire(now);
             self.driver.tick(now);
             assert(self.answered_count <= self.active);

@@ -27,8 +27,9 @@
 //!   esi_page_restarts_max
 //!
 //! Status: the route table, the request queue (core 22), the rate limits with retries
-//! (core 23 and core 24), and unchanged answers with paged reads (core 25) are built,
-//! with no caller yet (docs/roadmap.md).
+//! (core 23 and core 24), unchanged answers with paged reads (core 25), and the first
+//! caller, each character's corporation and alliance (core 26), are built
+//! (docs/roadmap.md).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -40,6 +41,9 @@ pub const queue = @import("queue.zig");
 pub const limits = @import("limits.zig");
 pub const cache = @import("cache.zig");
 pub const pages = @import("pages.zig");
+pub const affiliation = @import("affiliation.zig");
+pub const affiliation_sweep = @import("affiliation_sweep.zig");
+pub const affiliation_store = @import("affiliation_store.zig");
 
 comptime {
     assert(constants.esi_error_limit_floor > 0);
@@ -53,5 +57,9 @@ test {
     _ = limits;
     _ = cache;
     _ = pages;
+    _ = affiliation;
+    _ = affiliation_sweep;
+    _ = affiliation_store;
     _ = @import("queue_test.zig");
+    _ = @import("affiliation_sweep_test.zig");
 }
