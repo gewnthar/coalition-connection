@@ -346,6 +346,29 @@ pub const esi_affiliation_ids_max: u32 = 1_000;
 /// the reads that page stay well below it.
 pub const esi_pages_max: u16 = 512;
 
+/// Longest ETag a stored read may send back as If-None-Match. Reason: ESI's ETags are a
+/// quoted hash of under 70 bytes; esi_reads' etag column has the same bound.
+pub const esi_etag_size_max: u32 = 128;
+
+/// Furthest ahead an answer's Expires is believed, in seconds. Reason: a clock or header
+/// error must not stop a read for longer than a day.
+pub const esi_expires_ahead_max_s: u32 = 86_400;
+
+/// How long an answer without a readable Expires is kept, in seconds. Reason: ESI caches
+/// most routes for at least a minute.
+pub const esi_expires_default_s: u32 = 60;
+
+/// Most pages of one paged read out at once. Reason: a large read must not fill the
+/// queue's background lane by itself.
+pub const esi_page_reads_out_max: u16 = 4;
+
+/// Times a paged read starts over when its pages' Last-Modified differ, before it ends
+/// with an error. Reason: data that keeps changing mid-read is tried again later.
+pub const esi_page_restarts_max: u8 = 2;
+
+/// Longest Last-Modified a paged read compares. Reason: an HTTP date is 29 bytes.
+pub const esi_last_modified_size_max: u32 = 64;
+
 /// Largest ESI request, headers and body. Reason: an affiliation body of
 /// `esi_affiliation_ids_max` IDs of up to ten digits, and an access token in its header;
 /// src/esi/route.zig checks the worst case at compile time.
@@ -1175,9 +1198,9 @@ pub const memory_table = [_]MemoryRow{
         .size = esi_request_size_max,
     },
     .{
-        .name = "ESI queue entry's token and affiliation copies",
+        .name = "ESI queue entry's token, ETag and affiliation copies",
         .count = esi_queue_open_max + esi_requests_out_max,
-        .size = esi_access_token_size_max + esi_affiliation_ids_max * @sizeOf(u32),
+        .size = esi_access_token_size_max + esi_etag_size_max + esi_affiliation_ids_max * @sizeOf(u32),
     },
     .{
         .name = "ESI rate-limit buckets",
@@ -1365,6 +1388,8 @@ comptime {
     // ESI leaves a pool slot for the key fetch, mail and logins.
     assert(esi_requests_out_max + mail_requests_max + 1 < outgoing_requests_max);
     assert(esi_requests_out_max <= esi_queue_open_max);
+    assert(esi_page_reads_out_max >= 1 and esi_page_reads_out_max <= esi_requests_out_max);
+    assert(esi_expires_default_s <= esi_expires_ahead_max_s);
     assert(esi_live_deadline_ns < esi_background_deadline_ns);
     assert(esi_live_streak_max >= 1);
     assert(esi_queue_open_max + esi_requests_out_max <= std.math.maxInt(u16));
@@ -1670,7 +1695,7 @@ test "constants: the real memory table counts every planned buffer" {
         live_events_backlog_bytes_max +
         @as(u64, esi_requests_out_max) * esi_response_size_max +
         @as(u64, esi_requests_out_max) * esi_request_size_max +
-        @as(u64, esi_queue_open_max + esi_requests_out_max) * (esi_access_token_size_max + esi_affiliation_ids_max * @sizeOf(u32)) +
+        @as(u64, esi_queue_open_max + esi_requests_out_max) * (esi_access_token_size_max + esi_etag_size_max + esi_affiliation_ids_max * @sizeOf(u32)) +
         @as(u64, esi_rate_limit_buckets_max) * esi_rate_limit_bucket_size +
         @as(u64, outgoing_workers_max) * 4 * outgoing_tls_buffer_size +
         @as(u64, mail_requests_max) * (mail_request_size_max + mail_reply_size_max) +

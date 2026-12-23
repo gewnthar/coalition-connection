@@ -84,6 +84,8 @@ pub const Generation = u47;
 pub const Ticket = struct { index: u16, generation: Generation };
 
 pub const EnqueueError = route.ParamError || error{
+    /// The caller's stored copy has not expired: asking again before Expires is banned.
+    TooEarly,
     /// `esi_queue_open_max` requests are open.
     QueueFull,
 };
@@ -106,15 +108,26 @@ pub const Buffers = struct {
     response: [response_size_max]u8,
 };
 
+/// What the caller stored from its last read of the same route, subject and page.
+pub const Stored = struct {
+    /// The stored Expires, in Unix seconds; 0 when nothing is stored.
+    expires: i64 = 0,
+    /// The caller's wall clock now, in Unix seconds.
+    wall: i64 = 0,
+};
+
 pub const Request = struct {
     tag: u64,
     lane: Lane,
     params: route.Params,
+    stored: Stored = .{},
 };
 
 pub const Counts = struct {
     enqueued: u64 = 0,
     refused_full: u64 = 0,
+    /// Requests refused because the caller's stored copy had not expired.
+    refused_early: u64 = 0,
     sent: u64 = 0,
     pool_full: u64 = 0,
     answered: u64 = 0,
@@ -148,6 +161,7 @@ const Entry = struct {
     next: u16 = none,
     buffer: u8 = no_buffer,
     token_len: u16 = 0,
+    etag_len: u8 = 0,
     /// Retries made that count toward `esi_retries_max`.
     retries: u8 = 0,
     /// A retry waits in its lane until this time.
@@ -168,6 +182,7 @@ pub fn Queue(comptime Outgoing: type) type {
         buffer_entry: [out_max]u16,
         entries: [entries_max]Entry,
         tokens: [entries_max][route.token_size_max]u8,
+        etags: [entries_max][route.etag_size_max]u8,
         ids: [entries_max][route.ids_max]u32,
         free: [entries_max]u16,
         free_len: u32,
@@ -189,6 +204,7 @@ pub fn Queue(comptime Outgoing: type) type {
             self.buffer_entry = @splat(none);
             self.entries = @splat(.{});
             @memset(std.mem.sliceAsBytes(&self.tokens), 0);
+            @memset(std.mem.sliceAsBytes(&self.etags), 0);
             for (&self.free, 0..) |*slot, index| slot.* = @intCast(entries_max - 1 - index);
             self.free_len = entries_max;
             self.lanes = .{ .{}, .{} };
@@ -204,13 +220,18 @@ pub fn Queue(comptime Outgoing: type) type {
             assert(self.out == 0);
         }
 
-        /// Queues a request, or refuses it at once: bad parameters by name, a full queue
-        /// with `error.QueueFull`.
+        /// Queues a request, or refuses it at once, in this order: bad parameters by name,
+        /// a stored copy not yet expired with `error.TooEarly`, a full queue with
+        /// `error.QueueFull`.
         pub fn enqueue(self: *Self, request: Request, now: u64) EnqueueError!Ticket {
             assert(now >= self.last_now);
             assert(self.open <= open_max);
             self.last_now = now;
             try route.check(request.params);
+            if (request.stored.wall < request.stored.expires) {
+                self.counts.refused_early += 1;
+                return error.TooEarly;
+            }
             if (self.open == open_max) {
                 self.counts.refused_full += 1;
                 return error.QueueFull;
@@ -225,6 +246,8 @@ pub fn Queue(comptime Outgoing: type) type {
             @memcpy(ids, params.ids);
             const token_len: u16 = if (params.token) |token| @intCast(token.len) else 0;
             if (params.token) |token| @memcpy(self.tokens[index][0..token_len], token);
+            const etag_len: u8 = if (params.etag) |etag| @intCast(etag.len) else 0;
+            if (params.etag) |etag| @memcpy(self.etags[index][0..etag_len], etag);
             const generation = entry.generation;
             entry.* = .{
                 .generation = generation,
@@ -236,6 +259,7 @@ pub fn Queue(comptime Outgoing: type) type {
                 .tag = request.tag,
                 .deadline = now + if (request.lane == .live) live_deadline_ns else background_deadline_ns,
                 .token_len = token_len,
+                .etag_len = etag_len,
             };
             self.link(index);
             self.open += 1;
@@ -587,6 +611,7 @@ pub fn Queue(comptime Outgoing: type) type {
             const buffers = &self.buffers[buffer];
             var params = entry.params;
             params.token = if (entry.token_len > 0) self.tokens[index][0..entry.token_len] else null;
+            params.etag = if (entry.etag_len > 0) self.etags[index][0..entry.etag_len] else null;
             const length = route.write(&buffers.request, params);
             entry.at_pool = true;
             const tag = self.poolTag(index);
