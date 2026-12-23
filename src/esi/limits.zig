@@ -500,6 +500,9 @@ pub const Limits = struct {
                 bucket.estimate = @min(bucket.estimate, left);
             } else if (known) {
                 bucket.estimate = left;
+            } else {
+                // A new, lower limit with nothing else read still bounds the estimate.
+                bucket.estimate = @min(bucket.estimate, bucket.limit);
             }
         }
         if (response.status == 429) {
