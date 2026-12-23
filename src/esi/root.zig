@@ -13,27 +13,33 @@
 //!   Response bodies handed back to the caller, or an explicit error per request.
 //!
 //! Limits (src/constants.zig):
-//!   esi_requests_in_flight_max
+//!   esi_queue_open_max
+//!   esi_requests_out_max
 //!   esi_response_size_max
+//!   esi_request_size_max
 //!   esi_rate_limit_groups_max
 //!   esi_error_limit_floor
 //!   esi_retries_max
 //!
-//! Status: stub. No feature code yet; see docs/roadmap.md (core milestone, ESI slices).
+//! Status: the route table and the request queue (core 22) are built, with no caller yet;
+//! the rate limits, caching and pages follow (docs/roadmap.md, core 23 to core 26).
 
 const std = @import("std");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
+
+pub const route = @import("route.zig");
+pub const answer = @import("answer.zig");
+pub const queue = @import("queue.zig");
 
 comptime {
     assert(constants.esi_error_limit_floor > 0);
     assert(constants.esi_requests_in_flight_max <= constants.http_connections_max);
 }
 
-test "esi: stub compiles and its limits are set" {
-    try std.testing.expect(constants.esi_requests_in_flight_max > 0);
-    try std.testing.expect(constants.esi_response_size_max > 0);
-    try std.testing.expect(constants.esi_rate_limit_groups_max > 0);
-    try std.testing.expect(constants.esi_error_limit_floor > 0);
-    try std.testing.expect(constants.esi_retries_max > 0);
+test {
+    _ = route;
+    _ = answer;
+    _ = queue;
+    _ = @import("queue_test.zig");
 }

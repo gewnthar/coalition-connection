@@ -1,0 +1,318 @@
+//! ESI routes (roadmap core 22): a compile-time table, and the request bytes for one.
+//!
+//! A path is built only from the table and checked numbers, so no input can name another
+//! path or add a header: a subject ID is 1 to 2^31 - 1 (ESI's IDs are 32-bit signed), a
+//! page is 1 to `esi_pages_max`, an access token holds only base64url characters and
+//! dots. ESI dropped most static-data /universe routes at compatibility date 2026-11-19,
+//! so none are here.
+//!
+//! Limits (src/constants.zig):
+//!   esi_request_size_max, esi_access_token_size_max, esi_affiliation_ids_max,
+//!   esi_pages_max.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const constants = @import("../constants.zig");
+
+pub const request_size_max = constants.esi_request_size_max;
+pub const token_size_max = constants.esi_access_token_size_max;
+pub const ids_max = constants.esi_affiliation_ids_max;
+pub const pages_max = constants.esi_pages_max;
+
+/// The largest ID ESI takes: its IDs are 32-bit signed.
+pub const id_max: u32 = std.math.maxInt(i32);
+
+pub const Method = enum(u8) { get, post };
+
+/// What a route's path names.
+pub const Subject = enum(u8) { none, character };
+
+pub const Info = struct {
+    method: Method,
+    /// The path up to the subject's ID, or the whole path when there is none.
+    before: []const u8,
+    /// The path after the subject's ID.
+    after: []const u8,
+    subject: Subject,
+    /// The caller's access token is sent; without it, the route is public.
+    token: bool,
+    /// The route takes a page number.
+    paged: bool,
+    /// The route takes a body of IDs.
+    body: bool,
+};
+
+pub const Route = enum(u8) {
+    affiliation,
+    skills,
+    skillqueue,
+    location,
+    ship,
+    wallet,
+    wallet_journal,
+
+    pub fn info(route: Route) Info {
+        return switch (route) {
+            .affiliation => .{ .method = .post, .before = "/characters/affiliation/", .after = "", .subject = .none, .token = false, .paged = false, .body = true },
+            .skills => character("/skills/", false),
+            .skillqueue => character("/skillqueue/", false),
+            .location => character("/location/", false),
+            .ship => character("/ship/", false),
+            .wallet => character("/wallet/", false),
+            .wallet_journal => character("/wallet/journal/", true),
+        };
+    }
+};
+
+fn character(after: []const u8, paged: bool) Info {
+    return .{ .method = .get, .before = "/characters/", .after = after, .subject = .character, .token = true, .paged = paged, .body = false };
+}
+
+pub const ParamError = error{
+    /// A route that needs a token got none.
+    TokenMissing,
+    /// A public route got a token.
+    TokenUnexpected,
+    /// The token is empty, too long, or holds a character a JWT never does.
+    TokenInvalid,
+    /// The subject's ID is out of range, or given to a route without one.
+    SubjectInvalid,
+    /// The page is out of range, or given to a route that isn't paged.
+    PageInvalid,
+    /// The body's IDs are missing, too many or out of range, or given to a route without
+    /// a body.
+    IdsInvalid,
+};
+
+/// What a caller asks for, before it is checked.
+pub const Params = struct {
+    route: Route,
+    subject: u32 = 0,
+    page: u16 = 0,
+    ids: []const u32 = &.{},
+    token: ?[]const u8 = null,
+};
+
+/// Checks every number and the token against the route's row, in the order of the error
+/// set: token, subject, page, IDs.
+pub fn check(params: Params) ParamError!void {
+    const row = params.route.info();
+    assert(row.before.len > 0);
+    assert(!(row.body and row.paged));
+    if (params.token) |token| {
+        if (!row.token) return error.TokenUnexpected;
+        if (!tokenValid(token)) return error.TokenInvalid;
+    } else if (row.token) return error.TokenMissing;
+    const wants_subject = row.subject != .none;
+    if (wants_subject != (params.subject != 0) or params.subject > id_max) return error.SubjectInvalid;
+    if (row.paged != (params.page != 0) or params.page > pages_max) return error.PageInvalid;
+    if (row.body != (params.ids.len != 0) or params.ids.len > ids_max) return error.IdsInvalid;
+    for (params.ids) |id| {
+        if (id == 0 or id > id_max) return error.IdsInvalid;
+    }
+}
+
+fn tokenValid(token: []const u8) bool {
+    assert(token_size_max > 0);
+    if (token.len == 0 or token.len > token_size_max) return false;
+    for (token) |byte| {
+        const ok = std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_' or byte == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+const host_line = "Host: esi.evetech.net\r\n";
+const fixed_headers = host_line ++
+    "User-Agent: " ++ constants.esi_user_agent ++ "\r\n" ++
+    "X-Compatibility-Date: " ++ constants.esi_compatibility_date ++ "\r\n" ++
+    "Accept: application/json\r\n";
+const auth_prefix = "Authorization: Bearer ";
+const body_headers = "Content-Type: application/json\r\nContent-Length: ";
+const closing = "Connection: close\r\n\r\n";
+const page_prefix = "?page=";
+/// Ten digits hold any ID up to `id_max`.
+const id_digits_max: u32 = 10;
+
+/// The longest request any route can make, worked out from the table.
+const worst_case: u32 = blk: {
+    var longest_path: u32 = 0;
+    for (std.enums.values(Route)) |route| {
+        const row = route.info();
+        const path = row.before.len + row.after.len + id_digits_max + page_prefix.len + 5;
+        longest_path = @max(longest_path, path);
+    }
+    const line = "POST ".len + longest_path + " HTTP/1.1\r\n".len;
+    const auth = auth_prefix.len + token_size_max + 2;
+    const body = 2 + ids_max * (id_digits_max + 1);
+    const length = body_headers.len + id_digits_max + 2;
+    break :blk line + fixed_headers.len + auth + length + closing.len + body;
+};
+
+comptime {
+    assert(worst_case <= request_size_max);
+    assert(ids_max <= std.math.maxInt(u16));
+}
+
+/// Writes the request for checked `params` into `buffer`; returns its length.
+pub fn write(buffer: *[request_size_max]u8, params: Params) u32 {
+    assert(if (check(params)) |_| true else |_| false);
+    const row = params.route.info();
+    var w: Writer = .{ .buffer = buffer };
+    w.text(if (row.method == .post) "POST " else "GET ");
+    w.text(row.before);
+    if (row.subject != .none) w.number(params.subject);
+    w.text(row.after);
+    if (row.paged) {
+        w.text(page_prefix);
+        w.number(params.page);
+    }
+    w.text(" HTTP/1.1\r\n");
+    w.text(fixed_headers);
+    if (params.token) |token| {
+        w.text(auth_prefix);
+        w.text(token);
+        w.text("\r\n");
+    }
+    if (row.body) {
+        w.text(body_headers);
+        w.number(bodyLength(params.ids));
+        w.text("\r\n");
+    }
+    w.text(closing);
+    if (row.body) writeBody(&w, params.ids);
+    assert(w.at <= worst_case);
+    return w.at;
+}
+
+fn bodyLength(ids: []const u32) u32 {
+    assert(ids.len > 0);
+    assert(ids.len <= ids_max);
+    var length: u32 = 2 + @as(u32, @intCast(ids.len)) - 1;
+    for (ids) |id| length += digits(id);
+    return length;
+}
+
+fn writeBody(w: *Writer, ids: []const u32) void {
+    assert(ids.len > 0);
+    const start = w.at;
+    w.text("[");
+    for (ids, 0..) |id, index| {
+        if (index > 0) w.text(",");
+        w.number(id);
+    }
+    w.text("]");
+    assert(w.at - start == bodyLength(ids));
+}
+
+fn digits(value: u32) u32 {
+    var count: u32 = 1;
+    var rest = value / 10;
+    while (rest > 0) : (rest /= 10) count += 1;
+    assert(count <= id_digits_max);
+    return count;
+}
+
+const Writer = struct {
+    buffer: *[request_size_max]u8,
+    at: u32 = 0,
+
+    fn text(w: *Writer, bytes: []const u8) void {
+        assert(w.at <= request_size_max);
+        assert(bytes.len <= request_size_max - w.at);
+        @memcpy(w.buffer[w.at..][0..bytes.len], bytes);
+        w.at += @intCast(bytes.len);
+    }
+
+    fn number(w: *Writer, value: u32) void {
+        const count = digits(value);
+        assert(count <= request_size_max - w.at);
+        var rest = value;
+        var index: u32 = count;
+        while (index > 0) : (index -= 1) {
+            w.buffer[w.at + index - 1] = '0' + @as(u8, @intCast(rest % 10));
+            rest /= 10;
+        }
+        assert(rest == 0);
+        w.at += count;
+    }
+};
+
+const testing = std.testing;
+
+fn expectWrite(params: Params, expected: []const u8) !void {
+    const static = struct {
+        var buffer: [request_size_max]u8 = undefined;
+    };
+    const length = write(&static.buffer, params);
+    try testing.expectEqualStrings(expected, static.buffer[0..length]);
+}
+
+test "route: a character route builds its path, token and headers" {
+    try expectWrite(.{ .route = .skills, .subject = 90000001, .token = "a.b-c_9" }, "GET /characters/90000001/skills/ HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer a.b-c_9\r\n" ++ closing);
+    try expectWrite(.{ .route = .wallet_journal, .subject = 7, .page = 512, .token = "t" }, "GET /characters/7/wallet/journal/?page=512 HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+}
+
+test "route: affiliation posts its IDs with no token" {
+    const ids = [_]u32{ 1, 2147483647, 90 };
+    const body = "[1,2147483647,90]";
+    try expectWrite(.{ .route = .affiliation, .ids = &ids }, "POST /characters/affiliation/ HTTP/1.1\r\n" ++
+        fixed_headers ++ body_headers ++ "17\r\n" ++ closing ++ body);
+}
+
+test "route: the largest request fits" {
+    const static = struct {
+        var ids: [ids_max]u32 = @splat(id_max);
+        var token: [token_size_max]u8 = @splat('x');
+        var buffer: [request_size_max]u8 = undefined;
+    };
+    const length = write(&static.buffer, .{ .route = .affiliation, .ids = &static.ids });
+    try testing.expect(length > ids_max * 11);
+    const with_token = write(&static.buffer, .{ .route = .wallet_journal, .subject = id_max, .page = pages_max, .token = &static.token });
+    try testing.expect(with_token > token_size_max);
+}
+
+test "route: every bad number or token is refused by name" {
+    const ids = [_]u32{5};
+    try testing.expectError(error.TokenMissing, check(.{ .route = .skills, .subject = 1 }));
+    try testing.expectError(error.TokenUnexpected, check(.{ .route = .affiliation, .ids = &ids, .token = "t" }));
+    try testing.expectError(error.TokenInvalid, check(.{ .route = .ship, .subject = 1, .token = "" }));
+    try testing.expectError(error.TokenInvalid, check(.{ .route = .ship, .subject = 1, .token = "a\r\nX: y" }));
+    try testing.expectError(error.TokenInvalid, check(.{ .route = .ship, .subject = 1, .token = "a b" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .ship, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .ship, .subject = id_max + 1, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .affiliation, .subject = 1, .ids = &ids }));
+    try testing.expectError(error.PageInvalid, check(.{ .route = .wallet_journal, .subject = 1, .token = "t" }));
+    try testing.expectError(error.PageInvalid, check(.{ .route = .wallet_journal, .subject = 1, .page = pages_max + 1, .token = "t" }));
+    try testing.expectError(error.PageInvalid, check(.{ .route = .wallet, .subject = 1, .page = 1, .token = "t" }));
+    try testing.expectError(error.IdsInvalid, check(.{ .route = .affiliation }));
+    try testing.expectError(error.IdsInvalid, check(.{ .route = .affiliation, .ids = &.{ 1, 0 } }));
+    try testing.expectError(error.IdsInvalid, check(.{ .route = .affiliation, .ids = &.{id_max + 1} }));
+    try testing.expectError(error.IdsInvalid, check(.{ .route = .location, .subject = 1, .ids = &ids, .token = "t" }));
+    const static = struct {
+        var many: [ids_max + 1]u32 = @splat(1);
+        var long: [token_size_max + 1]u8 = @splat('a');
+    };
+    try testing.expectError(error.IdsInvalid, check(.{ .route = .affiliation, .ids = &static.many }));
+    try testing.expectError(error.TokenInvalid, check(.{ .route = .ship, .subject = 1, .token = &static.long }));
+    try check(.{ .route = .ship, .subject = 1, .token = static.long[0..token_size_max] });
+    try check(.{ .route = .affiliation, .ids = static.many[0..ids_max] });
+}
+
+test "route: checks run in the order the error set lists them" {
+    // Token and subject both wrong: the token is named.
+    try testing.expectError(error.TokenMissing, check(.{ .route = .skills }));
+    // Subject and page both wrong: the subject is named.
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .wallet_journal, .token = "t" }));
+    // Page and IDs both wrong: the page is named.
+    try testing.expectError(error.PageInvalid, check(.{ .route = .wallet, .subject = 1, .page = 2, .ids = &.{1}, .token = "t" }));
+}
+
+test "route: digits counts every width" {
+    try testing.expectEqual(@as(u32, 1), digits(0));
+    try testing.expectEqual(@as(u32, 1), digits(9));
+    try testing.expectEqual(@as(u32, 2), digits(10));
+    try testing.expectEqual(@as(u32, 10), digits(id_max));
+}
