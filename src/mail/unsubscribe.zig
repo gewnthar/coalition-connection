@@ -41,11 +41,14 @@ pub const Topic = enum(u8) {
     pub fn fromInt(value: i16) ?Topic {
         if (value < 1 or value > std.math.maxInt(u8)) return null;
         const byte: u8 = @intCast(value);
-        return std.enums.fromInt(Topic, byte);
+        const topic = std.enums.fromInt(Topic, byte) orelse return null;
+        assert(value >= @backingInt(Topic.leadership) and value <= @backingInt(Topic.alerts));
+        return topic;
     }
 
     /// The topic named by its word in a link.
     pub fn fromWord(word: []const u8) ?Topic {
+        assert(word.len <= query_size_max);
         for (std.enums.values(Topic)) |topic| {
             if (std.mem.eql(u8, word, @tagName(topic))) return topic;
         }
@@ -84,11 +87,12 @@ pub const Link = struct {
 
 /// The link key made from the token key `key`.
 fn linkKey(key: *const [keys_file.key_length]u8) [Hmac.key_length]u8 {
-    assert(Hmac.key_length == 32);
     assert(!std.mem.allEqual(u8, key, 0));
     const prk = Hkdf.extract("", key);
     var out: [Hmac.key_length]u8 = undefined;
     Hkdf.expand(&out, hkdf_label, prk);
+    // The link key is never the token key itself.
+    assert(!std.mem.eql(u8, &out, key));
     return out;
 }
 
@@ -103,7 +107,7 @@ fn macOf(key: *const [keys_file.key_length]u8, user: u64, topic: Topic, key_id: 
     defer std.crypto.secureZero(u8, &link_key);
     var mac: [mac_length]u8 = undefined;
     Hmac.create(&mac, &input, &link_key);
-    assert(input[9] == key_id);
+    assert(!std.mem.allEqual(u8, &mac, 0));
     return mac;
 }
 
@@ -116,7 +120,7 @@ pub fn writeUrl(out: *[url_size_max]u8, keys: *const Keys, origin: []const u8, u
     const link: Link = .{ .user = user, .topic = topic, .key_id = key_id, .mac = macOf(keys.find(key_id).?, user, topic, key_id) };
     var query: [query_size_max]u8 = undefined;
     const written = std.fmt.bufPrint(out, "{s}" ++ path ++ "?{s}", .{ origin, writeQuery(&query, &link) }) catch unreachable;
-    assert(written.len <= url_size_max);
+    assert(verify(keys, &link));
     return written;
 }
 
@@ -147,7 +151,8 @@ pub fn writeQuery(out: *[query_size_max]u8, link: *const Link) []const u8 {
     const written = std.fmt.bufPrint(out, "u={d}&t={s}&k={d}&m={s}", .{
         link.user, @tagName(link.topic), link.key_id, &hex,
     }) catch unreachable;
-    assert(written.len <= query_size_max);
+    // What is written reads back as the same link.
+    assert(std.meta.eql(parse(written).?, link.*));
     return written;
 }
 
@@ -173,7 +178,7 @@ pub fn parse(query: []const u8) ?Link {
         const low = hexDigit(mac_text[2 * index + 1]) orelse return null;
         byte.* = (high << 4) | low;
     }
-    assert(link.user > 0);
+    assert(std.mem.eql(u8, @tagName(link.topic), topic_text));
     return link;
 }
 
@@ -191,17 +196,18 @@ pub fn verify(keys: *const Keys, link: *const Link) bool {
 /// Takes "name=value" up to `end` off the front of `rest`; null when it isn't there.
 fn field(rest: *[]const u8, comptime name: []const u8, end: u8) ?[]const u8 {
     assert(name.len == 2 and name[1] == '=');
+    assert(rest.len <= query_size_max);
     if (!std.mem.startsWith(u8, rest.*, name)) return null;
     const after = rest.*[name.len..];
     const stop = std.mem.findScalar(u8, after, end) orelse return null;
     rest.* = after[stop + 1 ..];
-    assert(stop <= after.len);
     return after[0..stop];
 }
 
 /// A decimal of at most `max`, with no sign and no leading zero; null otherwise.
 fn decimal(text: []const u8, max: u64) ?u64 {
     assert(max > 0);
+    assert(max <= std.math.maxInt(i64));
     if (text.len == 0 or text.len > 19) return null;
     if (text.len > 1 and text[0] == '0') return null;
     var value: u64 = 0;
@@ -210,16 +216,18 @@ fn decimal(text: []const u8, max: u64) ?u64 {
         value = value * 10 + (char - '0');
     }
     if (value > max) return null;
-    assert(value <= max);
     return value;
 }
 
 fn hexDigit(char: u8) ?u8 {
-    return switch (char) {
+    const digit: u8 = switch (char) {
         '0'...'9' => char - '0',
         'a'...'f' => char - 'a' + 10,
-        else => null,
+        else => return null,
     };
+    assert(digit < 16);
+    assert(std.fmt.digitToChar(digit, .lower) == char);
+    return digit;
 }
 
 // ---- Tests -------------------------------------------------------------------------------

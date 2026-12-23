@@ -143,6 +143,9 @@ pub fn Sender(comptime IO: type, comptime Outgoing: type) type {
         rows: [requests_max]Row,
         /// The opened message, wiped as soon as its request is written.
         plain: [message.size_max]u8,
+        /// A message with a topic's text with its unsubscribe footer, until its request
+        /// is written.
+        linked: [brevo.text_size_max]u8,
         running: bool,
         next_at: u64,
         /// Claiming waits until this time after the service refused the key.
@@ -182,6 +185,7 @@ pub fn Sender(comptime IO: type, comptime Outgoing: type) type {
                 .slots = @splat(.{}),
                 .rows = undefined,
                 .plain = @splat(0),
+                .linked = @splat(0),
                 .running = false,
                 .next_at = now,
                 .paused_until = 0,
@@ -307,13 +311,17 @@ pub fn Sender(comptime IO: type, comptime Outgoing: type) type {
                 return;
             };
             const buffers = &self.buffers[index];
+            // A message with a topic carries its link in its text and in its headers.
             var url_buffer: [unsubscribe.url_size_max]u8 = undefined;
-            const url: ?[]const u8 = if (row.topic) |topic|
-                unsubscribe.writeUrl(&url_buffer, self.keys, self.origin, row.user_id, topic)
-            else
-                null;
-            const len = brevo.writeRequest(self.settings, &opened, &row.key, url, &buffers.request);
+            var mail = opened;
+            var url: ?[]const u8 = null;
+            if (row.topic) |topic| {
+                url = unsubscribe.writeUrl(&url_buffer, self.keys, self.origin, row.user_id, topic);
+                mail.text = unsubscribe.withLink(&self.linked, opened.text, self.keys, self.origin, row.user_id, topic).?;
+            }
+            const len = brevo.writeRequest(self.settings, &mail, &row.key, url, &buffers.request);
             std.crypto.secureZero(u8, &self.plain);
+            std.crypto.secureZero(u8, &self.linked);
             const request: tls.Request = .{ .host = .brevo, .bytes = buffers.request[0..len], .response = &buffers.reply };
             self.outgoing.submitMail(index, request) catch |err| {
                 assert(err == error.PoolFull);

@@ -30,7 +30,8 @@ pub fn column(topic: Topic) []const u8 {
         .leadership => "leadership",
         .alerts => "alerts",
     };
-    assert(name.len > 0);
+    assert(name.len > 0 and name.len <= "leadership".len);
+    assert(std.mem.eql(u8, name, @tagName(topic)));
     return name;
 }
 
@@ -44,6 +45,8 @@ pub const schema_sql = std.fmt.comptimePrint(
 /// One audit entry per choice that `before` and `after` (two CTEs returning user_id and
 /// both choices) disagree on, with the topic and "on" or "off" as its detail.
 fn changesLogged(comptime before: []const u8, comptime after: []const u8) []const u8 {
+    comptime assert(before.len > 0 and after.len > 0);
+    comptime assert(!std.mem.eql(u8, before, after));
     return "logged AS (INSERT INTO audit_log (actor_user_id, action, subject_user_id, detail) " ++
         "SELECT a.user_id, 'contact.choice', a.user_id, t.topic || CASE WHEN t.now THEN ' on' ELSE ' off' END " ++
         "FROM " ++ before ++ " b JOIN " ++ after ++ " a ON a.user_id = b.user_id CROSS JOIN LATERAL " ++

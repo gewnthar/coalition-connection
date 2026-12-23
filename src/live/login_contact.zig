@@ -108,6 +108,8 @@ pub fn startUnsubscribe(self: anytype, index: u32, request: *const http_request.
     const wait = &self.waits[index];
     assert(wait.route == .unsubscribe and wait.step == .free);
     assert(request.method == .get or request.method == .head or request.method == .post);
+    // No session names a user here: only a link that checks out does.
+    assert(wait.user == 0);
     const token_keys = self.token_keys orelse return self.settle(wait, .unavailable);
     const end = std.mem.findScalar(u8, request.target, '?') orelse request.target.len;
     const query = if (end < request.target.len) request.target[end + 1 ..] else "";
@@ -118,11 +120,11 @@ pub fn startUnsubscribe(self: anytype, index: u32, request: *const http_request.
     wait.user = link.user;
     // Answered here, not through `finish`: `begin` is still starting this wait.
     if (!submitted(self, index, .turn_off, null, now)) return self.settle(wait, .unavailable);
-    assert(wait.step == .contacting);
 }
 
 fn unsubscribeFailed(self: anytype, wait: *Wait) void {
     assert(wait.route == .unsubscribe);
+    assert(wait.step == .free and wait.user == 0);
     wait.contact_notice = .unsubscribe_failed;
     self.settle(wait, .contact_notice);
 }
@@ -153,8 +155,8 @@ pub fn startContactChange(self: anytype, index: u32, now: u64) void {
 /// token's `kept` hash.
 pub fn submitContact(self: anytype, index: u32, action: contact_type.Action, kept: ?*const [contact_type.hash_length]u8, now: u64) void {
     assert(self.waits[index].tag == 0);
+    assert(self.waits[index].user != 0);
     if (!submitted(self, index, action, kept, now)) return self.finish(index, .unavailable);
-    assert(self.waits[index].step == .contacting);
 }
 
 /// Submits the contact job, or returns false having answered nothing: no storage, no

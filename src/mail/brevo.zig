@@ -52,9 +52,13 @@ const head_size_max: u32 = head_start.len + api_key_size_max + head_end.len + 10
 /// backslash, a newline or a tab), and the HTML text at most six to a byte (&quot;), with
 /// the fixed keys and the HTML wrapper.
 const body_size_max: u32 = 256 + 2 * sender_name_size_max + 2 * message.recipient_size_max +
-    2 * message.recipient_size_max + 2 * message.subject_size_max + 2 * message.text_size_max +
-    html_open.len + 6 * message.text_size_max + html_close.len + queue.uuid_text_length +
+    2 * message.recipient_size_max + 2 * message.subject_size_max + 2 * text_size_max +
+    html_open.len + 6 * text_size_max + html_close.len + queue.uuid_text_length +
     unsubscribe_headers_size_max;
+
+/// The longest text a request carries: a message's, and the unsubscribe link's footer that
+/// the sender adds to one with a topic (unsubscribe.zig's `withLink`).
+pub const text_size_max: u32 = message.text_size_max + unsubscribe.footer_size_max;
 
 /// The unsubscribe headers at their longest: the fixed words, and the URL escaped at most
 /// two to a byte.
@@ -137,7 +141,7 @@ pub fn writeRequest(
     out: *[request_size_max]u8,
 ) u32 {
     assert(queue.uuidValid(idempotency_key));
-    assert(mail.encodedLength() > 0);
+    assert(mail.text.len > 0 and mail.text.len <= text_size_max);
     var body: std.Io.Writer = .fixed(out[head_size_max..]);
     writeBody(&body, settings, mail, idempotency_key, unsubscribe_url) catch unreachable;
     const body_len: u32 = @intCast(body.end);
@@ -187,7 +191,7 @@ fn writeBody(
 /// or a tab (message.zig checked it), so only those and the quote and backslash need it.
 fn writeJson(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     assert(text.len > 0);
-    assert(text.len <= message.text_size_max);
+    assert(text.len <= text_size_max);
     for (text) |byte| switch (byte) {
         '"' => try w.writeAll("\\\""),
         '\\' => try w.writeAll("\\\\"),
@@ -204,7 +208,7 @@ fn writeJson(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
 /// (none of which needs JSON escaping), and backslashes, newlines and tabs as JSON.
 fn writeHtml(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     assert(text.len > 0);
-    assert(text.len <= message.text_size_max);
+    assert(text.len <= text_size_max);
     for (text) |byte| switch (byte) {
         '&' => try w.writeAll("&amp;"),
         '<' => try w.writeAll("&lt;"),
@@ -344,17 +348,17 @@ test "brevo: the longest message fits the request buffer" {
     const quotes: [sender_name_size_max]u8 = @splat('"');
     var settings: Settings = undefined;
     try settings.init(&long_key, &long_address, &quotes);
-    const text: [message.text_size_max]u8 = @splat('"');
+    // A message's longest text with the unsubscribe footer the sender adds.
+    const text: [text_size_max]u8 = @splat('"');
     const subject: [message.subject_size_max]u8 = @splat('"');
     var recipient: [message.recipient_size_max]u8 = @splat('r');
     recipient[1] = '@';
     const mail: message.Message = .{ .recipient = &recipient, .subject = &subject, .text = &text };
-    try mail.check();
     var out: [request_size_max]u8 = undefined;
     var url: [unsubscribe.url_size_max]u8 = @splat('"');
     @memcpy(url[0.."https://".len], "https://");
     const len = writeRequest(&settings, &mail, key, &url, &out);
-    try testing.expect(len > 8 * message.text_size_max + 2 * unsubscribe.url_size_max);
+    try testing.expect(len > 8 * text_size_max + 2 * unsubscribe.url_size_max);
     try testing.expect(len <= request_size_max);
 }
 

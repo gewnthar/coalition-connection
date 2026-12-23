@@ -468,7 +468,6 @@ pub const Job = struct {
         assert(user > 0 and user <= std.math.maxInt(i64));
         job.* = .{ .action = .choose, .user = user, .choices = wanted };
         job.pending.address = .{};
-        assert(job.choices.alerts == wanted.alerts);
     }
 
     /// Turns `topic` off for the user, set up in place.
@@ -476,7 +475,6 @@ pub const Job = struct {
         assert(user > 0 and user <= std.math.maxInt(i64));
         job.* = .{ .action = .turn_off, .user = user, .topic = topic };
         job.pending.address = .{};
-        assert(job.topic == topic);
     }
 
     /// Confirms the pending address whose token's hash `ReadPending` returned, set up in

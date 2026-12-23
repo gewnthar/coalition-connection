@@ -170,6 +170,8 @@ pub fn insertText(comptime first: u32) []const u8 {
 /// for its topic (src/users/contact_choices.zig, migration 13) is on. A message with a
 /// topic is never sent once its choice is off, and the expiry drops it.
 fn wanted(comptime row: []const u8) []const u8 {
+    comptime assert(row.len > 0);
+    comptime assert(std.enums.values(Topic).len == 2);
     return comptime std.fmt.comptimePrint(
         "({s}.topic = 0 OR EXISTS (SELECT 1 FROM contact_addresses c WHERE c.user_id = {s}.user_id " ++
             "AND CASE {s}.topic WHEN {d} THEN c.leadership WHEN {d} THEN c.alerts ELSE false END))",

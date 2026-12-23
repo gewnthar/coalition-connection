@@ -135,7 +135,7 @@ const pinned = struct {
     /// The affiliation sweep workload (sim/affiliation.zig).
     const affiliation: Pin = .{ .trace = 0x30fd5f53032d57f2, .counts = 0x4f7ff77790c603c5 };
     /// The key-rotation workload (sim/contact_keys.zig).
-    const contact_keys: Pin = .{ .trace = 0xd7116e86609f5ea9, .counts = 0x7c835dc6a7b95372 };
+    const contact_keys: Pin = .{ .trace = 0x2f1aec51a81e5aea, .counts = 0xddc80424db85ee40 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -678,7 +678,7 @@ fn runContactKeys(seed: u64) SimError!void {
     });
     if (seed == pinned_seed) {
         // The pinned run reaches every outcome.
-        const reached = [_]u64{ c.moved, c.writes_missed, c.sets, c.confirms, c.removes, c.failures, c.restarts };
+        const reached = [_]u64{ c.moved, c.writes_missed, c.sets, c.confirms, c.removes, c.failures, c.restarts, c.finishes };
         for (reached) |count| if (count == 0) return error.InvariantBroken;
     }
     try checkPinned(seed, "contact keys", "trace", c.trace, pinned.contact_keys.trace);

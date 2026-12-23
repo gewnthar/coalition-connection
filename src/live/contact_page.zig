@@ -85,9 +85,8 @@ pub fn parseChoicesForm(body: []const u8) FormError!contact.Choices {
             @field(choices, name) = true;
         }
     }
-    // A box ticked was named once, with "on": `form.value` refuses a name given twice.
-    assert(!choices.leadership or std.mem.find(u8, body, "leadership=on") != null);
-    assert(!choices.alerts or std.mem.find(u8, body, "alerts=on") != null);
+    // An empty form turns both off.
+    assert(body.len > 0 or !(choices.leadership or choices.alerts));
     return choices;
 }
 
@@ -473,8 +472,8 @@ const privacy_page = html.markup(
     \\<li>An audit log: an entry each time an admin opens your page, the do-not-kick list or the availability
     \\overview; each time you join or leave a group, a request of yours is approved or refused, or an admin adds
     \\you, removes you or changes whether you lead; each time your contact address is confirmed, changed or
-    \\removed; and each time one of your email choices is turned on or off, naming which. Entries name no
-    \\address.</li>
+    \\removed; and each time you turn one of your email choices on or off, on your account page or by its link,
+    \\naming which (removing your address turns both off under its own entry). Entries name no address.</li>
     \\<li>If this site sends email: how many emails it sent you today, and how many confirmation links you asked
     \\for today, kept even after you remove your address. Daily email counts are dropped after two days.</li>
     \\<li>The web server's access log: your IP address, the time, and the page asked for, without anything after
@@ -501,8 +500,9 @@ const privacy_page = html.markup(
     \\<li>On your account page you can clear your timezone, when you play and your leave of absence, turn your email
     \\choices off, and remove your contact address.</li>
     \\<li>Every email about leadership's messages or alerts ends with a link that turns that one off, without
-    \\logging in. The link holds your account's number, the topic, and a code only this site can make, so nothing
-    \\about it is stored. Opening it changes nothing until you press its button; your mail app may press it for you.</li>
+    \\logging in. The link holds your account's number, the topic, the number of the site's key, and a code only
+    \\this site can make with that key, so nothing about it is stored. Once the site retires that key, the link
+    \\no longer works. Opening it changes nothing until you press its button; your mail app may press it for you.</li>
     \\<li>On your groups page you can leave a group or withdraw a request.</li>
     \\<li>To have everything else removed, ask the people who run this site.</li>
     \\</ul>

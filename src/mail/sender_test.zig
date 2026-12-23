@@ -130,13 +130,14 @@ const Model = struct {
     sent_rows: u32 = 0,
     dropped_rows: u32 = 0,
     expired_rows: u32 = 0,
-    /// Users whose choice for every topic is off, by user ID, as migration 13 keeps them.
-    topics_off: [rows_model_max + 1]bool = @splat(false),
+    /// Each user's choices turned off, by user ID and topic, as migration 13 keeps them.
+    topics_off: [rows_model_max + 1][3]bool = @splat(@splat(false)),
 
     /// Whether `row` is still wanted, as the queue's `wanted` judges it.
     fn wanted(self: *const Model, row: *const ModelRow) bool {
-        if (row.topic == null) return true;
-        return row.user_id <= rows_model_max and !self.topics_off[row.user_id];
+        const topic = row.topic orelse return true;
+        assert(row.user_id > 0);
+        return row.user_id <= rows_model_max and !self.topics_off[row.user_id][@backingInt(topic)];
     }
 
     fn add(self: *Model, random: *message.TestRandom, keys: *const Keys, user_id: u64, recipient: []const u8, now: u64) !u64 {
@@ -373,6 +374,9 @@ test "sender: a message with a topic carries its link, and once its choice goes 
     _ = try world.model.add(&world.random, &world.keys, 8, "other@example.org", 1);
     try world.step(1);
     try testing.expectEqual(@as(u32, 2), world.outgoing.submitted);
+    // The same user's message on the other topic, queued later, still goes.
+    const third = try world.model.add(&world.random, &world.keys, 7, "pilot@example.org", 1);
+    world.model.rows[world.model.find(third).?].topic = .leadership;
     // The link names the row's user and topic, under the current key, and checks out.
     const body = world.body(0);
     const start = std.mem.find(u8, body, "\"List-Unsubscribe\":\"<https://auth.example.org/unsubscribe?").? + "\"List-Unsubscribe\":\"<".len;
@@ -383,6 +387,12 @@ test "sender: a message with a topic carries its link, and once its choice goes 
     try testing.expectEqual(unsubscribe.Topic.alerts, link.topic);
     try testing.expect(unsubscribe.verify(&world.keys, &link));
     try testing.expect(std.mem.find(u8, body, "List-Unsubscribe-Post") != null);
+    // The text carries the same link, in both its plain and its HTML form.
+    const in_text = "\\nTo stop these emails, open this link: https://auth.example.org/unsubscribe?" ++ "u=7&t=alerts&k=";
+    try testing.expect(std.mem.find(u8, body, "\"textContent\":\"https://auth.example.org/c/secret-link\\n\\n\\n-- " ++ in_text) != null);
+    const in_html = "\\nTo stop these emails, open this link: https://auth.example.org/unsubscribe?u=7&amp;t=alerts&amp;k=";
+    try testing.expect(std.mem.find(u8, body[std.mem.find(u8, body, "htmlContent").?..], in_html) != null);
+    try testing.expect(std.mem.allEqual(u8, &world.sender.linked, 0));
     // A message with no topic carries none.
     try testing.expect(std.mem.find(u8, world.body(1), "List-Unsubscribe") == null);
 
@@ -390,12 +400,13 @@ test "sender: a message with a topic carries its link, and once its choice goes 
     world.outgoing.answer(0, error.Timeout);
     world.outgoing.answer(1, error.Timeout);
     try world.step(2);
-    world.model.topics_off[7] = true;
+    world.model.topics_off[7][@backingInt(unsubscribe.Topic.alerts)] = true;
     try world.step(2 + 2 * minute);
-    try testing.expectEqual(@as(u32, 3), world.outgoing.submitted);
-    try testing.expectEqual(@as(u32, 1), world.model.count);
+    // The alert is dropped unsent; the other two go.
+    try testing.expectEqual(@as(u32, 4), world.outgoing.submitted);
+    try testing.expectEqual(@as(u32, 2), world.model.count);
     try testing.expectEqual(@as(u32, 1), world.model.expired_rows);
-    try testing.expectEqual(@as(u64, 8), world.model.rows[0].user_id);
+    for (world.model.rows[0..world.model.count]) |row| try testing.expect(row.topic != .alerts);
 }
 
 test "sender: no answer, 429 or 5xx writes nothing, and a retry keeps the key for fifteen minutes" {

@@ -75,6 +75,7 @@ fn readContact(store: *Users, user: i64, out: *Output) Error!?*const [5]u8 {
 /// One count row: what `Remove`, `SetChoices` and `TurnOff` return.
 fn countRow(out: *Output, count: i64) Error!void {
     assert(count >= 0 and count <= 1);
+    assert(out.open_at == null);
     try out.begin('D');
     try out.int(i16, 1);
     try out.int(i32, 8);
@@ -85,13 +86,17 @@ fn countRow(out: *Output, count: i64) Error!void {
 /// `SetChoices`: both choices saved while an address is confirmed, an audit entry when
 /// one changed; the count.
 fn setChoices(store: *Users, bound: *const ContactBound, out: *Output) Error!?*const [5]u8 {
+    assert(bound.user > 0);
+    const audits = store.audits;
+    defer assert(store.audits - audits <= 2);
     var count: i64 = 0;
     if (store.contactRow(bound.user)) |row| {
         if (row.confirmed != null) {
-            const changed = row.leadership != bound.leadership or row.alerts != bound.alerts;
+            // One entry for each choice that changed, as `changesLogged` writes them.
+            if (row.leadership != bound.leadership) contactAudit(store, bound.user, "contact.choice");
+            if (row.alerts != bound.alerts) contactAudit(store, bound.user, "contact.choice");
             row.leadership = bound.leadership;
             row.alerts = bound.alerts;
-            if (changed) contactAudit(store, bound.user, "contact.choice");
             count = 1;
         }
     }
@@ -101,6 +106,9 @@ fn setChoices(store: *Users, bound: *const ContactBound, out: *Output) Error!?*c
 
 /// `TurnOff`: the topic off when it was on, with its audit entry; the count.
 fn turnOff(store: *Users, user: i64, leadership: bool, out: *Output) Error!?*const [5]u8 {
+    assert(user > 0);
+    const audits = store.audits;
+    defer assert(store.audits - audits <= 1);
     var count: i64 = 0;
     if (store.contactRow(user)) |row| {
         const choice = if (leadership) &row.leadership else &row.alerts;

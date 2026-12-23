@@ -7,7 +7,9 @@
 //! answers the rows sealed under the bound key after the bound cursor, in order, up to the
 //! batch size; a write moves its row only while the row holds the nonce bound with it, as
 //! the UPDATE's WHERE does. Between any two statements of a job, pilots set a new pending
-//! address, confirm it or remove both, each sealed under the current key as the app seals.
+//! address, or remove both, each sealed under the current key as the app seals; or confirm
+//! as the app does, in two steps: a read of the pending token, then a confirmation that
+//! moves the address only while the row still holds that token, as `Confirm` does.
 //! Jobs fail now and then partway through, and the process restarts now and then, so the
 //! sweep starts over from its first pass.
 //!
@@ -16,8 +18,8 @@
 //!     character, as the text it was last given: none is lost, and none goes back to an
 //!     older one;
 //!   - a write never moves a row the app changed since the read.
-//! At the end, once faults stop, the sweep finishes within a bound, and then no token and no
-//! address is left under the previous key.
+//! Each time the sweep finishes, no token and no address is left under the previous key; at
+//! the end, once faults stop, a sweep started afresh finishes within a bound.
 //!
 //! Each event folds into a trace hash, and the workload runs twice per seed: both runs must
 //! match, count for count.
@@ -67,15 +69,33 @@ pub const Counts = struct {
     restarts: u64 = 0,
     checks: u64 = 0,
     finished_at: u64 = 0,
+    finishes: u64 = 0,
     trace: u64 = fnv_offset,
 };
 
-/// One sealed value the model holds, and the version of the text it was last given.
+/// One sealed value the model holds, and the version of the text it was last given. A
+/// pending address's version stands for its one-time token: a new request draws a new one,
+/// and the sweep never changes it.
 const Slot = struct {
     present: bool = false,
     version: u32 = 0,
     sealed: seal.Sealed = undefined,
 };
+
+/// Moves `from` into `to`, copying only the ciphertext's bytes, and empties `from`.
+fn move(to: *Slot, from: *Slot) void {
+    assert(from.present);
+    assert(from.sealed.len > 0 and from.sealed.len <= seal.token_size_max);
+    to.present = true;
+    to.version = from.version;
+    to.sealed.version = from.sealed.version;
+    to.sealed.key_id = from.sealed.key_id;
+    to.sealed.nonce = from.sealed.nonce;
+    to.sealed.tag = from.sealed.tag;
+    to.sealed.len = from.sealed.len;
+    @memcpy(to.sealed.ciphertext[0..from.sealed.len], from.sealed.ciphertextSlice());
+    from.present = false;
+}
 
 const Random = struct {
     prng: std.Random.DefaultPrng,
@@ -111,6 +131,8 @@ const Workload = struct {
     tokens: [characters_max]Slot,
     confirmed: [users_max]Slot,
     pending: [users_max]Slot,
+    /// The pending token each user's confirmation read, by user: 0 for none.
+    read_token: [users_max]u32,
     versions: u32,
     tick: u64,
     counts: Counts,
@@ -129,7 +151,10 @@ const Workload = struct {
 
 /// The text the model gave a value: unique per version, so an older one is told apart.
 fn textOf(buffer: *[64]u8, id: u64, version: u32) []const u8 {
-    return std.fmt.bufPrint(buffer, "pilot{d}-v{d}@example.org", .{ id, version }) catch unreachable;
+    assert(id > 0 and version > 0);
+    const text = std.fmt.bufPrint(buffer, "pilot{d}-v{d}@example.org", .{ id, version }) catch unreachable;
+    assert(text.len >= "pilot1-v1@example.org".len);
+    return text;
 }
 
 fn kindOf(table: Table) seal.Kind {
@@ -137,7 +162,10 @@ fn kindOf(table: Table) seal.Kind {
 }
 
 fn idOf(table: Table, index: u32) u64 {
-    return if (table == .tokens) first_character + index else index + 1;
+    assert(index < (if (table == .tokens) characters_max else users_max));
+    const id = if (table == .tokens) first_character + index else index + 1;
+    assert(id > 0);
+    return id;
 }
 
 fn slots(w: *Workload, table: Table) []Slot {
@@ -155,31 +183,56 @@ fn give(w: *Workload, keys: *const Keys, table: Table, index: u32) void {
     var buffer: [64]u8 = undefined;
     const text = textOf(&buffer, idOf(table, index), w.versions);
     seal.seal(Random, &w.random, keys, kindOf(table), idOf(table, index), text, &slot.sealed) catch unreachable;
+    assert(slot.sealed.key_id == keys.current());
     slot.present = true;
     slot.version = w.versions;
 }
 
-/// A pilot's change, as the app makes it: a new pending address, its confirmation, or
-/// both removed.
+/// A pilot's change, as the app makes it: a new pending address; a confirmation's read of
+/// the pending token, or its confirmation, which moves the address only while the row
+/// holds the token read; or both removed.
 fn act(w: *Workload) void {
-    const index = w.prng.random().uintLessThan(u32, users_max);
-    switch (w.prng.random().uintLessThan(u32, 3)) {
+    const choice = w.prng.random().uintLessThan(u32, 4);
+    var index = w.prng.random().uintLessThan(u32, users_max);
+    if (choice == 2) {
+        // A confirmation follows a read: the first user from here whose read is out.
+        var tried: u32 = 0;
+        while (tried < users_max and w.read_token[index] == 0) : (tried += 1) index = (index + 1) % users_max;
+    }
+    const pending = &w.pending[index];
+    switch (choice) {
         0 => {
             give(w, &w.rotated, .pending, index);
             w.counts.sets += 1;
         },
-        1 => if (w.pending[index].present) {
-            w.confirmed[index] = w.pending[index];
-            w.pending[index].present = false;
-            w.counts.confirms += 1;
+        1 => w.read_token[index] = if (pending.present) pending.version else 0,
+        2 => {
+            const read = w.read_token[index];
+            w.read_token[index] = 0;
+            if (read != 0 and pending.present and pending.version == read) {
+                move(&w.confirmed[index], pending);
+                w.counts.confirms += 1;
+            }
         },
         else => {
             w.confirmed[index].present = false;
-            w.pending[index].present = false;
+            pending.present = false;
             w.counts.removes += 1;
         },
     }
+    assert(!pending.present or pending.version > 0);
     w.fold(index);
+}
+
+/// Nothing is left under the previous key: what a finished sweep promises.
+fn checkFinished(w: *Workload) Error!void {
+    assert(w.sweep.state == .finished);
+    inline for (.{ Table.tokens, Table.confirmed, Table.pending }) |table| {
+        for (slots(w, table)) |*slot| {
+            if (slot.present and slot.sealed.key_id != w.rotated.current()) return error.InvariantBroken;
+        }
+    }
+    w.counts.finishes += 1;
 }
 
 /// Every value held opens under the current key file as its last text.
@@ -396,9 +449,11 @@ fn step(w: *Workload) Error!void {
     }
     const changes = w.prng.random().uintLessThan(u32, 3);
     for (0..changes) |_| act(w);
+    const was_finished = w.sweep.state == .finished;
     w.sweep.tick(&w.storage, now);
     if (w.storage.exchange != null) try runJob(w, now);
     try check(w);
+    if (!was_finished and w.sweep.state == .finished) try checkFinished(w);
     if (w.sweep.state == .finished and w.counts.finished_at == 0 and w.tick > calm_from) w.counts.finished_at = w.tick;
 }
 
@@ -430,10 +485,11 @@ fn setUp(w: *Workload, seed: u64) !void {
     w.tokens = @splat(.{});
     w.confirmed = @splat(.{});
     w.pending = @splat(.{});
+    w.read_token = @splat(0);
     for (0..characters_max) |at| give(w, &w.previous, .tokens, @intCast(at));
     for (0..users_max) |at| {
         if (w.percent(80)) give(w, &w.previous, .confirmed, @intCast(at));
-        if (w.percent(40)) give(w, &w.previous, .pending, @intCast(at));
+        if (w.percent(70)) give(w, &w.previous, .pending, @intCast(at));
     }
     w.sweep = Sweep.init(&w.random, &w.rotated, interval_ns);
 }
@@ -443,12 +499,8 @@ fn runOnce(seed: u64, w: *Workload) Error!Counts {
     while (w.tick < ticks_total) try step(w);
     // Once calm, the sweep finished within its bound, and nothing is left under key 1.
     if (w.counts.finished_at == 0 or w.counts.finished_at > calm_from + calm_ticks_max) return error.InvariantBroken;
-    if (w.sweep.unopened_total != 0) return error.InvariantBroken;
-    inline for (.{ Table.tokens, Table.confirmed, Table.pending }) |table| {
-        for (slots(w, table)) |*slot| {
-            if (slot.present and slot.sealed.key_id != 2) return error.InvariantBroken;
-        }
-    }
+    if (w.sweep.unopened_total != 0 or w.sweep.state != .finished) return error.InvariantBroken;
+    try checkFinished(w);
     return w.counts;
 }
 
