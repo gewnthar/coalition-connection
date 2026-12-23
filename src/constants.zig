@@ -200,6 +200,17 @@ pub const login_accounts_max: u32 = 16;
 /// they come to under 384 bytes; src/live/login.zig checks it at compile time.
 pub const login_account_size_max: u32 = 384;
 
+/// Contact email jobs the login routes hold at once (src/live/login.zig): one per account
+/// page reading its contact email, contact form being saved or confirmation being checked.
+/// Reason: like the account jobs, a job takes one statement, milliseconds; 8 covers the
+/// pilots who do this in the same instant, and one past them is answered 503 at once.
+pub const login_contacts_max: u32 = 8;
+
+/// The login routes' copy of one contact email job: two sealed addresses, a token's hash,
+/// and the sealed confirmation email of up to `mail_message_size_max`, with the query's
+/// state. Reason: they come to under 10 KiB; src/live/login.zig checks it at compile time.
+pub const login_contact_size_max: u32 = 10 * 1024;
+
 /// The characters page, written once per answer into one buffer the login routes hold,
 /// which the other pages share. Reason: the longest is the groups page (src/live/groups_page.zig):
 /// its fixed parts, 64 requests and 64 joinable groups, each with a name, a main and a note
@@ -211,10 +222,10 @@ pub const login_characters_page_size_max: u32 = 512 * 1024;
 /// Reason: two tokens, a key, a code of `sso_code_size_max`, two session IDs, a session's
 /// value, a main's name, the checked character, the sealed refresh token, a label, an
 /// account's timezone and availability, a leave read and a leave form, each with a note, a
-/// groups form with a group's name and description, a groups page form with its note, and
-/// the people list's search, come to under 2944 bytes; src/live/login.zig checks it at
-/// compile time.
-pub const login_wait_size_max: u32 = 2944;
+/// groups form with a group's name and description, a groups page form with its note, the
+/// people list's search, and a contact address with a one-time token, come to under 3200
+/// bytes; src/live/login.zig checks it at compile time.
+pub const login_wait_size_max: u32 = 3200;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
 /// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;
@@ -1150,6 +1161,11 @@ pub const memory_table = [_]MemoryRow{
         .size = login_group_size_max,
     },
     .{
+        .name = "Login routes' copy of a contact email job, one per job held",
+        .count = login_contacts_max,
+        .size = login_contact_size_max,
+    },
+    .{
         .name = "Login routes' copy of an admin page view, one per view held",
         .count = admin_views_max,
         .size = admin_view_size_max,
@@ -1334,7 +1350,8 @@ comptime {
         postgres_connection_wait_ns + 7 * postgres_query_timeout_ns);
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
     assert(login_lists_max > 0 and login_choices_max > 0 and login_accounts_max > 0 and login_groups_max > 0);
-    assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max + admin_views_max + login_groups_max <= postgres_jobs_max);
+    assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max + admin_views_max + login_groups_max +
+        login_contacts_max <= postgres_jobs_max);
     assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
@@ -1581,6 +1598,7 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, login_accounts_max) * login_account_size_max +
         @as(u64, admin_views_max) * admin_view_size_max +
         @as(u64, login_groups_max) * login_group_size_max +
+        @as(u64, login_contacts_max) * login_contact_size_max +
         login_characters_page_size_max +
         @as(u64, sso_exchanges_max) * (sso_exchange_request_size_max + sso_token_reply_size_max) +
         sso_keys_reply_size_max +
@@ -1592,6 +1610,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 30), rows);
+    try std.testing.expectEqual(@as(u32, 31), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

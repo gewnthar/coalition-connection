@@ -1,0 +1,487 @@
+//! The contact email's pages (roadmap core 66, the pages): its section on the account page,
+//! the page a confirmation link opens, the page that says how a form went, the
+//! confirmation email's words, and the privacy page.
+//!
+//! Job:
+//!   Read the three forms a browser posts (a new address, a removal, a confirmation) and
+//!   write each page. The account page's section shows the pilot's own addresses, the only
+//!   place an address is ever shown. A confirmation link opens a page with a Confirm
+//!   button, because mail scanners open links by themselves: only the button's POST
+//!   confirms. The email's link is built from the site's own origin, never a request's Host.
+//!
+//! Inputs:
+//!   Form bodies, untrusted: every check is a named error. Addresses opened from storage,
+//!   already checked by src/users/contact.zig.
+//!
+//! Outputs:
+//!   A checked address or token from a form; each page or the email's text in the caller's
+//!   buffer.
+//!
+//! Limits: `section_size_max`, `confirm_page_size_max`, `notice_page_size_max`,
+//! `privacy_page_size_max`, `mail_text_size_max`, each checked against its buffer.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const constants = @import("../constants.zig");
+const html = @import("../html/root.zig");
+const contact = @import("../users/contact.zig");
+const form = @import("form.zig");
+const account_page = @import("account_page.zig");
+
+/// Where the account page's forms post a new address and a removal.
+pub const set_path = "/account/contact";
+pub const remove_path = "/account/contact/remove";
+/// The page a confirmation link opens, and where its button posts.
+pub const confirm_page_path = "/contact";
+pub const confirm_path = "/contact/confirm";
+/// The privacy page.
+pub const privacy_path = "/privacy";
+
+const escape = html.render.escape_expansion_max;
+
+pub const FormError = error{
+    /// A field the form always sends is missing, named twice, or badly escaped.
+    FieldInvalid,
+    /// An address the rules refuse (src/users/contact.zig).
+    AddressInvalid,
+    /// A removal without its box ticked.
+    NotConfirmed,
+    /// A token that isn't one a link carries.
+    TokenInvalid,
+};
+
+/// The address a set form names.
+pub fn parseSetForm(body: []const u8) FormError!contact.Address {
+    assert(body.len <= constants.http_request_size_max);
+    const encoded = (form.value(body, "address") catch return error.FieldInvalid) orelse return error.FieldInvalid;
+    var buffer: [contact.address_size_max]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    const text = form.decode(encoded, &buffer) catch return error.AddressInvalid;
+    // A browser's email input trims outer spaces; a pasted address may keep them.
+    const trimmed = std.mem.trim(u8, text, " ");
+    const address = contact.parseAddress(trimmed) catch return error.AddressInvalid;
+    assert(address.len == trimmed.len);
+    return address;
+}
+
+/// A removal: its "confirm=yes" box must be ticked.
+pub fn parseRemoveForm(body: []const u8) FormError!void {
+    assert(body.len <= constants.http_request_size_max);
+    const confirm = (form.value(body, "confirm") catch return error.FieldInvalid) orelse return error.NotConfirmed;
+    if (!std.mem.eql(u8, confirm, "yes")) return error.NotConfirmed;
+}
+
+/// The token in a confirmation form's body, or a link's query: its `t` field.
+pub fn parseToken(fields: []const u8) FormError![contact.token_length]u8 {
+    assert(fields.len <= constants.http_request_size_max);
+    // Base64url's alphabet needs no escape: an escaped token isn't one a link carries.
+    const text = (form.value(fields, "t") catch return error.FieldInvalid) orelse return error.TokenInvalid;
+    const token = contact.decodeToken(text) orelse return error.TokenInvalid;
+    assert(token.len == contact.token_length);
+    return token;
+}
+
+// ---- The email -------------------------------------------------------------------------
+
+pub const subject = "Confirm your contact email for Coalition Connection";
+
+const text_head = "Someone asked to use this address as their contact email on ";
+const text_link = ".\n\nIf it was you, open this link while logged in there as the pilot who asked, and press Confirm:\n";
+const text_tail = "\n\nThe link works once, for 24 hours. If it wasn't you, ignore this email: nothing changes, " ++
+    "and this address is not used.\n";
+
+/// The longest text: the fixed parts, the origin twice at its longest, the path and token.
+pub const mail_text_size_max: u32 = text_head.len + 2 * constants.sso_callback_url_size_max + text_link.len +
+    confirm_page_path.len + "?t=".len + contact.token_text_length + text_tail.len;
+
+comptime {
+    assert(mail_text_size_max <= constants.mail_text_size_max);
+    assert(subject.len <= constants.mail_subject_size_max);
+    assert(contact.token_hours == 24);
+}
+
+/// Writes the confirmation email's text for the site at `origin` ("https://host") and
+/// the token's link text into `out`.
+pub fn confirmationText(out: *[mail_text_size_max]u8, origin: []const u8, token: *const contact.TokenText) []const u8 {
+    assert(std.mem.startsWith(u8, origin, "https://"));
+    assert(origin.len <= constants.sso_callback_url_size_max);
+    const written = std.fmt.bufPrint(out, text_head ++ "{s}" ++ text_link ++ "{s}" ++ confirm_page_path ++ "?t={s}" ++ text_tail, .{
+        origin, origin, token,
+    }) catch unreachable;
+    assert(std.mem.find(u8, written, token) != null);
+    return written;
+}
+
+// ---- The account page's section ----------------------------------------------------------
+
+/// What the section shows: the pilot's own addresses, opened.
+pub const View = struct {
+    confirmed: ?[]const u8 = null,
+    pending: ?[]const u8 = null,
+    /// When the pending address's link ends, in Unix seconds.
+    pending_ends: i64 = 0,
+};
+
+const section_start = html.markup(
+    \\<h2>Contact email</h2>
+    \\<p>An address to reach you outside the game. Only you see it, here; leaders and admins never do.
+    \\A new address is used only once you confirm it from the email we send there.</p>
+    \\
+);
+const confirmed_start = html.markup("<p>Your address: <strong>");
+const confirmed_end = html.markup("</strong></p>\n");
+const confirmed_none = html.markup("<p>You have no confirmed address.</p>\n");
+const pending_start = html.markup("<p>Waiting for you to confirm: <strong>");
+const pending_middle = html.markup("</strong>. Open the link we sent there, while logged in here, before ");
+const pending_end = html.markup(" UTC.</p>\n");
+const set_form = html.markup(
+    \\<form method="post" action="
+++ set_path ++
+    \\">
+    \\<p><label for="contact_address">New address</label> <input type="email" id="contact_address" name="address" maxlength="254" required>
+    \\<button type="submit">Send a confirmation link</button></p>
+    \\<p>At most three confirmation emails a day.</p>
+    \\</form>
+    \\
+);
+const remove_form = html.markup(
+    \\<form method="post" action="
+++ remove_path ++
+    \\">
+    \\<p><label><input type="checkbox" name="confirm" value="yes" required> Remove my addresses</label>
+    \\<button type="submit">Remove</button></p>
+    \\</form>
+    \\
+);
+
+/// The longest section: both addresses at their longest, every byte escaped, and both forms.
+pub const section_size_max: u32 = section_start.trusted_bytes.len + confirmed_start.trusted_bytes.len +
+    contact.address_size_max * escape + confirmed_end.trusted_bytes.len + pending_start.trusted_bytes.len +
+    contact.address_size_max * escape + pending_middle.trusted_bytes.len + account_page.moment_size +
+    pending_end.trusted_bytes.len + set_form.trusted_bytes.len + remove_form.trusted_bytes.len;
+
+comptime {
+    assert(confirmed_none.trusted_bytes.len <= confirmed_start.trusted_bytes.len + confirmed_end.trusted_bytes.len);
+    assert(contact.confirmations_daily_max == 3 and contact.address_size_max == 254);
+}
+
+/// Writes the section: the confirmed address or none, the pending one with when its link
+/// ends, the form for a new address, and the removal when there is anything to remove.
+pub fn renderSection(writer: *html.Writer, view: *const View) html.render.Error!void {
+    assert(view.confirmed == null or view.confirmed.?.len <= contact.address_size_max);
+    assert(view.pending == null or view.pending_ends > 0);
+    const start = writer.len;
+    try writer.raw(section_start);
+    if (view.confirmed) |address| {
+        try writer.raw(confirmed_start);
+        try writer.text(address);
+        try writer.raw(confirmed_end);
+    } else {
+        try writer.raw(confirmed_none);
+    }
+    if (view.pending) |address| {
+        var moment: [account_page.moment_size]u8 = undefined;
+        try writer.raw(pending_start);
+        try writer.text(address);
+        try writer.raw(pending_middle);
+        try writer.text(account_page.formatMoment(&moment, view.pending_ends));
+        try writer.raw(pending_end);
+    }
+    try writer.raw(set_form);
+    if (view.confirmed != null or view.pending != null) try writer.raw(remove_form);
+    assert(writer.len - start <= section_size_max);
+}
+
+// ---- The confirmation page ---------------------------------------------------------------
+
+const page_head = html.markup(
+    \\<!doctype html>
+    \\<html lang="en">
+    \\<head>
+    \\<meta charset="utf-8">
+    \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\<meta name="referrer" content="no-referrer">
+    \\
+);
+const confirm_start = html.markup(
+    \\<title>Confirm your contact email - Coalition Connection</title>
+    \\</head>
+    \\<body>
+    \\<h1>Confirm your contact email</h1>
+    \\<p>Press Confirm while logged in here as the pilot who asked for this address. The link works once.</p>
+    \\<form method="post" action="
+++ confirm_path ++
+    \\">
+    \\<input type="hidden" name="t"
+);
+const confirm_end = html.markup(
+    \\>
+    \\<p><button type="submit">Confirm</button></p>
+    \\</form>
+    \\<p><a href="/">Home</a></p>
+    \\</body>
+    \\</html>
+    \\
+);
+
+pub const confirm_page_size_max: u32 = page_head.trusted_bytes.len + confirm_start.trusted_bytes.len +
+    " value=\"\"".len + contact.token_text_length + confirm_end.trusted_bytes.len;
+
+/// Writes the page a confirmation link opens: the token in a hidden field, and the button.
+pub fn renderConfirm(buffer: []u8, token: *const [contact.token_length]u8) html.render.Error![]const u8 {
+    assert(buffer.len >= confirm_page_size_max);
+    var writer: html.Writer = .init(buffer[0..confirm_page_size_max]);
+    try writer.raw(page_head);
+    try writer.raw(confirm_start);
+    const text = contact.encodeToken(token);
+    try writer.attribute("value", &text);
+    try writer.raw(confirm_end);
+    const written = writer.written();
+    assert(std.mem.endsWith(u8, written, "</html>\n"));
+    return written;
+}
+
+// ---- How a form went ---------------------------------------------------------------------
+
+/// What a contact form or a confirmation came to, when it isn't back to the account page.
+pub const Notice = enum(u8) {
+    /// The address set: the email is on its way.
+    sent,
+    /// Each of the set's refusals.
+    confirmations,
+    person_cap,
+    install_cap,
+    queue_full,
+    /// The address is confirmed.
+    confirmed,
+    /// A confirmation that changed nothing: used, late, someone else's, or no such link.
+    link_failed,
+
+    pub fn fromRefusal(refusal: contact.Refusal) Notice {
+        const notice: Notice = switch (refusal) {
+            .confirmations => .confirmations,
+            .person_cap => .person_cap,
+            .install_cap => .install_cap,
+            .queue_full => .queue_full,
+        };
+        assert(notice != .sent and notice != .confirmed and notice != .link_failed);
+        return notice;
+    }
+
+    pub fn text(notice: Notice) []const u8 {
+        const result: []const u8 = switch (notice) {
+            .sent => "We sent a confirmation link to that address. Open it while logged in here; it works for 24 hours. Until then your old address, if any, stays.",
+            .confirmed => "Your contact email is confirmed.",
+            .link_failed => "This link changed nothing: it was used already, it has ended, or it was sent for another pilot. Log in as the pilot who asked, or ask for a new link from your account page.",
+            .confirmations => contact.Refusal.confirmations.text(),
+            .person_cap => contact.Refusal.person_cap.text(),
+            .install_cap => contact.Refusal.install_cap.text(),
+            .queue_full => contact.Refusal.queue_full.text(),
+        };
+        assert(result.len > 0 and result.len <= notice_text_size_max);
+        return result;
+    }
+};
+
+/// Bytes of a notice's words at most.
+pub const notice_text_size_max: u32 = 200;
+
+const notice_start = html.markup(
+    \\<title>Contact email - Coalition Connection</title>
+    \\</head>
+    \\<body>
+    \\<h1>Contact email</h1>
+    \\<p>
+);
+const notice_end = html.markup(
+    \\</p>
+    \\<p><a href="/account">Your account</a></p>
+    \\</body>
+    \\</html>
+    \\
+);
+
+pub const notice_page_size_max: u32 = page_head.trusted_bytes.len + notice_start.trusted_bytes.len +
+    notice_text_size_max * escape + notice_end.trusted_bytes.len;
+
+/// Writes the page that says how a contact form or a confirmation went.
+pub fn renderNotice(buffer: []u8, notice: Notice) html.render.Error![]const u8 {
+    assert(buffer.len >= notice_page_size_max);
+    assert(notice.text().len <= notice_text_size_max);
+    var writer: html.Writer = .init(buffer[0..notice_page_size_max]);
+    try writer.raw(page_head);
+    try writer.raw(notice_start);
+    try writer.text(notice.text());
+    try writer.raw(notice_end);
+    const written = writer.written();
+    assert(std.mem.endsWith(u8, written, "</html>\n"));
+    return written;
+}
+
+// ---- The privacy page --------------------------------------------------------------------
+
+/// The privacy page: only what the code does today. Each claim names, in a comment in the
+/// pull request that added it, the file that does it; change both together.
+const privacy_page = html.markup(
+    \\<!doctype html>
+    \\<html lang="en">
+    \\<head>
+    \\<meta charset="utf-8">
+    \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\<title>Privacy - Coalition Connection</title>
+    \\</head>
+    \\<body>
+    \\<h1>Privacy</h1>
+    \\<p>What this site keeps about you, who can see it, how long it keeps it, and how to remove it.</p>
+    \\<h2>What it keeps</h2>
+    \\<ul>
+    \\<li>For each EVE character you log in with: its character ID, its name, the owner hash EVE gives it,
+    \\when you added it, and the label you give it. One of them is your main.</li>
+    \\<li>A refresh token EVE gives at each login, encrypted with a key only the server holds. Logins ask EVE
+    \\for no scopes, so the token reaches nothing of yours.</li>
+    \\<li>Your account: when it was made, your timezone, when you usually play, and a leave of absence with its note,
+    \\each only if you set it.</li>
+    \\<li>Your groups: the ones you are in or lead, and your requests to join, with their notes.</li>
+    \\<li>If this site sends email: your contact address, encrypted like the token, once you ask for it.
+    \\Its emails go out through Brevo, a sending service, which receives the address and the email to send it.
+    \\A message waiting to go is encrypted too and is dropped within a day.</li>
+    \\<li>While you are logged in: a session, holding your account's number and your main's name, which ends
+    \\7 days after you log in or when you log out.</li>
+    \\<li>An audit log: an entry each time an admin opens a page of your data, and each time your contact
+    \\address is confirmed, changed or removed. Entries name no address.</li>
+    \\<li>The web server's access log: your IP address, the time, and the page asked for, without anything after
+    \\the "?". It is kept as long as the host keeps its logs.</li>
+    \\</ul>
+    \\<h2>Who can see it</h2>
+    \\<ul>
+    \\<li>You see all of it on your pages.</li>
+    \\<li>Leaders of a group see its members and the requests to join it, with their notes.</li>
+    \\<li>Admins, by the permissions they hold, see people's characters, groups, availability and leave of absence.
+    \\Each such view is written in the audit log.</li>
+    \\<li>No one but you ever sees your contact address.</li>
+    \\</ul>
+    \\<h2>How long, and how to remove it</h2>
+    \\<ul>
+    \\<li>Everything is kept until it is removed. Audit log entries are never changed or removed.</li>
+    \\<li>On your characters page you can remove any character but your main, with its token, and clear a label.</li>
+    \\<li>On your account page you can clear your timezone, when you play and your leave of absence, and remove your
+    \\contact address.</li>
+    \\<li>On your groups page you can leave a group or withdraw a request.</li>
+    \\<li>To have everything else removed, ask the people who run this site.</li>
+    \\</ul>
+    \\<p><a href="/">Home</a></p>
+    \\</body>
+    \\</html>
+    \\
+);
+
+pub const privacy_page_size_max: u32 = privacy_page.trusted_bytes.len;
+
+comptime {
+    // The page's numbers are the code's.
+    assert(constants.session_lifetime_seconds == 7 * 24 * 60 * 60);
+    assert(constants.mail_give_up_hours <= 24);
+}
+
+/// The privacy page, as it always is.
+pub fn renderPrivacy() []const u8 {
+    const page = privacy_page.trusted_bytes;
+    assert(std.mem.endsWith(u8, page, "</html>\n"));
+    assert(page.len == privacy_page_size_max);
+    return page;
+}
+
+// ---- Tests -------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "contact page: the set form takes one address, decoded and trimmed, by the rules" {
+    try testing.expectEqualStrings("pilot+eve@example.org", (try parseSetForm("address=pilot%2Beve%40example.org")).slice());
+    try testing.expectEqualStrings("a@b.co", (try parseSetForm("address=+a%40b.co+")).slice());
+    try testing.expectError(error.FieldInvalid, parseSetForm(""));
+    try testing.expectError(error.FieldInvalid, parseSetForm("address=a%40b.co&address=c%40d.co"));
+    try testing.expectError(error.AddressInvalid, parseSetForm("address=a%40b"));
+    try testing.expectError(error.AddressInvalid, parseSetForm("address=a%ZZb.co"));
+    try testing.expectError(error.AddressInvalid, parseSetForm("address=a+b%40c.co"));
+    try parseRemoveForm("confirm=yes");
+    try testing.expectError(error.NotConfirmed, parseRemoveForm(""));
+    try testing.expectError(error.NotConfirmed, parseRemoveForm("confirm=no"));
+}
+
+test "contact page: a token is read from a link or a form only in the one form it is written" {
+    var token: [contact.token_length]u8 = undefined;
+    for (&token, 0..) |*byte, index| byte.* = @intCast(255 - index);
+    const text = contact.encodeToken(&token);
+    try testing.expectEqualSlices(u8, &token, &try parseToken("t=" ++ text));
+    try testing.expectError(error.TokenInvalid, parseToken(""));
+    try testing.expectError(error.TokenInvalid, parseToken("t=" ++ text[0..42]));
+    try testing.expectError(error.FieldInvalid, parseToken("t=" ++ text ++ "&t=" ++ text));
+}
+
+test "contact page: the email links to the site's own origin and says what the link does" {
+    var token: [contact.token_length]u8 = @splat(1);
+    const text = contact.encodeToken(&token);
+    var out: [mail_text_size_max]u8 = undefined;
+    const written = confirmationText(&out, "https://auth.example.org", &text);
+    try testing.expect(std.mem.find(u8, written, "https://auth.example.org/contact?t=" ++ text ++ "\n") != null);
+    try testing.expect(std.mem.find(u8, written, "for 24 hours") != null);
+    const message = @import("../mail/message.zig");
+    const check: message.Message = .{ .recipient = "a@b.co", .subject = subject, .text = written };
+    try check.check();
+}
+
+test "contact page: the section shows only the pilot's own addresses, escaped, and its forms" {
+    var buffer: [section_size_max]u8 = undefined;
+    var writer: html.Writer = .init(&buffer);
+    try renderSection(&writer, &.{});
+    const empty = writer.written();
+    try testing.expect(std.mem.find(u8, empty, "no confirmed address") != null);
+    try testing.expect(std.mem.find(u8, empty, "action=\"/account/contact\"") != null);
+    try testing.expect(std.mem.find(u8, empty, remove_path) == null);
+
+    writer = .init(&buffer);
+    try renderSection(&writer, &.{ .confirmed = "a&b@c.co", .pending = "n@c.co", .pending_ends = 1_766_570_400 });
+    const both = writer.written();
+    try testing.expect(std.mem.find(u8, both, "<strong>a&amp;b@c.co</strong>") != null);
+    try testing.expect(std.mem.find(u8, both, "<strong>n@c.co</strong>") != null);
+    try testing.expect(std.mem.find(u8, both, "before Wed 2025-12-24 10:00 UTC") != null);
+    try testing.expect(std.mem.find(u8, both, remove_path) != null);
+
+    // The longest section fits its bound.
+    const longest: [contact.address_size_max]u8 = @splat('&');
+    writer = .init(&buffer);
+    try renderSection(&writer, &.{ .confirmed = &longest, .pending = &longest, .pending_ends = 1_766_570_400 });
+    try testing.expect(writer.written().len <= section_size_max);
+}
+
+test "contact page: the confirmation page carries the token in a form and sends no referrer" {
+    var token: [contact.token_length]u8 = @splat(7);
+    var buffer: [confirm_page_size_max]u8 = undefined;
+    const page = try renderConfirm(&buffer, &token);
+    const text = contact.encodeToken(&token);
+    try testing.expect(std.mem.find(u8, page, "<input type=\"hidden\" name=\"t\" value=\"" ++ text ++ "\">") != null);
+    try testing.expect(std.mem.find(u8, page, "<form method=\"post\" action=\"/contact/confirm\">") != null);
+    try testing.expect(std.mem.find(u8, page, "<meta name=\"referrer\" content=\"no-referrer\">") != null);
+    try testing.expectEqual(confirm_page_size_max, @as(u32, @intCast(page.len)));
+}
+
+test "contact page: each notice has its own words, and a failed link one set of words" {
+    var buffer: [notice_page_size_max]u8 = undefined;
+    for (std.enums.values(Notice)) |notice| {
+        const page = try renderNotice(&buffer, notice);
+        try testing.expect(std.mem.find(u8, page, notice.text()[0..20]) != null);
+        for (std.enums.values(Notice)) |other| {
+            if (other != notice) try testing.expect(!std.mem.eql(u8, notice.text(), other.text()));
+        }
+    }
+    for (std.enums.values(contact.Refusal)) |refusal| {
+        try testing.expectEqualStrings(refusal.text(), Notice.fromRefusal(refusal).text());
+    }
+}
+
+test "contact page: the privacy page is whole and fits a response" {
+    const page = renderPrivacy();
+    try testing.expect(std.mem.startsWith(u8, page, "<!doctype html>"));
+    try testing.expect(std.mem.find(u8, page, "7 days") != null);
+    try testing.expect(privacy_page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
+}

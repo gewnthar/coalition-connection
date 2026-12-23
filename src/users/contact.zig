@@ -440,6 +440,19 @@ pub const Job = struct {
         return .{ .action = .set, .user = user, .pending = pending.* };
     }
 
+    /// A set whose `pending` the caller fills in place before `exchange`: it holds the
+    /// sealed email, too big to pass around by value. Returns where to fill it.
+    pub fn initSetInPlace(job: *Job, user: users.UserId, day_cap: u32) *Pending {
+        assert(user > 0 and user <= std.math.maxInt(i64));
+        assert(day_cap >= 1 and day_cap <= constants.mail_daily_limit);
+        job.* = .{ .action = .set, .user = user };
+        job.pending.day_cap = day_cap;
+        job.pending.address.len = 0;
+        job.pending.mail.len = 0;
+        assert(job.action == .set);
+        return &job.pending;
+    }
+
     /// Confirms the pending address whose nonce `ReadPending` returned.
     pub fn initConfirm(user: users.UserId, nonce: *const [seal.nonce_length]u8) Job {
         assert(user > 0 and user <= std.math.maxInt(i64));
@@ -453,6 +466,8 @@ pub const Job = struct {
     pub fn exchange(self: *Job) driver.Exchange {
         assert(!self.done and self.rows == 0);
         assert(self.failure == null);
+        // A set is filled before it goes: its address and its email are sealed.
+        assert(self.action != .set or (self.pending.address.len >= address_size_min and self.pending.mail.len > 0));
         return .{ .context = self, .start = start, .receive = receive };
     }
 
