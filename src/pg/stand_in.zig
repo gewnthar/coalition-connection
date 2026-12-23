@@ -390,9 +390,10 @@ pub const Users = struct {
     /// The next admin page's read (the do-not-kick list or the availability overview) is
     /// refused as canceled (57014), once.
     refuse_view: bool = false,
-    /// Audit log entries written, and the actor and action of the last.
+    /// Audit log entries written, and the actor, subject (0 for none) and action of the last.
     audits: u32 = 0,
     audit_actor: i64 = 0,
+    audit_subject: i64 = 0,
     audit_action: [bound_size_max]u8 = undefined,
     audit_action_len: u8 = 0,
     users: [users_max]User = @splat(.{}),
@@ -587,6 +588,8 @@ pub const groups_max: u32 = 2_048;
 pub const group_places_per_user_max: u32 = 256;
 /// Rows of the pilot's groups page's capped parts (src/live/group_list.zig).
 pub const groups_page_rows_max: u32 = 64;
+/// A copy of the users admin list's rows a page (src/admin/user_reads.zig checks it).
+pub const admin_rows_max: u32 = 64;
 pub const groups_full_sqlstate = "UG001";
 pub const group_places_full_sqlstate = "UG002";
 
@@ -770,9 +773,10 @@ pub const Groups = struct {
     }
 };
 
-/// The groups admin reads (src/admin/group_reads.zig) and the pilot's groups page read
-/// (src/live/group_list.zig), told apart by their first CTE's name.
-pub const GroupRead = enum(u8) { groups, group, requests, person, member };
+/// The groups admin reads (src/admin/group_reads.zig), the pilot's groups page read
+/// (src/live/group_list.zig) and the users admin reads (src/admin/user_reads.zig), told
+/// apart by their first CTE's name.
+pub const GroupRead = enum(u8) { groups, group, requests, person, member, users, user };
 
 fn groupReadOf(text: []const u8) ?GroupRead {
     const known = [_]struct { start: []const u8, read: GroupRead }{
@@ -781,6 +785,8 @@ fn groupReadOf(text: []const u8) ?GroupRead {
         .{ .start = "WITH admin_requests AS (", .read = .requests },
         .{ .start = "WITH admin_person AS (", .read = .person },
         .{ .start = "WITH member_groups AS (", .read = .member },
+        .{ .start = "WITH admin_users AS (", .read = .users },
+        .{ .start = "WITH admin_user AS (", .read = .user },
     };
     assert(text.len > 0);
     for (known) |each| {
@@ -788,6 +794,20 @@ fn groupReadOf(text: []const u8) ?GroupRead {
         if (std.mem.startsWith(u8, text, each.start)) return each.read;
     }
     return null;
+}
+
+/// Whether `user` holds a character whose name starts with `search`, ASCII case ignored, as
+/// `starts_with(lower(name), lower(search))` answers for the names EVE allows; an empty
+/// search matches everyone.
+fn userMatches(users: *const Users, user: i64, search: []const u8) bool {
+    assert(user > 0);
+    assert(search.len <= bound_size_max);
+    if (search.len == 0) return true;
+    for (&users.characters) |*row| {
+        if (row.id == 0 or row.user != user) continue;
+        if (std.ascii.startsWithIgnoreCase(row.nameSlice(), search)) return true;
+    }
+    return false;
 }
 
 /// The name of `user`'s main, or null when they have none.
@@ -1766,10 +1786,11 @@ pub const StandIn = struct {
             return "57014";
         }
         if (!auditActionAllowed(action)) return "23514";
-        if (self.bound_len[2] != null) _ = try self.boundId(2);
+        const subject: i64 = if (self.bound_len[2] != null) try self.boundId(2) else 0;
         if (!auditDetailAllowed(try self.boundText(3))) return "23514";
         store.audits += 1;
         store.audit_actor = actor;
+        store.audit_subject = subject;
         @memcpy(store.audit_action[0..action.len], action);
         store.audit_action_len = @intCast(action.len);
         try idRow(out, store.audits);
@@ -1974,6 +1995,11 @@ pub const StandIn = struct {
             .member => "\x00\x0apart" ++ column ++ int8 ++ "at" ++ column ++ int8 ++ "group_id" ++ column ++ int8 ++
                 "name" ++ column ++ text ++ "kind" ++ column ++ text ++ "leader" ++ column ++ boolean ++
                 "user_id" ++ column ++ int8 ++ "main" ++ column ++ text ++ "text" ++ column ++ text ++ "total" ++ column ++ int8,
+            .users => "\x00\x04id" ++ column ++ int8 ++ "main" ++ column ++ text ++ "characters" ++ column ++ int8 ++
+                "total" ++ column ++ int8,
+            .user => "\x00\x09part" ++ column ++ int8 ++ "at" ++ column ++ int8 ++ "id" ++ column ++ int8 ++
+                "name" ++ column ++ text ++ "label" ++ column ++ text ++ "flag" ++ column ++ boolean ++
+                "leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++ "note" ++ column ++ text,
         });
         if (groups.refuse_read) {
             groups.refuse_read = false;
@@ -1986,6 +2012,8 @@ pub const StandIn = struct {
             .requests => try self.readRequests(groups, users, out),
             .person => try self.readPerson(users, out),
             .member => try self.readMember(groups, users, out),
+            .users => try self.readUsers(users, out),
+            .user => try self.readUser(groups, users, out),
         }
         try out.message('C', "SELECT\x00");
         try out.ready();
@@ -2143,6 +2171,116 @@ pub const StandIn = struct {
             try fieldInt8(out, count);
             out.finish();
         }
+    }
+
+    /// The people list: users with a character whose name starts with the bound search,
+    /// ASCII case ignored (everyone for an empty one), by main's name byte for byte with
+    /// no main last, then by ID, from the bound offset, each with their characters and the
+    /// count of all found.
+    fn readUsers(self: *StandIn, users: *Users, out: *Output) Error!void {
+        assert(self.group_read == .users);
+        const search = try self.boundText(0);
+        const offset = try self.boundOffset(1);
+        assert(search.len <= bound_size_max);
+        var picked: [Users.users_max]*const Users.User = undefined;
+        var count: u32 = 0;
+        for (&users.users) |*row| if (row.id != 0 and userMatches(users, row.id, search)) {
+            picked[count] = row;
+            count += 1;
+        };
+        sortBy(*const Users.User, picked[0..count], @as(*const Users, users), struct {
+            fn before(store: *const Users, a: *const Users.User, b: *const Users.User) bool {
+                const a_name = mainNameOf(store, a.id);
+                const b_name = mainNameOf(store, b.id);
+                if (a_name == null or b_name == null) return a_name != null or (b_name == null and a.id < b.id);
+                const order = std.mem.order(u8, a_name.?, b_name.?);
+                return order == .lt or (order == .eq and a.id < b.id);
+            }
+        }.before);
+        for (picked[@min(offset, count)..@min(count, offset +| admin_rows_max)]) |row| {
+            try out.begin('D');
+            try out.int(i16, 4);
+            try fieldInt8(out, row.id);
+            try fieldText(out, mainNameOf(users, row.id));
+            try fieldInt8(out, users.countOf(row.id));
+            try fieldInt8(out, count);
+            out.finish();
+        }
+    }
+
+    /// One person: their own row with the leave, every character (the main first, then by
+    /// name byte for byte, then by ID) with its label, and every group they are in (by
+    /// name, then ID) with their leader mark. No row for a person who isn't there.
+    fn readUser(self: *StandIn, groups: *Groups, users: *Users, out: *Output) Error!void {
+        assert(self.group_read == .user);
+        const id = try self.boundId(0);
+        const person = users.userRowConst(id) orelse return;
+        assert(person.id == id);
+        try out.begin('D');
+        try out.int(i16, 9);
+        try fieldInt8(out, 0);
+        try fieldInt8(out, 1);
+        for (0..3) |_| try out.int(i32, -1);
+        try fieldBool(out, false);
+        if (person.leave_start) |start| try fieldInt8(out, start) else try out.int(i32, -1);
+        if (person.leave_end) |end| try fieldInt8(out, end) else try out.int(i32, -1);
+        try fieldText(out, person.leaveNoteSlice());
+        out.finish();
+        var characters: [Users.characters_max]*const Users.Character = undefined;
+        var count: u32 = 0;
+        for (&users.characters) |*row| if (row.id != 0 and row.user == id) {
+            characters[count] = row;
+            count += 1;
+        };
+        sortBy(*const Users.Character, characters[0..count], person.main, struct {
+            fn before(main: i64, a: *const Users.Character, b: *const Users.Character) bool {
+                if ((a.id == main) != (b.id == main)) return a.id == main;
+                const order = std.mem.order(u8, a.nameSlice(), b.nameSlice());
+                return order == .lt or (order == .eq and a.id < b.id);
+            }
+        }.before);
+        for (characters[0..count], 1..) |row, at| {
+            try partStart(out, 1, @intCast(at), row.id);
+            try fieldText(out, row.nameSlice());
+            try fieldText(out, row.labelSlice());
+            try fieldBool(out, row.id == person.main);
+            for (0..3) |_| try out.int(i32, -1);
+            out.finish();
+        }
+        var joined: [Groups.members_max]MemberRow = undefined;
+        var places: u32 = 0;
+        for (groups.members) |member| if (member.group != 0 and member.user == id) {
+            joined[places] = .{ .group = groups.groupRow(member.group).?, .leader = member.leader };
+            places += 1;
+        };
+        sortBy(MemberRow, joined[0..places], {}, byName);
+        for (joined[0..places], 1..) |row, at| {
+            try partStart(out, 2, @intCast(at), row.group.id);
+            try fieldText(out, row.group.nameSlice());
+            try out.int(i32, -1);
+            try fieldBool(out, row.leader);
+            for (0..3) |_| try out.int(i32, -1);
+            out.finish();
+        }
+    }
+
+    /// Starts a `ReadUser` row: its part, its number in the part and its ID.
+    fn partStart(out: *Output, part: i64, at: i64, id: i64) Error!void {
+        assert(part > 0 and at > 0);
+        assert(id > 0);
+        try out.begin('D');
+        try out.int(i16, 9);
+        try fieldInt8(out, part);
+        try fieldInt8(out, at);
+        try fieldInt8(out, id);
+    }
+
+    fn fieldBool(out: *Output, value: bool) Error!void {
+        assert(out.length <= out.buffer.len);
+        const before = out.length;
+        try out.int(i32, 1);
+        try out.int(u8, @intFromBool(value));
+        assert(out.length == before + 5);
     }
 
     /// One row of the pilot's groups page read: its part, its number, and its columns.

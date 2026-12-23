@@ -115,6 +115,13 @@
 //!   when they have none), and `cell=N` for the hour whose names it lists; any other value
 //!   of either is answered 400, once the session and the permission are checked.
 //!
+//!   `/admin/users` lists the people (core 57, admin/user_pages.zig): one page of them by
+//!   their main's name, found by the start of any of their characters' names (`?name=`),
+//!   with `?page=N`; `/admin/user?id=N` is one person's page, whose audit entry naming them
+//!   is written before anything of theirs is read (503 when it can't be, reading nothing).
+//!   A person who isn't there, or a page past the people found, is 404. Both need the users
+//!   permission and only show.
+//!
 //!   `/groups` is the pilot's groups page (core 58, src/live/groups_page.zig): like the
 //!   characters page it reads the session for its user and goes home without one, then runs
 //!   one Postgres job (src/live/group_list.zig) for that user and writes the page from it:
@@ -217,6 +224,8 @@ const availability = admin.availability;
 const group_reads = admin.group_reads;
 const group_forms = admin.group_forms;
 const group_pages = admin.group_pages;
+const user_reads = admin.user_reads;
+const user_pages = admin.user_pages;
 const groups_storage = @import("../storage/groups.zig");
 const audit_type = @import("../storage/audit.zig");
 const tz = @import("../tz/root.zig");
@@ -339,6 +348,11 @@ comptime {
     assert(group_pages.group_page_size_max <= characters_page_size_max);
     assert(group_pages.requests_page_size_max <= characters_page_size_max);
     assert(group_pages.notice_page_size_max <= characters_page_size_max);
+    // A person's page, every character and group at its longest, sizes the shared buffer,
+    // and still fits one response.
+    assert(user_pages.users_page_size_max <= characters_page_size_max);
+    assert(user_pages.user_page_size_max <= constants.login_characters_page_size_max);
+    assert(user_pages.user_page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
 }
 
 pub const Route = enum(u8) { login, callback, home, logout, characters, choose_main, remove_character, label_character, account, save_account, save_leave, admin, admin_form, groups, group_change };
@@ -707,7 +721,8 @@ const AccountHeld = struct {
 };
 
 /// An admin page view's jobs: its audit entry, then its rows; or a groups page's rows; or
-/// a groups form's person read, then its change, which writes its own audit entry.
+/// a groups form's person read, then its change, which writes its own audit entry; or the
+/// people list's rows; or a person's audit entry, then their page's read.
 const AdminJob = union(enum) {
     audit: audit_type.Write,
     leave_list: leave_list.Job,
@@ -717,10 +732,12 @@ const AdminJob = union(enum) {
     requests: group_reads.RequestsJob,
     person: group_reads.PersonJob,
     change: groups_storage.Job,
+    users: user_reads.UsersJob,
+    user: user_reads.UserJob,
 };
 
 /// What an admin page view's slot runs next.
-const ViewKind = enum(u8) { audit, leave_list, availability, groups, group, requests, person, change };
+const ViewKind = enum(u8) { audit, leave_list, availability, groups, group, requests, person, change, users, user };
 
 /// One admin page view's job, held from its submission until the driver hands its end back
 /// and, for a page's rows whose wait still waits, until that wait's page is written.
@@ -765,6 +782,7 @@ const GroupHeld = struct {
 /// The audit actions of the admin pages' views.
 const leave_list_viewed = audit_type.Action.named("admin.leave_list.viewed");
 const availability_viewed = audit_type.Action.named("admin.availability.viewed");
+const user_viewed = audit_type.Action.named("admin.user.viewed");
 
 /// One link job, held from its submission until the driver hands its end back and the
 /// login's next tick takes it, even when its wait has ended since.
@@ -1888,6 +1906,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .groups => .groups,
                 .group => .group,
                 .requests => .requests,
+                .users => .users,
+                // The entry naming the person is written before anything of theirs is read.
+                .user => .audit,
             }, now);
             // The overview in the viewer's timezone reads it first; then the audit entry,
             // before anything of the page is read.
@@ -1910,7 +1931,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const held = &self.views[slot];
             const unix = self.unixNow(now);
             switch (kind) {
-                .audit => held.job = .{ .audit = .init(.{ .actor = wait.user, .action = actionOf(wait.admin_target.?), .subject = null, .detail = "" }) },
+                .audit => held.job = .{ .audit = .init(.{ .actor = wait.user, .action = actionOf(wait.admin_target.?), .subject = subjectOf(wait), .detail = "" }) },
                 .leave_list => held.job = .{ .leave_list = .init(unix) },
                 .availability => {
                     const week = weekFor(wait, unix) catch return self.finish(index, .unavailable);
@@ -1919,6 +1940,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .groups => held.job = .{ .groups = .init(.{ .page = wait.group_view.page }) },
                 .group => held.job = .{ .group = .init(.{ .group = wait.group_view.group, .page = wait.group_view.page }) },
                 .requests => held.job = .{ .requests = .init(.{ .page = wait.group_view.page }) },
+                .users => held.job = .{ .users = .init(.{ .search = wait.group_view.search, .page = wait.group_view.page }) },
+                .user => held.job = .{ .user = .init(wait.group_view.user) },
                 .person => held.job = .{ .person = .init(wait.group_form.add.name) },
                 .change => {
                     const subject = if (wait.group_form == .add) wait.chosen else 0;
@@ -1965,7 +1988,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             switch (held.job) {
                 .person => return self.onPerson(index, slot, ended_well, now),
                 .change => return self.onChanged(index, slot, result),
-                .audit, .leave_list, .availability, .groups, .group, .requests => {},
+                .audit, .leave_list, .availability, .groups, .group, .requests, .users, .user => {},
             }
             if (!ended_well) {
                 self.freeView(slot);
@@ -1973,18 +1996,21 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             }
             if (wait.step == .auditing) {
                 self.freeView(slot);
-                const kind: ViewKind = if (wait.admin_target.? == admin.leave_list_page) .leave_list else .availability;
-                return self.submitView(index, kind, now);
+                return self.submitView(index, auditedView(wait.admin_target.?), now);
             }
-            // A group's page whose group isn't there, or a page past the rows of any list:
-            // not found, since no row came back to say how many there are.
+            // A group's page whose group isn't there, a person's page for no one, or a page
+            // past the rows of any list: not found, since no row came back to say how many
+            // there are.
             const answered: ?u32 = switch (held.job) {
                 .groups => |*job| job.answered,
                 .group => |*job| job.answered,
                 .requests => |*job| job.answered,
+                .users => |*job| job.answered,
+                .user => |*job| @intFromBool(job.found),
                 .audit, .leave_list, .availability, .person, .change => null,
             };
-            const past = if (answered) |rows| rows == 0 and (held.job == .group or wait.group_view.page > 0) else false;
+            const whole = held.job == .group or held.job == .user;
+            const past = if (answered) |rows| rows == 0 and (whole or wait.group_view.page > 0) else false;
             if (past) {
                 self.freeView(slot);
                 return self.finish(index, .missing);
@@ -2565,6 +2591,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .groups => |*job| group_pages.renderGroups(buffer, job, wait.group_view.page),
                 .group => |*job| group_pages.renderGroup(buffer, job, wait.group_view),
                 .requests => |*job| group_pages.renderRequests(buffer, job, wait.group_view.page),
+                .users => |*job| user_pages.renderUsers(buffer, job, &job.input),
+                .user => |*job| user_pages.renderUser(buffer, job, wait.permissions.contains(.groups)),
                 // A view holds its page's rows once its entry is written; a form's jobs hold none.
                 .audit, .person, .change => unreachable,
             } catch unreachable;
@@ -2731,9 +2759,33 @@ fn readOverviewQuery(wait: *Wait, query: []const u8) error{QueryInvalid}!void {
 /// The audit action of a view of admin page `target`.
 fn actionOf(target: u8) audit_type.Action {
     assert(target < admin.pages.len);
-    const action = if (target == admin.leave_list_page) leave_list_viewed else availability_viewed;
+    const action = if (target == admin.leave_list_page)
+        leave_list_viewed
+    else if (target == admin.availability_page)
+        availability_viewed
+    else
+        user_viewed;
     assert(audit_type.actionValid(action.code));
+    assert(target == admin.leave_list_page or target == admin.availability_page or admin.pages[target].view == .user);
     return action;
+}
+
+/// The person a view's audit entry names: the one whose page it is, or none.
+fn subjectOf(wait: *const Wait) ?u64 {
+    const at = wait.admin_target.?;
+    assert(at < admin.pages.len);
+    if (admin.pages[at].view != .user) return null;
+    assert(wait.group_view.user > 0);
+    return wait.group_view.user;
+}
+
+/// The read that follows a view's written audit entry on admin page `target`.
+fn auditedView(target: u8) ViewKind {
+    assert(target < admin.pages.len);
+    if (target == admin.leave_list_page) return .leave_list;
+    if (target == admin.availability_page) return .availability;
+    assert(admin.pages[target].view == .user);
+    return .user;
 }
 
 /// The availability overview's week from UTC second `unix`: in the viewer's timezone when
@@ -2971,7 +3023,7 @@ const characters_row_size_max: u32 = characters_group_size_max + characters_alt_
 /// The longest characters page: its fixed parts, the longer sort link, and every row at
 /// its longest.
 /// The buffer the characters page and the other pages but home share: the longest of them.
-const pages_buffer_size: u32 = @max(characters_page_size_max, groups_page.page_size_max);
+const pages_buffer_size: u32 = @max(characters_page_size_max, groups_page.page_size_max, user_pages.user_page_size_max);
 
 const characters_page_size_max: u32 = characters_start.trusted_bytes.len +
     @max(characters_sort_descending.trusted_bytes.len, characters_sort_ascending.trusted_bytes.len) +

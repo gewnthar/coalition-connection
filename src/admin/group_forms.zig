@@ -32,12 +32,13 @@ const rules = @import("../access/groups.zig");
 const storage = @import("../storage/groups.zig");
 const form = @import("../live/form.zig");
 const reads = @import("group_reads.zig");
+const user_reads = @import("user_reads.zig");
 
 /// The forms, one per address (admin/root.zig names them).
 pub const FormKind = enum(u8) { create, edit, delete, member, decide };
 
-/// The pages, one per address.
-pub const ViewKind = enum(u8) { groups, group, requests };
+/// The pages, one per address: the groups pages and the users pages (user_reads.zig).
+pub const ViewKind = enum(u8) { groups, group, requests, users, user };
 
 /// A group's own fields, as the create and edit forms give them.
 pub const Details = struct {
@@ -162,7 +163,7 @@ pub fn idField(body: []const u8, comptime name: []const u8) FormError!u64 {
 }
 
 /// Plain decimal above zero within int8, as Postgres keeps IDs.
-fn idOf(text: []const u8) error{IdInvalid}!u64 {
+pub fn idOf(text: []const u8) error{IdInvalid}!u64 {
     if (text.len == 0 or text.len > 19 or text[0] == '0') return error.IdInvalid;
     for (text) |byte| if (!std.ascii.isDigit(byte)) return error.IdInvalid;
     const id = std.fmt.parseUnsigned(u64, text, 10) catch return error.IdInvalid;
@@ -172,11 +173,14 @@ fn idOf(text: []const u8) error{IdInvalid}!u64 {
     return id;
 }
 
-/// What a page's query asks: the page of its list, 0 the oldest, and the group of a
-/// group's page (0 for the others).
+/// What a page's query asks: the page of its list, 0 the oldest; the group of a group's
+/// page and the person of a person's page (0 for the others); and the people list's
+/// search.
 pub const View = struct {
     group: u64 = 0,
     page: u32 = 0,
+    user: u64 = 0,
+    search: user_reads.Search = .{},
 };
 
 pub const ViewError = error{
@@ -189,10 +193,24 @@ pub const ViewError = error{
 pub fn parseView(kind: ViewKind, query: []const u8) ViewError!View {
     assert(query.len <= constants.http_request_size_max);
     var view: View = .{};
+    switch (kind) {
+        .users => {
+            const asked = try user_reads.parseUsersQuery(query);
+            view.page = asked.page;
+            view.search = asked.search;
+            return view;
+        },
+        .user => {
+            view.user = try user_reads.parseUserQuery(query);
+            return view;
+        },
+        .groups, .group, .requests => {},
+    }
     const page_max: u32 = switch (kind) {
         .groups => reads.groups_page_max,
         .group => reads.members_page_max,
         .requests => reads.requests_page_max,
+        .users, .user => unreachable, // Answered above.
     };
     if (form.value(query, "page") catch return error.QueryInvalid) |text| {
         view.page = pageOf(text) catch return error.QueryInvalid;

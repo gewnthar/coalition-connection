@@ -224,7 +224,7 @@ pub const PersonJob = Read(PersonSpec);
 
 /// A job that runs one of the reads above: `Spec` names its statement, its input, its row,
 /// how many rows it takes, how to bind the input and how to read a row.
-fn Read(comptime Spec: type) type {
+pub fn Read(comptime Spec: type) type {
     return struct {
         const Self = @This();
         pub const Row = Spec.Row;
@@ -331,7 +331,7 @@ fn Read(comptime Spec: type) type {
 }
 
 /// What `decode` read from one row: the total it carries and whether it holds a row.
-const Decoded = struct { total: u64, kept: bool };
+pub const Decoded = struct { total: u64, kept: bool };
 
 /// No head beside the rows.
 const NoHead = struct {};
@@ -561,7 +561,7 @@ pub fn decodeKind(field: ?[]const u8) Error!rules.Kind {
     return kind;
 }
 
-fn decodeCount(field: ?[]const u8, count_max: u64) Error!u32 {
+pub fn decodeCount(field: ?[]const u8, count_max: u64) Error!u32 {
     const bytes = field orelse return error.CountInvalid;
     const count = query.decodeInt(i64, bytes) catch return error.CountInvalid;
     if (count < 0 or count > count_max) return error.CountInvalid;

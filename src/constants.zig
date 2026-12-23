@@ -211,9 +211,10 @@ pub const login_characters_page_size_max: u32 = 512 * 1024;
 /// Reason: two tokens, a key, a code of `sso_code_size_max`, two session IDs, a session's
 /// value, a main's name, the checked character, the sealed refresh token, a label, an
 /// account's timezone and availability, a leave read and a leave form, each with a note, a
-/// groups form with a group's name and description, and a groups page form with its note,
-/// come to under 2816 bytes; src/live/login.zig checks it at compile time.
-pub const login_wait_size_max: u32 = 2816;
+/// groups form with a group's name and description, a groups page form with its note, and
+/// the people list's search, come to under 2944 bytes; src/live/login.zig checks it at
+/// compile time.
+pub const login_wait_size_max: u32 = 2944;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
 /// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;
@@ -707,10 +708,11 @@ pub const admin_group_rows_max: u32 = 64;
 pub const admin_views_max: u32 = 4;
 
 /// The login routes' copy of one admin page view: an audit entry's write, the do-not-kick
-/// list's rows, or the availability overview's counts, names and one time zone. Reason: 128
-/// leave rows of under 340 bytes come to under 43 KiB; src/live/login.zig checks it at
-/// compile time.
-pub const admin_view_size_max: u32 = 44 * 1024;
+/// list's rows, the availability overview's counts, names and one time zone, or one
+/// person's page. Reason: a person's page holds every character (256 of under 210 bytes,
+/// with their labels) and every group (256 of under 80 bytes), under 76 KiB;
+/// src/live/login.zig checks it at compile time.
+pub const admin_view_size_max: u32 = 80 * 1024;
 
 /// Fields in the config file. Reason: the file holds two today; 16 leaves room for later
 /// settings and bounds what the ZON parser is given.

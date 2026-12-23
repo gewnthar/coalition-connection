@@ -1,0 +1,240 @@
+//! Fuzz target for the people list's query (`cc.admin.user_reads.parseUsersQuery`) and a
+//! person's page's (`parseUserQuery`).
+//!
+//! Each iteration builds a query from fields in any order: a `name` whose value is built
+//! from pieces (letters, spaces as "+" and "%20", escapes of printable and refused bytes,
+//! broken escapes, a literal "%" and "_"), sometimes past a name's length or padded with
+//! spaces; a `page` of digits near the last page, with a leading zero or empty; an `id` near
+//! zero and int8's edge; others ignored; any field sometimes named twice. Both parsers are
+//! checked against a model that knows the rules from the doc comments: a field named twice
+//! is refused; a name decodes ("+" a space, "%XY" a byte) into at most twice a name's length,
+//! has its outer spaces trimmed, then must be at most a name's length of printable ASCII; a
+//! page is "0" or plain decimal at most the last page; an ID is plain decimal above zero
+//! within int8, and required.
+//!
+//! The run fails with `error.LimitMissed` unless it reached a search at its longest, an
+//! empty one, the last page, and each refusal. Every loop is bounded; a failing seed replays
+//! exactly.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const cc = @import("coalition_connection");
+
+const user_reads = cc.admin.user_reads;
+
+pub const Error = error{ Mismatch, LimitMissed };
+
+const search_max: u32 = user_reads.search_size_max;
+const page_max: u32 = user_reads.users_page_max;
+const query_max: u32 = 1024;
+
+const name_pieces = [_][]const u8{ "a", "Z", "7", "'", "-", "+", "%20", "%41", "%25", "_", "%0A", "%7F", "%C3", "%zz", "%2", "%" };
+
+/// What the model expects of the people list's query.
+const Outcome = enum(u8) { accepted, twice, escape, too_long, refused_byte, page_invalid };
+
+const Counts = struct {
+    iterations: u32 = 0,
+    outcomes: [6]u32 = @splat(0),
+    longest: u32 = 0,
+    empty: u32 = 0,
+    last_page: u32 = 0,
+    ids: [2]u32 = @splat(0), // accepted, refused
+};
+
+/// Appends to a query being built; a query past `query_max` is never built.
+const Builder = struct {
+    bytes: [query_max]u8 = undefined,
+    len: u32 = 0,
+
+    fn add(self: *Builder, text: []const u8) void {
+        assert(self.len + text.len <= query_max);
+        @memcpy(self.bytes[self.len..][0..text.len], text);
+        self.len += @intCast(text.len);
+    }
+
+    fn field(self: *Builder, comptime name: []const u8, value: []const u8) void {
+        comptime assert(name.len > 0);
+        assert(std.mem.findScalar(u8, value, '&') == null);
+        if (self.len > 0) self.add("&");
+        self.add(name ++ "=");
+        self.add(value);
+    }
+
+    fn slice(self: *const Builder) []const u8 {
+        assert(self.len <= query_max);
+        return self.bytes[0..self.len];
+    }
+};
+
+/// A name's encoded value, from pieces, sometimes padded with spaces.
+fn nameValue(random: std.Random, out: *Builder) void {
+    const target = random.uintAtMost(u32, search_max + 8);
+    const pad = random.uintLessThan(u32, 4) == 0;
+    // Sometimes only letters, so a search at its longest comes up.
+    const plain = random.uintLessThan(u32, 8) == 0;
+    if (pad) out.add("++");
+    var made: u32 = 0;
+    while (made < target) : (made += 1) {
+        // Mostly letters, so long searches come up.
+        const piece = if (!plain and random.uintLessThan(u32, 4) == 0) name_pieces[random.uintLessThan(usize, name_pieces.len)] else "b";
+        out.add(piece);
+    }
+    if (pad) out.add("%20+");
+    assert(out.len >= target);
+    assert(out.len <= 4 * target + 7);
+}
+
+/// The model's search for an encoded value, or why it is refused.
+fn modelSearch(encoded: []const u8, out: *[search_max]u8) union(enum) { ok: u32, refused: Outcome } {
+    var decoded: [2 * search_max]u8 = undefined;
+    var len: u32 = 0;
+    var at: usize = 0;
+    while (at < encoded.len) : (len += 1) {
+        if (len == decoded.len) return .{ .refused = .too_long };
+        if (encoded[at] == '%') {
+            if (encoded.len - at < 3 or !std.ascii.isHex(encoded[at + 1]) or !std.ascii.isHex(encoded[at + 2])) return .{ .refused = .escape };
+            decoded[len] = std.fmt.parseInt(u8, encoded[at + 1 .. at + 3], 16) catch unreachable;
+            at += 3;
+        } else {
+            decoded[len] = if (encoded[at] == '+') ' ' else encoded[at];
+            at += 1;
+        }
+    }
+    var start: u32 = 0;
+    var end: u32 = len;
+    while (start < end and decoded[start] == ' ') start += 1;
+    while (end > start and decoded[end - 1] == ' ') end -= 1;
+    if (end - start > search_max) return .{ .refused = .too_long };
+    for (decoded[start..end]) |byte| if (byte < 0x20 or byte > 0x7e) return .{ .refused = .refused_byte };
+    @memcpy(out[0 .. end - start], decoded[start..end]);
+    assert(end - start <= search_max);
+    assert(len <= encoded.len);
+    return .{ .ok = end - start };
+}
+
+/// Whether the model takes `digits` as a page.
+fn modelPage(digits: []const u8) ?u32 {
+    if (std.mem.eql(u8, digits, "0")) return 0;
+    if (digits.len == 0 or digits.len > 10 or digits[0] == '0') return null;
+    for (digits) |byte| if (!std.ascii.isDigit(byte)) return null;
+    const page = std.fmt.parseInt(u64, digits, 10) catch return null;
+    if (page > page_max) return null;
+    assert(digits.len <= 3); // The last page has three digits.
+    assert(std.math.log10_int(page) + 1 == digits.len);
+    return @intCast(page);
+}
+
+fn pageValue(random: std.Random, out: *[16]u8) []const u8 {
+    const text: []const u8 = switch (random.uintLessThan(u32, 6)) {
+        0 => "",
+        1 => "0",
+        2 => "01",
+        3 => "x1",
+        else => std.fmt.bufPrint(out, "{d}", .{random.uintAtMost(u32, page_max + 2)}) catch unreachable,
+    };
+    assert(text.len <= 3);
+    assert(text.len == 0 or text[0] != '-');
+    return text;
+}
+
+fn stepUsers(random: std.Random, counts: *Counts) Error!void {
+    var query: Builder = .{};
+    var name: Builder = .{};
+    var page_text: [16]u8 = undefined;
+    const has_name = random.boolean();
+    const has_page = random.boolean();
+    const twice = (has_name or has_page) and random.uintLessThan(u32, 16) == 0;
+    if (has_name) nameValue(random, &name);
+    const page = pageValue(random, &page_text);
+    if (random.boolean()) query.field("other", "1");
+    if (has_page) query.field("page", page);
+    if (has_name) query.field("name", name.slice());
+    if (twice and has_name) query.field("name", "a");
+    if (twice and !has_name) query.field("page", "a");
+    var want: Outcome = .accepted;
+    var search: [search_max]u8 = undefined;
+    var search_len: u32 = 0;
+    var page_want: u32 = 0;
+    if (twice) want = .twice;
+    if (want == .accepted and has_name) switch (modelSearch(name.slice(), &search)) {
+        .ok => |len| search_len = len,
+        .refused => |why| want = why,
+    };
+    if (want == .accepted and has_page) page_want = modelPage(page) orelse page: {
+        want = .page_invalid;
+        break :page 0;
+    };
+    const got = user_reads.parseUsersQuery(query.slice());
+    counts.outcomes[@backingInt(want)] += 1;
+    if (want != .accepted) {
+        if (got) |_| return mismatch("users", query.slice()) else |_| return;
+    }
+    assert(want == .accepted and search_len <= search_max);
+    const parsed = got catch return mismatch("users", query.slice());
+    if (parsed.page != page_want or !std.mem.eql(u8, parsed.search.slice(), search[0..search_len])) return mismatch("users", query.slice());
+    counts.longest = @max(counts.longest, search_len);
+    counts.empty += @intFromBool(has_name and search_len == 0);
+    counts.last_page += @intFromBool(page_want == page_max);
+}
+
+fn stepUser(random: std.Random, counts: *Counts) Error!void {
+    var query: Builder = .{};
+    var digits: [24]u8 = undefined;
+    const edge: u64 = std.math.maxInt(i64);
+    const id_text: []const u8 = switch (random.uintLessThan(u32, 6)) {
+        0 => "",
+        1 => "0",
+        2 => std.fmt.bufPrint(&digits, "0{d}", .{random.uintAtMost(u32, 9)}) catch unreachable,
+        3 => std.fmt.bufPrint(&digits, "{d}", .{edge - 1 + random.uintAtMost(u64, 2)}) catch unreachable,
+        else => std.fmt.bufPrint(&digits, "{d}", .{1 + random.uintAtMost(u32, 99)}) catch unreachable,
+    };
+    const present = random.uintLessThan(u32, 8) != 0;
+    const twice = present and random.uintLessThan(u32, 16) == 0;
+    if (random.boolean()) query.field("page", "1");
+    if (present) query.field("id", id_text);
+    if (twice) query.field("id", "5");
+    const plain = id_text.len > 0 and id_text[0] != '0';
+    const value: u64 = if (plain) std.fmt.parseInt(u64, id_text, 10) catch 0 else 0;
+    const accepted = present and !twice and value > 0 and value <= edge;
+    const got = user_reads.parseUserQuery(query.slice());
+    counts.ids[@intFromBool(!accepted)] += 1;
+    if (!accepted) {
+        if (got) |_| return mismatch("user", query.slice()) else |_| return;
+    }
+    assert(accepted and value > 0);
+    const id = got catch return mismatch("user", query.slice());
+    if (id != value) return mismatch("user", query.slice());
+}
+
+fn mismatch(comptime which: []const u8, query: []const u8) Error {
+    comptime assert(which.len > 0);
+    assert(query.len <= query_max);
+    std.debug.print("fuzz user_query: {s} query \"{s}\" disagrees with the model\n", .{ which, query });
+    return error.Mismatch;
+}
+
+fn reachedAll(counts: *const Counts) bool {
+    assert(counts.iterations == cc.constants.fuzz_iterations_max);
+    assert(counts.longest <= search_max);
+    for (counts.outcomes) |count| if (count == 0) return false;
+    return counts.longest == search_max and counts.empty > 0 and counts.last_page > 0 and counts.ids[0] > 0 and counts.ids[1] > 0;
+}
+
+pub fn run(seed: u64) Error!void {
+    var prng = std.Random.DefaultPrng.init(seed ^ 0x51ac_e0de_51ac_e0de);
+    const random = prng.random();
+    var counts: Counts = .{};
+    while (counts.iterations < cc.constants.fuzz_iterations_max) : (counts.iterations += 1) {
+        const result = if (random.boolean()) stepUsers(random, &counts) else stepUser(random, &counts);
+        result catch |err| {
+            std.debug.print("fuzz user_query: seed={d} failed at iteration {d}\n", .{ seed, counts.iterations });
+            return err;
+        };
+    }
+    assert(counts.iterations == cc.constants.fuzz_iterations_max);
+    std.debug.print("fuzz user_query: seed={d} outcomes={any} longest={d} empty={d} last page={d} ids={any}\n", .{
+        seed, counts.outcomes, counts.longest, counts.empty, counts.last_page, counts.ids,
+    });
+    if (!reachedAll(&counts)) return error.LimitMissed;
+}

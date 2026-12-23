@@ -25,8 +25,10 @@
 //!   The pages so far are the do-not-kick list (leave_list.zig) and the availability
 //!   overview (availability.zig), each viewed only after its audit entry is written, and
 //!   the groups pages (group_pages.zig) with their forms (group_forms.zig), whose changes
-//!   each write their own audit entry. A form's address is in the same table as the pages,
-//!   with its permission, so a form can't be posted by someone who can't open its page.
+//!   each write their own audit entry, and the users pages (user_pages.zig), which only
+//!   show; a person's page is viewed only after its audit entry naming them is written.
+//!   A form's address is in the same table as the pages, with its permission, so a form
+//!   can't be posted by someone who can't open its page.
 //!
 //! Limits (src/constants.zig):
 //!   admin_first_admins_max: characters the config may name.
@@ -43,8 +45,7 @@ pub const pages_max: u32 = constants.admin_pages_max;
 /// The admin space's path, and its menu's.
 pub const path = "/admin/";
 
-/// Something an admin page lets a person see or do. The pages that need the users
-/// permission come with a later slice.
+/// Something an admin page lets a person see or do.
 pub const Permission = enum(u8) {
     users,
     groups,
@@ -81,7 +82,9 @@ pub const pages: []const Page = &.{
     .{ .path = availability_path, .title = "Availability overview", .permission = .availability },
     .{ .path = "/admin/groups", .title = "Groups", .permission = .groups, .view = .groups },
     .{ .path = "/admin/requests", .title = "Waiting requests to join groups", .permission = .groups, .view = .requests },
+    .{ .path = "/admin/users", .title = "Users", .permission = .users, .view = .users },
     .{ .path = "/admin/group", .title = "Group", .permission = .groups, .view = .group, .menu = false },
+    .{ .path = "/admin/user", .title = "User", .permission = .users, .view = .user, .menu = false },
     .{ .path = "/admin/groups/create", .title = "Create a group", .permission = .groups, .form = .create, .menu = false },
     .{ .path = "/admin/group/edit", .title = "Edit a group", .permission = .groups, .form = .edit, .menu = false },
     .{ .path = "/admin/group/delete", .title = "Delete a group", .permission = .groups, .form = .delete, .menu = false },
@@ -98,6 +101,8 @@ pub const availability = @import("availability.zig");
 pub const group_reads = @import("group_reads.zig");
 pub const group_forms = @import("group_forms.zig");
 pub const group_pages = @import("group_pages.zig");
+pub const user_reads = @import("user_reads.zig");
+pub const user_pages = @import("user_pages.zig");
 
 comptime {
     assert(std.mem.eql(u8, pages[leave_list_page].path, leave_list_path));
@@ -347,6 +352,8 @@ test {
     _ = group_reads;
     _ = group_forms;
     _ = group_pages;
+    _ = user_reads;
+    _ = user_pages;
 }
 
 /// A table as later slices will fill it, with a page that names no permission.
@@ -495,6 +502,7 @@ test "admin: the groups pages are in the menu, their forms and the group's page 
     var forms_found: u32 = 0;
     for (pages, 0..) |page, at| {
         if (page.form == null and page.view == null) continue;
+        if (page.permission != .groups) continue;
         try testing.expect(opens(pages, @intCast(at), only_groups));
         var others: Permissions = .full;
         others.remove(.groups);
@@ -505,4 +513,25 @@ test "admin: the groups pages are in the menu, their forms and the group's page 
     try testing.expectEqual(@as(Target, null), try find(pages, "/admin/"));
     try testing.expect(isForm((try find(pages, "/admin/requests/decide")).?));
     try testing.expect(!isForm((try find(pages, "/admin/group")).?));
+}
+
+test "admin: the users list is in the menu, a person's page is not, and both need the users permission" {
+    var buffer: [menu_size_max]u8 = undefined;
+    var only_users: Permissions = .empty;
+    only_users.insert(.users);
+    const menu = try renderMenu(&buffer, pages, only_users);
+    try testing.expect(std.mem.find(u8, menu, "<ul>\n<li><a href=\"/admin/users\">Users</a></li>\n</ul>\n") != null);
+    try testing.expect(std.mem.find(u8, menu, "/admin/user\"") == null);
+    var others: Permissions = .full;
+    others.remove(.users);
+    for ([_][]const u8{ "/admin/users", "/admin/user" }) |page_path| {
+        const at = try find(pages, page_path);
+        try testing.expect(opens(pages, at, only_users));
+        try testing.expect(!opens(pages, at, others));
+        try testing.expect(!isForm(at.?));
+    }
+    // No users page takes a form: they only show.
+    for (pages) |page| try testing.expect(page.permission != .users or page.form == null);
+    const without = try renderMenu(&buffer, pages, others);
+    try testing.expect(std.mem.find(u8, without, "/admin/users") == null);
 }
