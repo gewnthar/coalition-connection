@@ -18,6 +18,7 @@ pub const request_size_max = constants.esi_request_size_max;
 pub const token_size_max = constants.esi_access_token_size_max;
 pub const ids_max = constants.esi_affiliation_ids_max;
 pub const pages_max = constants.esi_pages_max;
+pub const etag_size_max = constants.esi_etag_size_max;
 
 /// The largest ID ESI takes: its IDs are 32-bit signed.
 pub const id_max: u32 = std.math.maxInt(i32);
@@ -82,6 +83,9 @@ pub const ParamError = error{
     /// The body's IDs are missing, too many or out of range, or given to a route without
     /// a body.
     IdsInvalid,
+    /// The stored ETag is empty, too long, or holds a byte outside visible ASCII, or is
+    /// given to a route with a body.
+    EtagInvalid,
 };
 
 /// What a caller asks for, before it is checked.
@@ -91,10 +95,12 @@ pub const Params = struct {
     page: u16 = 0,
     ids: []const u32 = &.{},
     token: ?[]const u8 = null,
+    /// The ETag the caller stored from its last read, sent as If-None-Match.
+    etag: ?[]const u8 = null,
 };
 
-/// Checks every number and the token against the route's row, in the order of the error
-/// set: token, subject, page, IDs.
+/// Checks every number, the token and the ETag against the route's row, in the order of
+/// the error set: token, subject, page, IDs, ETag.
 pub fn check(params: Params) ParamError!void {
     const row = params.route.info();
     assert(row.before.len > 0);
@@ -110,6 +116,19 @@ pub fn check(params: Params) ParamError!void {
     for (params.ids) |id| {
         if (id == 0 or id > id_max) return error.IdsInvalid;
     }
+    if (params.etag) |etag| {
+        if (row.body or !etagValid(etag)) return error.EtagInvalid;
+    }
+}
+
+/// An ETag goes into a header line as it is, so it may hold no space, CR, LF or other
+/// control byte: only visible ASCII, which covers quotes and the weak prefix W/.
+pub fn etagValid(etag: []const u8) bool {
+    if (etag.len == 0 or etag.len > etag_size_max) return false;
+    for (etag) |byte| {
+        if (byte < 0x21 or byte > 0x7e) return false;
+    }
+    return true;
 }
 
 comptime {
@@ -131,6 +150,7 @@ const fixed_headers = host_line ++
     "X-Compatibility-Date: " ++ constants.esi_compatibility_date ++ "\r\n" ++
     "Accept: application/json\r\n";
 const auth_prefix = "Authorization: Bearer ";
+const etag_prefix = "If-None-Match: ";
 const body_headers = "Content-Type: application/json\r\nContent-Length: ";
 const closing = "Connection: close\r\n\r\n";
 const page_prefix = "?page=";
@@ -147,9 +167,10 @@ const worst_case: u32 = blk: {
     }
     const line = "POST ".len + longest_path + " HTTP/1.1\r\n".len;
     const auth = auth_prefix.len + token_size_max + 2;
+    const etag = etag_prefix.len + etag_size_max + 2;
     const body = 2 + ids_max * (id_digits_max + 1);
     const length = body_headers.len + id_digits_max + 2;
-    break :blk line + fixed_headers.len + auth + length + closing.len + body;
+    break :blk line + fixed_headers.len + auth + etag + length + closing.len + body;
 };
 
 comptime {
@@ -175,6 +196,11 @@ pub fn write(buffer: *[request_size_max]u8, params: Params) u32 {
     if (params.token) |token| {
         w.text(auth_prefix);
         w.text(token);
+        w.text("\r\n");
+    }
+    if (params.etag) |etag| {
+        w.text(etag_prefix);
+        w.text(etag);
         w.text("\r\n");
     }
     if (row.body) {
@@ -275,6 +301,26 @@ test "route: the largest request fits" {
     try testing.expect(length > ids_max * 11);
     const with_token = write(&static.buffer, .{ .route = .wallet_journal, .subject = id_max, .page = pages_max, .token = &static.token });
     try testing.expect(with_token > token_size_max);
+    const etag: [etag_size_max]u8 = @splat('e');
+    const with_etag = write(&static.buffer, .{ .route = .wallet_journal, .subject = id_max, .page = pages_max, .token = &static.token, .etag = &etag });
+    try testing.expectEqual(with_token + etag_prefix.len + etag_size_max + 2, with_etag);
+}
+
+test "route: a stored ETag goes as If-None-Match after the token" {
+    try expectWrite(.{ .route = .skills, .subject = 9, .token = "t", .etag = "W/\"ab-1\"" }, "GET /characters/9/skills/ HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\nIf-None-Match: W/\"ab-1\"\r\n" ++ closing);
+}
+
+test "route: a bad ETag is refused by name" {
+    const long: [etag_size_max + 1]u8 = @splat('e');
+    try testing.expectError(error.EtagInvalid, check(.{ .route = .ship, .subject = 1, .token = "t", .etag = "" }));
+    try testing.expectError(error.EtagInvalid, check(.{ .route = .ship, .subject = 1, .token = "t", .etag = &long }));
+    try testing.expectError(error.EtagInvalid, check(.{ .route = .ship, .subject = 1, .token = "t", .etag = "\"a\"\r\nX: y" }));
+    try testing.expectError(error.EtagInvalid, check(.{ .route = .ship, .subject = 1, .token = "t", .etag = "\"a b\"" }));
+    try testing.expectError(error.EtagInvalid, check(.{ .route = .ship, .subject = 1, .token = "t", .etag = "\"\x7f\"" }));
+    try testing.expectError(error.EtagInvalid, check(.{ .route = .affiliation, .ids = &.{1}, .etag = "\"a\"" }));
+    try check(.{ .route = .ship, .subject = 1, .token = "t", .etag = long[0..etag_size_max] });
+    try check(.{ .route = .ship, .subject = 1, .token = "t", .etag = "!~" });
 }
 
 test "route: every bad number or token is refused by name" {
@@ -311,6 +357,8 @@ test "route: checks run in the order the error set lists them" {
     try testing.expectError(error.SubjectInvalid, check(.{ .route = .wallet_journal, .token = "t" }));
     // Page and IDs both wrong: the page is named.
     try testing.expectError(error.PageInvalid, check(.{ .route = .wallet, .subject = 1, .page = 2, .ids = &.{1}, .token = "t" }));
+    // IDs and ETag both wrong: the IDs are named.
+    try testing.expectError(error.IdsInvalid, check(.{ .route = .affiliation, .etag = "" }));
 }
 
 test "route: digits counts every width" {

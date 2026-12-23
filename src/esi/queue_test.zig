@@ -419,3 +419,50 @@ test "queue: a 429 closes the bucket, and the request goes again once Retry-Afte
     try testing.expectEqual(@as(u8, 0), q.entries[static.fake.tags[1] & 0xffff].retries);
     q.checkInvariants();
 }
+
+fn stored(tag: u64, expires: i64, wall: i64) queue.Request {
+    var request = live(tag);
+    request.params.etag = "\"v1\"";
+    request.stored = .{ .expires = expires, .wall = wall };
+    return request;
+}
+
+test "queue: a stored copy not yet expired is refused at once, after the parameters and before a full queue" {
+    const q = fresh(0);
+    try testing.expectError(error.TooEarly, q.enqueue(stored(1, 1_000, 999), 0));
+    try testing.expectEqual(@as(u32, 0), q.open);
+    // Expires itself has passed: the request goes.
+    _ = try q.enqueue(stored(2, 1_000, 1_000), 0);
+    var bad = stored(3, 1_000, 0);
+    bad.params.etag = "";
+    try testing.expectError(error.EtagInvalid, q.enqueue(bad, 0));
+    for (1..queue.open_max) |tag| _ = try q.enqueue(background(tag), 0);
+    try testing.expectError(error.TooEarly, q.enqueue(stored(4, 1_000, 0), 0));
+    try testing.expectError(error.QueueFull, q.enqueue(stored(5, 1_000, 1_001), 0));
+    try testing.expectEqual(@as(u64, 2), q.counts.refused_early);
+    // A stored Expires more than a day ahead, or a far-off clock, is not believed.
+    try testing.expectError(error.QueueFull, q.enqueue(stored(6, 86_400 + 1, 0), 0));
+    try testing.expectError(error.TooEarly, q.enqueue(stored(7, 86_400, 0), 0));
+    try testing.expectError(error.QueueFull, q.enqueue(stored(8, std.math.maxInt(i64), std.math.minInt(i64)), 0));
+    try testing.expectEqual(@as(u64, 3), q.counts.refused_full);
+    q.checkInvariants();
+}
+
+test "queue: the stored ETag is written as If-None-Match, and a reused entry sends none" {
+    const q = fresh(2);
+    const first = try q.enqueue(stored(1, 0, 5), 0);
+    q.tick(1);
+    try testing.expect(std.mem.find(u8, static.fake.requests[0].bytes, "If-None-Match: \"v1\"\r\n") != null);
+    const not_modified = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\n\r\n";
+    q.onDone(static.fake.tags[0], static.fake.reply(0, not_modified), 2);
+    const got = q.nextAnswer().?;
+    const response = try got.result;
+    try testing.expectEqual(@as(u16, 304), response.status);
+    try testing.expectEqualStrings("\"v1\"", response.headers.etag.?);
+    q.release(first);
+    const second = try q.enqueue(live(2), 3);
+    try testing.expectEqual(first.index, second.index);
+    q.tick(4);
+    try testing.expect(std.mem.find(u8, static.fake.requests[1].bytes, "If-None-Match") == null);
+    q.checkInvariants();
+}
