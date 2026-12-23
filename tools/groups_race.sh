@@ -20,10 +20,12 @@ start=0.5
 
 # Runs the SQL on stdin in one session, statements first, printing only query results.
 session() {
+    # shellcheck disable=SC2086 # $PSQL is a command line, split into its words.
     { grep '^PREPARE ' "$sql"; cat; } | $psql -X -q -tA -v ON_ERROR_STOP=1
 }
 
 # The schema, once.
+# shellcheck disable=SC2086
 grep -v '^PREPARE ' "$sql" | $psql -X -q -v ON_ERROR_STOP=1 > /dev/null
 
 # A new person, and a group of kind $1; prints "person group admin".
@@ -44,6 +46,11 @@ SELECT (SELECT count(*) FROM group_members WHERE user_id = $1 AND group_id = $2)
 EOF
 }
 
+# $1 with :p, :g and :a replaced by the race's person, group and admin.
+bind() {
+    printf '%s\n' "$1" | sed "s/:p/$person/g; s/:g/$group/g; s/:a/$admin/g"
+}
+
 # $1 the race's name, $2 the group's kind, $3 SQL run before the race ("" for none), $4
 # the first session's SQL, $5 the second's, $6 the rows expected ("members requests").
 # In the SQL, :p is the person, :g the group and :a the admin.
@@ -53,7 +60,6 @@ race() {
     rest=${7#* }
     group=${rest%% *}
     admin=${rest#* }
-    bind() { printf '%s\n' "$1" | sed "s/:p/$person/g; s/:g/$group/g; s/:a/$admin/g"; }
     if [ -n "$3" ]; then bind "$3" | session > /dev/null; fi
     { bind "BEGIN; $4"; echo "SELECT pg_sleep($hold); COMMIT;"; } | session > /dev/null &
     first=$!
