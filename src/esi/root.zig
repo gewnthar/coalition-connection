@@ -20,10 +20,15 @@
 //!   esi_rate_limit_groups_max
 //!   esi_error_limit_floor
 //!   esi_retries_max
+//!   esi_etag_size_max
+//!   esi_expires_ahead_max_s
+//!   esi_expires_default_s
+//!   esi_page_reads_out_max
+//!   esi_page_restarts_max
 //!
-//! Status: the route table, the request queue (core 22) and the rate limits with retries
-//! (core 23 and core 24) are built, with no caller yet; caching and pages follow
-//! (docs/roadmap.md, core 25 and core 26).
+//! Status: the route table, the request queue (core 22), the rate limits with retries
+//! (core 23 and core 24), and unchanged answers with paged reads (core 25) are built,
+//! with no caller yet (docs/roadmap.md).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -34,6 +39,7 @@ pub const answer = @import("answer.zig");
 pub const queue = @import("queue.zig");
 pub const limits = @import("limits.zig");
 pub const cache = @import("cache.zig");
+pub const pages = @import("pages.zig");
 
 comptime {
     assert(constants.esi_error_limit_floor > 0);
@@ -46,5 +52,6 @@ test {
     _ = queue;
     _ = limits;
     _ = cache;
+    _ = pages;
     _ = @import("queue_test.zig");
 }
