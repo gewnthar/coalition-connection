@@ -132,10 +132,11 @@ Zig's standard library, which is safe with random nonces.
   each with its key ID. New and refreshed tokens are written under the current key. A
   bounded re-encrypt sweep moves at most a fixed number of token rows per tick from the
   previous key to the current one. The previous key is retired, and its check value
-  deleted, only when no token row uses it; the rotation step refuses to drop a key that any
+  deleted, only when no token row uses it, and a day after the rotation, when no queued
+  email can still be sealed under it; the rotation step refuses to drop a key that any
   token row still names.
-- **Every key in use must be present.** At startup the service counts token rows per key ID
-  with one grouped query, at most 256 result rows (one per `u8` key ID), parsed as outside
+- **Every key in use must be present.** At startup the service reads the key IDs token rows
+  and queued emails ([Email](#email)) use with one query, at most 256 result rows (one per `u8` key ID), parsed as outside
   data with named errors. It refuses to start, with a named error, when a key that token
   rows use is missing from the key file. Without this, a second rotation before the sweep
   finishes would strand rows.
@@ -252,6 +253,22 @@ and Amazon SES the fallback. Both sit behind one small mail interface, so switch
 setting and an adapter. The service's API key is a Podman secret, like the app's other
 secrets. A pilot's address is sealed at rest like their tokens, and leaders never see it:
 they send through the app.
+
+Decided 2026-12-22 (roadmap core 65, src/mail/). Email is off unless the config names a
+service. A caller queues a message (a kind fixed at compile time, a subject of at most 120
+bytes and a text of at most 8 KiB) in its own statement, beside whatever must not happen
+without it. The queue row holds the user, the kind, the tries, when to try next and when to
+give up (a day after queueing), an idempotency key, and the recipient, subject and text
+sealed as one blob with the token key, bound to the row's user and kind under a kind of its
+own, so a message never opens as a token. Limits hold in Postgres: 4,096 rows queued, 10
+emails a person a day, and the install's daily cap (300 by default). A sweep claims due
+rows with `FOR UPDATE SKIP LOCKED`, which counts the try and schedules the next (1, 5, 30
+and 120 minutes), and sends at most two at once through the outgoing pool, which logins
+share. Brevo remembers an idempotency key for fifteen minutes, so a try within that window
+of the key's first use sends the same key, and an answer that names a duplicate counts as
+sent. Queued rows are short-lived, so the re-encrypt sweep leaves them; the startup check
+counts their key IDs with the tokens', and a retired key has no queued row once a day has
+passed since the rotation.
 
 ## SRP skill checks
 

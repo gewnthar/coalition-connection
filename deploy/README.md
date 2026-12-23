@@ -21,6 +21,7 @@ This folder holds the units as they are written. The units need Podman 5.1 or la
 | `coalition-connection-ranges@.service` | Root system unit: refreshes Cloudflare's ranges for nginx and firewalld | `/etc/systemd/system/` | `coalition-connection-ranges@<user>.service` |
 | `coalition-connection-ranges@.timer` | Starts the refresh once a day | `/etc/systemd/system/` | `coalition-connection-ranges@<user>.timer` |
 | `ranges-install.sh` | The refresh's root step: installs the checked files and reloads | `/usr/local/libexec/coalition-connection/ranges-install` | - |
+| `mail/mail.conf` | A drop-in for the server's unit that mounts the mail service's API key, only with email on ([Email](#email)) | `~/.config/containers/systemd/coalition-connection.container.d/` | - |
 | `check-host.sh` | Checks the host is ready before the units go in; changes nothing | - (run from this folder) | - |
 | `ci/` | Fixtures for CI only: never installed | - | - |
 
@@ -202,6 +203,33 @@ CI builds the image, checks it holds only the binary, and starts it as the unit 
 under Docker's default seccomp profile (`ci/check-image.sh`): it must log the epoll
 fallback, answer nginx's user on its socket, refuse the connect to a user outside its
 group, and stop with 0. It also runs Quadlet's dry run on the unit.
+
+## Email
+
+Email is off in the default install: nothing is queued, no page offers it, and the unit
+needs no mail secret. The app sends mail only through Brevo's HTTPS API, at most 300 a day
+unless the config says otherwise (Brevo's free plan). To turn it on, as the service user:
+
+1. Make a Brevo account, verify the sender's address (or its domain) there, and create an
+   API key for its transactional email API.
+2. Store the key as a Podman secret, and install the drop-in that mounts it:
+
+   ```sh
+   # Paste the key at the prompt: it is not echoed, nor kept in the shell's history.
+   IFS= read -rs key && printf '%s' "$key" | podman secret create coalition-connection-mail-api-key - && unset key
+   mkdir -p ~/.config/containers/systemd/coalition-connection.container.d
+   cp deploy/mail/mail.conf ~/.config/containers/systemd/coalition-connection.container.d/
+   ```
+
+3. Add the mail fields to the config ([docs/config.example.zon](../docs/config.example.zon)
+   shows them): `mail_service = "brevo"`, the sender's address and name, the key's file,
+   `/run/secrets/mail-api-key`, and, if your plan allows more, `mail_daily_max`.
+4. `systemctl --user daemon-reload`, then restart `coalition-connection.service`.
+
+`check-host.sh` checks the secret exists once the drop-in is beside the units. The app
+stops at startup, naming why, when the key file is missing, readable by others or not a
+key. When Brevo refuses the key, the app logs it and pauses sending for an hour; queued
+messages wait and are given up a day after they were queued.
 
 ## The SELinux smoke test
 

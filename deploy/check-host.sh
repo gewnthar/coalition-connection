@@ -7,7 +7,8 @@
 #   check-host.sh <service user> [units directory]
 #
 # Run it as root. The units directory (by default the one this script is in) holds the
-# .container units; the Podman secrets their Secret= lines name must exist for the service
+# .container units; the Podman secrets their Secret= lines name, and their drop-ins' (the
+# email drop-in, deploy/mail/mail.conf, once installed there), must exist for the service
 # user, and the host's CA bundle, which the app's unit copies on every start, must exist,
 # as must Postgres's init script in the user's config. Each failed check prints what is
 # wrong and the command that fixes it. Every check
@@ -290,9 +291,10 @@ check_subids() {
         "usermod $2 $start-$((start + subid_range_size - 1)) $user"
 }
 
-# The secrets the units' Secret= lines name, one per line, each once.
+# The secrets the units' Secret= lines name, one per line, each once: the units' own and
+# their drop-ins', such as the email drop-in when it is installed beside them.
 secret_names() {
-    for unit in "$units"/*.container; do
+    for unit in "$units"/*.container "$units"/*.container.d/*.conf; do
         [ -f "$unit" ] || continue
         sed -n 's/^[[:space:]]*Secret=\([^,[:space:]]*\).*/\1/p' "$unit"
     done | sort -u

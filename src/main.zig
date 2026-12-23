@@ -226,7 +226,7 @@ pub const OutboundError = error{
     /// The wall clock couldn't be read, so a token's expiry couldn't be checked.
     ClockUnavailable,
 } || cc.secret_file.Error || cc.valkey.driver.PasswordError || cc.pg.driver.PasswordError || tls.LoadFileError ||
-    cc.net.pool.StartError || cc.live.login.SettingsError || cc.tokens.keys.LoadError;
+    cc.net.pool.StartError || cc.live.login.SettingsError || cc.tokens.keys.LoadError || cc.mail.brevo.SettingsError;
 
 /// Everything setting up the secrets, the outgoing pool, the connection table, the
 /// listener, the I/O type, the server loop and the login routes can fail with, and the
@@ -478,6 +478,10 @@ const Outbound = struct {
     pool: Pool,
     cache: cc.sso.keys.Cache,
     outgoing: Outgoing,
+    /// Email, when the config names a service: the API key and the sender, and each mail
+    /// request slot's buffers; null with email off.
+    mail_settings: cc.mail.brevo.Settings,
+    mail_buffers: ?*[cc.mail.sender.requests_max]cc.mail.sender.Buffers,
 
     /// Reads and checks both secrets and the login's settings, reads the CA bundle and
     /// starts the workers, during startup. Logs each failure by name and path, never a
@@ -513,6 +517,8 @@ const Outbound = struct {
             return err;
         };
         errdefer self.token_keys.wipe();
+        try self.openMail(&config.mail);
+        errdefer self.closeMail();
         try self.loadTrust(startup, config.ca_bundle_file.path());
         errdefer self.trust.bundle.deinit(self.gpa);
         self.fetchers = self.gpa.create([cc.net.pool.workers_max]tls.Fetcher) catch |err| {
@@ -530,6 +536,44 @@ const Outbound = struct {
         self.outgoing = .{ .pool = &self.pool, .cache = &self.cache };
         self.bytes = startup.bytes_live;
         assert(self.bytes > 0);
+    }
+
+    /// With email on, reads and checks the API key with the sender, and takes the mail
+    /// request slots' buffers; with it off, takes nothing. The key file's bytes are wiped
+    /// once copied into the settings.
+    fn openMail(self: *Outbound, settings: *const cc.config.Mail) OutboundError!void {
+        assert(settings.daily_max > 0);
+        self.mail_settings = .{};
+        self.mail_buffers = null;
+        if (settings.service == .none) return;
+        assert(settings.service == .brevo);
+        var key_bytes: [cc.secret_file.size_max]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key_bytes);
+        const file = &settings.api_key_file.?;
+        const key = try readSecret("mail API key", file, &key_bytes);
+        self.mail_settings.init(key, settings.senderAddress(), settings.senderName()) catch |err| {
+            std.log.err("mail API key {s} or sender: {t}", .{ file.path(), err });
+            return err;
+        };
+        errdefer self.mail_settings.wipe();
+        self.mail_buffers = self.gpa.create([cc.mail.sender.requests_max]cc.mail.sender.Buffers) catch |err| {
+            std.log.err("mail request buffers: {t}", .{err});
+            return err;
+        };
+        assert(self.mail_settings.api_key_len > 0);
+    }
+
+    /// Wipes the API key and frees the mail buffers, wiped first: what `openMail` took.
+    fn closeMail(self: *Outbound) void {
+        assert(self.mail_settings.api_key_len <= cc.mail.brevo.api_key_size_max);
+        // Buffers are taken only once a key was read.
+        assert(self.mail_buffers == null or self.mail_settings.api_key_len > 0);
+        if (self.mail_buffers) |buffers| {
+            std.crypto.secureZero(u8, std.mem.asBytes(buffers));
+            self.gpa.destroy(buffers);
+        }
+        self.mail_buffers = null;
+        self.mail_settings.wipe();
     }
 
     /// Reads the CA bundle at `path`, refusing one that takes more than
@@ -563,6 +607,7 @@ const Outbound = struct {
         assert(self.trust.bundle.map.count() > 0);
         assert(!self.cache.fetching);
         self.pool.stopWorkers();
+        self.closeMail();
         self.gpa.destroy(self.fetchers);
         self.trust.bundle.deinit(self.gpa);
         std.crypto.secureZero(u8, &self.eve_secret_bytes);
@@ -721,6 +766,7 @@ fn Serving(comptime IO: type) type {
         const Login = Server.Login;
         const Migrator = cc.pg.migrate.Migrator(&cc.pg.migrate.schema);
         const Sweep = cc.tokens.sweep.Sweep(IO);
+        const Mail = cc.mail.Sender(IO, Outgoing);
         const name = if (IO == Real) "io_uring ring" else "epoll";
 
         /// The one instance. Each server process serves once, on one of the two types.
@@ -743,6 +789,9 @@ fn Serving(comptime IO: type) type {
         token_check: cc.tokens.check.Job,
         /// The re-encrypt sweep, which submits jobs while serving beside the login's.
         sweep: Sweep,
+        /// The mail sweep, beside it, when the config turns email on (`mail_on`).
+        mail: Mail,
+        mail_on: bool,
 
         /// Sets up the components (`open`), ends startup, checks the listener and says the
         /// server is ready, then serves until a stop and stops in order. A failed setup
@@ -776,7 +825,11 @@ fn Serving(comptime IO: type) type {
             // tokens through the same driver.
             self.login.attachStorage(&self.storage, &outbound.token_keys);
             self.sweep = .init(&self.io, &outbound.token_keys, self.io.now());
-            self.server.attachStorageJobs(self.sweep.jobs());
+            self.mail_on = outbound.mail_buffers != null;
+            if (outbound.mail_buffers) |buffers| {
+                self.mail = .init(&outbound.token_keys, &outbound.mail_settings, config.mail.daily_max, &outbound.outgoing, buffers, self.io.now());
+            }
+            self.server.attachStorageJobs(self.storageJobs());
             announceReady(self.listener.socket, self.listener.path()) catch |err| {
                 try self.closeUnserved(startup, stop);
                 return err;
@@ -786,6 +839,32 @@ fn Serving(comptime IO: type) type {
             self.close(startup);
             // Only the outgoing side is left, for `serve` to close.
             assert(startup.bytes_live == outbound.bytes);
+        }
+
+        /// The hooks for what submits Postgres jobs while serving: the token sweep, and the
+        /// mail sweep when email is on. Each job goes back to its owner by its tag.
+        fn storageJobs(self: *Self) cc.pg.driver.Jobs(IO) {
+            assert(self.sweep.state != .running);
+            assert(!self.mail_on or !self.mail.running);
+            return .{ .context = self, .tick = tickJobs, .done = doneJobs };
+        }
+
+        fn tickJobs(context: *anyopaque, storage: *Server.Storage, now: u64) void {
+            const self: *Self = @ptrCast(@alignCast(context));
+            assert(storage.io == &self.io);
+            self.sweep.tick(storage, now);
+            if (self.mail_on) self.mail.tick(storage, now);
+        }
+
+        fn doneJobs(context: *anyopaque, done: cc.pg.driver.Done, now: u64) void {
+            const self: *Self = @ptrCast(@alignCast(context));
+            assert(done.tag == cc.tokens.sweep.job_tag or done.tag == cc.mail.sender.job_tag);
+            if (done.tag == cc.tokens.sweep.job_tag) {
+                self.sweep.onDone(done, now);
+            } else {
+                assert(self.mail_on);
+                self.mail.onDone(done, now);
+            }
         }
 
         /// Sets up the table sized from the config's `connections_max` (the limit the

@@ -16,6 +16,10 @@
 //! from the ready queue), so a flood of logins can't keep the keys from loading, and the
 //! ready queue, which holds every open request, can never overflow.
 //!
+//! Mail requests (src/mail/sender.zig) share the pool with logins but have their own small
+//! ready queue, taken with `nextMailDone`, and at most `mail_requests_max` of them are open
+//! at once, so a slow mail service holds at most that many workers.
+//!
 //! Inputs:
 //!   The monotonic time; requests with their tags; the pool's completions.
 //!
@@ -25,7 +29,7 @@
 //!   a result whose waiter has gone (a closed connection), so no result stays open.
 //!
 //! Limits (src/constants.zig):
-//!   outgoing_requests_max.
+//!   outgoing_requests_max, mail_requests_max.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -35,12 +39,15 @@ const tls = @import("../net/tls.zig");
 const keys = @import("../sso/keys.zig");
 
 pub const requests_max = constants.outgoing_requests_max;
+pub const mail_requests_max = constants.mail_requests_max;
 
 comptime {
     // One slot for the key fetch and at least one for everything else.
     assert(requests_max >= 2);
     // The ready queue holds every request the pool can run but the kept slot.
     assert(requests_max == pool_type.requests_max);
+    // Mail never takes the last slot before the key fetch's.
+    assert(mail_requests_max >= 1 and mail_requests_max < requests_max - 1);
 }
 
 pub const SubmitError = pool_type.SubmitError;
@@ -56,6 +63,7 @@ const Owner = union(enum) {
     free,
     keys,
     request: u64,
+    mail: u64,
 };
 
 pub fn Outgoing(comptime Pool: type) type {
@@ -71,6 +79,11 @@ pub fn Outgoing(comptime Pool: type) type {
         ready: [requests_max]Done = undefined,
         ready_head: u32 = 0,
         ready_count: u32 = 0,
+        /// Mail requests submitted and not yet taken by `nextMailDone`, and their results
+        /// waiting, oldest first.
+        mail_open: u32 = 0,
+        mail_ready: [mail_requests_max]Done = undefined,
+        mail_ready_count: u32 = 0,
         /// `stopKeys` ran: no key fetch starts again, so a stopping server isn't kept up by
         /// fetches that each start as the last one ends.
         keys_stopped: bool = false,
@@ -83,14 +96,40 @@ pub fn Outgoing(comptime Pool: type) type {
         /// Hands a request to the pool; its result comes back from `nextDone` under `tag`.
         /// `request.bytes` and `request.response` must stay valid until then.
         pub fn submit(self: *Self, tag: u64, request: tls.Request) SubmitError!void {
-            assert(self.open < requests_max);
+            assert(self.open + self.mail_open < requests_max);
             assert(self.ready_count <= self.open);
-            if (self.open == requests_max - 1) return error.PoolFull;
+            if (self.open + self.mail_open == requests_max - 1) return error.PoolFull;
             const slot = try self.pool.submit(request);
             assert(slot < requests_max);
             assert(self.owners[slot] == .free);
             self.owners[slot] = .{ .request = tag };
             self.open += 1;
+        }
+
+        /// Hands a mail request to the pool; its result comes back from `nextMailDone`
+        /// under `tag`. Refused with `error.PoolFull` while `mail_requests_max` are open.
+        pub fn submitMail(self: *Self, tag: u64, request: tls.Request) SubmitError!void {
+            assert(self.mail_open <= mail_requests_max);
+            assert(self.mail_ready_count <= self.mail_open);
+            if (self.mail_open == mail_requests_max) return error.PoolFull;
+            if (self.open + self.mail_open == requests_max - 1) return error.PoolFull;
+            const slot = try self.pool.submit(request);
+            assert(slot < requests_max);
+            assert(self.owners[slot] == .free);
+            self.owners[slot] = .{ .mail = tag };
+            self.mail_open += 1;
+        }
+
+        /// Takes the oldest mail result waiting, or null when none is.
+        pub fn nextMailDone(self: *Self) ?Done {
+            assert(self.mail_ready_count <= self.mail_open);
+            if (self.mail_ready_count == 0) return null;
+            const done = self.mail_ready[0];
+            self.mail_ready_count -= 1;
+            @memmove(self.mail_ready[0..self.mail_ready_count], self.mail_ready[1 .. self.mail_ready_count + 1]);
+            self.mail_open -= 1;
+            assert(self.mail_ready_count <= self.mail_open);
+            return done;
         }
 
         /// Takes the oldest result waiting, or null when none is.
@@ -147,6 +186,11 @@ pub fn Outgoing(comptime Pool: type) type {
                     self.ready[at] = .{ .tag = tag, .result = completion.result };
                     self.ready_count += 1;
                 },
+                .mail => |tag| {
+                    assert(self.mail_ready_count < self.mail_open);
+                    self.mail_ready[self.mail_ready_count] = .{ .tag = tag, .result = completion.result };
+                    self.mail_ready_count += 1;
+                },
             }
         }
 
@@ -170,15 +214,19 @@ pub fn Outgoing(comptime Pool: type) type {
         /// Checks the owners against the counts. Tests and the simulator call it.
         pub fn checkInvariants(self: *const Self) void {
             var requests: u32 = 0;
+            var mails: u32 = 0;
             var fetches: u32 = 0;
             for (self.owners) |owner| switch (owner) {
                 .free => {},
                 .keys => fetches += 1,
                 .request => requests += 1,
+                .mail => mails += 1,
             };
             assert(fetches == @intFromBool(self.cache.fetching));
             assert(requests + self.ready_count == self.open);
-            assert(self.open < requests_max);
+            assert(mails + self.mail_ready_count == self.mail_open);
+            assert(self.mail_open <= mail_requests_max);
+            assert(self.open + self.mail_open < requests_max);
         }
     };
 }
@@ -337,4 +385,36 @@ test "outgoing: after stopKeys no key fetch starts, and the one in flight still 
     outgoing.tick(later * 3);
     try testing.expect(!cache.fetching);
     try testing.expectEqual(@as(u32, 0), pool.held_count);
+}
+
+test "outgoing: mail has its own results and at most its share of the pool" {
+    var pool: HeldPool = .{};
+    var cache: keys.Cache = .{};
+    var outgoing: Outgoing(HeldPool) = .{ .pool = &pool, .cache = &cache };
+    var response: [1]u8 = undefined;
+    for (0..mail_requests_max) |tag| try outgoing.submitMail(100 + tag, .{ .host = .brevo, .bytes = "m", .response = &response });
+    try testing.expectError(error.PoolFull, outgoing.submitMail(199, .{ .host = .brevo, .bytes = "m", .response = &response }));
+    // Logins still get every slot but the key fetch's and the mail's.
+    for (0..requests_max - 1 - mail_requests_max) |tag| try outgoing.submit(tag, .{ .host = .login, .bytes = "x", .response = &response });
+    try testing.expectError(error.PoolFull, outgoing.submit(99, .{ .host = .login, .bytes = "x", .response = &response }));
+    outgoing.tick(0);
+    outgoing.checkInvariants();
+    try testing.expect(cache.fetching);
+    // Results go to their own queues: mail never reaches the login's, nor the login's mail's.
+    pool.released = mail_requests_max;
+    outgoing.tick(1);
+    outgoing.checkInvariants();
+    try testing.expectEqual(@as(u32, mail_requests_max), outgoing.mail_ready_count);
+    try testing.expectEqual(@as(u32, 0), outgoing.ready_count);
+    try testing.expectEqual(@as(?Done, null), outgoing.nextDone());
+    try testing.expectEqual(@as(u64, 100), outgoing.nextMailDone().?.tag);
+    try testing.expectEqual(@as(u64, 101), outgoing.nextMailDone().?.tag);
+    try testing.expectEqual(@as(?Done, null), outgoing.nextMailDone());
+    outgoing.checkInvariants();
+    // Taken mail results free their slots for anyone; the key fetch's slot stays kept.
+    try outgoing.submitMail(102, .{ .host = .brevo, .bytes = "m", .response = &response });
+    try outgoing.submit(98, .{ .host = .login, .bytes = "x", .response = &response });
+    outgoing.checkInvariants();
+    try testing.expectError(error.PoolFull, outgoing.submit(97, .{ .host = .login, .bytes = "x", .response = &response }));
+    try testing.expectError(error.PoolFull, outgoing.submitMail(103, .{ .host = .brevo, .bytes = "m", .response = &response }));
 }

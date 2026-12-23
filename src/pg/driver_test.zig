@@ -256,18 +256,18 @@ test "postgres driver: the migrator runs as a job and brings the schema to the b
     try testing.expectEqual(Migrator.version_latest, f.schema);
 }
 
-test "postgres driver: a schema one step behind, as the leave columns left it, runs only the groups' step" {
+test "postgres driver: a schema one step behind, as the groups left it, runs only the mail queue's step" {
     const Migrator = migrate.Migrator(&migrate.schema);
-    // The newest step is the groups' tables, on top of the leave columns' version 7.
-    const groups = migrate.schema[migrate.schema.len - 1];
-    try testing.expectEqual(@as(u32, 8), groups.version);
-    try testing.expectEqualStrings(@import("../storage/groups.zig").schema_sql, groups.sql);
-    try testing.expectEqualStrings(@import("../users/leave.zig").schema_sql, migrate.schema[migrate.schema.len - 2].sql);
+    // The newest step is the mail queue's, on top of the groups' version 8.
+    const mail = migrate.schema[migrate.schema.len - 1];
+    try testing.expectEqual(@as(u32, 9), mail.version);
+    try testing.expectEqualStrings(@import("../mail/queue.zig").schema_sql, mail.sql);
+    try testing.expectEqualStrings(@import("../storage/groups.zig").schema_sql, migrate.schema[migrate.schema.len - 2].sql);
     var f: Fixture = undefined;
     try f.setUp(1);
     defer f.tearDown();
     try f.logIn(0);
-    f.schema = groups.version - 1;
+    f.schema = mail.version - 1;
     var job: driver_type.MigrationExchange(Migrator) = .{};
     try f.driver.submitTimed(1, job.exchange(), 0, 40);
     f.driver.tick(0);
@@ -275,8 +275,8 @@ test "postgres driver: a schema one step behind, as the leave columns left it, r
     var rounds: u32 = 0;
     while (f.driver.nextDone() == null and rounds < 2 + Migrator.version_latest) : (rounds += 1) _ = try f.serve(1);
     try testing.expectEqual(@as(u32, 3), rounds);
-    try testing.expectEqual(@as(?u32, groups.version), job.version);
-    try testing.expectEqual(groups.version, f.schema);
+    try testing.expectEqual(@as(?u32, mail.version), job.version);
+    try testing.expectEqual(mail.version, f.schema);
 }
 
 test "postgres driver: a migration that finds an applied step changed fails, naming the step" {

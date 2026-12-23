@@ -1,7 +1,9 @@
-//! The hosts the app may call out to (roadmap core 7): EVE's, and nothing else.
+//! The hosts the app may call out to (roadmap core 7 and core 65): EVE's, and the mail
+//! service's, and nothing else.
 //!
 //! A request names its host by this enum, never by a string, so no input can point an
 //! outgoing connection anywhere else. The certificate must be issued for the same name.
+//! Every host is added on purpose: the compile-time check below lists the exact names.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -11,30 +13,35 @@ pub const Host = enum {
     login,
     /// ESI, EVE's API.
     esi,
+    /// Brevo's HTTPS API, which sends the app's email (src/mail/).
+    brevo,
 
     pub fn name(host: Host) []const u8 {
         const text = switch (host) {
             .login => "login.eveonline.com",
             .esi => "esi.evetech.net",
+            .brevo => "api.brevo.com",
         };
         return text;
     }
 };
 
+/// The allow list itself, name by name. A new host is added here and to `Host` together.
+const allowed = [_][]const u8{ "login.eveonline.com", "esi.evetech.net", "api.brevo.com" };
+
 comptime {
-    // The allow list itself: every name is under one of EVE's domains.
-    for (std.enums.values(Host)) |host| {
-        const text = host.name();
-        assert(std.mem.endsWith(u8, text, ".eveonline.com") or std.mem.endsWith(u8, text, ".evetech.net"));
+    assert(std.enums.values(Host).len == allowed.len);
+    for (std.enums.values(Host), allowed) |host, text| {
+        assert(std.mem.eql(u8, host.name(), text));
     }
 }
 
-test "hosts: every host is one of EVE's" {
-    for (std.enums.values(Host)) |host| {
-        const text = host.name();
-        try std.testing.expect(std.mem.endsWith(u8, text, ".eveonline.com") or
-            std.mem.endsWith(u8, text, ".evetech.net"));
+test "hosts: every host is one of the exact names allowed" {
+    try std.testing.expectEqual(allowed.len, std.enums.values(Host).len);
+    for (std.enums.values(Host), allowed) |host, text| {
+        try std.testing.expectEqualStrings(text, host.name());
     }
     try std.testing.expectEqualStrings("login.eveonline.com", Host.login.name());
     try std.testing.expectEqualStrings("esi.evetech.net", Host.esi.name());
+    try std.testing.expectEqualStrings("api.brevo.com", Host.brevo.name());
 }
