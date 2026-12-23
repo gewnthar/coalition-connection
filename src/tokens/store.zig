@@ -113,6 +113,39 @@ pub const Reseal = query.Statement(
     &.{.int8},
 );
 
+/// A row's `stored_at` in whole microseconds, as `int8`: what a login or a refresh last set
+/// it to. The re-encrypt sweep leaves it, so it names the token a row holds, not its
+/// sealing. Postgres keeps microseconds, and `extract` answers in exact numeric.
+const stored_at_us = "(extract(epoch FROM stored_at) * 1000000)::int8";
+
+/// A character's sealed token, and its `stored_at` in microseconds: the five columns in
+/// `decodeSealed`'s order, then the int8. No row when none is stored.
+pub const Read = query.Statement(
+    "SELECT version, key_id, nonce, tag, ciphertext, " ++ stored_at_us ++
+        " FROM esi_tokens WHERE character_id = $1",
+    &.{.int8},
+    &.{ .int2, .int2, .bytea, .bytea, .bytea, .int8 },
+);
+
+/// A refreshed token, sealed, written only while the row still holds the token it was read
+/// with (`stored_at` $7, as `Read` returned it), so a login's token stored since is never
+/// overwritten. Returns the character's ID when the row was written.
+pub const Refreshed = query.Statement(
+    "UPDATE esi_tokens SET version = $2, key_id = $3, nonce = $4, tag = $5, ciphertext = $6, " ++
+        "stored_at = now() WHERE character_id = $1 AND " ++ stored_at_us ++ " = $7 RETURNING character_id",
+    &.{ .int8, .int2, .int2, .bytea, .bytea, .bytea, .int8 },
+    &.{.int8},
+);
+
+/// A refused token's row, deleted only while it still holds the token it was read with
+/// (`stored_at` $2), so a login's token stored since is never deleted with it. Returns the
+/// character's ID when the row went.
+pub const Forget = query.Statement(
+    "DELETE FROM esi_tokens WHERE character_id = $1 AND " ++ stored_at_us ++ " = $2 RETURNING character_id",
+    &.{ .int8, .int8 },
+    &.{.int8},
+);
+
 pub const RowError = error{
     /// A field read back that is null or not a value of its column's type.
     RowInvalid,
@@ -202,6 +235,30 @@ pub fn resealParameters(character_id: u64, sealed: *const seal.Sealed, old_nonce
     };
 }
 
+/// The values for `Refreshed`: the character, its new sealed token, and the row's
+/// `stored_at` as read.
+pub fn refreshedParameters(character_id: u64, sealed: *const seal.Sealed, stored_at: i64) Refreshed.Parameters {
+    assert(character_id > 0 and character_id <= std.math.maxInt(i64));
+    assert(sealed.len > 0 and sealed.len <= seal.token_size_max);
+    return .{
+        .{ .int8 = @intCast(character_id) },
+        .{ .int2 = sealed.version },
+        .{ .int2 = sealed.key_id },
+        .{ .bytea = &sealed.nonce },
+        .{ .bytea = &sealed.tag },
+        .{ .bytea = sealed.ciphertextSlice() },
+        .{ .int8 = stored_at },
+    };
+}
+
+/// The values for `Forget`: the character, and the row's `stored_at` as read.
+pub fn forgetParameters(character_id: u64, stored_at: i64) Forget.Parameters {
+    assert(character_id > 0 and character_id <= std.math.maxInt(i64));
+    const parameters: Forget.Parameters = .{ .{ .int8 = @intCast(character_id) }, .{ .int8 = stored_at } };
+    assert(parameters[0].?.int8 > 0);
+    return parameters;
+}
+
 // ---- Tests -------------------------------------------------------------------------------
 
 const testing = std.testing;
@@ -261,7 +318,7 @@ test "parameters: each statement's values, written as an extended query" {
         .ciphertext = @splat(0xcc),
         .len = 5,
     };
-    var buffer: [2048]u8 = undefined;
+    var buffer: [4096]u8 = undefined;
     var writer: wire.Writer = .init(&buffer);
     const check = insertCheckParameters(&sealed);
     try testing.expectEqual(@as(i16, 3), check[0].?.int2);
@@ -278,6 +335,17 @@ test "parameters: each statement's values, written as an extended query" {
     try testing.expectEqual(@as(i64, 9), moved[0].?.int8);
     try testing.expectEqualSlices(u8, &old, moved[6].?.bytea);
     _ = try query.startExtended(&writer, Reseal, &moved);
+    const refreshed = refreshedParameters(9, &sealed, 1_765_000_000_123_456);
+    try testing.expectEqual(@as(i64, 9), refreshed[0].?.int8);
+    try testing.expectEqual(@as(usize, 5), refreshed[5].?.bytea.len);
+    try testing.expectEqual(@as(i64, 1_765_000_000_123_456), refreshed[6].?.int8);
+    _ = try query.startExtended(&writer, Refreshed, &refreshed);
+    const forget = forgetParameters(9, -1);
+    try testing.expectEqual(@as(i64, 9), forget[0].?.int8);
+    try testing.expectEqual(@as(i64, -1), forget[1].?.int8);
+    _ = try query.startExtended(&writer, Forget, &forget);
+    const read: Read.Parameters = .{.{ .int8 = 9 }};
+    _ = try query.startExtended(&writer, Read, &read);
     const batch: SweepBatch.Parameters = .{ .{ .int2 = 3 }, .{ .int8 = 0 } };
     _ = try query.startExtended(&writer, SweepBatch, &batch);
 }
@@ -289,6 +357,16 @@ test "schema: the table checks match the sealed row's sizes" {
     try testing.expect(std.mem.find(u8, schema_sql, "ON DELETE CASCADE") != null);
     try testing.expect(std.mem.find(u8, SweepBatch.text, "LIMIT 32") != null);
     try testing.expect(std.mem.find(u8, SweepBatch.text, "WHERE key_id = $1 AND character_id > $2 ") != null);
+    // A refresh writes or deletes only the token it read, never one a login stored since,
+    // and its own write sets the time the next refresh reads.
+    const condition = "WHERE character_id = $1 AND (extract(epoch FROM stored_at) * 1000000)::int8 = ";
+    try testing.expect(std.mem.find(u8, Forget.text, condition ++ "$2 RETURNING") != null);
+    try testing.expect(std.mem.find(u8, Refreshed.text, condition ++ "$7 RETURNING") != null);
+    try testing.expect(std.mem.find(u8, Refreshed.text, "stored_at = now()") != null);
+    try testing.expect(std.mem.find(u8, Store.text, "stored_at = now()") != null);
+    // The sweep moves a row without touching the time, so a refresh in flight still lands.
+    try testing.expect(std.mem.find(u8, Reseal.text, "stored_at") == null);
+    try testing.expect(std.mem.startsWith(u8, Read.text, "SELECT version, key_id, nonce, tag, ciphertext, (extract"));
     // Both reads return the sealed columns in `decodeSealed`'s order.
     try testing.expect(std.mem.startsWith(u8, Checks.text, "SELECT version, key_id, nonce, tag, ciphertext "));
     try testing.expect(std.mem.startsWith(u8, SweepBatch.text, "SELECT character_id, version, key_id, nonce, tag, ciphertext "));

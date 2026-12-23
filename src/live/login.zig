@@ -191,7 +191,7 @@ const outgoing_type = @import("outgoing.zig");
 const authorize = @import("../sso/authorize.zig");
 const keys = @import("../sso/keys.zig");
 const jwt = @import("../sso/jwt.zig");
-const json = @import("../sso/json.zig");
+const token_endpoint = @import("../sso/token_endpoint.zig");
 const reply = @import("../net/reply.zig");
 const tls = @import("../net/tls.zig");
 const driver_type = @import("../valkey/driver.zig");
@@ -277,19 +277,9 @@ const index_bits = 16;
 const index_mask: u64 = std.math.maxInt(u16);
 const serial_max: u64 = std.math.maxInt(u48);
 
-/// Bytes of the Basic authorization's value: "Basic " and base64 of "id:secret".
-const basic_size_max = "Basic ".len +
-    std.base64.standard.Encoder.calcSize(constants.sso_client_id_size_max + 1 + secret_size_max);
-
-/// The exchange's request up to its Authorization value, and from there up to the length.
-const exchange_head = "POST /v2/oauth/token HTTP/1.1\r\n" ++
-    "Host: login.eveonline.com\r\n" ++
-    "Authorization: ";
-const exchange_fields = "\r\nContent-Type: application/x-www-form-urlencoded\r\n" ++
-    "Accept: application/json\r\n" ++
-    "User-Agent: coalition-connection\r\n" ++
-    "Connection: close\r\n" ++
-    "Content-Length: ";
+const basic_size_max = token_endpoint.basic_size_max;
+const exchange_head = token_endpoint.head;
+const exchange_fields = token_endpoint.fields;
 const form_code = "grant_type=authorization_code&code=";
 const form_verifier = "&code_verifier=";
 /// The longest request: every value at its longest, and five digits of length.
@@ -913,7 +903,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .sent = sent,
                 .answered = answered,
             };
-            result.basic_len = writeBasic(&result.basic, settings.sso.client_id, settings.client_secret);
+            result.basic_len = token_endpoint.writeBasic(&result.basic, settings.sso.client_id, settings.client_secret);
             checkRedirect(&result.settings, &result.url_buffer);
             return result;
         }
@@ -2306,7 +2296,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             defer std.crypto.secureZero(u8, &token);
             var refresh: tokens.Plain = .{};
             defer refresh.wipe();
-            const len = try tokenFields(parsed.body, &token, &refresh);
+            const got = try token_endpoint.tokenFields(parsed.body, &token, &refresh.bytes);
+            refresh.len = @intCast(got.refresh_len);
+            const len = got.access_len;
             const seconds: i64 = @intCast((now - self.settings.clock_start_ns) / std.time.ns_per_s);
             var character: jwt.Character = undefined;
             try self.cache.verify(token[0..len], self.settings.sso.client_id, self.settings.unix_start + seconds, &character);
@@ -3106,24 +3098,6 @@ test "login: a choice of main names a character as plain decimal, an int8 above 
     for (refused) |text| try std.testing.expectEqual(@as(?u64, null), characterOf(text));
 }
 
-/// Writes "Basic " and base64 of "id:secret" (RFC 6749, section 2.3.1: both are unreserved
-/// characters only, so form-encoding leaves them as they are); returns the length.
-fn writeBasic(buffer: *[basic_size_max]u8, client_id: []const u8, secret: []const u8) u32 {
-    assert(client_id.len > 0 and client_id.len <= constants.sso_client_id_size_max);
-    assert(secret.len > 0 and secret.len <= secret_size_max);
-    var plain: [constants.sso_client_id_size_max + 1 + secret_size_max]u8 = undefined;
-    defer std.crypto.secureZero(u8, &plain);
-    @memcpy(plain[0..client_id.len], client_id);
-    plain[client_id.len] = ':';
-    @memcpy(plain[client_id.len + 1 ..][0..secret.len], secret);
-    const plain_len = client_id.len + 1 + secret.len;
-    buffer[0.."Basic ".len].* = "Basic ".*;
-    const encoded = std.base64.standard.Encoder.encode(buffer["Basic ".len..], plain[0..plain_len]);
-    const len: u32 = @intCast("Basic ".len + encoded.len);
-    assert(len <= basic_size_max);
-    return len;
-}
-
 /// The value of `name` in a query ("a=1&b=2"), or null when it isn't there. A value named
 /// twice, or one with an escape, is an error: the callback takes no such query.
 fn queryValue(query: []const u8, comptime name: []const u8) error{QueryInvalid}!?[]const u8 {
@@ -3141,67 +3115,6 @@ fn queryValue(query: []const u8, comptime name: []const u8) error{QueryInvalid}!
         found = value;
     }
     return found;
-}
-
-/// The token reply's `access_token`, copied into `access`, and its `refresh_token`, into
-/// `refresh`; returns the access token's length. Each must be there once, a non-empty
-/// string that fits. The body is EVE's, read from the network: every check is an error,
-/// never an assertion. On an error either copy may hold part of a token: the caller wipes
-/// both.
-fn tokenFields(body: []const u8, access: *[jwt.token_size_max]u8, refresh: *tokens.Plain) error{TokenReplyInvalid}!u32 {
-    assert(body.len <= reply_size);
-    assert(refresh.len == 0);
-    if (!std.unicode.utf8ValidateSlice(body)) return error.TokenReplyInvalid;
-    var reader: json.Reader = .init(body);
-    reader.objectBegin() catch return error.TokenReplyInvalid;
-    var found: ?u32 = null;
-    var first = true;
-    var members: u32 = 0;
-    var name: ["refresh_token".len + 1]u8 = undefined;
-    while (reader.member(first, &name) catch return error.TokenReplyInvalid) |name_len| : (members += 1) {
-        assert(members <= body.len);
-        first = false;
-        const named = if (name_len <= name.len) name[0..name_len] else "";
-        const is_access = std.mem.eql(u8, named, "access_token");
-        if (!is_access and !std.mem.eql(u8, named, "refresh_token")) {
-            reader.skip() catch return error.TokenReplyInvalid;
-            continue;
-        }
-        const out: []u8 = if (is_access) access else &refresh.bytes;
-        const seen = if (is_access) found != null else refresh.len != 0;
-        if (seen or !reader.atString()) return error.TokenReplyInvalid;
-        const len = reader.string(out) catch return error.TokenReplyInvalid;
-        if (len == 0 or len > out.len) return error.TokenReplyInvalid;
-        if (is_access) found = len else refresh.len = @intCast(len);
-    }
-    reader.end() catch return error.TokenReplyInvalid;
-    if (refresh.len == 0) return error.TokenReplyInvalid;
-    return found orelse error.TokenReplyInvalid;
-}
-
-test "login: the token reply must hold one non-empty access token and one refresh token" {
-    var access: [jwt.token_size_max]u8 = undefined;
-    var refresh: tokens.Plain = .{};
-    const len = try tokenFields("{\"refresh_token\":\"r1\",\"x\":[1],\"access_token\":\"a.b.c\"}", &access, &refresh);
-    try std.testing.expectEqualStrings("a.b.c", access[0..len]);
-    try std.testing.expectEqualStrings("r1", refresh.slice());
-    const refused = [_][]const u8{
-        "{\"access_token\":\"a\"}",
-        "{\"refresh_token\":\"r\"}",
-        "{\"access_token\":\"a\",\"refresh_token\":\"\"}",
-        "{\"access_token\":\"\",\"refresh_token\":\"r\"}",
-        "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"refresh_token\":\"s\"}",
-        "{\"access_token\":\"a\",\"access_token\":\"b\",\"refresh_token\":\"r\"}",
-        "{\"access_token\":\"a\",\"refresh_token\":7}",
-        // Names at and past the name buffer's length are other members, skipped.
-        "{\"access_token\":\"a\",\"refresh_tokenX\":\"r\"}",
-        "{\"access_token\":\"a\",\"refresh_tokens_and_more\":\"r\"}",
-        "{\"access_token\":\"a\",\"refresh_token\":\"" ++ &@as([tokens.seal.token_size_max + 1]u8, @splat('r')) ++ "\"}",
-    };
-    for (refused) |body| {
-        refresh.wipe();
-        try std.testing.expectError(error.TokenReplyInvalid, tokenFields(body, &access, &refresh));
-    }
 }
 
 test {

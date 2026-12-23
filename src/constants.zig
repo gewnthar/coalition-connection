@@ -241,6 +241,19 @@ pub const token_sweep_rows_max: u32 = 32;
 /// while leaving the pool free for requests; and Postgres down costs one job a second.
 pub const token_sweep_interval_ns: u64 = 1 * std.time.ns_per_s;
 
+/// Stored tokens being refreshed at EVE at once. Reason: a refresh is needed only before an
+/// ESI read whose access token has run out, about every 20 minutes a character, so 4 keep
+/// up with thousands of characters. Each holds one of the outgoing pool's request slots,
+/// beside the token exchanges and the slot kept for the signing key fetch; like ESI reads,
+/// they share its workers with the exchanges.
+pub const token_refreshes_max: u32 = 4;
+
+/// Bytes of one refresh request. Reason: about 300 bytes of request line and headers, the
+/// Basic authorization (at most 4/3 of a client ID and secret) and the grant with the
+/// longest token percent-encoded (3 * token_size_max); 4 KiB holds them, checked at
+/// compile time.
+pub const token_refresh_request_size_max: u32 = 4096;
+
 // ---- States, groups and permissions ------------------------------------------------
 
 /// Access states (member, blue, guest and so on). Reason: Alliance Auth installs use a
@@ -1248,6 +1261,10 @@ comptime {
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
     assert(sso_token_reply_size_max > sso_jwt_size_max);
+    // Every exchange and every refresh can hold a request slot at once, beside the slot
+    // kept for the signing key fetch.
+    assert(token_refreshes_max > 0);
+    assert(sso_exchanges_max + token_refreshes_max + 1 <= outgoing_requests_max);
     // The placeholder check keeps one bit per parameter in a u64, and shifts 1 by the count.
     assert(postgres_parameters_max > 0 and postgres_parameters_max < 64);
     assert(postgres_columns_max > 0);
