@@ -196,9 +196,10 @@ pub const login_characters_page_size_max: u32 = 352 * 1024;
 /// The login routes' state for one waiting request, one per connection table entry.
 /// Reason: two tokens, a key, a code of `sso_code_size_max`, two session IDs, a session's
 /// value, a main's name, the checked character, the sealed refresh token, a label, an
-/// account's timezone and availability, and a leave read and a leave form, each with a note,
-/// come to under 2176 bytes; src/live/login.zig checks it at compile time.
-pub const login_wait_size_max: u32 = 2176;
+/// account's timezone and availability, a leave read and a leave form, each with a note, and
+/// a groups form with a group's name and description, come to under 2560 bytes;
+/// src/live/login.zig checks it at compile time.
+pub const login_wait_size_max: u32 = 2560;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
 /// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;
@@ -673,6 +674,12 @@ pub const admin_leave_rows_max: u32 = 128;
 /// past them the page says how many more play then. Reason: 256 names escaped at their
 /// longest come to under 100 KiB, and a longer list is no help to someone reading it.
 pub const admin_availability_names_max: u32 = 256;
+
+/// Rows one page of the groups admin pages lists (src/admin/group_reads.zig): groups,
+/// one group's members, or waiting requests; older and newer links reach the rest.
+/// Reason: leadership's decision of 2026-12-22; 64 requests at their longest come to
+/// under 24 KiB, inside one admin view's copy.
+pub const admin_group_rows_max: u32 = 64;
 
 /// Admin page views the login routes hold at once (src/live/login.zig): one per audit entry
 /// being written or admin page being read from Postgres or written out. Reason: only

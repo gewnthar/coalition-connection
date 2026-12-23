@@ -23,7 +23,10 @@
 //!   The permissions a person holds, whether a page is open to them, and the menu's HTML.
 //!
 //!   The pages so far are the do-not-kick list (leave_list.zig) and the availability
-//!   overview (availability.zig), each viewed only after its audit entry is written.
+//!   overview (availability.zig), each viewed only after its audit entry is written, and
+//!   the groups pages (group_pages.zig) with their forms (group_forms.zig), whose changes
+//!   each write their own audit entry. A form's address is in the same table as the pages,
+//!   with its permission, so a form can't be posted by someone who can't open its page.
 //!
 //! Limits (src/constants.zig):
 //!   admin_first_admins_max: characters the config may name.
@@ -40,8 +43,8 @@ pub const pages_max: u32 = constants.admin_pages_max;
 /// The admin space's path, and its menu's.
 pub const path = "/admin/";
 
-/// Something an admin page lets a person see or do. The pages that need the users and
-/// groups permissions come with later slices.
+/// Something an admin page lets a person see or do. The pages that need the users
+/// permission come with a later slice.
 pub const Permission = enum(u8) {
     users,
     groups,
@@ -52,23 +55,38 @@ pub const Permission = enum(u8) {
 /// The permissions one person holds, as a set.
 pub const Permissions = std.EnumSet(Permission);
 
-/// One admin page: where it is, the menu's text for it, and the permission it needs.
-/// `permission` is optional only so that a page naming none can be written down and
-/// refused: `allows` never opens it.
+/// One admin page or form address: where it is, the menu's text for it, and the
+/// permission it needs. `permission` is optional only so that a page naming none can be
+/// written down and refused: `allows` never opens it. A form's address (`form`) takes
+/// only a POST from its page and is never in the menu; nor is a page that needs a query
+/// to show anything (`menu` false). `view` names a groups page (group_pages.zig).
 pub const Page = struct {
     path: []const u8,
     title: []const u8,
     permission: ?Permission,
+    menu: bool = true,
+    form: ?group_forms.FormKind = null,
+    view: ?group_forms.ViewKind = null,
 };
 
 /// The do-not-kick list (leave_list.zig) and the availability overview (availability.zig).
 pub const leave_list_path = "/admin/leave";
 pub const availability_path = "/admin/availability";
 
-/// Every admin page, in menu order. Each must name its permission and sit under `path`.
+/// Every admin page and form address, pages in menu order. Each must name its permission
+/// and sit under `path`: a form's address is checked as its page is, so deny by default
+/// covers what is posted as well as what is shown.
 pub const pages: []const Page = &.{
     .{ .path = leave_list_path, .title = "Do-not-kick list", .permission = .leave_list },
     .{ .path = availability_path, .title = "Availability overview", .permission = .availability },
+    .{ .path = "/admin/groups", .title = "Groups", .permission = .groups, .view = .groups },
+    .{ .path = "/admin/requests", .title = "Waiting requests to join groups", .permission = .groups, .view = .requests },
+    .{ .path = "/admin/group", .title = "Group", .permission = .groups, .view = .group, .menu = false },
+    .{ .path = "/admin/groups/create", .title = "Create a group", .permission = .groups, .form = .create, .menu = false },
+    .{ .path = "/admin/group/edit", .title = "Edit a group", .permission = .groups, .form = .edit, .menu = false },
+    .{ .path = "/admin/group/delete", .title = "Delete a group", .permission = .groups, .form = .delete, .menu = false },
+    .{ .path = "/admin/group/member", .title = "Change the members of a group", .permission = .groups, .form = .member, .menu = false },
+    .{ .path = "/admin/requests/decide", .title = "Decide a request to join", .permission = .groups, .form = .decide, .menu = false },
 };
 
 /// The pages' places in `pages`, as `find` names them.
@@ -77,10 +95,34 @@ pub const availability_page: u8 = 1;
 
 pub const leave_list = @import("leave_list.zig");
 pub const availability = @import("availability.zig");
+pub const group_reads = @import("group_reads.zig");
+pub const group_forms = @import("group_forms.zig");
+pub const group_pages = @import("group_pages.zig");
 
 comptime {
     assert(std.mem.eql(u8, pages[leave_list_page].path, leave_list_path));
     assert(std.mem.eql(u8, pages[availability_page].path, availability_path));
+    // Each form and each groups page has exactly one address, and none is in the menu but
+    // the lists.
+    for (std.enums.values(group_forms.FormKind)) |kind| {
+        var count: u32 = 0;
+        for (pages) |page| count += @intFromBool(page.form == kind);
+        assert(count == 1);
+    }
+    for (std.enums.values(group_forms.ViewKind)) |kind| {
+        var count: u32 = 0;
+        for (pages) |page| count += @intFromBool(page.view == kind);
+        assert(count == 1);
+    }
+    for (pages) |page| assert(page.form == null or (!page.menu and page.view == null));
+}
+
+/// Whether target `at` of `pages` is a form's address: posted, never shown.
+pub fn isForm(at: u8) bool {
+    assert(at < pages.len);
+    const page = &pages[at];
+    assert(page.form == null or !page.menu);
+    return page.form != null;
 }
 
 comptime {
@@ -253,6 +295,7 @@ comptime {
 
 /// Checks a page table at compile time: each title and path short, and plain text.
 fn checkTable(comptime table: []const Page) void {
+    @setEvalBranchQuota(20_000);
     assert(table.len <= pages_max);
     for (table) |page| {
         assert(page.title.len > 0 and page.title.len <= title_size_max);
@@ -280,7 +323,7 @@ pub fn renderMenu(buffer: []u8, comptime table: []const Page, permissions: Permi
     try writer.raw(menu_start);
     var listed: u32 = 0;
     inline for (table) |page| {
-        if (allows(&page, permissions)) {
+        if (page.menu and allows(&page, permissions)) {
             if (listed == 0) try writer.raw(menu_list_start);
             try writer.raw(comptime menuItem(page));
             listed += 1;
@@ -301,6 +344,9 @@ const testing = std.testing;
 test {
     _ = leave_list;
     _ = availability;
+    _ = group_reads;
+    _ = group_forms;
+    _ = group_pages;
 }
 
 /// A table as later slices will fill it, with a page that names no permission.
@@ -434,4 +480,29 @@ test "admin: the first admins parse with their named errors" {
     try testing.expectEqual(@as(u8, first_admins_max), (try FirstAdmins.parse(seventeen[0 .. seventeen.len - 3])).count);
     const long: [FirstAdmins.text_size_max + 1]u8 = @splat(' ');
     try testing.expectError(error.FirstAdminsTooLong, FirstAdmins.parse(&long));
+}
+
+test "admin: the groups pages are in the menu, their forms and the group's page are not, and all need the groups permission" {
+    var buffer: [menu_size_max]u8 = undefined;
+    var only_groups: Permissions = .empty;
+    only_groups.insert(.groups);
+    const menu = try renderMenu(&buffer, pages, only_groups);
+    try testing.expect(std.mem.find(u8, menu, "<li><a href=\"/admin/groups\">Groups</a></li>\n" ++
+        "<li><a href=\"/admin/requests\">Waiting requests to join groups</a></li>\n") != null);
+    try testing.expect(std.mem.find(u8, menu, "/admin/group\"") == null);
+    try testing.expect(std.mem.find(u8, menu, "create") == null);
+    try testing.expect(std.mem.find(u8, menu, "/admin/leave") == null);
+    var forms_found: u32 = 0;
+    for (pages, 0..) |page, at| {
+        if (page.form == null and page.view == null) continue;
+        try testing.expect(opens(pages, @intCast(at), only_groups));
+        var others: Permissions = .full;
+        others.remove(.groups);
+        try testing.expect(!opens(pages, @intCast(at), others));
+        forms_found += @intFromBool(isForm(@intCast(at)));
+    }
+    try testing.expectEqual(@as(u32, std.enums.values(group_forms.FormKind).len), forms_found);
+    try testing.expectEqual(@as(Target, null), try find(pages, "/admin/"));
+    try testing.expect(isForm((try find(pages, "/admin/requests/decide")).?));
+    try testing.expect(!isForm((try find(pages, "/admin/group")).?));
 }

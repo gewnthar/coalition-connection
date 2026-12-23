@@ -2182,3 +2182,225 @@ test "login: the availability overview counts each hour, in EVE time or the view
 }
 
 const account_line = "<p><a href=\"/account\">Your account: timezone and when you play</a></p>\n";
+
+// ---- The groups admin pages -------------------------------------------------------------
+
+/// A groups form posted from the site with the planted session.
+fn groupPost(comptime path: []const u8, comptime form_body: []const u8) []const u8 {
+    return comptime "POST " ++ path ++ " HTTP/1.1\r\nHost: a\r\nOrigin: https://auth.example.org\r\n" ++ planted_cookie ++
+        std.fmt.comptimePrint("Content-Length: {d}\r\n\r\n", .{form_body.len}) ++ form_body;
+}
+
+fn groupGet(comptime target: []const u8) []const u8 {
+    return comptime "GET " ++ target ++ " HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n";
+}
+
+fn lastAudit(f: *const Fixture) []const u8 {
+    return f.world.users.audit_action[0..f.world.users.audit_action_len];
+}
+
+/// Plants another person whose one character, `id`, is `name`.
+fn plantPerson(f: *Fixture, id: i64, comptime name: []const u8) !i64 {
+    const user = f.world.users.newUser(id).?;
+    try testing.expect(f.world.users.link(id, user, "hashP", name));
+    return user;
+}
+
+test "login: the groups pages and their forms refuse anyone without the groups permission" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    f.login.settings.first_admins = try admin.FirstAdmins.parse("90000002");
+    const create = groupPost("/admin/groups/create", "name=Caps&description=&kind=open");
+    try testing.expectEqual(login_type.Route.admin_form, f.login.match("/admin/groups/create").?);
+    try testing.expectEqual(login_type.Route.admin, f.login.match("/admin/group?id=1").?);
+    for ([_][]const u8{ groupGet("/admin/groups"), groupGet("/admin/group?id=1"), groupGet("/admin/requests"), create }) |text| {
+        try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, text));
+    }
+    // Refused for the permission before its fields: a form that couldn't be read is 403 too.
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, groupPost("/admin/group/delete", "group=1")));
+    try testing.expectEqual(@as(u32, 0), f.world.groups.counts()[0]);
+    try testing.expectEqual(@as(u32, 0), f.world.users.audits);
+    // From another site: refused before the session is read.
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(1, "POST /admin/groups/create HTTP/1.1\r\nHost: a\r\n" ++
+        "Origin: https://evil.example\r\n" ++ planted_cookie ++ "Content-Length: 0\r\n\r\n"));
+    // With no session: to the login. A GET of a form's address is refused for its method.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(1, "POST /admin/group/edit HTTP/1.1\r\nHost: a\r\n" ++
+        "Origin: https://auth.example.org\r\nContent-Length: 0\r\n\r\n"));
+    try testing.expectEqualStrings("/login", f.field("Location: ").?);
+    try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(2, groupGet("/admin/groups/create")));
+    try testing.expectEqualStrings("POST", f.field("Allow: ").?);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}
+
+test "login: an admin makes a group, sees it listed, edits it, and deletes it only with the box ticked" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantAdmin(&f);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/groups")));
+    try testing.expect(std.mem.find(u8, body(&f), "<p>No groups yet.</p>") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "action=\"/admin/groups/create\"") != null);
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/groups/create", "name=Cap+%3Cpilots%3E&description=Big+ships&kind=request")));
+    try testing.expectEqualStrings("/admin/group?id=1", f.field("Location: ").?);
+    try testing.expectEqualStrings("group.create", lastAudit(&f));
+    try testing.expectEqual(user, f.world.users.audit_actor);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/groups")));
+    try testing.expect(std.mem.find(u8, body(&f), "<button type=\"submit\" name=\"id\" value=\"1\">Cap &lt;pilots&gt;</button></form></td><td>request</td><td></td><td>0</td><td>0</td></tr>") != null);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/group?id=1")));
+    try testing.expect(std.mem.find(u8, body(&f), "<h1>Group: Cap &lt;pilots&gt;</h1>\n<p>Kind: request</p>\n<p>Big ships</p>") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "<p>No members.</p>") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "<option value=\"request\" selected>") != null);
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/group/edit", "group=1&name=Capitals&description=&kind=hidden")));
+    try testing.expectEqualStrings("/admin/group?id=1", f.field("Location: ").?);
+    try testing.expectEqualStrings("group.edit", lastAudit(&f));
+    try testing.expectEqualStrings("Capitals", f.world.groups.groupRow(1).?.nameSlice());
+    // A delete with its box unticked is refused, and the group stays.
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, groupPost("/admin/group/delete", "group=1")));
+    try testing.expect(f.world.groups.groupRow(1) != null);
+    try testing.expectEqual(@as(u32, 2), f.world.users.audits);
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/group/delete", "group=1&confirm=yes")));
+    try testing.expectEqualStrings("/admin/groups", f.field("Location: ").?);
+    try testing.expectEqualStrings("group.delete", lastAudit(&f));
+    try testing.expect(f.world.groups.groupRow(1) == null);
+    // Gone: its page isn't found, and a second delete says so.
+    try testing.expectEqual(http_response.Status.not_found, try f.ask(0, groupGet("/admin/group?id=1")));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupPost("/admin/group/delete", "group=1&confirm=yes")));
+    try testing.expect(std.mem.find(u8, body(&f), "That group no longer exists, so nothing changed.") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "<a href=\"/admin/groups\">Back to the groups</a>") != null);
+    try testing.expectEqual(@as(u32, 3), f.world.users.audits);
+    // A group's page needs its group; a page past the last is the query's fault.
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, groupGet("/admin/group")));
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, groupGet("/admin/groups?page=32")));
+    // A page past the rows comes back with none, so nothing says how many there are.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/groups/create", "name=Caps&description=&kind=open")));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/groups?page=0")));
+    try testing.expectEqual(http_response.Status.not_found, try f.ask(0, groupGet("/admin/groups?page=1")));
+    try testing.expectEqual(http_response.Status.not_found, try f.ask(0, groupGet("/admin/requests?page=1")));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/requests")));
+    try testing.expectEqual(http_response.Status.not_found, try f.ask(0, groupGet("/admin/group?id=3&page=0")));
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}
+
+test "login: a groups form from another site is refused before its session or permission is read" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantAdmin(&f);
+    const body_text = "name=Caps&description=&kind=open";
+    const head = "POST /admin/groups/create HTTP/1.1\r\nHost: a\r\nOrigin: https://evil.example\r\n";
+    const length = std.fmt.comptimePrint("Content-Length: {d}\r\n\r\n", .{body_text.len});
+    // No session: 403 for the Origin, not 303 to the login.
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, head ++ length ++ body_text));
+    // An admin's session and a form the rules take: still 403, nothing made, no entry.
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, head ++ planted_cookie ++ length ++ body_text));
+    try testing.expectEqual(@as(u32, 0), f.world.groups.counts()[0]);
+    try testing.expectEqual(@as(u32, 0), f.world.users.audits);
+    // The same form from the site is made.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/groups/create", body_text)));
+    try testing.expectEqual(@as(u32, 1), f.world.groups.counts()[0]);
+}
+
+test "login: an admin adds people by any character's exact name, gives and takes leadership, and removes them" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantAdmin(&f);
+    const dee = try plantPerson(&f, 90000004, "Dee Eff");
+    try testing.expectEqual(@as(i64, 2), dee); // The forms below name Dee by this ID.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/groups/create", "name=Caps&description=&kind=open")));
+    // Bob Cee is the admin's alt: the admin is added, not a person of Bob's own.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/group/member", "group=1&action=add&name=Bob+Cee")));
+    try testing.expectEqualStrings("/admin/group?id=1", f.field("Location: ").?);
+    try testing.expectEqualStrings("group.add", lastAudit(&f));
+    try testing.expect(f.world.groups.memberRow(1, user) != null);
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/group/member", "group=1&action=add&name=Dee+Eff")));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupPost("/admin/group/member", "group=1&action=add&name=Dee+Eff")));
+    try testing.expect(std.mem.find(u8, body(&f), "They are already a member of that group, so nothing changed.") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "<button type=\"submit\" name=\"id\" value=\"1\">Back to the group</button>") != null);
+    // Not an exact name: nobody is added, and no entry is written.
+    const audits = f.world.users.audits;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupPost("/admin/group/member", "group=1&action=add&name=dee+eff")));
+    try testing.expect(std.mem.find(u8, body(&f), "No character has exactly that name, so nobody was added.") != null);
+    try testing.expectEqual(audits, f.world.users.audits);
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/group/member", "group=1&action=lead&user=2")));
+    try testing.expectEqualStrings("group.leader_give", lastAudit(&f));
+    try testing.expect(f.world.groups.memberRow(1, dee).?.leader);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/groups")));
+    try testing.expect(std.mem.find(u8, body(&f), "<td>open</td><td>Dee Eff</td><td>2</td><td>0</td>") != null);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/group?id=1")));
+    const page = body(&f);
+    try testing.expect(std.mem.find(u8, page, "<tr><td>Ann Bee</td><td>no</td>") != null);
+    try testing.expect(std.mem.find(u8, page, "<tr><td>Dee Eff</td><td>yes</td>") != null);
+    try testing.expect(std.mem.find(u8, page, "value=\"unlead\">Take leadership</button>") != null);
+    try testing.expect(std.mem.find(u8, page, "Ann Bee").? < std.mem.find(u8, page, "Dee Eff").?);
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/group/member", "group=1&action=unlead&user=2")));
+    try testing.expectEqualStrings("group.leader_take", lastAudit(&f));
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/group/member", "group=1&action=remove&user=2")));
+    try testing.expectEqualStrings("group.remove", lastAudit(&f));
+    try testing.expect(f.world.groups.memberRow(1, dee) == null);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupPost("/admin/group/member", "group=1&action=remove&user=2")));
+    try testing.expect(std.mem.find(u8, body(&f), "They aren&#39;t a member of that group, so nothing changed.") != null);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}
+
+test "login: waiting requests are listed oldest first, approved or refused, and one answered meanwhile says so" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantAdmin(&f);
+    const dee = try plantPerson(&f, 90000004, "Dee Eff");
+    const eve = try plantPerson(&f, 90000005, "Eve Gee");
+    try testing.expect(dee == 2 and eve == 3); // The forms below name them by these IDs.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/groups/create", "name=Caps&description=&kind=request")));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/requests")));
+    try testing.expect(std.mem.find(u8, body(&f), "<p>No requests wait.</p>") != null);
+    // Eve asks first, then Dee.
+    for ([_]i64{ eve, dee }, [_][]const u8{ "Let me in", "Please & thanks" }, 0..) |person, note, at| {
+        f.world.groups.made += 1;
+        f.world.groups.requests[at] = .{ .group = 1, .user = person, .note_len = @intCast(note.len), .order = f.world.groups.made };
+        @memcpy(f.world.groups.requests[at].note[0..note.len], note);
+    }
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/requests")));
+    const page = body(&f);
+    try testing.expect(std.mem.find(u8, page, "Eve Gee</td><td>") != null);
+    try testing.expect(std.mem.find(u8, page, "Eve Gee").? < std.mem.find(u8, page, "Dee Eff").?);
+    try testing.expect(std.mem.find(u8, page, "<td>Please &amp; thanks</td>") != null);
+    try testing.expect(std.mem.find(u8, page, "value=\"approve\">Approve</button>") != null);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/groups")));
+    try testing.expect(std.mem.find(u8, body(&f), "<td>request</td><td></td><td>0</td><td>2</td>") != null);
+    const audits = f.world.users.audits;
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/requests/decide", "decision=approve&group=1&user=3")));
+    try testing.expectEqualStrings("/admin/requests", f.field("Location: ").?);
+    try testing.expectEqualStrings("group.approve", lastAudit(&f));
+    try testing.expectEqual(user, f.world.users.audit_actor);
+    try testing.expect(f.world.groups.memberRow(1, eve) != null);
+    // Approved already: a second approval changes nothing and says so, writing no entry.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupPost("/admin/requests/decide", "decision=approve&group=1&user=3")));
+    try testing.expect(std.mem.find(u8, body(&f), "That request was already answered or cancelled, so nothing changed.") != null);
+    try testing.expectEqual(audits + 1, f.world.users.audits);
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/requests/decide", "decision=refuse&group=1&user=2")));
+    try testing.expectEqualStrings("group.refuse", lastAudit(&f));
+    try testing.expect(f.world.groups.memberRow(1, dee) == null and f.world.groups.requestRow(1, dee) == null);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}
+
+test "login: a groups form the rules refuse is 400, a refused change says why or is 503, and so is a refused read" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantAdmin(&f);
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, groupPost("/admin/groups/create", "name=++&description=&kind=open")));
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, groupPost("/admin/groups/create", "name=A&description=&kind=secret")));
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, groupPost("/admin/groups/create", "name=Caps&description=&kind=open")));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupPost("/admin/groups/create", "name=CAPS&description=&kind=open")));
+    try testing.expect(std.mem.find(u8, body(&f), "Another group already has that name, ignoring case, so nothing changed.") != null);
+    f.world.groups.refuse_change = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, groupPost("/admin/group/edit", "group=1&name=B&description=&kind=open")));
+    try testing.expectEqualStrings("Caps", f.world.groups.groupRow(1).?.nameSlice());
+    f.world.groups.refuse_read = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, groupGet("/admin/groups")));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/groups")));
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}
