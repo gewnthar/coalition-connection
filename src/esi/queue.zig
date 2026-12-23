@@ -300,7 +300,7 @@ pub fn Queue(comptime Outgoing: type) type {
             const caller = rate.callerOf(entry.params);
             if (read) |*response| {
                 self.limits.onAnswer(entry.charge, entry.params.route, caller, response, now);
-            } else |_| self.limits.onFailure(entry.charge, entry.params.route);
+            } else |_| self.limits.onFailure(entry.charge, entry.params.route, caller, now);
             entry.charge = .{};
             if (entry.answered or !entry.alive) {
                 self.counts.dropped += 1;

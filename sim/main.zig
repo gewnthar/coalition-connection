@@ -124,7 +124,7 @@ const pinned = struct {
     /// The ESI queue workload (sim/esi_queue.zig).
     const esi_queue: Pin = .{ .trace = 0x020411f1518282d7, .counts = 0x01cea7ee5b2e96c4 };
     /// The ESI rate-limit workload (sim/esi_limits.zig).
-    const esi_limits: Pin = .{ .trace = 0x6251599071641aaa, .counts = 0x041d9b16ebb94ee4 };
+    const esi_limits: Pin = .{ .trace = 0x35a50cec2e8943c4, .counts = 0x974d86fb6ffbe637 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;

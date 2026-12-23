@@ -12,7 +12,7 @@
 //!
 //! Every eighth iteration also drives a bucket table with drawn sends and answers: drawn
 //! routes, callers, statuses (429, 420 and 520 among them) and headers, in any order,
-//! the table's invariants checked after each step and every charge handed back.
+//! the table's invariants and the charges it holds checked after each step.
 //!
 //! The run fails with `error.LimitMissed` unless every kind of value, valid and refused,
 //! each wait clamp and every stop the table can make came up. Every loop is bounded; a
@@ -214,7 +214,7 @@ fn drive(random: std.Random, table: *limits.Limits) Error!void {
             outs_len -= 1;
             outs[at] = outs[outs_len];
             if (random.uintLessThan(u8, 8) == 0) {
-                table.onFailure(out.charge, out.route);
+                table.onFailure(out.charge, out.route, out.caller, now);
             } else {
                 const response = drawResponse(random);
                 table.onAnswer(out.charge, out.route, out.caller, &response, now);

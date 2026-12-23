@@ -10,8 +10,9 @@
 //!
 //! Faults, drawn as the run goes: stretches where every answer is a 503; timeouts; a 404
 //! now and then; a 520; a 420 with or without its reset; an error limit at the floor; a
-//! 429 the client did not earn, with a Retry-After of 0, 7, 99999, "abc" or nothing; and,
-//! once every route has been answered, stretches where the rate-limit headers go missing.
+//! 429 the client did not earn, with a Retry-After of 0, 7, 99999, "abc" or nothing; and
+//! stretches where the rate-limit headers go missing. Half the timeouts come after ESI
+//! handled the request and charged it.
 //!
 //! Checked as the run goes:
 //!   - the client never earns a 429: no answer charges a ledger past its limit;
@@ -34,6 +35,7 @@ const tls = cc.net.tls;
 
 pub const Error = error{InvariantBroken};
 
+const DEBUG = false;
 const tick_ns: u64 = 100 * std.time.ns_per_ms;
 const ns = std.time.ns_per_s;
 const ticks_total: u32 = 9_000;
@@ -111,7 +113,7 @@ const Pool = struct {
     pub fn submit(pool: *Pool, tag: u64, request: tls.Request) error{PoolFull}!void {
         const w = pool.world;
         if (pool.len == pool_slots) return error.PoolFull;
-        if (pool.len == queue.out_max) w.fail("site1");
+        if (pool.len == queue.out_max) w.fail("more than out_max out");
         w.checkSend(tag);
         const ticket = w.ticketOfTag(tag) orelse return error.PoolFull;
         pool.pending[pool.len] = .{
@@ -140,7 +142,6 @@ const World = struct {
     route_until: [route_count][characters + 1]u64 = @splat(@splat(0)),
     unavailable_until: u32 = 0,
     missing_until: u32 = 0,
-    answered_routes: [route_count]bool = @splat(false),
     counts: Counts = .{},
 
     fn draw(w: *World, bound: u32) u32 {
@@ -179,14 +180,14 @@ const World = struct {
         w.counts.sent += 1;
         // A request whose caller gave up never goes again.
         const ticket = w.ticketOfTag(tag) orelse {
-            w.fail("site2");
+            w.fail("a send for no held ticket");
             return;
         };
         const t = w.now();
-        if (t >= ticket.deadline or t < w.stop_until) w.fail("site3");
-        if (t < w.route_until[@backingInt(ticket.route)][ticket.caller]) w.fail("site4");
+        if (t >= ticket.deadline or t < w.stop_until) w.fail("a send past its deadline or in an error stop");
+        if (t < w.route_until[@backingInt(ticket.route)][ticket.caller]) w.fail("a send while a 520 holds the route");
         if (groupOf(ticket.route)) |group| {
-            if (t < w.closed_until[group][ticket.caller]) w.fail("site5");
+            if (t < w.closed_until[group][ticket.caller]) w.fail("a send while a 429 closes the bucket");
         }
     }
 };
@@ -274,14 +275,14 @@ fn takeAnswers(wl: *Workload) void {
         const got = wl.q.nextAnswer() orelse return;
         const slot = &w.tickets[got.ticket.index];
         if (!slot.held or slot.generation != got.ticket.generation) {
-            w.fail("site6");
+            w.fail("an answer for no held ticket");
             return;
         }
         if (got.result) |_| {
             wl.q.release(got.ticket);
         } else |err| {
             if (err == error.DeadlinePassed) {
-                if (w.now() < slot.deadline) w.fail("site7");
+                if (w.now() < slot.deadline) w.fail("a deadline answer before the deadline");
                 w.counts.deadline += 1;
             }
         }
@@ -307,7 +308,12 @@ fn pickStatus(w: *World, bucketed: bool) u16 {
 /// the reply into the request's buffer.
 fn reply(w: *World, pending: Pending) tls.FetchError!u32 {
     if (w.percent(20)) {
+        // Lost on the way back, half the time after ESI handled and charged it.
         w.counts.timeouts += 1;
+        if (DEBUG) std.debug.print("DBG t={d} timeout r={t} c={d}\n", .{ w.tick, pending.route, pending.caller });
+        if (groupOf(pending.route)) |g| {
+            if (w.percent(500)) chargeLedger(w, &w.ledgers[g][pending.caller], 2);
+        }
         return error.Timeout;
     }
     const t = w.now();
@@ -322,15 +328,14 @@ fn reply(w: *World, pending: Pending) tls.FetchError!u32 {
             reset = if (w.percent(500)) "3" else null;
             if (reset) |value| text.print("X-ESI-Error-Limit-Reset: {s}\r\n", .{value}) catch return error.ResponseTooLarge;
         }
-        w.stop_until = @max(w.stop_until, t + esi.limits.waitNs(reset));
+        w.stop_until = @max(w.stop_until, t + modelWait(reset));
         w.counts.stops_420 += 1;
     }
     if (status == 520) {
-        w.route_until[@backingInt(pending.route)][pending.caller] = t + esi.limits.route_wait_ns;
+        w.route_until[@backingInt(pending.route)][pending.caller] = t + 60 * ns;
         w.counts.waits_520 += 1;
     }
     text.writeAll("Content-Length: 0\r\n\r\n") catch return error.ResponseTooLarge;
-    if (status < 400) w.answered_routes[@backingInt(pending.route)] = true;
     w.fold(status);
     return @intCast(text.end);
 }
@@ -349,19 +354,17 @@ fn writeHead(w: *World, text: *std.Io.Writer, pending: Pending, status: u16, gro
         return;
     };
     const ledger = &w.ledgers[g][pending.caller];
-    const cost = costOf(status);
-    // The client never earns a 429: no answer may charge past the limit.
-    if (ledger.used(t) + cost > limit_count) w.fail("site8");
-    if (cost > 0) ledger.charge(t, cost);
+    if (DEBUG and w.tick > 2700) std.debug.print("DBG g={d} c={d} t={d} r={t} st={d} used={d} missing={}\n", .{ g, pending.caller, w.tick, pending.route, status, ledger.used(t), w.tick < w.missing_until });
+    chargeLedger(w, ledger, costOf(status));
     if (status == 429) {
         const wait = odd_waits[w.draw(odd_waits.len)];
         if (wait) |value| try text.print("Retry-After: {s}\r\n", .{value});
-        w.closed_until[g][pending.caller] = @max(w.closed_until[g][pending.caller], t + esi.limits.waitNs(wait));
+        w.closed_until[g][pending.caller] = @max(w.closed_until[g][pending.caller], t + modelWait(wait));
         w.counts.injected_429 += 1;
     }
     if (w.tick < w.missing_until) return;
     const used = ledger.used(t);
-    try text.print("X-Ratelimit-Group: {s}\r\nX-Ratelimit-Limit: {s}\r\nX-Ratelimit-Remaining: {d}\r\nX-Ratelimit-Used: {d}\r\n", .{ group_names[g], limit_text, limit_count - used, used });
+    try text.print("X-Ratelimit-Group: {s}\r\nX-Ratelimit-Limit: {s}\r\nX-Ratelimit-Remaining: {d}\r\nX-Ratelimit-Used: {d}\r\n", .{ group_names[g], limit_text, limit_count -| used, used });
 }
 
 /// Answers due requests, each with even odds this tick, so they come back out of order.
@@ -379,13 +382,8 @@ fn answerDue(wl: *Workload, all: bool) void {
         pool.pending[at] = pool.pending[pool.len];
         const result = reply(w, pending);
         wl.q.onDone(pending.tag, result, w.now());
-        if (!std.mem.allEqual(u8, pending.request.bytes, 0)) w.fail("site9");
+        if (!std.mem.allEqual(u8, pending.request.bytes, 0)) w.fail("the request not wiped");
     }
-}
-
-fn allAnswered(w: *const World) bool {
-    for (w.answered_routes) |answered| if (!answered) return false;
-    return true;
 }
 
 fn step(wl: *Workload) Error!void {
@@ -394,7 +392,7 @@ fn step(wl: *Workload) Error!void {
         w.unavailable_until = w.tick + 1 + w.draw(40);
         w.counts.unavailable_stretches += 1;
     }
-    if (allAnswered(w) and w.tick >= w.missing_until and w.percent(2)) {
+    if (w.tick >= w.missing_until and w.percent(2)) {
         w.missing_until = w.tick + 1 + w.draw(100);
         w.counts.missing_stretches += 1;
     }
@@ -448,4 +446,28 @@ pub fn run(seed: u64) Error!Counts {
     assert(counts.trace != fnv_offset);
     assert(counts.enqueued > 0);
     return counts;
+}
+
+/// The client never earns a 429: no charge may take a ledger past its limit.
+fn chargeLedger(w: *World, ledger: *Ledger, cost: u8) void {
+    const t = w.now();
+    const used = ledger.used(t);
+    assert(used <= limit_count or w.broken);
+    if (used + cost > limit_count) w.fail("an earned 429");
+    if (cost > 0) ledger.charge(t, cost);
+    assert(cost <= 5);
+}
+
+/// ESI's own reading of a wait: plain digits held to 1 second to an hour, else 60 seconds.
+fn modelWait(text: ?[]const u8) u64 {
+    const bytes = text orelse return 60 * ns;
+    var seconds: u64 = 0;
+    if (bytes.len == 0) return 60 * ns;
+    for (bytes) |byte| {
+        if (byte < '0' or byte > '9') return 60 * ns;
+        seconds = @min(3_600, seconds * 10 + (byte - '0'));
+    }
+    assert(seconds <= 3_600);
+    assert(bytes.len > 0);
+    return @max(1, seconds) * ns;
 }

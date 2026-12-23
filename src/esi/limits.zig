@@ -26,7 +26,8 @@
 //!   is counted.
 //!
 //!   A 429 closes its bucket for Retry-After seconds (1 to 3,600; 60 when it can't be
-//!   read); once it opens, one request goes at a time until an answer says what is left.
+//!   read); once it opens, one request goes alone, and its answer says what is left (an
+//!   answer that says nothing leaves the bucket empty until a whole quiet window passes).
 //!   On a route without a bucket a 429 stops every request instead. The older error
 //!   limit: at `esi_error_limit_floor` or below in X-ESI-Error-Limit-Remain, or on a 420,
 //!   every request waits until X-ESI-Error-Limit-Reset has passed (60 seconds when it
@@ -89,6 +90,9 @@ const route_no_bucket: u8 = std.math.maxInt(u8) - 1;
 comptime {
     assert(background_delays_s.len == retries_max);
     assert(groups_max < route_no_bucket);
+    // `evictee` always finds a bucket with nothing out.
+    assert(constants.esi_requests_out_max < buckets_max);
+    assert(@sizeOf(Limits) <= @as(usize, buckets_max) * constants.esi_rate_limit_bucket_size);
     assert(std.math.isPowerOfTwo(index_size));
     assert(index_size < none);
     assert(group_name_max <= std.math.maxInt(u8));
@@ -103,6 +107,8 @@ pub const Window = struct { count: u32, window_ns: u64 };
 pub const Charge = struct {
     bucket: u16 = none,
     probe: bool = false,
+    /// Sent once a 429's wait had ended: its answer says what is left.
+    reopened: bool = false,
 
     /// `bucket` when the request holds none.
     pub const no_bucket: u16 = none;
@@ -118,7 +124,8 @@ pub const Next = union(enum) {
 };
 
 pub const Counts = struct {
-    /// Answers on a bucketed route without a Limit or Remaining header.
+    /// Headers missing where they were to be read: Limit, Remaining and Used on a bucketed
+    /// route, Retry-After and the error limit's reset where a wait needs them.
     header_missing: u64 = 0,
     /// Headers that were there but couldn't be read.
     header_bad: u64 = 0,
@@ -208,10 +215,12 @@ pub fn waitNs(text: ?[]const u8) u64 {
     for (digits) |byte| {
         if (byte < '0' or byte > '9') return wait_default_s * std.time.ns_per_s;
     }
-    // All digits: anything over nine of them is far past the hour.
-    const seconds: u64 = @min(wait_max_s, @max(1, @as(u64, parseCount(digits) orelse wait_max_s)));
+    // All digits: past the leading zeros, anything over nine of them is far past the hour.
+    const zeros = std.mem.findNone(u8, digits, "0") orelse digits.len;
+    const value = if (zeros == digits.len) 0 else parseCount(digits[zeros..]);
+    const seconds: u64 = @min(wait_max_s, @max(1, @as(u64, value orelse wait_max_s)));
     assert(seconds >= 1 and seconds <= wait_max_s);
-    assert(digits.len > 0);
+    assert(value != null or digits.len - zeros > 9);
     return seconds * std.time.ns_per_s;
 }
 
@@ -237,6 +246,11 @@ pub fn next(lane: Lane, status: ?u16, retries: u32, now: u64, deadline: u64) Nex
     if (now >= deadline) return .deliver;
     if (status) |code| {
         if (code == 429 or code == 420) return .{ .retry_after_wait = now };
+        // A 520 holds its route for a minute: try again then, without spending a retry.
+        if (code == 520) {
+            const at = now + route_wait_ns;
+            return if (at < deadline) .{ .retry_after_wait = at } else .deliver;
+        }
         if (code < 500 or code > 599) return .deliver;
     }
     const allowed: u32 = if (lane == .live) 1 else retries_max;
@@ -306,7 +320,7 @@ pub const Limits = struct {
         const bucket = &self.buckets[slot];
         if (now < bucket.closed_until) return false;
         refresh(bucket, now);
-        if (bucket.limit == 0 or bucket.reopening) return bucket.out == 0;
+        if (bucket.limit == 0 or bucket.reopening) return bucket.out == 0 and self.probes_out == 0;
         const need = reserve * (@as(u32, bucket.out) + 1 + self.probes_out);
         if (bucket.estimate < need) return false;
         if (lane == .background and bucket.estimate - need < bucket.limit / 4) return false;
@@ -330,14 +344,22 @@ pub const Limits = struct {
         bucket.out += 1;
         bucket.active_ns = now;
         bucket.last_used = now;
-        return .{ .bucket = slot };
+        return .{ .bucket = slot, .reopened = bucket.reopening };
     }
 
-    /// No answer came, or it couldn't be read: hands the charge back and learns nothing.
-    pub fn onFailure(self: *Limits, charge: Charge, r: route.Route) void {
+    /// No answer came, or it couldn't be read: hands the charge back and learns nothing,
+    /// but ESI may still have handled the request, so its bucket takes the most an answer
+    /// costs, as of now.
+    pub fn onFailure(self: *Limits, charge: Charge, r: route.Route, caller: u64, now: u64) void {
         assert(!(charge.probe and charge.bucket != none));
         assert(charge.bucket == none or charge.bucket < self.buckets_len);
         self.release(charge, r);
+        // A probe's bucket is unknown: any of its caller's may have paid.
+        if (charge.probe) self.chargeCaller(caller, reserve, now);
+        if (charge.bucket == none) return;
+        const bucket = &self.buckets[charge.bucket];
+        bucket.estimate -|= reserve;
+        bucket.active_ns = @max(bucket.active_ns, now);
     }
 
     /// Learns everything `response` tells about the limits, and hands the charge back.
@@ -349,16 +371,17 @@ pub const Limits = struct {
         self.errorLimit(response, now);
         if (response.status == 520) self.addWait(r, caller, now);
         const group = self.route_group[@backingInt(r)];
+        if (charge.probe and group == route_unknown) self.chargeCaller(caller, cost(response.status), now);
         if (group == route_unknown or group == route_no_bucket) {
             // A 429 with no bucket to close stops every request instead.
             if (response.status == 429) {
-                self.error_until = @max(self.error_until, now + waitNs(response.headers.retry_after));
+                self.error_until = @max(self.error_until, now + self.readWait(response.headers.retry_after));
                 self.counts.closed += 1;
             }
             return;
         }
         const slot = self.obtain(group, caller, now);
-        self.update(&self.buckets[slot], response, now);
+        self.update(&self.buckets[slot], charge, response, now);
     }
 
     /// Checks the table against itself. For tests and the simulator.
@@ -398,6 +421,18 @@ pub const Limits = struct {
         return out;
     }
 
+    /// Takes `tokens` from every bucket of `caller`, as of now: for a probe whose answer
+    /// didn't say which bucket paid.
+    fn chargeCaller(self: *Limits, caller: u64, tokens: u32, now: u64) void {
+        assert(tokens <= reserve);
+        assert(self.buckets_len <= buckets_max);
+        for (self.buckets[0..self.buckets_len]) |*bucket| {
+            if (bucket.caller != caller) continue;
+            bucket.estimate -|= tokens;
+            bucket.active_ns = @max(bucket.active_ns, now);
+        }
+    }
+
     fn release(self: *Limits, charge: Charge, r: route.Route) void {
         if (charge.probe) {
             assert(self.probe_out[@backingInt(r)]);
@@ -429,7 +464,10 @@ pub const Limits = struct {
             if (self.intern(name)) |group| self.route_group[@backingInt(r)] = group;
             return;
         }
-        if (known == route_unknown and response.status >= 200 and response.status <= 399) {
+        // A route without a bucket reports the older error limit instead; an answer with
+        // neither header teaches nothing.
+        const legacy = response.headers.error_limit_remain != null;
+        if (known == route_unknown and legacy and response.status >= 200 and response.status <= 399) {
             self.route_group[@backingInt(r)] = route_no_bucket;
         }
     }
@@ -474,18 +512,23 @@ pub const Limits = struct {
             } else self.counts.header_bad += 1;
         }
         if (!stop) return;
-        self.error_until = @max(self.error_until, now + waitNs(headers.error_limit_reset));
+        self.error_until = @max(self.error_until, now + self.readWait(headers.error_limit_reset));
         self.counts.error_stops += 1;
     }
 
-    fn update(self: *Limits, bucket: *Bucket, response: *const answer.Response, now: u64) void {
+    fn update(self: *Limits, bucket: *Bucket, charge: Charge, response: *const answer.Response, now: u64) void {
         const headers = &response.headers;
         assert(bucket.limit == 0 or bucket.estimate <= bucket.limit);
         bucket.active_ns = now;
         bucket.last_used = now;
         bucket.estimate -|= cost(response.status);
-        const fresh = bucket.limit == 0 or bucket.reopening;
-        bucket.reopening = false;
+        // After a 429, only the request sent once its wait ended may say what is left: an
+        // older one's answer may predate the 429.
+        const reopened = bucket.reopening and charge.reopened and charge.bucket != none;
+        const fresh = bucket.limit == 0 or reopened;
+        // Its answer settles the bucket: what it says is left, or, when it says nothing,
+        // the estimate the 429 left, so the bucket waits a whole quiet window.
+        if (reopened) bucket.reopening = false;
         if (self.readHeader(headers.ratelimit_limit, parseLimit)) |window| {
             bucket.limit = window.count;
             bucket.window_ns = window.window_ns;
@@ -506,12 +549,24 @@ pub const Limits = struct {
             }
         }
         if (response.status == 429) {
-            bucket.closed_until = @max(bucket.closed_until, now + waitNs(headers.retry_after));
+            bucket.closed_until = @max(bucket.closed_until, now + self.readWait(headers.retry_after));
             bucket.estimate = 0;
             bucket.reopening = true;
             self.counts.closed += 1;
         }
         assert(bucket.limit == 0 or bucket.estimate <= bucket.limit);
+    }
+
+    /// A wait header as `waitNs` reads it, counted when it is missing or not plain digits.
+    fn readWait(self: *Limits, text: ?[]const u8) u64 {
+        if (text) |value| {
+            const plain = value.len > 0 and std.mem.findNone(u8, value, "0123456789") == null;
+            if (!plain) self.counts.header_bad += 1;
+        } else self.counts.header_missing += 1;
+        const result = waitNs(text);
+        assert(text != null or result == wait_default_s * std.time.ns_per_s);
+        assert(result >= std.time.ns_per_s and result <= wait_max_s * std.time.ns_per_s);
+        return result;
     }
 
     /// Reads one header of a bucketed answer, counting it when it is missing or bad.
@@ -538,7 +593,7 @@ pub const Limits = struct {
 
     fn addWait(self: *Limits, r: route.Route, caller: u64, now: u64) void {
         assert(self.waits_len <= waits_max);
-        assert(self.waits_len == 0 or self.waits[0].until > 0);
+        assert(self.counts.route_waits >= self.waits_len);
         const until = now + route_wait_ns;
         self.counts.route_waits += 1;
         // The same route and caller, else the wait that ends soonest (an ended one first).
@@ -710,7 +765,10 @@ test "limits: retries back off in the background, once when live, never past the
     const d: u64 = 60 * s_ns;
     try testing.expectEqual(Next{ .retry_counted = 1 * s_ns }, next(.background, 503, 0, 0, d));
     try testing.expectEqual(Next{ .retry_counted = 4 * s_ns }, next(.background, null, 1, 0, d));
-    try testing.expectEqual(Next{ .retry_counted = 16 * s_ns }, next(.background, 520, 2, 0, d));
+    try testing.expectEqual(Next{ .retry_counted = 16 * s_ns }, next(.background, 502, 2, 0, d));
+    // A 520 waits out its minute without spending a retry, or goes to the caller.
+    try testing.expectEqual(Next{ .retry_after_wait = 60 * s_ns }, next(.background, 520, 3, 0, 2 * d));
+    try testing.expectEqual(Next.deliver, next(.background, 520, 0, 0, d));
     try testing.expectEqual(Next.deliver, next(.background, 503, 3, 0, d));
     try testing.expectEqual(Next{ .retry_counted = 1 * s_ns }, next(.live, 502, 0, 0, d));
     try testing.expectEqual(Next.deliver, next(.live, 502, 1, 0, d));
@@ -743,8 +801,10 @@ test "limits: an unknown route sends one probe, and its answer names the group" 
         charge.* = l.onSend(.skills, 7, 2);
     }
     try testing.expect(!l.allowed(.skills, 7, .live, 2));
-    for (charges) |charge| l.onFailure(charge, .skills);
-    _ = l.onSend(.skills, 7, 3);
+    for (charges) |charge| {
+        l.onAnswer(charge, .skills, 7, &headed(200, .{ .ratelimit_group = "char-detail", .ratelimit_limit = "20/1m", .ratelimit_remaining = "18" }), 2);
+    }
+    try testing.expectEqual(@as(u32, 12), l.buckets[l.find(0, 7).?].estimate);
     try testing.expect(l.allowed(.skills, 7, .background, 3));
     _ = l.onSend(.skills, 7, 3);
     try testing.expect(!l.allowed(.skills, 7, .background, 3));
@@ -761,8 +821,10 @@ test "limits: a probe out holds back every bucket by one reserve" {
     try testing.expect(l.allowed(.skills, 7, .live, 1));
     const probe = l.onSend(.ship, 7, 1);
     try testing.expect(!l.allowed(.skills, 7, .live, 1));
-    l.onFailure(probe, .ship);
-    try testing.expect(l.allowed(.skills, 7, .live, 1));
+    l.onFailure(probe, .ship, 7, 1);
+    // The lost probe may have been paid for by this bucket: 5 left, one out.
+    try testing.expectEqual(@as(u32, 5), l.buckets[l.find(0, 7).?].estimate);
+    try testing.expect(!l.allowed(.skills, 7, .live, 1));
 }
 
 test "limits: answers only lower the estimate, and a whole quiet window refills it" {
@@ -809,6 +871,8 @@ test "limits: a route without a group on a 2xx has no bucket; a 5xx teaches noth
     l.onAnswer(l.onSend(.affiliation, 0, 0), .affiliation, 0, &headed(503, .{}), 0);
     try testing.expectEqual(route_unknown, l.route_group[@backingInt(route.Route.affiliation)]);
     l.onAnswer(l.onSend(.affiliation, 0, 0), .affiliation, 0, &headed(200, .{}), 0);
+    try testing.expectEqual(route_unknown, l.route_group[@backingInt(route.Route.affiliation)]);
+    l.onAnswer(l.onSend(.affiliation, 0, 0), .affiliation, 0, &headed(200, .{ .error_limit_remain = "100" }), 0);
     try testing.expectEqual(route_no_bucket, l.route_group[@backingInt(route.Route.affiliation)]);
     _ = l.onSend(.affiliation, 0, 0);
     try testing.expect(l.allowed(.affiliation, 0, .background, 0));
@@ -825,17 +889,24 @@ test "limits: a 429 closes its bucket for Retry-After, then one goes at a time" 
     l.onAnswer(l.onSend(.wallet, 7, 0), .wallet, 7, &headed(429, closed), s_ns);
     try testing.expect(!l.allowed(.wallet, 7, .live, 8 * s_ns - 1));
     try testing.expect(l.allowed(.wallet, 7, .live, 8 * s_ns));
-    _ = l.onSend(.wallet, 7, 8 * s_ns);
+    const reopened = l.onSend(.wallet, 7, 8 * s_ns);
     try testing.expect(!l.allowed(.wallet, 7, .live, 8 * s_ns));
-    l.onAnswer(.{ .bucket = l.find(0, 7).? }, .wallet, 7, &headed(200, g), 9 * s_ns);
+    l.onAnswer(reopened, .wallet, 7, &headed(200, g), 9 * s_ns);
     try testing.expectEqual(@as(u32, 20), l.buckets[l.find(0, 7).?].estimate);
     try testing.expect(l.allowed(.wallet, 7, .background, 9 * s_ns));
+    // After another 429, an answer that says nothing leaves the bucket empty for a window.
+    l.onAnswer(l.onSend(.wallet, 7, 9 * s_ns), .wallet, 7, &headed(429, closed), 9 * s_ns);
+    l.onAnswer(l.onSend(.wallet, 7, 16 * s_ns), .wallet, 7, &headed(200, .{}), 16 * s_ns);
+    try testing.expect(!l.buckets[l.find(0, 7).?].reopening);
+    try testing.expect(!l.allowed(.wallet, 7, .live, 16 * s_ns + 15 * 60 * s_ns - 1));
+    try testing.expect(l.allowed(.wallet, 7, .live, 16 * s_ns + 15 * 60 * s_ns));
     // On a route with no bucket, a 429 stops everything.
     l.assumeNoBucket(.affiliation);
-    l.onAnswer(l.onSend(.affiliation, 0, 9 * s_ns), .affiliation, 0, &headed(429, .{ .retry_after = "x" }), 10 * s_ns);
-    try testing.expect(!l.allowed(.wallet, 7, .live, 70 * s_ns - 1));
-    try testing.expect(l.allowed(.wallet, 7, .live, 70 * s_ns));
-    try testing.expectEqual(@as(u64, 2), l.counts.closed);
+    const later: u64 = 20 * 60 * s_ns;
+    l.onAnswer(l.onSend(.affiliation, 0, later), .affiliation, 0, &headed(429, .{ .retry_after = "x" }), later);
+    try testing.expect(!l.allowed(.wallet, 7, .live, later + 60 * s_ns - 1));
+    try testing.expect(l.allowed(.wallet, 7, .live, later + 60 * s_ns));
+    try testing.expectEqual(@as(u64, 3), l.counts.closed);
 }
 
 test "limits: the error limit floor and a 420 stop every request until the reset" {
@@ -890,7 +961,7 @@ test "limits: a full bucket table drops the one used longest ago with nothing ou
     try testing.expect(l.find(0, 2) == null);
     try testing.expect(l.find(0, 41) == null);
     try testing.expect(l.find(0, 42) != null);
-    l.onFailure(held, .skills);
+    l.onFailure(held, .skills, 1, buckets_max + 41);
     try testing.expectEqual(@as(u32, 0), l.bucketOut());
 }
 
@@ -912,4 +983,87 @@ test "limits: a full group table refuses new names, and bad names are counted" {
     // A probe whose group can't be kept leaves the route unknown.
     l.onAnswer(l.onSend(.ship, 7, 0), .ship, 7, &headed(200, .{ .ratelimit_group = "another" }), 0);
     try testing.expectEqual(route_unknown, l.route_group[@backingInt(route.Route.ship)]);
+}
+
+test "limits: an answer from before a 429 can't reopen the bucket" {
+    const l = freshLimits();
+    const g: answer.Headers = .{ .ratelimit_group = "g", .ratelimit_limit = "20/15m", .ratelimit_remaining = "20" };
+    l.onAnswer(l.onSend(.wallet, 7, 0), .wallet, 7, &headed(200, g), 0);
+    const early = l.onSend(.wallet, 7, 0);
+    const closing = l.onSend(.wallet, 7, 0);
+    l.onAnswer(closing, .wallet, 7, &headed(429, .{ .retry_after = "1" }), 0);
+    var late = g;
+    late.ratelimit_remaining = "10";
+    l.onAnswer(early, .wallet, 7, &headed(200, late), 1);
+    const bucket = &l.buckets[l.find(0, 7).?];
+    try testing.expect(bucket.reopening);
+    try testing.expectEqual(@as(u32, 0), bucket.estimate);
+    // Once open, one request at a time, and none while a probe is out anywhere.
+    const probe = l.onSend(.ship, 7, 2 * s_ns);
+    try testing.expect(!l.allowed(.wallet, 7, .live, 2 * s_ns));
+    l.onFailure(probe, .ship, 7, 2 * s_ns);
+    try testing.expect(l.allowed(.wallet, 7, .live, 2 * s_ns));
+}
+
+test "limits: a lost answer still takes the most an answer costs" {
+    const l = freshLimits();
+    l.onAnswer(l.onSend(.skills, 7, 0), .skills, 7, &headed(200, .{ .ratelimit_group = "g", .ratelimit_limit = "20/1m", .ratelimit_remaining = "20" }), 0);
+    const lost = l.onSend(.skills, 7, 0);
+    l.onFailure(lost, .skills, 7, 30 * s_ns);
+    const bucket = &l.buckets[l.find(0, 7).?];
+    try testing.expectEqual(@as(u32, 15), bucket.estimate);
+    try testing.expectEqual(30 * s_ns, bucket.active_ns);
+    // The window counts from when the answer should have come.
+    _ = l.allowed(.skills, 7, .live, 90 * s_ns - 1);
+    try testing.expectEqual(@as(u32, 15), bucket.estimate);
+    _ = l.allowed(.skills, 7, .live, 90 * s_ns);
+    try testing.expectEqual(@as(u32, 20), bucket.estimate);
+}
+
+test "limits: leading zeros don't make a wait long, and waits read are counted" {
+    try testing.expectEqual(5 * s_ns, waitNs("0000000005"));
+    try testing.expectEqual(1 * s_ns, waitNs("0000000000000"));
+    try testing.expectEqual(3_600 * s_ns, waitNs("01000000000"));
+    const l = freshLimits();
+    l.assumeNoBucket(.affiliation);
+    l.onAnswer(l.onSend(.affiliation, 0, 0), .affiliation, 0, &headed(420, .{}), 0);
+    l.onAnswer(l.onSend(.affiliation, 0, 60 * s_ns), .affiliation, 0, &headed(420, .{ .error_limit_reset = "soon" }), 60 * s_ns);
+    try testing.expectEqual(@as(u64, 1), l.counts.header_missing);
+    try testing.expectEqual(@as(u64, 1), l.counts.header_bad);
+}
+
+test "limits: a wait for the same route and caller is extended, not doubled" {
+    const l = freshLimits();
+    l.addWait(.ship, 1, 0);
+    l.addWait(.ship, 1, 10 * s_ns);
+    try testing.expectEqual(@as(u32, 1), l.waits_len);
+    try testing.expectEqual(70 * s_ns, l.waits[0].until);
+}
+
+test "limits: eviction passes over a closed bucket while an open one can go" {
+    const l = freshLimits();
+    const g: answer.Headers = .{ .ratelimit_group = "g", .ratelimit_limit = "20/1m", .ratelimit_remaining = "20" };
+    l.onAnswer(l.onSend(.skills, 1, 0), .skills, 1, &headed(200, g), 0);
+    l.onAnswer(l.onSend(.skills, 1, 0), .skills, 1, &headed(429, .{ .retry_after = "3600" }), 0);
+    var caller: u64 = 2;
+    while (caller <= buckets_max + 1) : (caller += 1) {
+        l.onAnswer(l.onSend(.skills, caller, caller), .skills, caller, &headed(200, g), caller);
+    }
+    try testing.expectEqual(@as(u64, 1), l.counts.evicted);
+    try testing.expect(l.find(0, 1) != null);
+    try testing.expect(l.find(0, 2) == null);
+    l.checkInvariants();
+}
+
+test "limits: a probe that doesn't say where it was charged costs every bucket of its caller" {
+    const l = freshLimits();
+    const g: answer.Headers = .{ .ratelimit_group = "g", .ratelimit_limit = "20/1m", .ratelimit_remaining = "20" };
+    l.onAnswer(l.onSend(.skills, 7, 0), .skills, 7, &headed(200, g), 0);
+    l.onAnswer(l.onSend(.skills, 8, 0), .skills, 8, &headed(200, g), 0);
+    l.onFailure(l.onSend(.ship, 7, 1), .ship, 7, 1);
+    try testing.expectEqual(@as(u32, 15), l.buckets[l.find(0, 7).?].estimate);
+    try testing.expectEqual(@as(u32, 20), l.buckets[l.find(0, 8).?].estimate);
+    l.onAnswer(l.onSend(.ship, 7, 2), .ship, 7, &headed(404, .{}), 2);
+    try testing.expectEqual(@as(u32, 10), l.buckets[l.find(0, 7).?].estimate);
+    try testing.expectEqual(2, l.buckets[l.find(0, 7).?].active_ns);
 }

@@ -5,9 +5,10 @@
 //! now and then; it answers each request after a drawn delay, and in drawn stretches ESI
 //! is slow, so replies come past their deadlines. Replies that are due come back in a
 //! drawn order: a 200 with a body, a 304, a 503, a malformed reply, a reply too large or
-//! a timeout; a 503 or a timeout puts the request back in its lane to go again. Callers queue live and background requests at a drawn pace, with bursts
-//! that fill the queue, give up on drawn requests wherever they are, and take answers and
-//! release bodies at a drawn pace.
+//! a timeout; a 503 or a timeout puts the request back in its lane to go again. Callers
+//! queue live and background requests at a drawn pace, with bursts that fill the queue,
+//! give up on drawn requests wherever they are, and take answers and release bodies at a
+//! drawn pace.
 //!
 //! Checked as the run goes, against a model of every ticket:
 //!   - a refused request comes only when the queue holds `open_max` requests;
