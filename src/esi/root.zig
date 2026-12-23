@@ -33,6 +33,7 @@ pub const route = @import("route.zig");
 pub const answer = @import("answer.zig");
 pub const queue = @import("queue.zig");
 pub const limits = @import("limits.zig");
+pub const cache = @import("cache.zig");
 
 comptime {
     assert(constants.esi_error_limit_floor > 0);
@@ -44,5 +45,6 @@ test {
     _ = answer;
     _ = queue;
     _ = limits;
+    _ = cache;
     _ = @import("queue_test.zig");
 }
