@@ -19,8 +19,9 @@
 //!   valkey_message_size_max
 //!   audit_entry_size_max
 //!
-//! Status: the audit log's table and its write are in audit.zig (roadmap core 16); the
-//! Postgres driver lives in src/pg/.
+//! Status: the audit log's table and its write are in audit.zig (roadmap core 16); groups'
+//! tables and changes are in groups.zig (roadmap core 28); the Postgres driver lives in
+//! src/pg/.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -29,6 +30,9 @@ const constants = @import("../constants.zig");
 /// The audit log: its migration and the job that writes one entry.
 pub const audit = @import("audit.zig");
 
+/// Groups' tables and the statements that change them (roadmap core 28).
+pub const groups = @import("groups.zig");
+
 comptime {
     assert(constants.postgres_connections_max > 0);
     assert(constants.audit_entry_size_max <= constants.postgres_message_size_max);
@@ -36,6 +40,7 @@ comptime {
 
 test {
     _ = audit;
+    _ = groups;
 }
 
 test "storage: its limits are set" {

@@ -239,6 +239,15 @@ pub const groups_max: u32 = 2_048;
 /// Groups one user may belong to. Reason: bounds the per-user permission scan.
 pub const groups_per_user_max: u32 = 256;
 
+/// Bytes in a group's name, as UTF-8 (src/access/groups.zig). Reason: a name is a short
+/// label in a list, such as "Capital pilots"; 64 bytes is 64 letters in English and fits
+/// a u8.
+pub const group_name_size_max: u32 = 64;
+
+/// Bytes in a group's description and in a request's note to its leaders, as UTF-8.
+/// Reason: two or three sentences, as a leave's note; its length fits a u8.
+pub const group_text_size_max: u32 = 240;
+
 /// Distinct permissions. Reason: one per admin action and data view, with headroom.
 pub const permissions_max: u32 = 512;
 
