@@ -1,0 +1,363 @@
+//! The stand-in's answers to the login and the characters page: links, mains, removals,
+//! labels, the character list and the sealed refresh token. Their functions take the
+//! stand-in (stand_in.zig) as `self`. Like it, they import nothing but std.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const stand_in = @import("stand_in.zig");
+const stand_in_account = @import("stand_in_account.zig");
+
+const Error = stand_in.Error;
+const Output = stand_in.Output;
+const Users = stand_in.Users;
+const bindValues = stand_in.bindValues;
+const bound_size_max = stand_in.bound_size_max;
+const characters_full_sqlstate = stand_in.characters_full_sqlstate;
+const idRow = stand_in.idRow;
+const store_parameters = stand_in.store_parameters;
+const token_bytes_max = stand_in.token_bytes_max;
+
+/// Keeps a token store's Bind values, for its Sync: the character, the key ID and the
+/// sealed parts, each its binary type at its length.
+pub fn bindToken(self: anytype, body: []const u8) Error!void {
+    assert(self.extended == .store_token);
+    self.bound_token = .{};
+    var values: [store_parameters]?[]const u8 = @splat(null);
+    if (try bindValues(body, &values) != store_parameters) return error.Malformed;
+    var lengths: [store_parameters]usize = undefined;
+    for (values, &lengths) |value, *length| length.* = (value orelse return error.Malformed).len;
+    if (lengths[0] != 8 or lengths[1] != 2 or lengths[2] != 2) return error.Malformed;
+    if (lengths[3] != 24 or lengths[4] != 16) return error.Malformed;
+    if (lengths[5] == 0 or lengths[5] > token_bytes_max) return error.Malformed;
+    const character = std.mem.readInt(i64, values[0].?[0..8], .big);
+    if (character <= 0) return error.Malformed;
+    const token = &self.bound_token;
+    token.* = .{
+        .character = character,
+        .version = std.mem.readInt(i16, values[1].?[0..2], .big),
+        .key_id = std.mem.readInt(i16, values[2].?[0..2], .big),
+        .len = @intCast(lengths[5]),
+    };
+    @memcpy(&token.nonce, values[3].?);
+    @memcpy(&token.tag, values[4].?);
+    @memcpy(token.ciphertext[0..token.len], values[5].?);
+    assert(std.mem.eql(u8, token.ciphertextSlice(), values[5].?));
+}
+
+/// A token store, against the store: the character's row replaced, or a new one. A
+/// character Postgres doesn't hold breaks the foreign key (23503).
+pub fn storeToken(self: anytype, out: *Output) Error!void {
+    assert(self.state == .ready);
+    assert(self.extended == .store_token);
+    self.extended = .unknown;
+    const store = self.users orelse {
+        try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
+        return out.ready();
+    };
+    try out.message('1', "");
+    try out.message('2', "");
+    try out.message('n', "");
+    const bound = self.bound_token;
+    self.bound_token = .{};
+    // A Sync with no Bind of its own: Postgres would refuse the unbound portal.
+    if (bound.character == 0) return error.Malformed;
+    const refused: ?*const [5]u8 = refused: {
+        if (store.token_refusal) |code| break :refused code;
+        if (store.characterRow(bound.character) == null) break :refused "23503";
+        const row = store.tokenRow(bound.character) orelse for (&store.tokens) |*free| {
+            if (free.character == 0) break free;
+        } else break :refused "53100";
+        const stores = row.stores;
+        row.* = bound;
+        row.stores = stores + 1;
+        break :refused null;
+    };
+    if (refused) |code| {
+        try out.begin('E');
+        try out.string("SERROR");
+        try out.bytes("C");
+        try out.string(code);
+        try out.bytes("Mrefused\x00\x00");
+        out.finish();
+    } else try out.message('C', "INSERT 0 1\x00");
+    try out.ready();
+    assert(self.extended == .unknown and self.bound_token.character == 0);
+}
+
+/// A login statement, against the store: refused as a syntax error without one.
+pub fn login(self: anytype, out: *Output) Error!void {
+    assert(self.state == .ready);
+    const kind = self.extended;
+    self.extended = .unknown;
+    const store = self.users orelse {
+        try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
+        return out.ready();
+    };
+    try out.message('1', "");
+    try out.message('2', "");
+    const column = "\x00\x00\x00\x00\x00\x00\x00";
+    const int8 = "\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01";
+    const text = "\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x01";
+    try out.message('T', switch (kind) {
+        .find_character => "\x00\x02user_id" ++ column ++ int8 ++ "owner_hash" ++ column ++ text,
+        .name_main, .choose_main, .remove_character, .set_label => "\x00\x01name" ++ column ++ text,
+        .list_characters => "\x00\x04character_id" ++ column ++ int8 ++ "name" ++ column ++ text ++
+            "coalesce" ++ column ++ "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01" ++
+            "label" ++ column ++ text,
+        .read_account => "\x00\x02timezone" ++ column ++ text ++ "availability" ++ column ++ text,
+        .save_account, .save_leave => "\x00\x01id" ++ column ++ int8,
+        .read_leave => "\x00\x03leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++
+            "leave_note" ++ column ++ text,
+        .append_audit => "\x00\x01id" ++ column ++ int8,
+        .list_leaves => "\x00\x06name" ++ column ++ text ++ "count" ++ column ++ int8 ++ "leave_start" ++ column ++ int8 ++
+            "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text ++ "total" ++ column ++ int8,
+        .list_availability => "\x00\x03timezone" ++ column ++ text ++ "availability" ++ column ++ text ++ "name" ++ column ++ text,
+        else => "\x00\x01user_id" ++ column ++ int8,
+    });
+    const refused: ?*const [5]u8 = switch (kind) {
+        .find_character => try findCharacter(self, store, out),
+        .create_user => try createUser(self, store, out),
+        .link_alt => try linkAlt(self, store, out),
+        .unlink => try unlinkCharacter(self, store, out),
+        .name_main => try nameMain(self, store, out),
+        .list_characters => try listCharacters(self, store, out),
+        .choose_main => try chooseMain(self, store, out),
+        .remove_character => try removeCharacter(self, store, out),
+        .set_label => try setLabel(self, store, out),
+        .read_account => try stand_in_account.readAccount(self, store, out),
+        .save_account => try stand_in_account.saveAccount(self, store, out),
+        .read_leave => try stand_in_account.readLeave(self, store, out),
+        .save_leave => try stand_in_account.saveLeave(self, store, out),
+        .append_audit => try stand_in_account.appendAudit(self, store, out),
+        .list_leaves => try stand_in_account.listLeaves(self, store, out),
+        .list_availability => try stand_in_account.listAvailability(self, store, out),
+        else => unreachable,
+    };
+    if (refused) |code| {
+        try out.begin('E');
+        try out.string("SERROR");
+        try out.bytes("C");
+        try out.string(code);
+        try out.bytes("Mrefused\x00\x00");
+        out.finish();
+    } else try out.message('C', "DONE\x00");
+    try out.ready();
+}
+
+pub fn findCharacter(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const row = store.characterRow(try self.boundId(0)) orelse return null;
+    assert(row.owner_len > 0);
+    try out.begin('D');
+    try out.int(i16, 2);
+    try out.int(i32, 8);
+    try out.int(i64, row.user);
+    try out.int(i32, row.owner_len);
+    try out.bytes(row.ownerSlice());
+    out.finish();
+    return null;
+}
+
+pub fn createUser(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const id = try self.boundId(0);
+    if (store.characterRow(id) != null) return "23505";
+    // Room for both rows first: the statement makes both or neither.
+    if (!store.hasRoom()) return "53100";
+    const owner = try self.boundText(1);
+    const name = try self.boundText(2);
+    const user = store.newUser(id).?;
+    assert(store.link(id, user, owner, name));
+    try idRow(out, user);
+    return null;
+}
+
+pub fn linkAlt(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const id = try self.boundId(0);
+    const owner_of = try self.boundId(1);
+    assert(id > 0 and owner_of > 0);
+    // The cap's trigger runs before the unique and foreign key checks, so a full user
+    // is refused first; a user that doesn't exist counts no characters.
+    if (store.full(owner_of)) return characters_full_sqlstate;
+    if (store.characterRow(id) != null) return "23505";
+    const user = store.userRow(owner_of) orelse return "23503";
+    if (!store.link(id, owner_of, try self.boundText(2), try self.boundText(3))) return "53100";
+    if (user.main == 0) user.main = id;
+    try idRow(out, owner_of);
+    return null;
+}
+
+pub fn unlinkCharacter(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const row = store.characterRow(try self.boundId(0)) orelse return null;
+    const owner = try self.boundText(1);
+    const owner_of = try self.boundId(2);
+    assert(row.id > 0 and owner_of > 0);
+    if (row.user != owner_of or !std.mem.eql(u8, row.ownerSlice(), owner)) return null;
+    store.unlink(row);
+    try idRow(out, owner_of);
+    return null;
+}
+
+pub fn nameMain(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const user = store.userRow(try self.boundId(0)) orelse return null;
+    const id = try self.boundId(1);
+    if (user.main == 0) {
+        const row = store.characterRow(id) orelse return "23503";
+        if (row.user != user.id) return "23503";
+        user.main = id;
+    }
+    // The main is one of the user's own characters: the two-column foreign key.
+    const main = store.characterRow(user.main) orelse return null;
+    assert(main.user == user.id);
+    try out.begin('D');
+    try out.int(i16, 1);
+    try out.int(i32, main.name_len);
+    try out.bytes(main.nameSlice());
+    out.finish();
+    return null;
+}
+
+/// `RemoveCharacter`: the character goes, with its token, when it is one of the user's
+/// and not their main, and its name comes back; otherwise no row and nothing changes.
+pub fn removeCharacter(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const owner_of = try self.boundId(0);
+    const id = try self.boundId(1);
+    if (store.refuse_remove) {
+        store.refuse_remove = false;
+        return "57014";
+    }
+    const user = store.userRow(owner_of) orelse return null;
+    const row = store.characterRow(id) orelse return null;
+    // `<>` against a NULL main is never true: a user with no main removes nothing.
+    if (row.user != owner_of or user.main == 0 or user.main == id) return null;
+    var name: [bound_size_max]u8 = undefined;
+    const name_len = row.name_len;
+    @memcpy(name[0..name_len], row.nameSlice());
+    const main = user.main;
+    store.unlink(row);
+    // Removing an alt never moves the main.
+    assert(user.main == main and store.characterRow(id) == null);
+    try out.begin('D');
+    try out.int(i16, 1);
+    try out.int(i32, name_len);
+    try out.bytes(name[0..name_len]);
+    out.finish();
+    return null;
+}
+
+/// `ChooseMain`: the character becomes the user's main when it is one of theirs, and
+/// its name comes back; otherwise no row and nothing changes.
+pub fn chooseMain(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const owner_of = try self.boundId(0);
+    const id = try self.boundId(1);
+    if (store.refuse_choose) {
+        store.refuse_choose = false;
+        return "57014";
+    }
+    const user = store.userRow(owner_of) orelse return null;
+    const row = store.characterRow(id) orelse return null;
+    if (row.user != owner_of) return null;
+    user.main = id;
+    assert(user.id == row.user);
+    try out.begin('D');
+    try out.int(i16, 1);
+    try out.int(i32, row.name_len);
+    try out.bytes(row.nameSlice());
+    out.finish();
+    return null;
+}
+
+/// `SetLabel`: the character's label becomes the bound one (NULL clears it) when it is
+/// one of the user's, and its name comes back; otherwise no row and nothing changes.
+pub fn setLabel(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const owner_of = try self.boundId(0);
+    const id = try self.boundId(1);
+    if (store.refuse_label) {
+        store.refuse_label = false;
+        return "57014";
+    }
+    const row = store.characterRow(id) orelse return null;
+    if (row.user != owner_of) return null;
+    if (self.bound_len[2]) |len| {
+        // The column's check: a label is never empty, and its outer spaces are trimmed.
+        const label = self.bound[2][0..len];
+        if (len == 0 or label[0] == ' ' or label[len - 1] == ' ') return "23514";
+        @memcpy(row.label[0..len], label);
+    }
+    row.label_len = self.bound_len[2];
+    assert(row.label_len == null or row.label_len.? > 0);
+    try out.begin('D');
+    try out.int(i16, 1);
+    try out.int(i32, row.name_len);
+    try out.bytes(row.nameSlice());
+    out.finish();
+    return null;
+}
+
+/// The user's characters, as `ListCharacters` sorts them: the main first, then grouped
+/// by label byte for byte with those with none last, then by name byte for byte, then
+/// by ID.
+pub fn listCharacters(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const owner_of = try self.boundId(0);
+    if (store.refuse_list) {
+        store.refuse_list = false;
+        return "57014";
+    }
+    // The join: a user Postgres doesn't hold has no rows.
+    const main: i64 = if (store.userRowConst(owner_of)) |user| user.main else return null;
+    var picked: [Users.characters_max]*const Users.Character = undefined;
+    var count: u32 = 0;
+    for (&store.characters) |*row| {
+        if (row.id == 0 or row.user != owner_of) continue;
+        // Insertion: shift every row that sorts after this one up a place.
+        var at = count;
+        while (at > 0 and listsBefore(row, picked[at - 1], main)) : (at -= 1) picked[at] = picked[at - 1];
+        picked[at] = row;
+        count += 1;
+    }
+    assert(count == store.countOf(owner_of));
+    for (picked[0..count]) |row| {
+        try out.begin('D');
+        try out.int(i16, 4);
+        try out.int(i32, 8);
+        try out.int(i64, row.id);
+        try out.int(i32, row.name_len);
+        try out.bytes(row.nameSlice());
+        try out.int(i32, 1);
+        try out.bytes(&.{@intFromBool(row.id == main)});
+        if (row.labelSlice()) |label| {
+            try out.int(i32, @intCast(label.len));
+            try out.bytes(label);
+        } else try out.int(i32, -1);
+        out.finish();
+    }
+    return null;
+}
+
+fn listsBefore(a: *const Users.Character, b: *const Users.Character, main: i64) bool {
+    assert(a.id > 0 and b.id > 0);
+    assert(a.id != b.id);
+    if ((a.id == main) != (b.id == main)) return a.id == main;
+    if (a.id != main) {
+        const a_label = a.labelSlice();
+        const b_label = b.labelSlice();
+        if ((a_label == null) != (b_label == null)) return b_label == null;
+        if (a_label != null) switch (std.mem.order(u8, a_label.?, b_label.?)) {
+            .lt => return true,
+            .gt => return false,
+            .eq => {},
+        };
+    }
+    return switch (std.mem.order(u8, a.nameSlice(), b.nameSlice())) {
+        .lt => true,
+        .gt => false,
+        .eq => a.id < b.id,
+    };
+}

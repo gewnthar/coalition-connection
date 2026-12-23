@@ -22,7 +22,9 @@
 //!   8's tables, checks, triggers and foreign keys. Any other extended query is a syntax
 //!   error.
 //!
-//!   It does no I/O and imports nothing but std, so a build tool can take this file alone.
+//!   It does no I/O and imports nothing but std and its own files beside it, one of
+//!   answers per area (stand_in_login.zig, stand_in_account.zig, stand_in_contact.zig and
+//!   stand_in_groups.zig), so a build tool can take this file as a module's root alone.
 //!   The schema's version is the caller's, so every connection to one stand-in database
 //!   shares it.
 //!
@@ -52,6 +54,24 @@ const linux = std.os.linux;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const base64 = std.base64.standard;
+const stand_in_login = @import("stand_in_login.zig");
+const stand_in_account = @import("stand_in_account.zig");
+const stand_in_contact = @import("stand_in_contact.zig");
+const stand_in_groups = @import("stand_in_groups.zig");
+const ContactBound = stand_in_contact.ContactBound;
+pub const GroupAction = stand_in_groups.GroupAction;
+pub const GroupRead = stand_in_groups.GroupRead;
+pub const Groups = stand_in_groups.Groups;
+pub const admin_rows_max = stand_in_groups.admin_rows_max;
+const groupActionOf = stand_in_groups.groupActionOf;
+const groupReadOf = stand_in_groups.groupReadOf;
+pub const group_name_size_max = stand_in_groups.group_name_size_max;
+pub const group_places_full_sqlstate = stand_in_groups.group_places_full_sqlstate;
+pub const group_places_per_user_max = stand_in_groups.group_places_per_user_max;
+pub const group_text_size_max = stand_in_groups.group_text_size_max;
+pub const groups_full_sqlstate = stand_in_groups.groups_full_sqlstate;
+pub const groups_max = stand_in_groups.groups_max;
+pub const groups_page_rows_max = stand_in_groups.groups_page_rows_max;
 
 /// The largest frontend message taken. Reason: a migration step with its INSERT, the
 /// largest the app sends, fits well inside.
@@ -99,35 +119,35 @@ pub const Output = struct {
     /// Where the open message's length word goes.
     open_at: ?u32 = null,
 
-    fn begin(self: *Output, kind: u8) Error!void {
+    pub fn begin(self: *Output, kind: u8) Error!void {
         assert(self.open_at == null);
         assert(self.length <= self.buffer.len);
         try self.bytes(&.{ kind, 0, 0, 0, 0 });
         self.open_at = self.length - 4;
     }
 
-    fn bytes(self: *Output, value: []const u8) Error!void {
+    pub fn bytes(self: *Output, value: []const u8) Error!void {
         assert(self.length <= self.buffer.len);
         if (self.buffer.len - self.length < value.len) return error.OutputFull;
         @memcpy(self.buffer[self.length..][0..value.len], value);
         self.length += @intCast(value.len);
     }
 
-    fn int(self: *Output, comptime T: type, value: T) Error!void {
+    pub fn int(self: *Output, comptime T: type, value: T) Error!void {
         var word: [@sizeOf(T)]u8 = undefined;
         std.mem.writeInt(T, &word, value, .big);
         try self.bytes(&word);
         assert(self.length >= @sizeOf(T));
     }
 
-    fn string(self: *Output, value: []const u8) Error!void {
+    pub fn string(self: *Output, value: []const u8) Error!void {
         assert(std.mem.findScalar(u8, value, 0) == null);
         try self.bytes(value);
         try self.bytes(&.{0});
         assert(self.length > value.len);
     }
 
-    fn finish(self: *Output) void {
+    pub fn finish(self: *Output) void {
         const at = self.open_at.?;
         assert(self.length >= at + 4);
         std.mem.writeInt(i32, self.buffer[at..][0..4], @intCast(self.length - at), .big);
@@ -135,7 +155,7 @@ pub const Output = struct {
     }
 
     /// One message whose body is `body`.
-    fn message(self: *Output, kind: u8, body: []const u8) Error!void {
+    pub fn message(self: *Output, kind: u8, body: []const u8) Error!void {
         assert(self.open_at == null);
         try self.begin(kind);
         try self.bytes(body);
@@ -143,7 +163,7 @@ pub const Output = struct {
         assert(self.open_at == null);
     }
 
-    fn ready(self: *Output) Error!void {
+    pub fn ready(self: *Output) Error!void {
         assert(self.open_at == null);
         try self.message('Z', "I");
     }
@@ -241,7 +261,7 @@ fn bindFirstInt2(body: []const u8) Error!i16 {
 
 /// A Bind's parameter values, each its bytes or null for NULL, up to `values.len`; returns
 /// how many it holds. The values point into `body`.
-fn bindValues(body: []const u8, values: []?[]const u8) Error!u32 {
+pub fn bindValues(body: []const u8, values: []?[]const u8) Error!u32 {
     assert(values.len > 0);
     var reader: Reader = .{ .body = body };
     _ = try reader.string(); // The portal.
@@ -264,8 +284,8 @@ fn bindValues(body: []const u8, values: []?[]const u8) Error!u32 {
 /// the bytes each may hold: 240, a leave's note or a group's description at its longest,
 /// the longest text a statement binds, and a few past it, so the checks below are what
 /// refuse one too long.
-const bound_max: u32 = 6;
-const bound_size_max: u32 = 248;
+pub const bound_max: u32 = 6;
+pub const bound_size_max: u32 = 248;
 /// Migration 7's limits (users/leave.zig): a leave's longest run in seconds and its note's
 /// longest in bytes. Copies, since the stand-in builds as a module of its own; the leave
 /// tests check they agree.
@@ -278,7 +298,7 @@ pub const leave_list_days_ahead: i64 = 14;
 pub const leave_list_rows_max: u32 = 128;
 /// The token store's parameters, and the longest ciphertext it keeps: the token module's
 /// `token_size_max`, which this file can't import (a test in src/users/link.zig checks they match).
-const store_parameters: u32 = 6;
+pub const store_parameters: u32 = 6;
 pub const token_bytes_max: u32 = 512;
 /// Characters one user may have, as constants.zig sets it. A copy, since the stand-in builds
 /// as a module of its own; the users tests check the two agree.
@@ -294,141 +314,6 @@ pub const contact_confirmations_sqlstate = "UE001";
 pub const mail_per_user_daily_max: u8 = 10;
 /// The mail queue's longest sealed message (src/mail/message.zig), a copy for the same reason.
 pub const mail_message_size_max: u32 = 1 + contact_address_size_max + 1 + 120 + 2 + 8 * 1024;
-
-/// A contact statement's Bind, kept for its Sync.
-const ContactBound = struct {
-    user: i64 = 0,
-    sealed: ?Users.SealedAddress = null,
-    hash: [32]u8 = @splat(0),
-    nonce: [24]u8 = @splat(0),
-    mail: Users.SealedMail = .{},
-    /// The install's daily cap a set binds for `mail_admit`.
-    day_cap: i32 = 0,
-};
-
-fn writeSealed(out: *Output, sealed: ?Users.SealedAddress) Error!void {
-    const held = sealed orelse {
-        for (0..5) |_| try out.int(i32, -1);
-        return;
-    };
-    try out.int(i32, 2);
-    try out.int(i16, held.version);
-    try out.int(i32, 2);
-    try out.int(i16, held.key_id);
-    try out.int(i32, 24);
-    try out.bytes(&held.nonce);
-    try out.int(i32, 16);
-    try out.bytes(&held.tag);
-    try out.int(i32, held.len);
-    try out.bytes(held.ciphertext[0..held.len]);
-}
-
-/// `ReadContact`: both addresses, a pending one with its end and whether its link works;
-/// no row for a user who never asked.
-fn readContact(store: *Users, user: i64, out: *Output) Error!?*const [5]u8 {
-    const row = store.contactRow(user) orelse return null;
-    try out.begin('D');
-    try out.int(i16, 12);
-    try writeSealed(out, row.confirmed);
-    try writeSealed(out, row.pending);
-    if (row.pending != null) {
-        try out.int(i32, 8);
-        try out.int(i64, 1_800_000_000);
-        try out.int(i32, 1);
-        try out.bytes(if (row.live) "\x01" else "\x00");
-    } else {
-        try out.int(i32, -1);
-        try out.int(i32, -1);
-    }
-    out.finish();
-    return null;
-}
-
-/// `SetPending`: `contact_admit`'s daily confirmations, then the pending address, its
-/// hash and a working link, and one queued email; the user's ID back. A user the store
-/// doesn't hold breaks the foreign key.
-fn setContact(store: *Users, bound: *const ContactBound, out: *Output) Error!?*const [5]u8 {
-    if (store.userRow(bound.user) == null) return "23503";
-    const row = store.contactRow(bound.user) orelse for (&store.contacts) |*free| {
-        if (free.user == 0) break free;
-    } else return "53100";
-    if (row.user == bound.user and row.confirmations >= contact_confirmations_max) return contact_confirmations_sqlstate;
-    // `mail_admit`: the install's cap over every email queued, then the person's day.
-    if (store.contact_mails >= bound.day_cap) return "UM003";
-    if (row.user == bound.user and row.mails >= mail_per_user_daily_max) return "UM002";
-    row.user = bound.user;
-    row.pending = bound.sealed.?;
-    row.hash = bound.hash;
-    row.live = true;
-    row.confirmations += 1;
-    row.mails += 1;
-    store.contact_mails += 1;
-    store.last_mail = bound.mail;
-    try idRow(out, bound.user);
-    return null;
-}
-
-/// `ReadPending`: the hash, the nonce and whether the link works; no row when nothing waits.
-fn readPending(store: *Users, user: i64, out: *Output) Error!?*const [5]u8 {
-    const row = store.contactRow(user) orelse return null;
-    const pending = row.pending orelse return null;
-    try out.begin('D');
-    try out.int(i16, 3);
-    try out.int(i32, 32);
-    try out.bytes(&row.hash);
-    try out.int(i32, 24);
-    try out.bytes(&pending.nonce);
-    try out.int(i32, 1);
-    try out.bytes(if (row.live) "\x01" else "\x00");
-    out.finish();
-    return null;
-}
-
-/// `Confirm`: the pending address becomes the confirmed one when its nonce is the bound
-/// one and its link works, with its audit entry; the user's ID back, or no row.
-fn confirmContact(store: *Users, bound: *const ContactBound, out: *Output) Error!?*const [5]u8 {
-    const row = store.contactRow(bound.user) orelse return null;
-    const pending = row.pending orelse return null;
-    if (!row.live or !std.mem.eql(u8, &pending.nonce, &bound.nonce)) return null;
-    const action: []const u8 = if (row.confirmed == null) "contact.confirmed" else "contact.changed";
-    row.confirmed = pending;
-    row.pending = null;
-    row.live = false;
-    row.hash = @splat(0);
-    contactAudit(store, bound.user, action);
-    try idRow(out, bound.user);
-    return null;
-}
-
-/// `Remove`: both addresses cleared, with its audit entry when there was one; the count.
-fn removeContact(store: *Users, user: i64, out: *Output) Error!?*const [5]u8 {
-    var count: i64 = 0;
-    if (store.contactRow(user)) |row| {
-        if (row.confirmed != null or row.pending != null) {
-            row.confirmed = null;
-            row.pending = null;
-            row.live = false;
-            row.hash = @splat(0);
-            contactAudit(store, user, "contact.removed");
-            count = 1;
-        }
-    }
-    try out.begin('D');
-    try out.int(i16, 1);
-    try out.int(i32, 8);
-    try out.int(i64, count);
-    out.finish();
-    return null;
-}
-
-fn contactAudit(store: *Users, user: i64, action: []const u8) void {
-    assert(action.len <= bound_size_max);
-    store.audits += 1;
-    store.audit_actor = user;
-    store.audit_subject = user;
-    @memcpy(store.audit_action[0..action.len], action);
-    store.audit_action_len = @intCast(action.len);
-}
 
 /// The users and characters the login's statements read and write, shared by every
 /// connection to one stand-in database. A user's main of 0 is NULL; an ID of 0 is a free
@@ -608,7 +493,7 @@ pub const Users = struct {
     token_refusal: ?*const [5]u8 = null,
 
     /// The character `id`, which must exist, read only.
-    fn characterRowConst(self: *const Users, id: i64) ?*const Character {
+    pub fn characterRowConst(self: *const Users, id: i64) ?*const Character {
         assert(id > 0);
         for (&self.characters) |*row| if (row.id == id) {
             assert(row.user > 0);
@@ -619,7 +504,7 @@ pub const Users = struct {
 
     /// Whether user `a` comes before `b` on the do-not-kick list: by the leave's end, then
     /// by the main's name byte for byte, then by ID.
-    fn leaveBefore(self: *const Users, a: *const User, b: *const User) bool {
+    pub fn leaveBefore(self: *const Users, a: *const User, b: *const User) bool {
         assert(a.leave_end != null and b.leave_end != null);
         assert(a.main > 0 and b.main > 0);
         if (a.leave_end.? != b.leave_end.?) return a.leave_end.? < b.leave_end.?;
@@ -638,7 +523,7 @@ pub const Users = struct {
         return null;
     }
 
-    fn userRowConst(self: *const Users, id: i64) ?*const User {
+    pub fn userRowConst(self: *const Users, id: i64) ?*const User {
         assert(id > 0);
         for (&self.users) |*row| if (row.id == id) return row;
         return null;
@@ -682,14 +567,14 @@ pub const Users = struct {
     }
 
     /// Whether user `id` has as many characters as the cap's trigger allows.
-    fn full(self: *const Users, id: i64) bool {
+    pub fn full(self: *const Users, id: i64) bool {
         assert(id > 0);
         assert(self.characters_per_user > 0 and self.characters_per_user <= characters_per_user_max);
         return self.countOf(id) >= self.characters_per_user;
     }
 
     /// Whether a free user row and a free character row are both left.
-    fn hasRoom(self: *const Users) bool {
+    pub fn hasRoom(self: *const Users) bool {
         var users_free: u32 = 0;
         for (self.users) |row| users_free += @intFromBool(row.id == 0);
         var characters_free: u32 = 0;
@@ -724,7 +609,7 @@ pub const Users = struct {
     /// Deletes a character. When it was its user's main, their remaining character that
     /// comes first by name, byte for byte, then by ID, becomes the main, as `Unlink` does;
     /// with none left, the main is NULL, as the foreign key's ON DELETE SET NULL leaves it.
-    fn unlink(self: *Users, row: *Character) void {
+    pub fn unlink(self: *Users, row: *Character) void {
         assert(row.id > 0);
         const owner_of = row.user;
         const id = row.id;
@@ -782,482 +667,6 @@ pub const Users = struct {
         assert(self.tokenRow(id) != null);
     }
 };
-
-/// Migration 8's limits (src/storage/groups.zig): a group's name and its texts in bytes,
-/// the groups an install holds and the places (memberships plus waiting requests) one
-/// person holds, and the SQLSTATEs its triggers raise past them. Copies, since the
-/// stand-in builds as a module of its own; the groups tests check they agree.
-pub const group_name_size_max: u32 = 64;
-pub const group_text_size_max: u32 = 240;
-pub const groups_max: u32 = 2_048;
-pub const group_places_per_user_max: u32 = 256;
-/// Rows of the pilot's groups page's capped parts (src/live/group_list.zig).
-pub const groups_page_rows_max: u32 = 64;
-/// A copy of the users admin list's rows a page (src/admin/user_reads.zig checks it).
-pub const admin_rows_max: u32 = 64;
-pub const groups_full_sqlstate = "UG001";
-pub const group_places_full_sqlstate = "UG002";
-
-/// The group statements (src/storage/groups.zig), told apart by their first CTE's name:
-/// each begins "WITH group_<action> AS (".
-pub const GroupAction = enum(u8) { create, edit, delete, join, ask, cancel, leave, approve, refuse, add, remove, lead, unlead };
-
-/// The action a group statement's SQL names, or null for any other text.
-fn groupActionOf(text: []const u8) ?GroupAction {
-    const prefix = "WITH group_";
-    if (!std.mem.startsWith(u8, text, prefix)) return null;
-    const rest = text[prefix.len..];
-    const end = std.mem.find(u8, rest, " AS (") orelse return null;
-    const action = std.meta.stringToEnum(GroupAction, rest[0..end]) orelse return null;
-    assert(end > 0);
-    assert(std.mem.eql(u8, rest[0..end], @tagName(action)));
-    return action;
-}
-
-/// The groups, their members and their waiting requests (migration 8), shared by every
-/// connection to one stand-in database. An ID of 0 is a free row. Each group's name is
-/// unique ignoring ASCII case: Postgres's lower() folds more, which no test relies on.
-pub const Groups = struct {
-    pub const rows_max: u32 = 8;
-    pub const members_max: u32 = 32;
-    pub const requests_max: u32 = 16;
-
-    pub const Kind = enum(u8) { open, request, hidden };
-
-    pub const Group = struct {
-        id: i64 = 0,
-        kind: Kind = .open,
-        name: [group_name_size_max]u8 = undefined,
-        name_len: u8 = 0,
-        description: [group_text_size_max]u8 = undefined,
-        description_len: u8 = 0,
-
-        pub fn nameSlice(group: *const Group) []const u8 {
-            assert(group.id > 0);
-            assert(group.name_len > 0 and group.name_len <= group_name_size_max);
-            return group.name[0..group.name_len];
-        }
-
-        pub fn descriptionSlice(group: *const Group) []const u8 {
-            assert(group.id > 0);
-            assert(group.description_len <= group_text_size_max);
-            return group.description[0..group.description_len];
-        }
-    };
-
-    /// `order` numbers rows as they were made, which the admin reads take for joined_at and
-    /// asked_at.
-    pub const Member = struct { group: i64 = 0, user: i64 = 0, leader: bool = false, order: u32 = 0 };
-
-    pub const Request = struct {
-        group: i64 = 0,
-        user: i64 = 0,
-        note: [group_text_size_max]u8 = undefined,
-        note_len: u8 = 0,
-        order: u32 = 0,
-
-        pub fn noteSlice(request: *const Request) []const u8 {
-            assert(request.group > 0 and request.user > 0);
-            assert(request.note_len <= group_text_size_max);
-            return request.note[0..request.note_len];
-        }
-    };
-
-    /// Groups the install may hold and places one person may hold: past either, an insert
-    /// is refused with its trigger's SQLSTATE. Tests lower them, since the store holds far
-    /// fewer rows.
-    groups_cap: u32 = groups_max,
-    places_per_user: u32 = group_places_per_user_max,
-    next_group: i64 = 1,
-    /// The next group statement is refused as canceled (57014), once.
-    refuse_change: bool = false,
-    /// The next admin read (src/admin/group_reads.zig) is refused as canceled, once.
-    refuse_read: bool = false,
-    /// The last `order` given to a member or a request.
-    made: u32 = 0,
-    groups: [rows_max]Group = @splat(.{}),
-    members: [members_max]Member = @splat(.{}),
-    requests: [requests_max]Request = @splat(.{}),
-
-    pub fn groupRow(self: *Groups, id: i64) ?*Group {
-        assert(id > 0);
-        for (&self.groups) |*row| if (row.id == id) {
-            assert(row.name_len > 0); // A group in use has its name.
-            return row;
-        };
-        return null;
-    }
-
-    pub fn memberRow(self: *Groups, group: i64, user: i64) ?*Member {
-        assert(group > 0 and user > 0);
-        assert(self.next_group > group);
-        for (&self.members) |*row| if (row.group == group and row.user == user) return row;
-        return null;
-    }
-
-    pub fn requestRow(self: *Groups, group: i64, user: i64) ?*Request {
-        assert(group > 0 and user > 0);
-        assert(self.next_group > group);
-        for (&self.requests) |*row| if (row.group == group and row.user == user) return row;
-        return null;
-    }
-
-    /// Rows in use: groups, members, requests.
-    pub fn counts(self: *const Groups) [3]u32 {
-        var result: [3]u32 = @splat(0);
-        for (&self.groups) |*row| result[0] += @intFromBool(row.id != 0);
-        for (self.members) |row| result[1] += @intFromBool(row.group != 0);
-        for (self.requests) |row| result[2] += @intFromBool(row.group != 0);
-        assert(result[0] <= rows_max and result[1] <= members_max);
-        assert(result[2] <= requests_max);
-        return result;
-    }
-
-    /// The places `user` holds outside group `except`, as migration 8's trigger counts.
-    fn placesOf(self: *const Groups, user: i64, except: i64) u32 {
-        assert(user > 0 and except > 0);
-        var count: u32 = 0;
-        for (self.members) |row| count += @intFromBool(row.user == user and row.group != except);
-        for (self.requests) |row| count += @intFromBool(row.user == user and row.group != except);
-        assert(count <= members_max + requests_max);
-        return count;
-    }
-
-    /// Whether another group than `except` (0 for none) has `name`, ignoring ASCII case.
-    fn nameTaken(self: *const Groups, name: []const u8, except: i64) bool {
-        assert(name.len > 0);
-        assert(except >= 0);
-        for (&self.groups) |*row| {
-            if (row.id == 0 or row.id == except) continue;
-            if (std.ascii.eqlIgnoreCase(row.nameSlice(), name)) return true;
-        }
-        return false;
-    }
-
-    /// A free row of `rows`, whose `field` is 0 when free.
-    fn free(comptime T: type, comptime field: []const u8, rows: []T) ?*T {
-        comptime assert(@hasField(T, field));
-        assert(rows.len > 0);
-        for (rows) |*row| if (@field(row, field) == 0) return row;
-        return null;
-    }
-
-    /// Deletes `user`'s request to `group`, if any; whether there was one.
-    fn dropRequest(self: *Groups, group: i64, user: i64) bool {
-        const row = self.requestRow(group, user) orelse return false;
-        row.* = .{};
-        assert(self.requestRow(group, user) == null);
-        return true;
-    }
-
-    /// Makes `user` a member of `group`, as an INSERT into group_members does, after the
-    /// places trigger; the caller has checked the group exists and the user isn't in it.
-    fn join(self: *Groups, users: *Users, group: i64, user: i64) ?*const [5]u8 {
-        assert(self.memberRow(group, user) == null);
-        assert(self.groupRow(group) != null);
-        if (self.placesOf(user, group) >= self.places_per_user) return group_places_full_sqlstate;
-        if (users.userRowConst(user) == null) return "23503";
-        const row = free(Member, "group", &self.members) orelse return "53100";
-        self.made += 1;
-        row.* = .{ .group = group, .user = user, .order = self.made };
-        return null;
-    }
-
-    /// Deletes group `id` with its members and requests, as its foreign keys cascade.
-    fn drop(self: *Groups, id: i64) void {
-        const row = self.groupRow(id).?;
-        row.* = .{};
-        for (&self.members) |*member| if (member.group == id) {
-            member.* = .{};
-        };
-        for (&self.requests) |*request| if (request.group == id) {
-            request.* = .{};
-        };
-        assert(self.groupRow(id) == null);
-        assert(self.counts()[0] < rows_max);
-    }
-};
-
-/// The groups admin reads (src/admin/group_reads.zig), the pilot's groups page read
-/// (src/live/group_list.zig) and the users admin reads (src/admin/user_reads.zig), told
-/// apart by their first CTE's name.
-pub const GroupRead = enum(u8) { groups, group, requests, person, member, users, user };
-
-fn groupReadOf(text: []const u8) ?GroupRead {
-    const known = [_]struct { start: []const u8, read: GroupRead }{
-        .{ .start = "WITH admin_groups AS (", .read = .groups },
-        .{ .start = "WITH admin_group AS (", .read = .group },
-        .{ .start = "WITH admin_requests AS (", .read = .requests },
-        .{ .start = "WITH admin_person AS (", .read = .person },
-        .{ .start = "WITH member_groups AS (", .read = .member },
-        .{ .start = "WITH admin_users AS (", .read = .users },
-        .{ .start = "WITH admin_user AS (", .read = .user },
-    };
-    assert(text.len > 0);
-    for (known) |each| {
-        assert(std.mem.endsWith(u8, each.start, " AS ("));
-        if (std.mem.startsWith(u8, text, each.start)) return each.read;
-    }
-    return null;
-}
-
-/// Whether `user` holds a character whose name starts with `search`, ASCII case ignored, as
-/// `starts_with(lower(name), lower(search))` answers for the names EVE allows; an empty
-/// search matches everyone.
-fn userMatches(users: *const Users, user: i64, search: []const u8) bool {
-    assert(user > 0);
-    assert(search.len <= bound_size_max);
-    if (search.len == 0) return true;
-    for (&users.characters) |*row| {
-        if (row.id == 0 or row.user != user) continue;
-        if (std.ascii.startsWithIgnoreCase(row.nameSlice(), search)) return true;
-    }
-    return false;
-}
-
-/// The name of `user`'s main, or null when they have none.
-fn mainNameOf(users: *const Users, user: i64) ?[]const u8 {
-    assert(user > 0);
-    const row = users.userRowConst(user) orelse return null;
-    if (row.main == 0) return null;
-    const name = users.characterRowConst(row.main).?.nameSlice();
-    assert(name.len > 0);
-    return name;
-}
-
-/// Sorts `items` in place by `before`, as the reads' ORDER BY does; the stores are small.
-fn sortBy(comptime T: type, items: []T, context: anytype, comptime before: fn (@TypeOf(context), T, T) bool) void {
-    assert(items.len <= 64);
-    if (items.len < 2) return;
-    for (1..items.len) |start| {
-        assert(start < items.len);
-        var at = start;
-        while (at > 0 and before(context, items[at], items[at - 1])) : (at -= 1) {
-            std.mem.swap(T, &items[at], &items[at - 1]);
-        }
-    }
-}
-
-/// A group statement's bound values, by the parameters its action takes.
-const GroupBound = struct {
-    action: GroupAction,
-    actor: i64,
-    admin: bool = false,
-    group: i64 = 0,
-    subject: i64 = 0,
-    /// create and edit: the name, description and kind; ask: the note first.
-    texts: [3][]const u8 = @splat(""),
-};
-
-/// What a group statement answers: its one row, or the SQLSTATE that refused it.
-const GroupAnswer = union(enum) {
-    row: struct { found: bool, allowed: bool, changed: i64 },
-    refused: *const [5]u8,
-};
-
-/// Whether `text` passes migration 8's check on a name (`name` true, 1 to its longest) or a
-/// description or note (0 to its longest): no outer spaces, and no '[[:cntrl:]]' character.
-fn groupTextAllowed(text: []const u8, name: bool) bool {
-    const size_max = if (name) group_name_size_max else group_text_size_max;
-    assert(size_max <= 255);
-    if (text.len > size_max or (name and text.len == 0)) return false;
-    if (std.mem.trim(u8, text, " ").len != text.len) return false;
-    return auditDetailAllowed(text);
-}
-
-/// Writes an audit-log entry for a group change, as each statement's `logged` CTE does.
-fn groupAudit(users: *Users, actor: i64, comptime action: []const u8) void {
-    comptime assert(auditActionAllowed(action));
-    assert(actor > 0);
-    users.audits += 1;
-    users.audit_actor = actor;
-    @memcpy(users.audit_action[0..action.len], action);
-    users.audit_action_len = action.len;
-}
-
-/// A group statement, against the stores, as Postgres would run it: every check before any
-/// change, so a refused statement changes nothing.
-fn applyGroup(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnswer {
-    assert(bound.actor > 0);
-    assert(bound.action == .create or bound.group > 0);
-    if (groups.refuse_change) {
-        groups.refuse_change = false;
-        return .{ .refused = "57014" };
-    }
-    return switch (bound.action) {
-        .create => groupCreate(groups, users, bound),
-        .edit, .delete => groupEdit(groups, users, bound),
-        .join, .ask, .cancel, .leave => groupSelf(groups, users, bound),
-        .approve, .refuse => groupDecide(groups, users, bound),
-        .add, .remove, .lead, .unlead => groupManage(groups, users, bound),
-    };
-}
-
-fn groupCreate(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnswer {
-    assert(bound.action == .create);
-    assert(bound.group == 0);
-    if (!bound.admin) return .{ .row = .{ .found = true, .allowed = false, .changed = 0 } };
-    if (groups.counts()[0] >= groups.groups_cap) return .{ .refused = groups_full_sqlstate };
-    const kind = std.meta.stringToEnum(Groups.Kind, bound.texts[2]) orelse return .{ .refused = "23514" };
-    if (!groupTextAllowed(bound.texts[0], true) or !groupTextAllowed(bound.texts[1], false)) return .{ .refused = "23514" };
-    if (groups.nameTaken(bound.texts[0], 0)) return .{ .refused = "23505" };
-    const row = Groups.free(Groups.Group, "id", &groups.groups) orelse return .{ .refused = "53100" };
-    row.* = .{ .id = groups.next_group, .kind = kind, .name_len = @intCast(bound.texts[0].len), .description_len = @intCast(bound.texts[1].len) };
-    @memcpy(row.name[0..row.name_len], bound.texts[0]);
-    @memcpy(row.description[0..row.description_len], bound.texts[1]);
-    groups.next_group += 1;
-    groupAudit(users, bound.actor, "group.create");
-    return .{ .row = .{ .found = true, .allowed = true, .changed = row.id } };
-}
-
-fn groupEdit(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnswer {
-    assert(bound.action == .edit or bound.action == .delete);
-    const row = groups.groupRow(bound.group) orelse return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
-    if (!groupVisible(groups, row, bound.actor, bound.admin)) return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
-    if (!bound.admin) return .{ .row = .{ .found = true, .allowed = false, .changed = 0 } };
-    if (bound.action == .delete) {
-        groups.drop(bound.group);
-        groupAudit(users, bound.actor, "group.delete");
-        return .{ .row = .{ .found = true, .allowed = true, .changed = 1 } };
-    }
-    const kind = std.meta.stringToEnum(Groups.Kind, bound.texts[2]) orelse return .{ .refused = "23514" };
-    if (!groupTextAllowed(bound.texts[0], true) or !groupTextAllowed(bound.texts[1], false)) return .{ .refused = "23514" };
-    if (groups.nameTaken(bound.texts[0], row.id)) return .{ .refused = "23505" };
-    row.kind = kind;
-    row.name_len = @intCast(bound.texts[0].len);
-    @memcpy(row.name[0..row.name_len], bound.texts[0]);
-    row.description_len = @intCast(bound.texts[1].len);
-    @memcpy(row.description[0..row.description_len], bound.texts[1]);
-    if (kind == .hidden) for (&groups.requests) |*request| if (request.group == row.id) {
-        request.* = .{};
-    };
-    groupAudit(users, bound.actor, "group.edit");
-    assert(row.id == bound.group);
-    return .{ .row = .{ .found = true, .allowed = true, .changed = 1 } };
-}
-
-/// join, ask, cancel and leave: the actor on their own behalf.
-fn groupSelf(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnswer {
-    assert(bound.subject == 0);
-    const user = bound.actor;
-    const row = groups.groupRow(bound.group) orelse return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
-    if (!groupVisible(groups, row, bound.actor, bound.admin)) return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
-    const member = groups.memberRow(row.id, user) != null;
-    const allowed = switch (bound.action) {
-        .join => row.kind == .open,
-        .ask => row.kind == .request and !member,
-        .cancel, .leave => true,
-        else => unreachable,
-    };
-    if (!allowed) return .{ .row = .{ .found = true, .allowed = false, .changed = 0 } };
-    var changed: i64 = 0;
-    switch (bound.action) {
-        .join => {
-            if (!member) {
-                if (groups.join(users, row.id, user)) |code| return .{ .refused = code };
-                groupAudit(users, user, "group.join");
-                changed = 1;
-            }
-            _ = groups.dropRequest(row.id, user);
-        },
-        .ask => if (groups.requestRow(row.id, user) == null) {
-            if (groups.placesOf(user, row.id) >= groups.places_per_user) return .{ .refused = group_places_full_sqlstate };
-            if (!groupTextAllowed(bound.texts[0], false)) return .{ .refused = "23514" };
-            if (users.userRowConst(user) == null) return .{ .refused = "23503" };
-            const request = Groups.free(Groups.Request, "group", &groups.requests) orelse return .{ .refused = "53100" };
-            groups.made += 1;
-            request.* = .{ .group = row.id, .user = user, .note_len = @intCast(bound.texts[0].len), .order = groups.made };
-            @memcpy(request.note[0..request.note_len], bound.texts[0]);
-            changed = 1;
-        },
-        .cancel => changed = @intFromBool(groups.dropRequest(row.id, user)),
-        .leave => if (groups.memberRow(row.id, user)) |gone| {
-            gone.* = .{};
-            groupAudit(users, user, "group.leave");
-            changed = 1;
-        },
-        else => unreachable,
-    }
-    assert(changed == 0 or changed == 1);
-    return .{ .row = .{ .found = true, .allowed = true, .changed = changed } };
-}
-
-/// Whether `group` shows to `actor`, as each statement's first CTE reads it: not hidden,
-/// the actor in it, or (`admin`) the permission. A group that doesn't is not found.
-fn groupVisible(groups: *Groups, group: *const Groups.Group, actor: i64, admin: bool) bool {
-    assert(group.id > 0 and actor > 0);
-    assert(groups.groupRow(group.id) == group);
-    return group.kind != .hidden or admin or groups.memberRow(group.id, actor) != null;
-}
-
-/// Whether `actor` is a leader of `group`, as each statement's leader check reads it.
-fn groupLeader(groups: *Groups, group: i64, actor: i64) bool {
-    assert(group > 0 and actor > 0);
-    const member = groups.memberRow(group, actor) orelse return false;
-    assert(member.user == actor);
-    return member.leader;
-}
-
-/// approve and refuse: a leader of the group or the permission, never in a hidden group.
-fn groupDecide(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnswer {
-    assert(bound.action == .approve or bound.action == .refuse);
-    assert(bound.subject > 0);
-    const row = groups.groupRow(bound.group) orelse return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
-    if (!groupVisible(groups, row, bound.actor, bound.admin)) return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
-    const allowed = row.kind != .hidden and (bound.admin or groupLeader(groups, row.id, bound.actor));
-    if (!allowed) return .{ .row = .{ .found = true, .allowed = false, .changed = 0 } };
-    if (groups.requestRow(row.id, bound.subject) == null) return .{ .row = .{ .found = true, .allowed = true, .changed = 0 } };
-    var changed: i64 = 1;
-    if (bound.action == .approve) {
-        if (groups.memberRow(row.id, bound.subject) == null) {
-            if (groups.join(users, row.id, bound.subject)) |code| return .{ .refused = code };
-            groupAudit(users, bound.actor, "group.approve");
-        } else changed = 0;
-    } else groupAudit(users, bound.actor, "group.refuse");
-    const dropped = groups.dropRequest(row.id, bound.subject);
-    assert(dropped);
-    return .{ .row = .{ .found = true, .allowed = true, .changed = changed } };
-}
-
-/// add, remove, lead and unlead: the permission, or for remove a leader of the group
-/// removing someone who isn't one.
-fn groupManage(groups: *Groups, users: *Users, bound: *const GroupBound) GroupAnswer {
-    assert(bound.subject > 0);
-    assert(bound.action == .add or bound.action == .remove or bound.action == .lead or bound.action == .unlead);
-    const row = groups.groupRow(bound.group) orelse return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
-    if (!groupVisible(groups, row, bound.actor, bound.admin)) return .{ .row = .{ .found = false, .allowed = false, .changed = 0 } };
-    const member = groups.memberRow(row.id, bound.subject);
-    const target_leader = if (member) |held| held.leader else false;
-    const allowed = bound.admin or (bound.action == .remove and groupLeader(groups, row.id, bound.actor) and !target_leader);
-    if (!allowed) return .{ .row = .{ .found = true, .allowed = false, .changed = 0 } };
-    var changed: i64 = 0;
-    switch (bound.action) {
-        .add => if (member == null) {
-            if (groups.join(users, row.id, bound.subject)) |code| return .{ .refused = code };
-            _ = groups.dropRequest(row.id, bound.subject);
-            groupAudit(users, bound.actor, "group.add");
-            changed = 1;
-        } else {
-            _ = groups.dropRequest(row.id, bound.subject);
-        },
-        .remove => if (member) |gone| {
-            gone.* = .{};
-            groupAudit(users, bound.actor, "group.remove");
-            changed = 1;
-        },
-        .lead, .unlead => if (member) |held| {
-            const lead = bound.action == .lead;
-            if (held.leader != lead) {
-                held.leader = lead;
-                if (lead) groupAudit(users, bound.actor, "group.leader_give") else groupAudit(users, bound.actor, "group.leader_take");
-                changed = 1;
-            }
-        },
-        else => unreachable,
-    }
-    assert(changed == 0 or changed == 1);
-    return .{ .row = .{ .found = true, .allowed = true, .changed = changed } };
-}
 
 pub const StandIn = struct {
     options: Options,
@@ -1463,8 +872,8 @@ pub const StandIn = struct {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
                     .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
-                    .store_token => try self.bindToken(whole[5..]),
-                    .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => try self.bindContact(whole[5..]),
+                    .store_token => try stand_in_login.bindToken(self, whole[5..]),
+                    .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => try stand_in_contact.bindContact(self, whole[5..]),
                     else => {},
                 }
             },
@@ -1474,11 +883,11 @@ pub const StandIn = struct {
                 return switch (self.extended) {
                     .migration_read => self.read(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch => self.tokens(out),
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability => self.login(out),
-                    .store_token => self.storeToken(out),
-                    .group_change => self.groupChange(out),
-                    .group_read => self.groupRead(out),
-                    .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => self.contact(out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability => stand_in_login.login(self, out),
+                    .store_token => stand_in_login.storeToken(self, out),
+                    .group_change => stand_in_groups.groupChange(self, out),
+                    .group_read => stand_in_groups.groupRead(self, out),
+                    .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => stand_in_contact.contact(self, out),
                     .unknown => {
                         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
                         try out.ready();
@@ -1587,194 +996,15 @@ pub const StandIn = struct {
         assert(count == bound_max or self.bound_len[count] == null);
     }
 
-    /// Keeps a token store's Bind values, for its Sync: the character, the key ID and the
-    /// sealed parts, each its binary type at its length.
-    fn bindToken(self: *StandIn, body: []const u8) Error!void {
-        assert(self.extended == .store_token);
-        self.bound_token = .{};
-        var values: [store_parameters]?[]const u8 = @splat(null);
-        if (try bindValues(body, &values) != store_parameters) return error.Malformed;
-        var lengths: [store_parameters]usize = undefined;
-        for (values, &lengths) |value, *length| length.* = (value orelse return error.Malformed).len;
-        if (lengths[0] != 8 or lengths[1] != 2 or lengths[2] != 2) return error.Malformed;
-        if (lengths[3] != 24 or lengths[4] != 16) return error.Malformed;
-        if (lengths[5] == 0 or lengths[5] > token_bytes_max) return error.Malformed;
-        const character = std.mem.readInt(i64, values[0].?[0..8], .big);
-        if (character <= 0) return error.Malformed;
-        const token = &self.bound_token;
-        token.* = .{
-            .character = character,
-            .version = std.mem.readInt(i16, values[1].?[0..2], .big),
-            .key_id = std.mem.readInt(i16, values[2].?[0..2], .big),
-            .len = @intCast(lengths[5]),
-        };
-        @memcpy(&token.nonce, values[3].?);
-        @memcpy(&token.tag, values[4].?);
-        @memcpy(token.ciphertext[0..token.len], values[5].?);
-        assert(std.mem.eql(u8, token.ciphertextSlice(), values[5].?));
-    }
-
-    /// A token store, against the store: the character's row replaced, or a new one. A
-    /// character Postgres doesn't hold breaks the foreign key (23503).
-    fn storeToken(self: *StandIn, out: *Output) Error!void {
-        assert(self.state == .ready);
-        assert(self.extended == .store_token);
-        self.extended = .unknown;
-        const store = self.users orelse {
-            try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
-            return out.ready();
-        };
-        try out.message('1', "");
-        try out.message('2', "");
-        try out.message('n', "");
-        const bound = self.bound_token;
-        self.bound_token = .{};
-        // A Sync with no Bind of its own: Postgres would refuse the unbound portal.
-        if (bound.character == 0) return error.Malformed;
-        const refused: ?*const [5]u8 = refused: {
-            if (store.token_refusal) |code| break :refused code;
-            if (store.characterRow(bound.character) == null) break :refused "23503";
-            const row = store.tokenRow(bound.character) orelse for (&store.tokens) |*free| {
-                if (free.character == 0) break free;
-            } else break :refused "53100";
-            const stores = row.stores;
-            row.* = bound;
-            row.stores = stores + 1;
-            break :refused null;
-        };
-        if (refused) |code| {
-            try out.begin('E');
-            try out.string("SERROR");
-            try out.bytes("C");
-            try out.string(code);
-            try out.bytes("Mrefused\x00\x00");
-            out.finish();
-        } else try out.message('C', "INSERT 0 1\x00");
-        try out.ready();
-        assert(self.extended == .unknown and self.bound_token.character == 0);
-    }
-
-    /// Keeps a contact statement's Bind values, for its Sync: the user, then for a set the
-    /// sealed address and the token's hash, for a confirmation the nonce. The email a set
-    /// queues is only counted: nothing here opens it.
-    fn bindContact(self: *StandIn, body: []const u8) Error!void {
-        var values: [16]?[]const u8 = @splat(null);
-        const count = try bindValues(body, &values);
-        const expected: u32 = switch (self.extended) {
-            .read_contact, .read_pending, .remove_contact => 1,
-            .confirm_contact => 2,
-            .set_contact => 15,
-            else => unreachable,
-        };
-        if (count != expected) return error.Malformed;
-        for (values[0..count]) |value| if (value == null) return error.Malformed;
-        if (values[0].?.len != 8) return error.Malformed;
-        const user = std.mem.readInt(i64, values[0].?[0..8], .big);
-        if (user <= 0) return error.Malformed;
-        self.bound_contact = .{ .user = user };
-        if (self.extended == .confirm_contact) {
-            if (values[1].?.len != 24) return error.Malformed;
-            @memcpy(&self.bound_contact.nonce, values[1].?);
-        }
-        if (self.extended == .set_contact) {
-            const lengths = [_]usize{ 2, 2, 24, 16 };
-            for (lengths, values[1..5]) |length, value| if (value.?.len != length) return error.Malformed;
-            const ciphertext = values[5].?;
-            if (ciphertext.len < 3 or ciphertext.len > contact_address_size_max) return error.Malformed;
-            if (values[6].?.len != 32) return error.Malformed;
-            var sealed: Users.SealedAddress = .{
-                .version = std.mem.readInt(i16, values[1].?[0..2], .big),
-                .key_id = std.mem.readInt(i16, values[2].?[0..2], .big),
-                .len = @intCast(ciphertext.len),
-            };
-            @memcpy(&sealed.nonce, values[3].?);
-            @memcpy(&sealed.tag, values[4].?);
-            @memcpy(sealed.ciphertext[0..ciphertext.len], ciphertext);
-            self.bound_contact.sealed = sealed;
-            @memcpy(&self.bound_contact.hash, values[6].?);
-            // The email's user is the row's.
-            if (!std.mem.eql(u8, values[7].?, values[0].?)) return error.Malformed;
-            const mail_lengths = [_]usize{ 4, 2, 2, 2, 24, 16 };
-            for (mail_lengths, values[8..14]) |length, value| if (value.?.len != length) return error.Malformed;
-            self.bound_contact.day_cap = std.mem.readInt(i32, values[8].?[0..4], .big);
-            if (self.bound_contact.day_cap < 1) return error.Malformed;
-            const mail = values[14].?;
-            if (mail.len == 0 or mail.len > mail_message_size_max) return error.Malformed;
-            const held = &self.bound_contact.mail;
-            held.* = .{
-                .kind = std.mem.readInt(i16, values[9].?[0..2], .big),
-                .key_id = std.mem.readInt(i16, values[11].?[0..2], .big),
-                .len = @intCast(mail.len),
-            };
-            @memcpy(&held.nonce, values[12].?);
-            @memcpy(&held.tag, values[13].?);
-            @memcpy(held.ciphertext[0..mail.len], mail);
-        }
-        assert(self.bound_contact.user == user);
-    }
-
-    /// A contact statement, against the store: refused as a syntax error without one.
-    fn contact(self: *StandIn, out: *Output) Error!void {
-        assert(self.state == .ready);
-        const kind = self.extended;
-        self.extended = .unknown;
-        const bound = self.bound_contact;
-        self.bound_contact = .{};
-        // A Sync with no Bind of its own: Postgres would refuse the unbound portal.
-        if (bound.user == 0) return error.Malformed;
-        const store = self.users orelse {
-            try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
-            return out.ready();
-        };
-        try out.message('1', "");
-        try out.message('2', "");
-        const column = "\x00\x00\x00\x00\x00\x00\x00";
-        const int2 = "\x00\x00\x00\x15\x00\x02\xff\xff\xff\xff\x00\x01";
-        const int8 = "\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01";
-        const bytea = "\x00\x00\x00\x11\xff\xff\xff\xff\xff\xff\x00\x01";
-        const boolean = "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01";
-        const sealed = "v" ++ column ++ int2 ++ "k" ++ column ++ int2 ++ "n" ++ column ++ bytea ++ "t" ++ column ++ bytea ++ "c" ++ column ++ bytea;
-        try out.message('T', switch (kind) {
-            .read_contact => "\x00\x0c" ++ sealed ++ sealed ++ "e" ++ column ++ int8 ++ "l" ++ column ++ boolean,
-            .read_pending => "\x00\x03h" ++ column ++ bytea ++ "n" ++ column ++ bytea ++ "l" ++ column ++ boolean,
-            .remove_contact => "\x00\x01count" ++ column ++ int8,
-            else => "\x00\x01user_id" ++ column ++ int8,
-        });
-        const refused: ?*const [5]u8 = refused: {
-            if (store.contact_refusal) |code| {
-                store.contact_refusal = null;
-                break :refused code;
-            }
-            break :refused switch (kind) {
-                .read_contact => try readContact(store, bound.user, out),
-                .set_contact => try setContact(store, &bound, out),
-                .read_pending => try readPending(store, bound.user, out),
-                .confirm_contact => try confirmContact(store, &bound, out),
-                .remove_contact => try removeContact(store, bound.user, out),
-                else => unreachable,
-            };
-        };
-        if (refused) |code| {
-            try out.begin('E');
-            try out.string("SERROR");
-            try out.bytes("C");
-            try out.string(code);
-            try out.bytes("Mrefused\x00\x00");
-            out.finish();
-        } else try out.message('C', "SELECT 1\x00");
-        try out.ready();
-        assert(self.extended == .unknown);
-    }
-
     /// Bound value `at`, which must be there.
-    fn boundText(self: *const StandIn, at: u32) Error![]const u8 {
+    pub fn boundText(self: *const StandIn, at: u32) Error![]const u8 {
         assert(at < bound_max);
         const len = self.bound_len[at] orelse return error.Malformed;
         return self.bound[at][0..len];
     }
 
     /// Bound value `at` as an int8 above zero.
-    fn boundId(self: *const StandIn, at: u32) Error!i64 {
+    pub fn boundId(self: *const StandIn, at: u32) Error!i64 {
         assert(at < bound_max);
         const bytes = try self.boundText(at);
         if (bytes.len != 8) return error.Malformed;
@@ -1784,972 +1014,7 @@ pub const StandIn = struct {
         return value;
     }
 
-    /// A login statement, against the store: refused as a syntax error without one.
-    fn login(self: *StandIn, out: *Output) Error!void {
-        assert(self.state == .ready);
-        const kind = self.extended;
-        self.extended = .unknown;
-        const store = self.users orelse {
-            try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
-            return out.ready();
-        };
-        try out.message('1', "");
-        try out.message('2', "");
-        const column = "\x00\x00\x00\x00\x00\x00\x00";
-        const int8 = "\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01";
-        const text = "\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x01";
-        try out.message('T', switch (kind) {
-            .find_character => "\x00\x02user_id" ++ column ++ int8 ++ "owner_hash" ++ column ++ text,
-            .name_main, .choose_main, .remove_character, .set_label => "\x00\x01name" ++ column ++ text,
-            .list_characters => "\x00\x04character_id" ++ column ++ int8 ++ "name" ++ column ++ text ++
-                "coalesce" ++ column ++ "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01" ++
-                "label" ++ column ++ text,
-            .read_account => "\x00\x02timezone" ++ column ++ text ++ "availability" ++ column ++ text,
-            .save_account, .save_leave => "\x00\x01id" ++ column ++ int8,
-            .read_leave => "\x00\x03leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++
-                "leave_note" ++ column ++ text,
-            .append_audit => "\x00\x01id" ++ column ++ int8,
-            .list_leaves => "\x00\x06name" ++ column ++ text ++ "count" ++ column ++ int8 ++ "leave_start" ++ column ++ int8 ++
-                "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text ++ "total" ++ column ++ int8,
-            .list_availability => "\x00\x03timezone" ++ column ++ text ++ "availability" ++ column ++ text ++ "name" ++ column ++ text,
-            else => "\x00\x01user_id" ++ column ++ int8,
-        });
-        const refused: ?*const [5]u8 = switch (kind) {
-            .find_character => try self.findCharacter(store, out),
-            .create_user => try self.createUser(store, out),
-            .link_alt => try self.linkAlt(store, out),
-            .unlink => try self.unlinkCharacter(store, out),
-            .name_main => try self.nameMain(store, out),
-            .list_characters => try self.listCharacters(store, out),
-            .choose_main => try self.chooseMain(store, out),
-            .remove_character => try self.removeCharacter(store, out),
-            .set_label => try self.setLabel(store, out),
-            .read_account => try self.readAccount(store, out),
-            .save_account => try self.saveAccount(store, out),
-            .read_leave => try self.readLeave(store, out),
-            .save_leave => try self.saveLeave(store, out),
-            .append_audit => try self.appendAudit(store, out),
-            .list_leaves => try self.listLeaves(store, out),
-            .list_availability => try self.listAvailability(store, out),
-            else => unreachable,
-        };
-        if (refused) |code| {
-            try out.begin('E');
-            try out.string("SERROR");
-            try out.bytes("C");
-            try out.string(code);
-            try out.bytes("Mrefused\x00\x00");
-            out.finish();
-        } else try out.message('C', "DONE\x00");
-        try out.ready();
-    }
-
-    fn findCharacter(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
-        assert(self.state == .ready);
-        const row = store.characterRow(try self.boundId(0)) orelse return null;
-        assert(row.owner_len > 0);
-        try out.begin('D');
-        try out.int(i16, 2);
-        try out.int(i32, 8);
-        try out.int(i64, row.user);
-        try out.int(i32, row.owner_len);
-        try out.bytes(row.ownerSlice());
-        out.finish();
-        return null;
-    }
-
-    fn createUser(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
-        assert(self.state == .ready);
-        const id = try self.boundId(0);
-        if (store.characterRow(id) != null) return "23505";
-        // Room for both rows first: the statement makes both or neither.
-        if (!store.hasRoom()) return "53100";
-        const owner = try self.boundText(1);
-        const name = try self.boundText(2);
-        const user = store.newUser(id).?;
-        assert(store.link(id, user, owner, name));
-        try idRow(out, user);
-        return null;
-    }
-
-    fn linkAlt(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
-        assert(self.state == .ready);
-        const id = try self.boundId(0);
-        const owner_of = try self.boundId(1);
-        assert(id > 0 and owner_of > 0);
-        // The cap's trigger runs before the unique and foreign key checks, so a full user
-        // is refused first; a user that doesn't exist counts no characters.
-        if (store.full(owner_of)) return characters_full_sqlstate;
-        if (store.characterRow(id) != null) return "23505";
-        const user = store.userRow(owner_of) orelse return "23503";
-        if (!store.link(id, owner_of, try self.boundText(2), try self.boundText(3))) return "53100";
-        if (user.main == 0) user.main = id;
-        try idRow(out, owner_of);
-        return null;
-    }
-
-    fn unlinkCharacter(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
-        assert(self.state == .ready);
-        const row = store.characterRow(try self.boundId(0)) orelse return null;
-        const owner = try self.boundText(1);
-        const owner_of = try self.boundId(2);
-        assert(row.id > 0 and owner_of > 0);
-        if (row.user != owner_of or !std.mem.eql(u8, row.ownerSlice(), owner)) return null;
-        store.unlink(row);
-        try idRow(out, owner_of);
-        return null;
-    }
-
-    fn nameMain(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
-        assert(self.state == .ready);
-        const user = store.userRow(try self.boundId(0)) orelse return null;
-        const id = try self.boundId(1);
-        if (user.main == 0) {
-            const row = store.characterRow(id) orelse return "23503";
-            if (row.user != user.id) return "23503";
-            user.main = id;
-        }
-        // The main is one of the user's own characters: the two-column foreign key.
-        const main = store.characterRow(user.main) orelse return null;
-        assert(main.user == user.id);
-        try out.begin('D');
-        try out.int(i16, 1);
-        try out.int(i32, main.name_len);
-        try out.bytes(main.nameSlice());
-        out.finish();
-        return null;
-    }
-
-    /// `RemoveCharacter`: the character goes, with its token, when it is one of the user's
-    /// and not their main, and its name comes back; otherwise no row and nothing changes.
-    fn removeCharacter(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
-        assert(self.state == .ready);
-        const owner_of = try self.boundId(0);
-        const id = try self.boundId(1);
-        if (store.refuse_remove) {
-            store.refuse_remove = false;
-            return "57014";
-        }
-        const user = store.userRow(owner_of) orelse return null;
-        const row = store.characterRow(id) orelse return null;
-        // `<>` against a NULL main is never true: a user with no main removes nothing.
-        if (row.user != owner_of or user.main == 0 or user.main == id) return null;
-        var name: [bound_size_max]u8 = undefined;
-        const name_len = row.name_len;
-        @memcpy(name[0..name_len], row.nameSlice());
-        const main = user.main;
-        store.unlink(row);
-        // Removing an alt never moves the main.
-        assert(user.main == main and store.characterRow(id) == null);
-        try out.begin('D');
-        try out.int(i16, 1);
-        try out.int(i32, name_len);
-        try out.bytes(name[0..name_len]);
-        out.finish();
-        return null;
-    }
-
-    /// `ChooseMain`: the character becomes the user's main when it is one of theirs, and
-    /// its name comes back; otherwise no row and nothing changes.
-    fn chooseMain(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
-        assert(self.state == .ready);
-        const owner_of = try self.boundId(0);
-        const id = try self.boundId(1);
-        if (store.refuse_choose) {
-            store.refuse_choose = false;
-            return "57014";
-        }
-        const user = store.userRow(owner_of) orelse return null;
-        const row = store.characterRow(id) orelse return null;
-        if (row.user != owner_of) return null;
-        user.main = id;
-        assert(user.id == row.user);
-        try out.begin('D');
-        try out.int(i16, 1);
-        try out.int(i32, row.name_len);
-        try out.bytes(row.nameSlice());
-        out.finish();
-        return null;
-    }
-
-    /// `SetLabel`: the character's label becomes the bound one (NULL clears it) when it is
-    /// one of the user's, and its name comes back; otherwise no row and nothing changes.
-    fn setLabel(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
-        assert(self.state == .ready);
-        const owner_of = try self.boundId(0);
-        const id = try self.boundId(1);
-        if (store.refuse_label) {
-            store.refuse_label = false;
-            return "57014";
-        }
-        const row = store.characterRow(id) orelse return null;
-        if (row.user != owner_of) return null;
-        if (self.bound_len[2]) |len| {
-            // The column's check: a label is never empty, and its outer spaces are trimmed.
-            const label = self.bound[2][0..len];
-            if (len == 0 or label[0] == ' ' or label[len - 1] == ' ') return "23514";
-            @memcpy(row.label[0..len], label);
-        }
-        row.label_len = self.bound_len[2];
-        assert(row.label_len == null or row.label_len.? > 0);
-        try out.begin('D');
-        try out.int(i16, 1);
-        try out.int(i32, row.name_len);
-        try out.bytes(row.nameSlice());
-        out.finish();
-        return null;
-    }
-
-    /// `ReadAccount`: the user's timezone and availability, or no row for a user it
-    /// doesn't hold.
-    fn readAccount(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
-        assert(self.state == .ready);
-        const row = store.userRow(try self.boundId(0)) orelse return null;
-        assert(row.id > 0);
-        try out.begin('D');
-        try out.int(i16, 2);
-        for ([_]?[]const u8{ row.timezoneSlice(), row.availabilitySlice() }) |field| {
-            if (field) |bytes| {
-                try out.int(i32, @intCast(bytes.len));
-                try out.bytes(bytes);
-            } else try out.int(i32, -1);
-        }
-        out.finish();
-        return null;
-    }
-
-    /// `SaveAccount`: the user's timezone and availability become the bound ones (NULL
-    /// clears either) and the user's ID comes back, or no row for a user it doesn't hold.
-    /// Migration 6's checks, repeated below, refuse a value the app couldn't read back.
-    fn saveAccount(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
-        assert(self.state == .ready);
-        const id = try self.boundId(0);
-        if (store.refuse_account) {
-            store.refuse_account = false;
-            return "57014";
-        }
-        const row = store.userRow(id) orelse return null;
-        const timezone: ?[]const u8 = if (self.bound_len[1]) |len| self.bound[1][0..len] else null;
-        const availability: ?[]const u8 = if (self.bound_len[2]) |len| self.bound[2][0..len] else null;
-        if (!timezoneAllowed(timezone) or !availabilityAllowed(availability)) return "23514";
-        if (self.bound_len[1]) |len| @memcpy(row.timezone[0..len], self.bound[1][0..len]);
-        if (self.bound_len[2]) |len| @memcpy(row.availability[0..len], self.bound[2][0..len]);
-        row.timezone_len = self.bound_len[1];
-        row.availability_len = self.bound_len[2];
-        assert(row.id == id);
-        try out.begin('D');
-        try out.int(i16, 1);
-        try out.int(i32, 8);
-        try out.int(i64, row.id);
-        out.finish();
-        return null;
-    }
-
-    /// `ReadLeave`: the user's leave, its times as int8 seconds, or no row for a user it
-    /// doesn't hold.
-    fn readLeave(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
-        assert(self.state == .ready);
-        const row = store.userRow(try self.boundId(0)) orelse return null;
-        assert(row.id > 0);
-        try out.begin('D');
-        try out.int(i16, 3);
-        for ([_]?i64{ row.leave_start, row.leave_end }) |field| {
-            if (field) |seconds| {
-                try out.int(i32, 8);
-                try out.int(i64, seconds);
-            } else try out.int(i32, -1);
-        }
-        if (row.leaveNoteSlice()) |note| {
-            try out.int(i32, @intCast(note.len));
-            try out.bytes(note);
-        } else try out.int(i32, -1);
-        out.finish();
-        return null;
-    }
-
-    /// `SaveLeave`: the user's leave becomes the bound one (all NULL clears it) and the
-    /// user's ID comes back, or no row for a user it doesn't hold. Migration 7's check,
-    /// repeated below, refuses a leave the app couldn't read back.
-    fn saveLeave(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
-        assert(self.state == .ready);
-        const id = try self.boundId(0);
-        if (store.refuse_leave) {
-            store.refuse_leave = false;
-            return "57014";
-        }
-        const row = store.userRow(id) orelse return null;
-        const leave_start = try self.boundSeconds(1);
-        const leave_end = try self.boundSeconds(2);
-        const note: ?[]const u8 = if (self.bound_len[3]) |len| self.bound[3][0..len] else null;
-        if (!leaveAllowed(leave_start, leave_end, note)) return "23514";
-        row.leave_start = leave_start;
-        row.leave_end = leave_end;
-        if (note) |bytes| @memcpy(row.leave_note[0..bytes.len], bytes);
-        row.leave_note_len = self.bound_len[3];
-        assert(row.id == id);
-        try out.begin('D');
-        try out.int(i16, 1);
-        try out.int(i32, 8);
-        try out.int(i64, row.id);
-        out.finish();
-        return null;
-    }
-
-    /// The audit log's INSERT: the entry is counted, its actor and action kept, and its
-    /// ID (the count) comes back. The table's checks, repeated: an actor above zero, an
-    /// action of 1 to 48 bytes of dot-separated lowercase words, a subject NULL or above
-    /// zero, a detail of at most 1024 bytes with no control character.
-    fn appendAudit(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
-        assert(self.state == .ready);
-        const actor = try self.boundId(0);
-        const action = try self.boundText(1);
-        if (store.refuse_audit) {
-            store.refuse_audit = false;
-            return "57014";
-        }
-        if (!auditActionAllowed(action)) return "23514";
-        const subject: i64 = if (self.bound_len[2] != null) try self.boundId(2) else 0;
-        if (!auditDetailAllowed(try self.boundText(3))) return "23514";
-        store.audits += 1;
-        store.audit_actor = actor;
-        store.audit_subject = subject;
-        @memcpy(store.audit_action[0..action.len], action);
-        store.audit_action_len = @intCast(action.len);
-        try idRow(out, store.audits);
-        return null;
-    }
-
-    /// The do-not-kick list: users with a main whose leave runs at the bound second or
-    /// starts within the window, soonest back first, then by name byte for byte, then by
-    /// ID, at most the list's rows, each with how many match in all.
-    fn listLeaves(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
-        assert(self.state == .ready);
-        const now = try self.boundId(0);
-        if (store.refuse_view) {
-            store.refuse_view = false;
-            return "57014";
-        }
-        var picked: [Users.users_max]*const Users.User = undefined;
-        var count: u32 = 0;
-        for (&store.users) |*row| {
-            if (row.id == 0 or row.main == 0) continue;
-            const start = row.leave_start orelse continue;
-            if (row.leave_end.? <= now or start > now + leave_list_days_ahead * 86_400) continue;
-            var at = count;
-            while (at > 0 and store.leaveBefore(row, picked[at - 1])) : (at -= 1) picked[at] = picked[at - 1];
-            picked[at] = row;
-            count += 1;
-        }
-        assert(count <= Users.users_max);
-        for (picked[0..@min(count, leave_list_rows_max)]) |row| {
-            const name = store.characterRowConst(row.main).?.nameSlice();
-            try out.begin('D');
-            try out.int(i16, 6);
-            try out.int(i32, @intCast(name.len));
-            try out.bytes(name);
-            for ([_]i64{ store.countOf(row.id), row.leave_start.?, row.leave_end.? }) |value| {
-                try out.int(i32, 8);
-                try out.int(i64, value);
-            }
-            if (row.leaveNoteSlice()) |note| {
-                try out.int(i32, @intCast(note.len));
-                try out.bytes(note);
-            } else try out.int(i32, -1);
-            try out.int(i32, 8);
-            try out.int(i64, count);
-            out.finish();
-        }
-        return null;
-    }
-
-    /// The availability overview: every user with a main, by timezone (NULL last) byte for
-    /// byte, then by ID: their timezone, availability and main's name.
-    fn listAvailability(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
-        assert(self.state == .ready);
-        assert(self.bound_len[0] == null); // The statement binds nothing.
-        if (store.refuse_view) {
-            store.refuse_view = false;
-            return "57014";
-        }
-        var picked: [Users.users_max]*const Users.User = undefined;
-        var count: u32 = 0;
-        for (&store.users) |*row| {
-            if (row.id == 0 or row.main == 0) continue;
-            var at = count;
-            while (at > 0 and zoneBefore(row, picked[at - 1])) : (at -= 1) picked[at] = picked[at - 1];
-            picked[at] = row;
-            count += 1;
-        }
-        for (picked[0..count]) |row| {
-            const name = store.characterRowConst(row.main).?.nameSlice();
-            try out.begin('D');
-            try out.int(i16, 3);
-            for ([_]?[]const u8{ row.timezoneSlice(), row.availabilitySlice(), name }) |field| {
-                if (field) |bytes| {
-                    try out.int(i32, @intCast(bytes.len));
-                    try out.bytes(bytes);
-                } else try out.int(i32, -1);
-            }
-            out.finish();
-        }
-        assert(count <= Users.users_max);
-        return null;
-    }
-
-    /// A bound int8 of any value, or null for NULL.
-    fn boundSeconds(self: *const StandIn, at: u32) Error!?i64 {
-        assert(at > 0 and at < bound_max); // Parameter 0 is the user's ID.
-        const len = self.bound_len[at] orelse return null;
-        if (len != 8) return error.Malformed;
-        const value = std.mem.readInt(i64, self.bound[at][0..8], .big);
-        assert(self.state == .ready);
-        return value;
-    }
-
-    /// The user's characters, as `ListCharacters` sorts them: the main first, then grouped
-    /// by label byte for byte with those with none last, then by name byte for byte, then
-    /// by ID.
-    fn listCharacters(self: *StandIn, store: *Users, out: *Output) Error!?*const [5]u8 {
-        assert(self.state == .ready);
-        const owner_of = try self.boundId(0);
-        if (store.refuse_list) {
-            store.refuse_list = false;
-            return "57014";
-        }
-        // The join: a user Postgres doesn't hold has no rows.
-        const main: i64 = if (store.userRowConst(owner_of)) |user| user.main else return null;
-        var picked: [Users.characters_max]*const Users.Character = undefined;
-        var count: u32 = 0;
-        for (&store.characters) |*row| {
-            if (row.id == 0 or row.user != owner_of) continue;
-            // Insertion: shift every row that sorts after this one up a place.
-            var at = count;
-            while (at > 0 and listsBefore(row, picked[at - 1], main)) : (at -= 1) picked[at] = picked[at - 1];
-            picked[at] = row;
-            count += 1;
-        }
-        assert(count == store.countOf(owner_of));
-        for (picked[0..count]) |row| {
-            try out.begin('D');
-            try out.int(i16, 4);
-            try out.int(i32, 8);
-            try out.int(i64, row.id);
-            try out.int(i32, row.name_len);
-            try out.bytes(row.nameSlice());
-            try out.int(i32, 1);
-            try out.bytes(&.{@intFromBool(row.id == main)});
-            if (row.labelSlice()) |label| {
-                try out.int(i32, @intCast(label.len));
-                try out.bytes(label);
-            } else try out.int(i32, -1);
-            out.finish();
-        }
-        return null;
-    }
-
-    /// The bound values of a group statement, by its action's parameters: actor, then for
-    /// create the permission, name, description and kind; edit the permission, group,
-    /// name, description and kind; delete the permission and group; join, cancel and leave
-    /// the group; ask the group and note; the rest the permission, group and person.
-    fn groupBound(self: *const StandIn) Error!GroupBound {
-        const action = self.group_action;
-        var bound: GroupBound = .{ .action = action, .actor = try self.boundId(0) };
-        switch (action) {
-            .join, .cancel, .leave, .ask => {
-                bound.group = try self.boundId(1);
-                if (action == .ask) bound.texts[0] = try self.boundText(2);
-                return bound;
-            },
-            else => bound.admin = try self.boundBool(1),
-        }
-        switch (action) {
-            .create => for (&bound.texts, 2..) |*text, at| {
-                text.* = try self.boundText(@intCast(at));
-            },
-            .edit => {
-                bound.group = try self.boundId(2);
-                for (&bound.texts, 3..) |*text, at| text.* = try self.boundText(@intCast(at));
-            },
-            .delete => bound.group = try self.boundId(2),
-            else => {
-                bound.group = try self.boundId(2);
-                bound.subject = try self.boundId(3);
-            },
-        }
-        assert(bound.actor > 0);
-        assert(action == .create or bound.group > 0);
-        return bound;
-    }
-
-    /// Bound value `at` as a binary bool.
-    fn boundBool(self: *const StandIn, at: u32) Error!bool {
-        assert(at < bound_max);
-        const bytes = try self.boundText(at);
-        if (bytes.len != 1 or bytes[0] > 1) return error.Malformed;
-        assert(self.bound_len[at].? == 1);
-        return bytes[0] == 1;
-    }
-
-    /// A groups admin read, against the stores, as Postgres would answer it: its rows
-    /// oldest first from the bound offset, each with the count of all. Refused as a syntax
-    /// error without both stores.
-    fn groupRead(self: *StandIn, out: *Output) Error!void {
-        assert(self.state == .ready);
-        assert(self.extended == .group_read);
-        self.extended = .unknown;
-        const users = self.users orelse return self.syntaxError(out);
-        const groups = self.groups orelse return self.syntaxError(out);
-        try out.message('1', "");
-        try out.message('2', "");
-        const column = "\x00\x00\x00\x00\x00\x00\x00";
-        const boolean = "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01";
-        const int8 = "\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01";
-        const text = "\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x01";
-        try out.message('T', switch (self.group_read) {
-            .groups => "\x00\x08id" ++ column ++ int8 ++ "name" ++ column ++ text ++ "kind" ++ column ++ text ++
-                "members" ++ column ++ int8 ++ "waiting" ++ column ++ int8 ++ "leaders" ++ column ++ int8 ++
-                "names" ++ column ++ text ++ "total" ++ column ++ int8,
-            .group => "\x00\x07name" ++ column ++ text ++ "description" ++ column ++ text ++ "kind" ++ column ++ text ++
-                "user_id" ++ column ++ int8 ++ "main" ++ column ++ text ++ "leader" ++ column ++ boolean ++ "total" ++ column ++ int8,
-            .requests => "\x00\x07group_id" ++ column ++ int8 ++ "name" ++ column ++ text ++ "user_id" ++ column ++ int8 ++
-                "main" ++ column ++ text ++ "note" ++ column ++ text ++ "asked" ++ column ++ int8 ++ "total" ++ column ++ int8,
-            .person => "\x00\x01user_id" ++ column ++ int8,
-            .member => "\x00\x0apart" ++ column ++ int8 ++ "at" ++ column ++ int8 ++ "group_id" ++ column ++ int8 ++
-                "name" ++ column ++ text ++ "kind" ++ column ++ text ++ "leader" ++ column ++ boolean ++
-                "user_id" ++ column ++ int8 ++ "main" ++ column ++ text ++ "text" ++ column ++ text ++ "total" ++ column ++ int8,
-            .users => "\x00\x04id" ++ column ++ int8 ++ "main" ++ column ++ text ++ "characters" ++ column ++ int8 ++
-                "total" ++ column ++ int8,
-            .user => "\x00\x09part" ++ column ++ int8 ++ "at" ++ column ++ int8 ++ "id" ++ column ++ int8 ++
-                "name" ++ column ++ text ++ "label" ++ column ++ text ++ "flag" ++ column ++ boolean ++
-                "leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++ "note" ++ column ++ text,
-        });
-        if (groups.refuse_read) {
-            groups.refuse_read = false;
-            try out.message('E', "SERROR\x00C57014\x00Mcanceled\x00\x00");
-            return out.ready();
-        }
-        switch (self.group_read) {
-            .groups => try self.readGroups(groups, users, out),
-            .group => try self.readGroup(groups, users, out),
-            .requests => try self.readRequests(groups, users, out),
-            .person => try self.readPerson(users, out),
-            .member => try self.readMember(groups, users, out),
-            .users => try self.readUsers(users, out),
-            .user => try self.readUser(groups, users, out),
-        }
-        try out.message('C', "SELECT\x00");
-        try out.ready();
-    }
-
-    fn fieldText(out: *Output, value: ?[]const u8) Error!void {
-        assert(out.length <= out.buffer.len);
-        const bytes = value orelse return out.int(i32, -1);
-        assert(bytes.len <= 3 * bound_size_max + 2);
-        try out.int(i32, @intCast(bytes.len));
-        try out.bytes(bytes);
-    }
-
-    fn fieldInt8(out: *Output, value: i64) Error!void {
-        assert(out.length <= out.buffer.len);
-        try out.int(i32, 8);
-        try out.int(i64, value);
-    }
-
-    /// The bound offset of a read, at `at`: an int8 of zero or more.
-    fn boundOffset(self: *const StandIn, at: u32) Error!u32 {
-        assert(at < bound_max);
-        const len = self.bound_len[at] orelse return error.Malformed;
-        if (len != 8) return error.Malformed;
-        const value = std.mem.readInt(i64, self.bound[at][0..8], .big);
-        if (value < 0) return error.Malformed;
-        return @intCast(@min(value, std.math.maxInt(u32)));
-    }
-
-    fn readGroups(self: *StandIn, groups: *Groups, users: *Users, out: *Output) Error!void {
-        assert(self.group_read == .groups);
-        const offset = try self.boundOffset(0);
-        var picked: [Groups.rows_max]*const Groups.Group = undefined;
-        var count: u32 = 0;
-        for (&groups.groups) |*row| if (row.id != 0) {
-            picked[count] = row;
-            count += 1;
-        };
-        sortBy(*const Groups.Group, picked[0..count], {}, struct {
-            fn before(_: void, a: *const Groups.Group, b: *const Groups.Group) bool {
-                return a.id < b.id;
-            }
-        }.before);
-        for (picked[@min(offset, count)..@min(count, offset +| 64)]) |row| {
-            var tally: [3]i64 = @splat(0); // members, waiting, leaders
-            var names: [Groups.members_max][]const u8 = undefined;
-            var named: u32 = 0;
-            for (groups.members) |member| if (member.group == row.id) {
-                tally[0] += 1;
-                if (member.leader) {
-                    tally[2] += 1;
-                    if (mainNameOf(users, member.user)) |name| {
-                        names[named] = name;
-                        named += 1;
-                    }
-                }
-            };
-            for (groups.requests) |request| tally[1] += @intFromBool(request.group == row.id);
-            sortBy([]const u8, names[0..named], {}, struct {
-                fn before(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.order(u8, a, b) == .lt;
-                }
-            }.before);
-            var joined: [3 * bound_size_max + 2]u8 = undefined;
-            var joined_len: usize = 0;
-            for (names[0..@min(named, 3)], 0..) |name, at| {
-                if (at > 0) {
-                    joined[joined_len] = '\n';
-                    joined_len += 1;
-                }
-                @memcpy(joined[joined_len..][0..name.len], name);
-                joined_len += name.len;
-            }
-            try out.begin('D');
-            try out.int(i16, 8);
-            try fieldInt8(out, row.id);
-            try fieldText(out, row.nameSlice());
-            try fieldText(out, @tagName(row.kind));
-            for (tally) |value| try fieldInt8(out, value);
-            try fieldText(out, if (named == 0) null else joined[0..joined_len]);
-            try fieldInt8(out, count);
-            out.finish();
-        }
-    }
-
-    fn readGroup(self: *StandIn, groups: *Groups, users: *Users, out: *Output) Error!void {
-        assert(self.group_read == .group);
-        const id = try self.boundId(0);
-        const offset = try self.boundOffset(1);
-        const group = groups.groupRow(id) orelse return;
-        assert(group.id == id);
-        var picked: [Groups.members_max]Groups.Member = undefined;
-        var count: u32 = 0;
-        for (groups.members) |member| if (member.group == id) {
-            picked[count] = member;
-            count += 1;
-        };
-        sortBy(Groups.Member, picked[0..count], {}, struct {
-            fn before(_: void, a: Groups.Member, b: Groups.Member) bool {
-                return a.order < b.order;
-            }
-        }.before);
-        if (count == 0 and offset == 0) {
-            try out.begin('D');
-            try out.int(i16, 7);
-            try fieldText(out, group.nameSlice());
-            try fieldText(out, group.descriptionSlice());
-            try fieldText(out, @tagName(group.kind));
-            for (0..3) |_| try out.int(i32, -1);
-            try fieldInt8(out, 0);
-            out.finish();
-            return;
-        }
-        for (picked[@min(offset, count)..@min(count, offset +| 64)]) |member| {
-            try out.begin('D');
-            try out.int(i16, 7);
-            try fieldText(out, group.nameSlice());
-            try fieldText(out, group.descriptionSlice());
-            try fieldText(out, @tagName(group.kind));
-            try fieldInt8(out, member.user);
-            try fieldText(out, mainNameOf(users, member.user));
-            try out.int(i32, 1);
-            try out.int(u8, @intFromBool(member.leader));
-            try fieldInt8(out, count);
-            out.finish();
-        }
-    }
-
-    /// The moment the stand-in says request number `order` was made: a minute apart.
-    pub const asked_epoch: i64 = 1_797_940_800;
-
-    fn readRequests(self: *StandIn, groups: *Groups, users: *Users, out: *Output) Error!void {
-        assert(self.group_read == .requests);
-        const offset = try self.boundOffset(0);
-        var picked: [Groups.requests_max]*const Groups.Request = undefined;
-        var count: u32 = 0;
-        for (&groups.requests) |*request| if (request.group != 0) {
-            picked[count] = request;
-            count += 1;
-        };
-        sortBy(*const Groups.Request, picked[0..count], {}, struct {
-            fn before(_: void, a: *const Groups.Request, b: *const Groups.Request) bool {
-                return a.order < b.order;
-            }
-        }.before);
-        for (picked[@min(offset, count)..@min(count, offset +| 64)]) |request| {
-            try out.begin('D');
-            try out.int(i16, 7);
-            try fieldInt8(out, request.group);
-            try fieldText(out, groups.groupRow(request.group).?.nameSlice());
-            try fieldInt8(out, request.user);
-            try fieldText(out, mainNameOf(users, request.user));
-            try fieldText(out, request.noteSlice());
-            try fieldInt8(out, asked_epoch + @as(i64, request.order) * 60);
-            try fieldInt8(out, count);
-            out.finish();
-        }
-    }
-
-    /// The people list: users with a character whose name starts with the bound search,
-    /// ASCII case ignored (everyone for an empty one), by main's name byte for byte with
-    /// no main last, then by ID, from the bound offset, each with their characters and the
-    /// count of all found.
-    fn readUsers(self: *StandIn, users: *Users, out: *Output) Error!void {
-        assert(self.group_read == .users);
-        const search = try self.boundText(0);
-        const offset = try self.boundOffset(1);
-        assert(search.len <= bound_size_max);
-        var picked: [Users.users_max]*const Users.User = undefined;
-        var count: u32 = 0;
-        for (&users.users) |*row| if (row.id != 0 and userMatches(users, row.id, search)) {
-            picked[count] = row;
-            count += 1;
-        };
-        sortBy(*const Users.User, picked[0..count], @as(*const Users, users), struct {
-            fn before(store: *const Users, a: *const Users.User, b: *const Users.User) bool {
-                const a_name = mainNameOf(store, a.id);
-                const b_name = mainNameOf(store, b.id);
-                if (a_name == null or b_name == null) return a_name != null or (b_name == null and a.id < b.id);
-                const order = std.mem.order(u8, a_name.?, b_name.?);
-                return order == .lt or (order == .eq and a.id < b.id);
-            }
-        }.before);
-        for (picked[@min(offset, count)..@min(count, offset +| admin_rows_max)]) |row| {
-            try out.begin('D');
-            try out.int(i16, 4);
-            try fieldInt8(out, row.id);
-            try fieldText(out, mainNameOf(users, row.id));
-            try fieldInt8(out, users.countOf(row.id));
-            try fieldInt8(out, count);
-            out.finish();
-        }
-    }
-
-    /// One person: their own row with the leave, every character (the main first, then by
-    /// name byte for byte, then by ID) with its label, and every group they are in (by
-    /// name, then ID) with their leader mark. No row for a person who isn't there.
-    fn readUser(self: *StandIn, groups: *Groups, users: *Users, out: *Output) Error!void {
-        assert(self.group_read == .user);
-        const id = try self.boundId(0);
-        const person = users.userRowConst(id) orelse return;
-        assert(person.id == id);
-        try out.begin('D');
-        try out.int(i16, 9);
-        try fieldInt8(out, 0);
-        try fieldInt8(out, 1);
-        for (0..3) |_| try out.int(i32, -1);
-        try fieldBool(out, false);
-        if (person.leave_start) |start| try fieldInt8(out, start) else try out.int(i32, -1);
-        if (person.leave_end) |end| try fieldInt8(out, end) else try out.int(i32, -1);
-        try fieldText(out, person.leaveNoteSlice());
-        out.finish();
-        var characters: [Users.characters_max]*const Users.Character = undefined;
-        var count: u32 = 0;
-        for (&users.characters) |*row| if (row.id != 0 and row.user == id) {
-            characters[count] = row;
-            count += 1;
-        };
-        sortBy(*const Users.Character, characters[0..count], person.main, struct {
-            fn before(main: i64, a: *const Users.Character, b: *const Users.Character) bool {
-                if ((a.id == main) != (b.id == main)) return a.id == main;
-                const order = std.mem.order(u8, a.nameSlice(), b.nameSlice());
-                return order == .lt or (order == .eq and a.id < b.id);
-            }
-        }.before);
-        for (characters[0..count], 1..) |row, at| {
-            try partStart(out, 1, @intCast(at), row.id);
-            try fieldText(out, row.nameSlice());
-            try fieldText(out, row.labelSlice());
-            try fieldBool(out, row.id == person.main);
-            for (0..3) |_| try out.int(i32, -1);
-            out.finish();
-        }
-        var joined: [Groups.members_max]MemberRow = undefined;
-        var places: u32 = 0;
-        for (groups.members) |member| if (member.group != 0 and member.user == id) {
-            joined[places] = .{ .group = groups.groupRow(member.group).?, .leader = member.leader };
-            places += 1;
-        };
-        sortBy(MemberRow, joined[0..places], {}, byName);
-        for (joined[0..places], 1..) |row, at| {
-            try partStart(out, 2, @intCast(at), row.group.id);
-            try fieldText(out, row.group.nameSlice());
-            try out.int(i32, -1);
-            try fieldBool(out, row.leader);
-            for (0..3) |_| try out.int(i32, -1);
-            out.finish();
-        }
-    }
-
-    /// Starts a `ReadUser` row: its part, its number in the part and its ID.
-    fn partStart(out: *Output, part: i64, at: i64, id: i64) Error!void {
-        assert(part > 0 and at > 0);
-        assert(id > 0);
-        try out.begin('D');
-        try out.int(i16, 9);
-        try fieldInt8(out, part);
-        try fieldInt8(out, at);
-        try fieldInt8(out, id);
-    }
-
-    fn fieldBool(out: *Output, value: bool) Error!void {
-        assert(out.length <= out.buffer.len);
-        const before = out.length;
-        try out.int(i32, 1);
-        try out.int(u8, @intFromBool(value));
-        assert(out.length == before + 5);
-    }
-
-    /// One row of the pilot's groups page read: its part, its number, and its columns.
-    const MemberRow = struct {
-        group: *const Groups.Group,
-        leader: bool = false,
-        asker: ?i64 = null,
-        note: ?[]const u8 = null,
-    };
-
-    fn byName(_: void, a: MemberRow, b: MemberRow) bool {
-        assert(a.group.id > 0 and b.group.id > 0);
-        assert(a.group.name_len > 0 and b.group.name_len > 0);
-        const order = std.mem.order(u8, a.group.nameSlice(), b.group.nameSlice());
-        return order == .lt or (order == .eq and a.group.id < b.group.id);
-    }
-
-    /// The pilot's groups page read: the requests waiting on groups the pilot ($1) leads,
-    /// oldest first; their groups and their requests, by name; and the groups they may join
-    /// or ask to join, by name, from the bound offset ($2).
-    fn readMember(self: *StandIn, groups: *Groups, users: *Users, out: *Output) Error!void {
-        assert(self.group_read == .member);
-        const me = try self.boundId(0);
-        const offset = try self.boundOffset(1);
-        var rows: [4][Groups.members_max + Groups.requests_max]MemberRow = undefined;
-        var counts: [4]u32 = @splat(0);
-        var orders: [Groups.requests_max]u32 = undefined;
-        for (&groups.requests) |*request| if (request.group != 0) {
-            // Postgres deletes a group's requests with it.
-            const group = groups.groupRow(request.group) orelse continue;
-            const leads = if (groups.memberRow(request.group, me)) |member| member.leader else false;
-            if (request.user == me) {
-                rows[2][counts[2]] = .{ .group = group };
-                counts[2] += 1;
-            }
-            if (!leads or group.kind == .hidden) continue;
-            rows[0][counts[0]] = .{ .group = group, .asker = request.user, .note = request.noteSlice() };
-            orders[counts[0]] = request.order;
-            counts[0] += 1;
-        };
-        // Oldest first: a request's `order` is when it was made.
-        for (1..@max(counts[0], 1)) |start| {
-            var at = start;
-            while (at > 0 and orders[at] < orders[at - 1]) : (at -= 1) {
-                std.mem.swap(MemberRow, &rows[0][at], &rows[0][at - 1]);
-                std.mem.swap(u32, &orders[at], &orders[at - 1]);
-            }
-        }
-        for (groups.members) |member| if (member.group != 0 and member.user == me) {
-            rows[1][counts[1]] = .{ .group = groups.groupRow(member.group) orelse continue, .leader = member.leader };
-            counts[1] += 1;
-        };
-        for (&groups.groups) |*group| if (group.id != 0 and group.kind != .hidden and
-            groups.memberRow(group.id, me) == null and groups.requestRow(group.id, me) == null)
-        {
-            rows[3][counts[3]] = .{ .group = group, .note = group.descriptionSlice() };
-            counts[3] += 1;
-        };
-        assert(counts[1] + counts[2] <= Groups.members_max + Groups.requests_max);
-        for (1..4) |part| sortBy(MemberRow, rows[part][0..counts[part]], {}, byName);
-        for (0..4) |part| {
-            const first: u32 = if (part == 3) @min(offset, counts[3]) else 0;
-            const limit: u32 = if (part == 1 or part == 2) group_places_per_user_max else groups_page_rows_max;
-            const last: u32 = @min(counts[part], first +| limit);
-            for (rows[part][first..last], first..) |row, at| {
-                try out.begin('D');
-                try out.int(i16, 10);
-                try fieldInt8(out, @intCast(part));
-                try fieldInt8(out, @intCast(at + 1));
-                try fieldInt8(out, row.group.id);
-                try fieldText(out, row.group.nameSlice());
-                try fieldText(out, @tagName(row.group.kind));
-                try out.int(i32, 1);
-                try out.int(u8, @intFromBool(row.leader));
-                if (row.asker) |user| try fieldInt8(out, user) else try out.int(i32, -1);
-                try fieldText(out, if (row.asker) |user| mainNameOf(users, user) else null);
-                try fieldText(out, row.note);
-                try fieldInt8(out, counts[part]);
-                out.finish();
-            }
-        }
-    }
-
-    fn readPerson(self: *StandIn, users: *Users, out: *Output) Error!void {
-        assert(self.group_read == .person);
-        const name = try self.boundText(0);
-        if (name.len == 0) return error.Malformed;
-        var found: [2]i64 = undefined;
-        var count: u32 = 0;
-        for (&users.characters) |*row| {
-            if (row.id == 0 or !std.mem.eql(u8, row.nameSlice(), name)) continue;
-            if (count > 0 and found[0] == row.user) continue;
-            if (count == 2) break;
-            found[count] = row.user;
-            count += 1;
-        }
-        if (count == 2 and found[1] < found[0]) std.mem.swap(i64, &found[0], &found[1]);
-        assert(count < 2 or found[0] != found[1]);
-        for (found[0..count]) |user| {
-            try out.begin('D');
-            try out.int(i16, 1);
-            try fieldInt8(out, user);
-            out.finish();
-        }
-    }
-
-    /// A group statement, against the stores: its one row of found, allowed and changed,
-    /// or the SQLSTATE that refused it. Refused as a syntax error without both stores.
-    fn groupChange(self: *StandIn, out: *Output) Error!void {
-        assert(self.state == .ready);
-        assert(self.extended == .group_change);
-        self.extended = .unknown;
-        const users = self.users orelse return self.syntaxError(out);
-        const groups = self.groups orelse return self.syntaxError(out);
-        const bound = try self.groupBound();
-        try out.message('1', "");
-        try out.message('2', "");
-        const column = "\x00\x00\x00\x00\x00\x00\x00";
-        const boolean = "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01";
-        const int8 = "\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01";
-        try out.message('T', "\x00\x03found" ++ column ++ boolean ++ "allowed" ++ column ++ boolean ++ "changed" ++ column ++ int8);
-        switch (applyGroup(groups, users, &bound)) {
-            .row => |row| {
-                try out.begin('D');
-                try out.int(i16, 3);
-                try out.int(i32, 1);
-                try out.int(u8, @intFromBool(row.found));
-                try out.int(i32, 1);
-                try out.int(u8, @intFromBool(row.allowed));
-                try out.int(i32, 8);
-                try out.int(i64, row.changed);
-                out.finish();
-                try out.message('C', "SELECT 1\x00");
-            },
-            .refused => |code| {
-                try out.begin('E');
-                try out.string("SERROR");
-                try out.bytes("C");
-                try out.string(code);
-                try out.bytes("Mrefused\x00\x00");
-                out.finish();
-            },
-        }
-        try out.ready();
-    }
-
-    fn syntaxError(self: *StandIn, out: *Output) Error!void {
+    pub fn syntaxError(self: *StandIn, out: *Output) Error!void {
         assert(self.state == .ready);
         assert(self.extended == .unknown);
         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
@@ -2771,143 +1036,8 @@ pub const StandIn = struct {
     }
 };
 
-/// The audit log's action check (src/storage/audit.zig), repeated since the stand-in can't
-/// import the app: 1 to 48 bytes matching '^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$'.
-fn auditActionAllowed(action: []const u8) bool {
-    if (action.len == 0 or action.len > 48) return false;
-    var word_start = true;
-    for (action) |byte| {
-        const letter = byte >= 'a' and byte <= 'z';
-        if (word_start) {
-            if (!letter) return false;
-            word_start = false;
-        } else if (byte == '.') {
-            word_start = true;
-        } else if (!letter and !std.ascii.isDigit(byte) and byte != '_') return false;
-    }
-    assert(action[0] >= 'a' and action[0] <= 'z');
-    return !word_start;
-}
-
-/// The audit log's detail check, repeated: at most 1024 bytes and no character
-/// '[[:cntrl:]]' matches (C0, DEL, and the C1 code points as UTF-8).
-fn auditDetailAllowed(detail: []const u8) bool {
-    if (detail.len > 1024) return false;
-    if (!std.unicode.utf8ValidateSlice(detail)) return false;
-    for (detail, 0..) |byte, index| {
-        if (byte < 0x20 or byte == 0x7f) return false;
-        if (byte == 0xc2 and detail[index + 1] <= 0x9f) return false;
-    }
-    assert(detail.len <= 1024);
-    return true;
-}
-
-/// Whether user `a` comes before `b` in `ListAvailability`'s order: by timezone byte for
-/// byte with NULL last, then by ID.
-fn zoneBefore(a: *const Users.User, b: *const Users.User) bool {
-    assert(a.id > 0 and b.id > 0);
-    assert(a.id != b.id);
-    const a_zone = a.timezoneSlice() orelse return b.timezoneSlice() == null and a.id < b.id;
-    const b_zone = b.timezoneSlice() orelse return true;
-    return switch (std.mem.order(u8, a_zone, b_zone)) {
-        .lt => true,
-        .gt => false,
-        .eq => a.id < b.id,
-    };
-}
-
-/// Whether `a` comes before `b` in `ListCharacters`'s order, for a user whose main is `main`.
-/// Migration 6's timezone check (users/account.zig), which the stand-in repeats since it
-/// can't import the app: NULL, or 1 to 64 bytes of letters, digits, '/', '_', '+' and '-'.
-fn timezoneAllowed(value: ?[]const u8) bool {
-    const name = value orelse return true;
-    if (name.len == 0 or name.len > 64) return false;
-    for (name) |byte| {
-        const allowed = std.ascii.isAlphanumeric(byte) or byte == '/' or byte == '_' or byte == '+' or byte == '-';
-        if (!allowed) return false;
-    }
-    assert(name.len <= 64);
-    assert(name[0] != ' ');
-    return true;
-}
-
-/// "HHMM" with HH 00 to 23 and MM 00 to 59, as migration 6 spells a time; its minute.
-fn standInTime(text: []const u8) ?u16 {
-    assert(text.len == 4);
-    for (text) |digit| if (!std.ascii.isDigit(digit)) return null;
-    const hours: u16 = (text[0] - '0') * 10 + (text[1] - '0');
-    const minutes: u16 = (text[2] - '0') * 10 + (text[3] - '0');
-    if (hours > 23 or minutes > 59) return null;
-    assert(hours * 60 + minutes < 24 * 60);
-    return hours * 60 + minutes;
-}
-
-/// One window, "HHMM-HHMM" with different times, or "-" where a day may be off.
-fn standInItem(text: []const u8, off_allowed: bool) bool {
-    if (off_allowed and std.mem.eql(u8, text, "-")) return true;
-    if (text.len != 9 or text[4] != '-') return false;
-    const start = standInTime(text[0..4]) orelse return false;
-    const end = standInTime(text[5..9]) orelse return false;
-    assert(start < 24 * 60 and end < 24 * 60);
-    assert(text.len == 9);
-    return start != end;
-}
-
-/// Migration 6's availability check: NULL, "d " and a window, or "w " and seven items.
-fn availabilityAllowed(value: ?[]const u8) bool {
-    const text = value orelse return true;
-    if (text.len < 2 or text.len > 71) return false;
-    if (std.mem.eql(u8, text[0..2], "d ")) return standInItem(text[2..], false);
-    if (!std.mem.eql(u8, text[0..2], "w ")) return false;
-    var parts = std.mem.splitScalar(u8, text[2..], ',');
-    var count: u32 = 0;
-    while (parts.next()) |part| : (count += 1) {
-        if (count == 7 or !standInItem(part, true)) return false;
-    }
-    assert(count <= 7);
-    assert(text.len <= 71);
-    return count == 7;
-}
-
-/// Migration 7's check (users/leave.zig), which the stand-in repeats since it can't import
-/// the app: all NULL, or a start from 1970 and an end up to `leave_time_max`, at most
-/// `leave_seconds_max` after it, with no note or one of 1 to `leave_note_size_max` bytes
-/// (valid UTF-8, as Postgres holds text) and no outer spaces.
-fn leaveAllowed(leave_start: ?i64, leave_end: ?i64, note: ?[]const u8) bool {
-    const first = leave_start orelse return leave_end == null and note == null;
-    const last = leave_end orelse return false;
-    if (first < 0 or last > leave_time_max) return false;
-    if (last <= first or last - first > leave_seconds_max) return false;
-    assert(first >= 0 and last <= leave_time_max);
-    const text = note orelse return true;
-    if (text.len == 0 or text.len > leave_note_size_max) return false;
-    if (text[0] == ' ' or text[text.len - 1] == ' ') return false;
-    return std.unicode.utf8ValidateSlice(text);
-}
-
-fn listsBefore(a: *const Users.Character, b: *const Users.Character, main: i64) bool {
-    assert(a.id > 0 and b.id > 0);
-    assert(a.id != b.id);
-    if ((a.id == main) != (b.id == main)) return a.id == main;
-    if (a.id != main) {
-        const a_label = a.labelSlice();
-        const b_label = b.labelSlice();
-        if ((a_label == null) != (b_label == null)) return b_label == null;
-        if (a_label != null) switch (std.mem.order(u8, a_label.?, b_label.?)) {
-            .lt => return true,
-            .gt => return false,
-            .eq => {},
-        };
-    }
-    return switch (std.mem.order(u8, a.nameSlice(), b.nameSlice())) {
-        .lt => true,
-        .gt => false,
-        .eq => a.id < b.id,
-    };
-}
-
 /// A row of one int8.
-fn idRow(out: *Output, id: i64) Error!void {
+pub fn idRow(out: *Output, id: i64) Error!void {
     assert(id > 0);
     try out.begin('D');
     try out.int(i16, 1);
@@ -2934,7 +1064,7 @@ const Reader = struct {
     body: []const u8,
     position: u32 = 0,
 
-    fn string(self: *Reader) Error![]const u8 {
+    pub fn string(self: *Reader) Error![]const u8 {
         assert(self.position <= self.body.len);
         const end = std.mem.findScalarPos(u8, self.body, self.position, 0) orelse return error.Malformed;
         const value = self.body[self.position..end];
