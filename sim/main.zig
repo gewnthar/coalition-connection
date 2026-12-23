@@ -57,6 +57,7 @@ const pg_loop_workload = @import("pg_loop.zig");
 const esi_queue_workload = @import("esi_queue.zig");
 const esi_limits_workload = @import("esi_limits.zig");
 const esi_pages_workload = @import("esi_pages.zig");
+const affiliation_workload = @import("affiliation.zig");
 
 const io = cc.io;
 const constants = cc.constants;
@@ -130,6 +131,8 @@ const pinned = struct {
     const esi_limits: Pin = .{ .trace = 0x35a50cec2e8943c4, .counts = 0x974d86fb6ffbe637 };
     /// The ESI paged-read workload (sim/esi_pages.zig).
     const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
+    /// The affiliation sweep workload (sim/affiliation.zig).
+    const affiliation: Pin = .{ .trace = 0x30fd5f53032d57f2, .counts = 0x4f7ff77790c603c5 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -359,6 +362,7 @@ pub fn main() SimError!void {
     try runEsiQueue(seed);
     try runEsiLimits(seed);
     try runEsiPages(seed);
+    try runAffiliation(seed);
 }
 
 /// Runs the placeholder send workload above on its own table and prints what it did.
@@ -639,6 +643,24 @@ fn runPgLoop(seed: u64) SimError!void {
     try checkPinned(seed, "pg loop", "trace", p.trace, pinned.pg_loop.trace);
     try checkPinned(seed, "pg loop", "counts", digest(p), pinned.pg_loop.counts);
     std.debug.print("sim: pg loop trace={x:0>16} ok\n", .{p.trace});
+}
+
+/// Runs the affiliation sweep workload (sim/affiliation.zig) and prints what it did.
+fn runAffiliation(seed: u64) SimError!void {
+    const a = affiliation_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the affiliation workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: affiliation links={d} removals={d} changes={d} requests={d} 200={d} refused={d} 503={d} lost={d}\n", .{ a.links, a.removals, a.changes, a.requests, a.answered_200, a.refused, a.unavailable, a.lost });
+    std.debug.print("sim: affiliation stored={d} postponed={d} cut short={d} failures={d} store failures={d} restarts={d} committed={d} stores of removed={d} calms={d} calm due max={d}\n", .{ a.stored, a.postponed, a.cut_short, a.failures, a.store_failures, a.restarts, a.restarts_committed, a.stores_of_removed, a.calms_checked, a.calm_due_max });
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ a.removals, a.changes, a.refused, a.unavailable, a.lost, a.postponed, a.store_failures, a.restarts, a.restarts_committed, a.calms_checked };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "affiliation", "trace", a.trace, pinned.affiliation.trace);
+    try checkPinned(seed, "affiliation", "counts", digest(a), pinned.affiliation.counts);
+    std.debug.print("sim: affiliation trace={x:0>16} ok\n", .{a.trace});
 }
 
 /// Runs the ESI paged-read workload (sim/esi_pages.zig) and prints what it did.

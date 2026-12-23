@@ -117,6 +117,8 @@ const tls = cc.net.tls;
 /// The outgoing worker pool, over std's TLS client.
 const Pool = cc.net.pool.Pool(tls.Fetcher);
 const Outgoing = cc.live.outgoing.Outgoing(Pool);
+/// The server's one ESI queue, over the outgoing side.
+const Esi = cc.esi.queue.Queue(Outgoing);
 
 /// Longest version line. Reason: a semantic version with a short pre-release tag fits in
 /// well under 64 bytes, and one bounded line keeps the write to a single call in practice.
@@ -482,6 +484,9 @@ const Outbound = struct {
     /// request slot's buffers; null with email off.
     mail_settings: cc.mail.brevo.Settings,
     mail_buffers: ?*[cc.mail.sender.requests_max]cc.mail.sender.Buffers,
+    /// The ESI queue, set up over `outgoing`, and its requests' buffers: memory table rows.
+    esi: *Esi,
+    esi_buffers: *[cc.esi.queue.out_max]cc.esi.queue.Buffers,
 
     /// Reads and checks both secrets and the login's settings, reads the CA bundle and
     /// starts the workers, during startup. Logs each failure by name and path, never a
@@ -524,6 +529,8 @@ const Outbound = struct {
         errdefer self.closeMail();
         try self.loadTrust(startup, config.ca_bundle_file.path());
         errdefer self.trust.bundle.deinit(self.gpa);
+        try self.openEsi();
+        errdefer self.closeEsi();
         self.fetchers = self.gpa.create([cc.net.pool.workers_max]tls.Fetcher) catch |err| {
             std.log.err("outgoing workers' buffers: {t}", .{err});
             return err;
@@ -537,6 +544,7 @@ const Outbound = struct {
         };
         self.cache = .{};
         self.outgoing = .{ .pool = &self.pool, .cache = &self.cache };
+        self.esi.init(&self.outgoing, self.esi_buffers);
         self.bytes = startup.bytes_live;
         assert(self.bytes > 0);
     }
@@ -564,6 +572,29 @@ const Outbound = struct {
             return err;
         };
         assert(self.mail_settings.api_key_len > 0);
+    }
+
+    /// Takes the ESI queue and its buffers, set up once the outgoing side is.
+    fn openEsi(self: *Outbound) OutboundError!void {
+        self.esi_buffers = self.gpa.create([cc.esi.queue.out_max]cc.esi.queue.Buffers) catch |err| {
+            std.log.err("ESI request buffers: {t}", .{err});
+            return err;
+        };
+        errdefer self.gpa.destroy(self.esi_buffers);
+        self.esi = self.gpa.create(Esi) catch |err| {
+            std.log.err("ESI queue: {t}", .{err});
+            return err;
+        };
+        assert(@intFromPtr(self.esi) != @intFromPtr(self.esi_buffers));
+        assert(@intFromPtr(self.esi) % @alignOf(Esi) == 0);
+    }
+
+    /// Frees what `openEsi` took, the buffers wiped first.
+    fn closeEsi(self: *Outbound) void {
+        assert(self.esi.out == 0 or self.esi.outgoing == &self.outgoing);
+        std.crypto.secureZero(u8, std.mem.asBytes(self.esi_buffers));
+        self.gpa.destroy(self.esi);
+        self.gpa.destroy(self.esi_buffers);
     }
 
     /// Wipes the API key and frees the mail buffers, wiped first: what `openMail` took.
@@ -611,6 +642,7 @@ const Outbound = struct {
         assert(!self.cache.fetching);
         self.pool.stopWorkers();
         self.closeMail();
+        self.closeEsi();
         self.gpa.destroy(self.fetchers);
         self.trust.bundle.deinit(self.gpa);
         std.crypto.secureZero(u8, &self.eve_secret_bytes);
@@ -770,6 +802,8 @@ fn Serving(comptime IO: type) type {
         const Migrator = cc.pg.migrate.Migrator(&cc.pg.migrate.schema);
         const Sweep = cc.tokens.sweep.Sweep(IO);
         const Mail = cc.mail.Sender(IO, Outgoing);
+        const AffiliationStore = cc.esi.affiliation_store.Store(Server.Storage);
+        const Affiliations = cc.esi.affiliation_sweep.Sweep(AffiliationStore, Esi);
         const name = if (IO == Real) "io_uring ring" else "epoll";
 
         /// The one instance. Each server process serves once, on one of the two types.
@@ -795,6 +829,12 @@ fn Serving(comptime IO: type) type {
         /// The mail sweep, beside it, when the config turns email on (`mail_on`).
         mail: Mail,
         mail_on: bool,
+        /// The ESI queue `Outbound` holds, which the login ticks.
+        esi: *Esi,
+        /// Each character's corporation and alliance, kept by the affiliation sweep: the
+        /// ESI queue's one caller, beside the other jobs.
+        affiliation_store: AffiliationStore,
+        affiliations: Affiliations,
 
         /// Sets up the components (`open`), ends startup, checks the listener and says the
         /// server is ready, then serves until a stop and stops in order. A failed setup
@@ -832,6 +872,10 @@ fn Serving(comptime IO: type) type {
             if (outbound.mail_buffers) |buffers| {
                 self.mail = .init(&outbound.token_keys, &outbound.mail_settings, config.mail.daily_max, &outbound.outgoing, buffers, self.io.now());
             }
+            self.esi = outbound.esi;
+            self.login.attachEsi(outbound.esi);
+            self.affiliation_store.init(&self.storage);
+            self.affiliations.init(&self.affiliation_store, outbound.esi, self.io.now());
             self.server.attachStorageJobs(self.storageJobs());
             announceReady(self.listener.socket, self.listener.path()) catch |err| {
                 try self.closeUnserved(startup, stop);
@@ -844,11 +888,12 @@ fn Serving(comptime IO: type) type {
             assert(startup.bytes_live == outbound.bytes);
         }
 
-        /// The hooks for what submits Postgres jobs while serving: the token sweep, and the
-        /// mail sweep when email is on. Each job goes back to its owner by its tag.
+        /// The hooks for what submits Postgres jobs while serving: the token sweep, the
+        /// affiliation sweep, and the mail sweep when email is on. Each job goes back to its owner by its tag.
         fn storageJobs(self: *Self) cc.pg.driver.Jobs(IO) {
             assert(self.sweep.state != .running);
             assert(!self.mail_on or !self.mail.running);
+            assert(self.affiliations.phase == .idle);
             return .{ .context = self, .tick = tickJobs, .done = doneJobs };
         }
 
@@ -857,13 +902,25 @@ fn Serving(comptime IO: type) type {
             assert(storage.io == &self.io);
             self.sweep.tick(storage, now);
             if (self.mail_on) self.mail.tick(storage, now);
+            // ESI's answers go back by their request's tag.
+            var taken: u32 = 0;
+            while (taken < cc.esi.queue.open_max) : (taken += 1) {
+                const answer = self.esi.nextAnswer() orelse break;
+                // The affiliation sweep is the queue's only caller yet.
+                assert(answer.tag == cc.esi.affiliation_sweep.esi_tag);
+                self.affiliations.onAnswer(answer, now);
+            }
+            self.affiliations.tick(now);
         }
 
         fn doneJobs(context: *anyopaque, done: cc.pg.driver.Done, now: u64) void {
             const self: *Self = @ptrCast(@alignCast(context));
-            assert(done.tag == cc.tokens.sweep.job_tag or done.tag == cc.mail.sender.job_tag);
+            assert(done.tag == cc.tokens.sweep.job_tag or done.tag == cc.mail.sender.job_tag or
+                done.tag == cc.esi.affiliation_store.job_tag);
             if (done.tag == cc.tokens.sweep.job_tag) {
                 self.sweep.onDone(done, now);
+            } else if (done.tag == cc.esi.affiliation_store.job_tag) {
+                self.affiliations.onStored(self.affiliation_store.onDone(done), now);
             } else {
                 assert(self.mail_on);
                 self.mail.onDone(done, now);

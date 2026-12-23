@@ -203,6 +203,8 @@ const Extended = enum(u8) {
     read_pending,
     confirm_contact,
     remove_contact,
+    /// The affiliation sweep's read of due characters (src/esi/affiliation.zig).
+    due_affiliations,
     unknown,
 };
 
@@ -214,6 +216,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "SELECT version, key_id, nonce, tag, ciphertext FROM token_key_checks", .kind = .checks },
         .{ .start = "INSERT INTO token_key_checks", .kind = .insert_check },
         .{ .start = "SELECT character_id, version, key_id, nonce, tag, ciphertext FROM esi_tokens", .kind = .sweep_batch },
+        .{ .start = "SELECT character_id FROM characters WHERE affiliation_due_at <= now()", .kind = .due_affiliations },
         .{ .start = "SELECT user_id, owner_hash FROM characters WHERE character_id = $1", .kind = .find_character },
         .{ .start = "WITH created AS (INSERT INTO users", .kind = .create_user },
         .{ .start = "WITH linked AS (INSERT INTO characters", .kind = .link_alt },
@@ -882,7 +885,7 @@ pub const StandIn = struct {
                 self.queries += 1;
                 return switch (self.extended) {
                     .migration_read => self.read(out),
-                    .keys_in_use, .checks, .insert_check, .sweep_batch => self.tokens(out),
+                    .keys_in_use, .checks, .insert_check, .sweep_batch, .due_affiliations => self.tokens(out),
                     .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability => stand_in_login.login(self, out),
                     .store_token => stand_in_login.storeToken(self, out),
                     .group_change => stand_in_groups.groupChange(self, out),
@@ -949,7 +952,7 @@ pub const StandIn = struct {
         assert(self.schema.* == version);
     }
 
-    /// The token check's and the sweep's queries: the reads find nothing, and an insert
+    /// The token check's and the sweeps' queries: the reads find nothing, and an insert
     /// returns the key ID it bound.
     fn tokens(self: *StandIn, out: *Output) Error!void {
         assert(self.state == .ready);
@@ -966,6 +969,7 @@ pub const StandIn = struct {
             .keys_in_use => try out.message('T', "\x00\x01key_id" ++ column ++ int2),
             .checks => try out.message('T', "\x00\x05" ++ sealed),
             .sweep_batch => try out.message('T', "\x00\x06character_id" ++ column ++ int8 ++ sealed),
+            .due_affiliations => try out.message('T', "\x00\x01character_id" ++ column ++ int8),
             .insert_check => {
                 try out.message('T', "\x00\x01key_id" ++ column ++ int2);
                 try out.begin('D');
