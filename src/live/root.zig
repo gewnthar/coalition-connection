@@ -46,6 +46,8 @@ pub const http_request = @import("http_request.zig");
 pub const http_response = @import("http_response.zig");
 pub const login = @import("login.zig");
 pub const leave_form = @import("leave_form.zig");
+pub const group_list = @import("group_list.zig");
+pub const groups_page = @import("groups_page.zig");
 /// The scripted Valkey and SSO the login's tests and simulation run against.
 pub const login_world = @import("login_world.zig");
 pub const outgoing = @import("outgoing.zig");

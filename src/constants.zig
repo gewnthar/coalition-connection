@@ -176,6 +176,19 @@ pub const login_choices_max: u32 = 16;
 /// bytes; src/live/login.zig checks it at compile time.
 pub const login_choice_size_max: u32 = 320;
 
+/// Groups page jobs the login routes hold at once (src/live/login.zig): one per groups page
+/// being read from Postgres or written out, or groups page form being saved. Reason: like
+/// the lists, a page holds one only for its one statement and the writing of its answer,
+/// milliseconds; 8 covers the pilots who open the page in the same instant, and one past
+/// them is answered 503 at once.
+pub const login_groups_max: u32 = 8;
+
+/// The login routes' copy of one groups page job: the page's read, with 64 requests waiting
+/// on groups the pilot leads, the pilot's 256 groups and requests, and 64 joinable groups,
+/// or one change. Reason: they come to under 68 KiB; src/live/login.zig checks it at
+/// compile time.
+pub const login_group_size_max: u32 = 68 * 1024;
+
 /// Account settings jobs the login routes hold at once (src/live/login.zig): one per account
 /// page being read from Postgres or account form being saved. Reason: like the choices, a
 /// job takes one statement, milliseconds; 16 is more than a coalition makes in the same
@@ -187,19 +200,20 @@ pub const login_accounts_max: u32 = 16;
 /// they come to under 384 bytes; src/live/login.zig checks it at compile time.
 pub const login_account_size_max: u32 = 384;
 
-/// The characters page, written once per answer into one buffer the login routes hold.
-/// Reason: its fixed parts and 256 rows, each a name escaped at its longest with the buttons
-/// that make it the main or remove it, a label form and a group heading, each label at its
-/// longest once escaped, come to under 352 KiB; src/live/login.zig checks it at compile time.
-pub const login_characters_page_size_max: u32 = 352 * 1024;
+/// The characters page, written once per answer into one buffer the login routes hold,
+/// which the other pages share. Reason: the longest is the groups page (src/live/groups_page.zig):
+/// its fixed parts, 64 requests and 64 joinable groups, each with a name, a main and a note
+/// or description escaped at their longest, and the pilot's 256 groups and requests come
+/// to under 512 KiB; src/live/login.zig checks it at compile time.
+pub const login_characters_page_size_max: u32 = 512 * 1024;
 
 /// The login routes' state for one waiting request, one per connection table entry.
 /// Reason: two tokens, a key, a code of `sso_code_size_max`, two session IDs, a session's
 /// value, a main's name, the checked character, the sealed refresh token, a label, an
-/// account's timezone and availability, a leave read and a leave form, each with a note, and
-/// a groups form with a group's name and description, come to under 2560 bytes;
-/// src/live/login.zig checks it at compile time.
-pub const login_wait_size_max: u32 = 2560;
+/// account's timezone and availability, a leave read and a leave form, each with a note, a
+/// groups form with a group's name and description, and a groups page form with its note,
+/// come to under 2816 bytes; src/live/login.zig checks it at compile time.
+pub const login_wait_size_max: u32 = 2816;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
 /// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;
@@ -675,6 +689,11 @@ pub const admin_leave_rows_max: u32 = 128;
 /// longest come to under 100 KiB, and a longer list is no help to someone reading it.
 pub const admin_availability_names_max: u32 = 256;
 
+/// Rows the pilot's groups page lists (src/live/group_list.zig): joinable groups a page, and
+/// the oldest requests waiting on groups the pilot leads. Reason: leadership's decision of
+/// 2026-12-22 for the joinable groups; the requests take the same, as the admin pages do.
+pub const groups_page_rows_max: u32 = 64;
+
 /// Rows one page of the groups admin pages lists (src/admin/group_reads.zig): groups,
 /// one group's members, or waiting requests; older and newer links reach the rest.
 /// Reason: leadership's decision of 2026-12-22; 64 requests at their longest come to
@@ -1039,6 +1058,11 @@ pub const memory_table = [_]MemoryRow{
         .size = login_account_size_max,
     },
     .{
+        .name = "Login routes' copy of a groups page job, one per job held",
+        .count = login_groups_max,
+        .size = login_group_size_max,
+    },
+    .{
         .name = "Login routes' copy of an admin page view, one per view held",
         .count = admin_views_max,
         .size = admin_view_size_max,
@@ -1218,8 +1242,8 @@ comptime {
         @as(u64, outgoing_request_timeout_ms) * std.time.ns_per_ms +
         postgres_connection_wait_ns + 7 * postgres_query_timeout_ns);
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
-    assert(login_lists_max > 0 and login_choices_max > 0 and login_accounts_max > 0);
-    assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max + admin_views_max <= postgres_jobs_max);
+    assert(login_lists_max > 0 and login_choices_max > 0 and login_accounts_max > 0 and login_groups_max > 0);
+    assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max + admin_views_max + login_groups_max <= postgres_jobs_max);
     assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
@@ -1464,6 +1488,7 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, login_choices_max) * login_choice_size_max +
         @as(u64, login_accounts_max) * login_account_size_max +
         @as(u64, admin_views_max) * admin_view_size_max +
+        @as(u64, login_groups_max) * login_group_size_max +
         login_characters_page_size_max +
         @as(u64, sso_exchanges_max) * (sso_exchange_request_size_max + sso_token_reply_size_max) +
         sso_keys_reply_size_max +
@@ -1475,6 +1500,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 28), rows);
+    try std.testing.expectEqual(@as(u32, 29), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }
