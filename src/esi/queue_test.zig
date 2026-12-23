@@ -85,9 +85,9 @@ test "queue: live goes first, but a background request goes after three live in 
         const entry = &q.entries[static.fake.tags[at] & 0xffff];
         try testing.expectEqual(tag, entry.tag);
     }
-    try testing.expect(std.mem.startsWith(u8, static.fake.requests[0].bytes, "GET /characters/90000001/skills/ "));
+    try testing.expect(std.mem.startsWith(u8, static.fake.requests[0].bytes, "GET /characters/90000001/skills "));
     try testing.expect(std.mem.find(u8, static.fake.requests[0].bytes, "Bearer tok.en\r\n") != null);
-    try testing.expect(std.mem.startsWith(u8, static.fake.requests[3].bytes, "POST /characters/affiliation/ "));
+    try testing.expect(std.mem.startsWith(u8, static.fake.requests[3].bytes, "POST /characters/affiliation "));
 }
 
 test "queue: with no background waiting, live keeps going" {

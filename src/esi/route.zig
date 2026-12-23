@@ -4,7 +4,8 @@
 //! path or add a header: a subject ID is 1 to 2^31 - 1 (ESI's IDs are 32-bit signed), a
 //! page is 1 to `esi_pages_max`, an access token holds only base64url characters and
 //! dots. ESI dropped most static-data /universe routes at compatibility date 2026-11-19,
-//! so none are here.
+//! so none are here. Paths are written as ESI's current published spec writes them, with
+//! no slash at the end.
 //!
 //! Limits (src/constants.zig):
 //!   esi_request_size_max, esi_access_token_size_max, esi_affiliation_ids_max,
@@ -54,13 +55,13 @@ pub const Route = enum(u8) {
 
     pub fn info(route: Route) Info {
         return switch (route) {
-            .affiliation => .{ .method = .post, .before = "/characters/affiliation/", .after = "", .subject = .none, .token = false, .paged = false, .body = true },
-            .skills => character("/skills/", false),
-            .skillqueue => character("/skillqueue/", false),
-            .location => character("/location/", false),
-            .ship => character("/ship/", false),
-            .wallet => character("/wallet/", false),
-            .wallet_journal => character("/wallet/journal/", true),
+            .affiliation => .{ .method = .post, .before = "/characters/affiliation", .after = "", .subject = .none, .token = false, .paged = false, .body = true },
+            .skills => character("/skills", false),
+            .skillqueue => character("/skillqueue", false),
+            .location => character("/location", false),
+            .ship => character("/ship", false),
+            .wallet => character("/wallet", false),
+            .wallet_journal => character("/wallet/journal", true),
         };
     }
 };
@@ -277,17 +278,26 @@ fn expectWrite(params: Params, expected: []const u8) !void {
     try testing.expectEqualStrings(expected, static.buffer[0..length]);
 }
 
+test "route: no path ends in a slash" {
+    for (std.enums.values(Route)) |r| {
+        const row = r.info();
+        const tail = if (row.after.len > 0) row.after else row.before;
+        try testing.expect(tail[tail.len - 1] != '/');
+        try testing.expect(row.before[0] == '/');
+    }
+}
+
 test "route: a character route builds its path, token and headers" {
-    try expectWrite(.{ .route = .skills, .subject = 90000001, .token = "a.b-c_9" }, "GET /characters/90000001/skills/ HTTP/1.1\r\n" ++
+    try expectWrite(.{ .route = .skills, .subject = 90000001, .token = "a.b-c_9" }, "GET /characters/90000001/skills HTTP/1.1\r\n" ++
         fixed_headers ++ "Authorization: Bearer a.b-c_9\r\n" ++ closing);
-    try expectWrite(.{ .route = .wallet_journal, .subject = 7, .page = 512, .token = "t" }, "GET /characters/7/wallet/journal/?page=512 HTTP/1.1\r\n" ++
+    try expectWrite(.{ .route = .wallet_journal, .subject = 7, .page = 512, .token = "t" }, "GET /characters/7/wallet/journal?page=512 HTTP/1.1\r\n" ++
         fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
 }
 
 test "route: affiliation posts its IDs with no token" {
     const ids = [_]u32{ 1, 2147483647, 90 };
     const body = "[1,2147483647,90]";
-    try expectWrite(.{ .route = .affiliation, .ids = &ids }, "POST /characters/affiliation/ HTTP/1.1\r\n" ++
+    try expectWrite(.{ .route = .affiliation, .ids = &ids }, "POST /characters/affiliation HTTP/1.1\r\n" ++
         fixed_headers ++ body_headers ++ "17\r\n" ++ closing ++ body);
 }
 
@@ -307,7 +317,7 @@ test "route: the largest request fits" {
 }
 
 test "route: a stored ETag goes as If-None-Match after the token" {
-    try expectWrite(.{ .route = .skills, .subject = 9, .token = "t", .etag = "W/\"ab-1\"" }, "GET /characters/9/skills/ HTTP/1.1\r\n" ++
+    try expectWrite(.{ .route = .skills, .subject = 9, .token = "t", .etag = "W/\"ab-1\"" }, "GET /characters/9/skills HTTP/1.1\r\n" ++
         fixed_headers ++ "Authorization: Bearer t\r\nIf-None-Match: W/\"ab-1\"\r\n" ++ closing);
 }
 
