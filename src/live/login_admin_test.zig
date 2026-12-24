@@ -580,6 +580,11 @@ test "login: a check-in goes to whoever can get one, once, and the page says how
     try testing.expectEqual(http_response.Status.ok, try f.ask(2, text));
     try testing.expect(std.mem.find(u8, body(&f), "<p>Nobody there can get a check-in now.</p>\n<p>Sent: 0.</p>\n") != null);
     try testing.expectEqual(audits + 1, f.world.users.audits);
+    // A later page has nobody on it, so nobody there gets one.
+    f.world.users.userRow(cee).?.last_checkin = vectors.now - 15 * day;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, checkinPost("days=30&page=1")));
+    try testing.expect(std.mem.find(u8, body(&f), "<p>Sent: 0.</p>\n") != null);
+    try testing.expectEqual(audits + 1, f.world.users.audits);
     try testing.expect(viewsFree(&f) and listsFree(&f));
 }
 

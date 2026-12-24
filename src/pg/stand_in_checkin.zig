@@ -44,11 +44,18 @@ pub fn bindCheckin(self: anytype, body: []const u8) Error!void {
     const read = self.extended == .checkin_candidates;
     if (count != @as(u32, if (read) 4 else 9)) return error.Malformed;
     for (values[0..count]) |value| if (value == null) return error.Malformed;
-    var bound: CheckinBound = .{};
+    assert(read or self.extended == .checkin_queue);
+    // Filled in place: the email it holds is too large to copy.
+    const bound = &self.bound_checkin;
+    bound.* = .{};
+    errdefer bound.* = .{};
     if (read) {
         var ints: [4]i64 = undefined;
         for (values[0..4], &ints) |value, *int| int.* = try int8(value.?);
-        bound = .{ .now = ints[0], .seconds = ints[1], .offset = ints[2], .user = ints[3] };
+        bound.now = ints[0];
+        bound.seconds = ints[1];
+        bound.offset = ints[2];
+        bound.user = ints[3];
         if (bound.now <= 0 or bound.seconds <= 0 or bound.offset < 0 or bound.user < 0) return error.Malformed;
     } else {
         const lengths = [_]usize{ 4, 2, 2, 2, 24, 16 };
@@ -68,15 +75,14 @@ pub fn bindCheckin(self: anytype, body: []const u8) Error!void {
         @memcpy(&bound.mail.tag, values[6].?);
         @memcpy(bound.mail.ciphertext[0..mail.len], mail);
     }
-    self.bound_checkin = bound;
-    assert(self.bound_checkin.user >= 0);
+    // Exactly one of the two statements' values is bound.
+    assert((bound.now > 0) != (bound.leader > 0));
 }
 
 fn int8(bytes: []const u8) Error!i64 {
+    comptime assert(@sizeOf(i64) == 8);
     if (bytes.len != 8) return error.Malformed;
-    const value = std.mem.readInt(i64, bytes[0..8], .big);
-    assert(bytes.len == 8);
-    return value;
+    return std.mem.readInt(i64, bytes[0..8], .big);
 }
 
 /// A check-in statement, against the store: refused as a syntax error without one.
@@ -84,10 +90,11 @@ pub fn checkin(self: anytype, out: *Output) Error!void {
     assert(self.state == .ready);
     const kind = self.extended;
     self.extended = .unknown;
-    const bound = self.bound_checkin;
-    self.bound_checkin = .{};
+    const bound = &self.bound_checkin;
+    defer bound.* = .{};
     // A Sync with no Bind of its own: Postgres would refuse the unbound portal.
     if (bound.now == 0 and bound.leader == 0) return error.Malformed;
+    assert(kind == .checkin_candidates or kind == .checkin_queue);
     const store = self.users orelse {
         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
         return out.ready();
@@ -105,8 +112,8 @@ pub fn checkin(self: anytype, out: *Output) Error!void {
         else => "\x00\x01id" ++ column ++ int8_type,
     });
     const refused: ?*const [5]u8 = switch (kind) {
-        .checkin_candidates => try candidates(store, &bound, out),
-        .checkin_queue => try queue(store, &bound, out),
+        .checkin_candidates => try candidates(store, bound, out),
+        .checkin_queue => try queue(store, bound, out),
         else => unreachable,
     };
     if (refused) |code| {
@@ -118,7 +125,6 @@ pub fn checkin(self: anytype, out: *Output) Error!void {
         out.finish();
     } else try out.message('C', "SELECT 1\x00");
     try out.ready();
-    assert(self.extended == .unknown);
 }
 
 /// Whether `user` can get a check-in at `now`: a confirmed address with messages from
@@ -214,7 +220,9 @@ fn testQueue(store: *Users, leader: i64, user: i64) !?*const [5]u8 {
     return queue(store, &bound, &out);
 }
 
-test "stand-in check-ins: two leaders at once send one, and the refusals come in checkin_admit's order" {
+// Postgres orders two leaders' check-ins by `checkin_admit`'s lock; the stand-in runs one
+// statement at a time, so this checks what the second then finds.
+test "stand-in check-ins: a second leader after the first finds the check-in, and the refusals come in checkin_admit's order" {
     const store = try testing.allocator.create(Users);
     defer testing.allocator.destroy(store);
     store.* = .{};
@@ -222,6 +230,11 @@ test "stand-in check-ins: two leaders at once send one, and the refusals come in
     const bob = store.newUser(90000002).?;
     const cee = store.newUser(90000003).?;
     // No address yet: can't be emailed.
+    try testing.expectEqualStrings("UI001", (try testQueue(store, ann, cee)).?);
+    // Messages from leadership ticked, but no confirmed address; then confirmed, not ticked.
+    store.contacts[0] = .{ .user = cee, .pending = .{ .len = 3 }, .leadership = true };
+    try testing.expectEqualStrings("UI001", (try testQueue(store, ann, cee)).?);
+    store.contacts[0] = .{ .user = cee, .confirmed = .{ .len = 3 } };
     try testing.expectEqualStrings("UI001", (try testQueue(store, ann, cee)).?);
     store.contacts[0] = .{ .user = cee, .confirmed = .{ .len = 3 }, .leadership = true };
     // On leave and checked in lately: the leave is named first.
@@ -241,5 +254,13 @@ test "stand-in check-ins: two leaders at once send one, and the refusals come in
     store.userRow(bob).?.checkins_day = @divFloor(store.clock, day);
     try testing.expectEqualStrings("UI004", (try testQueue(store, bob, cee)).?);
     try testing.expectEqual(@as(?*const [5]u8, null), try testQueue(store, ann, cee));
+    try testing.expectEqual(@as(u8, 1), store.userRow(ann).?.checkins);
+    // The mail queue's own caps, after checkin_admit's: the person's day, then the site's.
+    store.clock += checkin_days * day;
+    store.contacts[0].mails = mail_per_user_daily_max;
+    try testing.expectEqualStrings("UM002", (try testQueue(store, ann, cee)).?);
+    store.contacts[0].mails = 0;
+    store.contact_mails = 300;
+    try testing.expectEqualStrings("UM003", (try testQueue(store, ann, cee)).?);
     try testing.expectEqual(@as(u8, 1), store.userRow(ann).?.checkins);
 }

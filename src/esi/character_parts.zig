@@ -464,7 +464,7 @@ pub fn parseLocation(body: []const u8) ParseError!Location {
         }
     }
     reader.end() catch return error.AnswerSyntax;
-    if (seen & 1 == 0) return error.FieldInvalid;
+    if ((seen & 1) == 0) return error.FieldInvalid;
     assert(location.system_id >= 1);
     return location;
 }
@@ -547,7 +547,7 @@ pub fn parseOnline(body: []const u8) ParseError!Online {
         }
     }
     reader.end() catch return error.AnswerSyntax;
-    if (seen & 1 == 0) return error.FieldInvalid;
+    if ((seen & 1) == 0) return error.FieldInvalid;
     assert(result.last_login == null or result.last_login.? >= 0);
     return result;
 }

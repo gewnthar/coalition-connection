@@ -286,7 +286,7 @@ pub fn listInactive(self: anytype, store: *Users, out: *Output) Error!?*const [5
         try out.int(i32, -1);
         try optionalInt(out, row.last_login);
         try out.int(i32, 1);
-        try out.bytes(&.{@intFromBool(row.features & 4 != 0)});
+        try out.bytes(&.{@intFromBool((row.features & 4) != 0)});
         try out.int(i32, -1);
         try optionalInt(out, if (on_leave) row.leave_start else null);
         try optionalInt(out, if (on_leave) row.leave_end else null);

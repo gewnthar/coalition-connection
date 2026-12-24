@@ -428,7 +428,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 const row = &slot.planned.parts[@backingInt(part)];
                 // A sweep's job reads only last time in game; a pilot's, only the rest.
                 if ((part == .online) != slot.sweep) continue;
-                const ticked = slot.planned.ticked & (@as(u64, 1) << part.feature()) != 0;
+                const ticked = (slot.planned.ticked & (@as(u64, 1) << part.feature())) != 0;
                 if (parts.wanted(part, ticked, slot.planned.scopes) and parts.due(part, row.stored, wall)) {
                     due |= @as(u8, 1) << @intCast(@backingInt(part));
                 }

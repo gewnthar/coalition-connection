@@ -252,6 +252,8 @@ test "login: /login redirects to EVE and the callback starts a session for the c
     const id = f.field("Set-Cookie: __Host-session=").?[0..session.id_len].*;
     try testing.expectEqualStrings("1 " ++ world_type.character_name, f.world.valueOf(&session.keyFor(&id)).?);
     try testing.expectEqual(@as(i64, world_type.character_id), f.world.users.userRow(1).?.main);
+    // The login's own statement set the last login.
+    try testing.expectEqual(@as(?i64, f.world.users.clock), f.world.users.userRow(1).?.last_login);
     // The exchange sent the code and the verifier, under the app's Basic authorization.
     const sent = f.pool.last_request[0..f.pool.last_request_len];
     try testing.expect(std.mem.startsWith(u8, sent, "POST /v2/oauth/token HTTP/1.1\r\nHost: login.eveonline.com\r\n"));

@@ -149,7 +149,7 @@ pub fn parseForm(body: []const u8) FormError!Form {
         result.user = group_forms.idOf(text) catch return error.FormInvalid;
     }
     assert(result.view.page <= inactivity.page_max);
-    assert(result.user <= std.math.maxInt(i64));
+    assert(std.mem.findScalar(u16, &inactivity.days_choices, result.view.days) != null);
     return result;
 }
 
@@ -211,10 +211,14 @@ pub const Outcome = enum(u8) {
 
     /// Whether nothing more can be sent after it.
     pub fn stops(outcome: Outcome) bool {
-        return switch (outcome) {
+        const result = switch (outcome) {
             .leader_cap, .queue_full, .install_cap, .interrupted => true,
             .sent, .cannot_email, .on_leave, .too_soon, .person_cap => false,
         };
+        // The outcomes that stop the rest come last, after those of one person alone.
+        assert(result == (@backingInt(outcome) >= @backingInt(Outcome.leader_cap)));
+        assert(!result or outcome != .sent);
+        return result;
     }
 
     /// The outcome a refused `Queue` names by its SQLSTATE; null for any other.
@@ -226,7 +230,10 @@ pub const Outcome = enum(u8) {
             .{ .code = leader_cap_sqlstate, .outcome = .leader_cap },
         };
         for (codes) |entry| {
-            if (std.mem.eql(u8, &sqlstate, entry.code)) return entry.outcome;
+            if (std.mem.eql(u8, &sqlstate, entry.code)) {
+                assert(entry.outcome != .sent and entry.outcome != .interrupted);
+                return entry.outcome;
+            }
         }
         const refused = mail_queue.refusal(sqlstate) orelse return null;
         const outcome: ?Outcome = switch (refused) {
@@ -462,19 +469,19 @@ pub const Job = struct {
 };
 
 fn decodePositive(field: ?[]const u8, comptime invalid: Error) Error!u64 {
+    comptime assert(invalid != error.QueryRefused);
     const bytes = field orelse return invalid;
     const value = query.decodeInt(i64, bytes) catch return invalid;
     if (value < 1) return invalid;
-    assert(value >= 1);
     return @intCast(value);
 }
 
 /// A time as int8 seconds, or null; inside the years a leave allows.
 fn decodeTime(field: ?[]const u8) Error!?i64 {
+    comptime assert(leave.time_max > 0 and leave.time_max < std.math.maxInt(i64));
     const bytes = field orelse return null;
     const time = query.decodeInt(i64, bytes) catch return error.TimeInvalid;
     if (time < 0 or time > leave.time_max) return error.TimeInvalid;
-    assert(time >= 0);
     return time;
 }
 
@@ -597,6 +604,7 @@ const counts = [_]struct { outcome: Outcome, words: []const u8 }{
 
 fn stoppedWords(outcome: Outcome) []const u8 {
     assert(outcome.stops());
+    comptime assert(leader_daily_max > 1);
     return switch (outcome) {
         .leader_cap => std.fmt.comptimePrint("Stopped: you sent {d} check-ins today, the most a day.", .{leader_daily_max}),
         .queue_full => "Stopped: too many emails are waiting to go. Try again later.",

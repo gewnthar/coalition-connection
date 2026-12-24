@@ -242,6 +242,8 @@ pub fn nameMain(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 
         if (row.user != user.id) return "23503";
         user.main = id;
     }
+    // The login's own statement sets the last login (migration 19), at the store's clock.
+    user.last_login = store.clock;
     // The main is one of the user's own characters: the two-column foreign key.
     if (user.main == 0) return null;
     const main = store.characterRow(user.main) orelse return null;
