@@ -94,6 +94,10 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
         versions: [tables.count]index.Token,
         request: [request_size_max]u8,
         request_len: u32,
+        /// Rows in the batch the store has out.
+        batch_rows: u32,
+        /// `stop` ran: no look and no stream starts again.
+        stopped: bool,
         counts: Counts,
 
         pub fn init(self: *Self, out: *Out, store_job: *Store, stream: *Stream, now: u64) void {
@@ -117,6 +121,8 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
                 .versions = @splat(.{}),
                 .request = undefined,
                 .request_len = 0,
+                .batch_rows = 0,
+                .stopped = false,
                 .counts = .{},
             };
             assert(self.next_at > now);
@@ -133,7 +139,7 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
                 self.onStreamDone(done.result, now);
             }
             switch (self.phase) {
-                .idle => if (now >= self.next_at) self.startIndex(.latest, index.latest_path, now),
+                .idle => if (now >= self.next_at and !self.stopped) self.startIndex(.latest, index.latest_path, now),
                 .versions => if (!self.job_open) self.submitJob(.{ .versions = &self.versions }, now),
                 .table => self.storeBatch(now),
                 .latest, .release => {},
@@ -141,9 +147,11 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
             }
         }
 
-        /// Gives the stream up at shutdown, so its worker stops at its next batch.
+        /// Gives the stream up at shutdown, so its worker stops at its next batch, and starts
+        /// no look or stream again.
         pub fn stop(self: *Self) void {
             assert(self.phase != .idle or !self.stream_open);
+            self.stopped = true;
             if (self.stream_open) self.stream.cancel();
             assert(!self.stream_open or self.stream.state.load(.acquire) == .cancelled);
         }
@@ -160,7 +168,9 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
             switch (self.phase) {
                 .versions => self.startTables(now),
                 .table => {
-                    self.counts.rows_stored += rows;
+                    // The store answers a batch with one row of counts.
+                    if (rows != 1) return self.fail("the store's answer to a batch isn't one row", now);
+                    self.counts.rows_stored += self.batch_rows;
                     if (self.last_sent) {
                         self.last_stored = true;
                         self.tableEnded(now);
@@ -205,6 +215,8 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
                 return self.startIndex(.release, path.slice(), now);
             }
             if (head.status == 304 and self.phase == .release) {
+                // The index whose tables all loaded is still the one: its ETag stays.
+                self.etag_next = self.etag;
                 self.counts.unchanged += 1;
                 return self.succeed(now);
             }
@@ -247,6 +259,7 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
         fn nextTable(self: *Self, from: u32, now: u64) void {
             assert(from <= tables.count);
             assert(!self.stream_open and !self.job_open);
+            if (self.stopped) return self.fail("the server is stopping", now);
             for (std.enums.values(Table)[from..]) |table| {
                 const entry = &self.index.entries[@backingInt(table)];
                 if (!entry.found or entry.version.eql(&self.versions[@backingInt(table)])) continue;
@@ -279,6 +292,7 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
                 .version = entry.version.slice(),
             } }, now);
             if (!self.job_open) return;
+            self.batch_rows = @intCast(rows.len);
             // The store copied the rows: the worker may refill the batch.
             self.last_sent = last;
             self.stream.taken();
@@ -427,7 +441,7 @@ const TestStore = struct {
 
 /// Marks the batch full and returns at once: the test's loop takes it after.
 fn markFull(stream: *Stream) stream_type.Error!void {
-    stream.state.store(.full, .release);
+    if (stream.state.cmpxchgStrong(.filling, .full, .acq_rel, .acquire)) |_| return error.Cancelled;
 }
 
 const Harness = struct {
@@ -482,7 +496,8 @@ test "loader: a look follows the redirect, loads a changed table whole, and note
     try testing.expect(h.job.last);
     try testing.expectEqual(Phase.table, h.loader.phase);
     h.job.job = null;
-    h.loader.onStored(2, now);
+    h.loader.onStored(1, now);
+    try testing.expectEqual(@as(u64, 2), h.loader.counts.rows_stored);
     h.loader.checkInvariants();
     try testing.expectEqual(Phase.idle, h.loader.phase);
     try testing.expectEqual(@as(u64, 1), h.loader.counts.tables_loaded);
@@ -563,6 +578,46 @@ test "loader: a table whose status isn't 200 fails the look" {
     try testing.expectEqual(Phase.idle, h.loader.phase);
     try testing.expectEqual(@as(u64, 1), h.loader.counts.failures);
     try testing.expectEqual(@as(u32, 0), h.job.rows);
+}
+
+test "loader: after stop no look starts, and a load in progress ends at its table" {
+    const h = &harness;
+    h.* = .{};
+    h.loader.init(&h.out, &h.job, &h.stream, 1);
+    try lookToVersions(h, first_wait_ns + 1, "");
+    h.loader.stop();
+    try testing.expectEqual(stream_type.State.cancelled, h.stream.state.load(.acquire));
+    h.out.answer(reply("HTTP/1.1 200 OK", "{\"_key\":1}\n"));
+    h.loader.tick(first_wait_ns + 1);
+    try testing.expectEqual(Phase.idle, h.loader.phase);
+    h.loader.tick(h.loader.next_at + interval_ns);
+    try testing.expectEqual(Phase.idle, h.loader.phase);
+    try testing.expectEqual(@as(?tls.Request, null), h.out.request);
+}
+
+test "loader: a table is loaded only once its stream has ended too, whatever comes first" {
+    const h = &harness;
+    h.* = .{};
+    h.loader.init(&h.out, &h.job, &h.stream, 1);
+    try lookToVersions(h, first_wait_ns + 1, "");
+    // The worker hands its last batch over; its stream hasn't ended yet.
+    var seen: records.Seen = .empty;
+    try records.parse(.categories, "{\"_key\":7}", &h.stream.rows[0], &seen);
+    h.stream.head.status = 200;
+    h.stream.handed = 1;
+    h.stream.last = true;
+    h.stream.state.store(.full, .release);
+    h.loader.tick(first_wait_ns + 1);
+    try testing.expect(h.job.last);
+    h.job.job = null;
+    h.loader.onStored(1, first_wait_ns + 1);
+    try testing.expectEqual(Phase.table, h.loader.phase);
+    try testing.expectEqual(@as(u64, 0), h.loader.counts.tables_loaded);
+    // Then it ends: now the table is loaded.
+    h.out.done = 1;
+    h.loader.tick(first_wait_ns + 1);
+    try testing.expectEqual(Phase.idle, h.loader.phase);
+    try testing.expectEqual(@as(u64, 1), h.loader.counts.tables_loaded);
 }
 
 test "loader: baseOf keeps a directory and cuts a file" {

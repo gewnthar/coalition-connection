@@ -42,6 +42,10 @@ pub const header_size_max = constants.sde_header_size_max;
 pub const timeout_ms = constants.sde_stream_timeout_ms;
 /// Records one table may hold. Reason: types, the largest, has some 50,000.
 pub const records_max: u32 = 2_000_000;
+/// The reader buffer under a chunked body. Reason: one TLS record and more.
+const chunk_buffer_size: u32 = 64 * 1024;
+/// Most trailer lines after a chunked body's last chunk.
+const trailers_max: u32 = 64;
 /// How long the worker sleeps between looks at a batch it handed over.
 const wait_step_ns: u64 = std.time.ns_per_ms;
 
@@ -56,8 +60,9 @@ pub const Mode = enum { index, table };
 pub const Error = records.Error || error{
     /// The status line or a header isn't HTTP/1.1's, or the headers run past their bound.
     HeadInvalid,
-    /// The body is chunked: CCP's files come with their length.
-    Chunked,
+    /// A chunked body's framing is bad: a chunk size that isn't hex, a chunk not ended
+    /// by CRLF, or trailers past their bound.
+    ChunkInvalid,
     /// The body isn't valid gzip, or ends before gzip's trailer.
     GzipInvalid,
     /// A line is longer than `line_size_max`.
@@ -81,6 +86,7 @@ pub const Head = struct {
     location: [index.path_size_max]u8 = undefined,
     location_len: u32 = 0,
     etag: index.Token = .{},
+    chunked: bool = false,
 };
 
 pub const Stream = struct {
@@ -102,8 +108,28 @@ pub const Stream = struct {
     state: std.atomic.Value(State) = .init(.filling),
     line: [line_size_max]u8 = undefined,
     window: [std.compress.flate.max_window_len]u8 = undefined,
+    chunk_buffer: [chunk_buffer_size]u8 = undefined,
     /// Called by the worker with a batch in `rows`; returns once the loop has taken it.
     handoff: *const fn (*Stream) Error!void = waitTaken,
+
+    /// Sets up a stream in place, its buffers left undefined: no large value is copied.
+    pub fn init(stream: *Stream) void {
+        stream.mode = .index;
+        stream.table = .types;
+        stream.deadline_ns = 0;
+        stream.head = .{};
+        stream.index_len = 0;
+        stream.rows_len = 0;
+        stream.handed = 0;
+        stream.last = false;
+        stream.records = 0;
+        stream.seen = .empty;
+        stream.failure = null;
+        stream.state = .init(.filling);
+        stream.handoff = waitTaken;
+        assert(stream.state.load(.acquire) == .filling);
+        assert(stream.handed == 0);
+    }
 
     /// Sets the stream up for one download, on the loop's thread, before it is submitted.
     pub fn begin(stream: *Stream, mode: Mode, table: tables.Table, now_ns: u64) void {
@@ -140,13 +166,26 @@ pub const Stream = struct {
         assert(stream.records == 0);
         try readHead(reader, &stream.head);
         if (stream.head.status != 200) return 0;
-        const magic = reader.peek(2) catch |err| switch (err) {
+        var dechunk: Dechunk = .init(reader, &stream.chunk_buffer);
+        const source = if (stream.head.chunked) &dechunk.interface else reader;
+        const result = stream.inflated(source);
+        if (result) |count| return count else |err| {
+            // A chunk's own framing error reads as a failed read above it: name it.
+            if (stream.head.chunked) if (dechunk.failure) |failure| return failure;
+            return err;
+        }
+    }
+
+    fn inflated(stream: *Stream, source: *std.Io.Reader) Error!u32 {
+        assert(stream.head.status == 200);
+        assert(source.buffer.len > 0);
+        const magic = source.peek(2) catch |err| switch (err) {
             error.EndOfStream => &[_]u8{},
             error.ReadFailed => return error.ConnectionFailed,
         };
         const gzip = magic.len == 2 and magic[0] == 0x1f and magic[1] == 0x8b;
-        if (!gzip) return stream.body(reader, null);
-        var decompress: std.compress.flate.Decompress = .init(reader, .gzip, &stream.window);
+        if (!gzip) return stream.body(source, null);
+        var decompress: std.compress.flate.Decompress = .init(source, .gzip, &stream.window);
         return stream.body(&decompress.reader, &decompress);
     }
 
@@ -215,7 +254,8 @@ pub const Stream = struct {
 
     /// The loop's side: the batch waiting to be taken, if one is.
     pub fn batch(stream: *Stream) ?[]const records.Row {
-        assert(stream.rows_len <= batch_rows_max);
+        // `handed` is the worker's, but read only after the acquire load of `full` below.
+        assert(stream.deadline_ns > 0);
         if (stream.state.load(.acquire) != .full) return null;
         assert(stream.mode == .table);
         assert(stream.handed <= batch_rows_max);
@@ -262,10 +302,23 @@ fn waitTaken(stream: *Stream) Error!void {
             .cancelled => return error.Cancelled,
             .full => {},
         }
-        if (nowNs() >= stream.deadline_ns) return error.Timeout;
+        if (nowNs() >= stream.deadline_ns) return giveBack(stream);
         const pause: linux.timespec = .{ .sec = 0, .nsec = @intCast(wait_step_ns) };
         _ = linux.nanosleep(&pause, null);
     }
+    return giveBack(stream);
+}
+
+/// The worker stops waiting: the batch is no longer the loop's to take, unless the loop
+/// took it or gave the stream up meanwhile.
+fn giveBack(stream: *Stream) Error {
+    assert(stream.deadline_ns > 0);
+    if (stream.state.cmpxchgStrong(.full, .filling, .acq_rel, .acquire)) |state| {
+        if (state == .filling) return error.Timeout;
+        assert(state == .cancelled);
+        return error.Cancelled;
+    }
+    assert(stream.state.load(.acquire) != .full);
     return error.Timeout;
 }
 
@@ -277,6 +330,91 @@ fn nowNs() u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
+/// A chunked body (RFC 9112, section 7.1), read as a plain one. Each read gives bytes of
+/// the current chunk; at a chunk's end its CRLF is taken and the next size read; the last
+/// chunk's trailers are read and dropped.
+const Dechunk = struct {
+    interface: std.Io.Reader,
+    input: *std.Io.Reader,
+    left: u64 = 0,
+    ended: bool = false,
+    failure: ?Error = null,
+
+    fn init(input: *std.Io.Reader, buffer: []u8) Dechunk {
+        assert(buffer.len > 0);
+        assert(input.buffer.len > 0);
+        return .{ .interface = .{ .vtable = &.{ .stream = streamChunk }, .buffer = buffer, .seek = 0, .end = 0 }, .input = input };
+    }
+
+    fn streamChunk(interface: *std.Io.Reader, writer: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *Dechunk = @alignCast(@fieldParentPtr("interface", interface));
+        assert(!self.ended or self.left == 0);
+        if (self.failure != null) return error.ReadFailed;
+        if (self.ended) return error.EndOfStream;
+        if (self.left == 0) {
+            self.left = self.nextSize() catch |err| return self.fail(err);
+            if (self.left == 0) {
+                self.trailers() catch |err| return self.fail(err);
+                self.ended = true;
+                return error.EndOfStream;
+            }
+        }
+        const count = self.input.stream(writer, limit.min(.limited64(self.left))) catch |err| switch (err) {
+            error.EndOfStream => return self.fail(error.ConnectionFailed),
+            error.ReadFailed => return self.fail(error.ConnectionFailed),
+            error.WriteFailed => return error.WriteFailed,
+        };
+        assert(count <= self.left);
+        self.left -= count;
+        if (self.left == 0) {
+            const end = self.input.takeArray(2) catch return self.fail(error.ConnectionFailed);
+            if (!std.mem.eql(u8, end, "\r\n")) return self.fail(error.ChunkInvalid);
+        }
+        return count;
+    }
+
+    fn fail(self: *Dechunk, err: Error) error{ReadFailed} {
+        assert(self.failure == null);
+        assert(@intFromError(err) != 0);
+        self.failure = err;
+        return error.ReadFailed;
+    }
+
+    /// The next chunk's size: hex digits, then any extensions, then CRLF.
+    fn nextSize(self: *Dechunk) Error!u64 {
+        assert(self.left == 0);
+        const line = try self.takeLine();
+        const digits = line[0 .. std.mem.findScalar(u8, line, ';') orelse line.len];
+        const text = std.mem.trimEnd(u8, digits, " \t");
+        if (text.len == 0 or text.len > 15) return error.ChunkInvalid;
+        const size = std.fmt.parseInt(u64, text, 16) catch return error.ChunkInvalid;
+        assert(size < 1 << 60);
+        return size;
+    }
+
+    fn trailers(self: *Dechunk) Error!void {
+        assert(self.left == 0);
+        assert(!self.ended);
+        var lines: u32 = 0;
+        while (lines < trailers_max) : (lines += 1) {
+            if ((try self.takeLine()).len == 0) return;
+        }
+        return error.ChunkInvalid;
+    }
+
+    /// One CRLF-ended line of the framing, without its CRLF.
+    fn takeLine(self: *Dechunk) Error![]const u8 {
+        assert(self.failure == null);
+        const raw = self.input.takeDelimiterInclusive('\n') catch |err| switch (err) {
+            error.ReadFailed, error.EndOfStream => return error.ConnectionFailed,
+            error.StreamTooLong => return error.ChunkInvalid,
+        };
+        if (raw.len < 2 or raw[raw.len - 2] != '\r') return error.ChunkInvalid;
+        assert(raw[raw.len - 1] == '\n');
+        return raw[0 .. raw.len - 2];
+    }
+};
+
 /// gzip's own check, which std's inflater reads but leaves to its caller: the CRC-32 and
 /// the length, modulo 2^32, of everything inflated.
 const Check = struct {
@@ -285,7 +423,7 @@ const Check = struct {
     size: u32 = 0,
 
     fn update(check: *Check, bytes: []const u8) void {
-        assert(bytes.len <= line_size_max or bytes.len <= index_size_max);
+        assert(bytes.len <= index_size_max);
         check.crc.update(bytes);
         check.size +%= @truncate(bytes.len);
     }
@@ -297,6 +435,12 @@ const Check = struct {
         const trailer = decompress.container_metadata.gzip;
         if (trailer.crc != check.crc.final() or trailer.count != check.size) return error.GzipInvalid;
         assert(trailer.count == check.size);
+        // One member only: anything after it (a second member, or junk) is never taken as
+        // the end of the table.
+        if (decompress.input.peekByte()) |_| return error.GzipInvalid else |err| switch (err) {
+            error.EndOfStream => {},
+            error.ReadFailed => return error.ConnectionFailed,
+        }
     }
 };
 
@@ -381,7 +525,9 @@ fn header(line: []const u8, head: *Head) Error!void {
     const name = line[0..colon];
     const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
     if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-        if (!std.ascii.eqlIgnoreCase(value, "identity")) return error.Chunked;
+        if (std.ascii.eqlIgnoreCase(value, "chunked")) {
+            head.chunked = true;
+        } else if (!std.ascii.eqlIgnoreCase(value, "identity")) return error.HeadInvalid;
     } else if (std.ascii.eqlIgnoreCase(name, "location")) {
         if (value.len > head.location.len) return error.HeadInvalid;
         @memcpy(head.location[0..value.len], value);
@@ -516,7 +662,10 @@ test "stream: each bad reply gives its named error" {
         .{ .text = "HTTP/1.1 200 OK\n\n", .err = error.HeadInvalid },
         .{ .text = "HTTP/1.1 200 OK\r\nX: y\r\n", .err = error.HeadInvalid },
         .{ .text = "HTTP/1.1 200 OK\r\nbad\r\n\r\n", .err = error.HeadInvalid },
-        .{ .text = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", .err = error.Chunked },
+        .{ .text = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", .err = error.ChunkInvalid },
+        .{ .text = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXY", .err = error.ChunkInvalid },
+        .{ .text = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{\"_key\"", .err = error.ConnectionFailed },
+        .{ .text = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", .err = error.HeadInvalid },
         .{ .text = "HTTP/1.1 200 OK\r\n\r\n{\"_key\":1}\n{\"name\":\"x\"}\n", .err = error.KeyInvalid },
         .{ .text = "HTTP/1.1 200 OK\r\n\r\n\x1f\x8bnot gzip", .err = error.GzipInvalid },
     };
@@ -580,4 +729,53 @@ test "stream: a body whose gzip check fails is refused, though it inflates" {
     stream.begin(.table, .categories, 1);
     reader = .fixed(reply[0..length]);
     try testing.expectEqual(@as(u32, 2), try stream.consume(&reader));
+}
+
+test "stream: a chunked body reads as a plain one, gzip or not" {
+    const stream = try testStream();
+    defer testing.allocator.destroy(stream);
+    const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    var reader: std.Io.Reader = .fixed(head ++ "b;x=1\r\n{\"_key\":1}\n\r\n" ++ "5\r\n{\"_ke\r\n5\r\ny\":2}\r\n0\r\nX-T: 1\r\n\r\n");
+    try testing.expectEqual(@as(u32, 2), try stream.consume(&reader));
+    try testing.expectEqualSlices(u32, &.{ 1, 2 }, Taker.ids[0..2]);
+    var packed_buffer: [512]u8 = undefined;
+    const packed_body = try gzipped(&packed_buffer, "{\"_key\":3}\n");
+    var reply: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&reply);
+    try writer.print("{s}{x}\r\n", .{ head, packed_body.len - 4 });
+    try writer.writeAll(packed_body[0 .. packed_body.len - 4]);
+    try writer.print("\r\n4\r\n{s}\r\n0\r\n\r\n", .{packed_body[packed_body.len - 4 ..]});
+    stream.begin(.table, .categories, 1);
+    Taker.reset();
+    reader = .fixed(writer.buffered());
+    try testing.expectEqual(@as(u32, 1), try stream.consume(&reader));
+    try testing.expectEqual(@as(u32, 3), Taker.ids[0]);
+}
+
+test "stream: anything after the gzip member is refused, not taken as the end" {
+    const stream = try testStream();
+    defer testing.allocator.destroy(stream);
+    var packed_buffer: [512]u8 = undefined;
+    const packed_body = try gzipped(&packed_buffer, "{\"_key\":1}\n");
+    var reply: [1024]u8 = undefined;
+    @memcpy(reply[0..ok_head.len], ok_head);
+    @memcpy(reply[ok_head.len..][0..packed_body.len], packed_body);
+    @memcpy(reply[ok_head.len + packed_body.len ..][0..packed_body.len], packed_body);
+    var reader: std.Io.Reader = .fixed(reply[0 .. ok_head.len + 2 * packed_body.len]);
+    try testing.expectError(error.GzipInvalid, stream.consume(&reader));
+    try testing.expectEqual(@as(u32, 0), Taker.lasts);
+}
+
+test "stream: a worker that stops waiting gives its batch back" {
+    const stream = try testing.allocator.create(Stream);
+    defer testing.allocator.destroy(stream);
+    stream.init();
+    stream.begin(.table, .categories, 1);
+    stream.deadline_ns = 1;
+    // The deadline has passed: the wait ends at once, and the batch isn't left full.
+    var reader: std.Io.Reader = .fixed("HTTP/1.1 200 OK\r\n\r\n{\"_key\":1}\n");
+    try testing.expectError(error.Timeout, stream.consume(&reader));
+    try testing.expectEqual(State.filling, stream.state.load(.acquire));
+    try testing.expectEqual(@as(?[]const records.Row, null), stream.batch());
+    stream.begin(.table, .categories, 2);
 }

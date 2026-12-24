@@ -1209,7 +1209,7 @@ fn Serving(comptime IO: type) type {
             self.online_store.init(&self.storage);
             self.online.init(&self.online_store, &self.reads, self.io.now());
             self.sde_store.init(&self.storage);
-            self.sde_stream = .{};
+            self.sde_stream.init();
             self.sde.init(&outbound.outgoing, &self.sde_store, &self.sde_stream, self.io.now());
             self.login.attachReads(.{ .context = self, .request = readsRequest, .holds = readsHolds, .busy = readsBusy });
             self.server.attachStorageJobs(self.storageJobs());

@@ -63,7 +63,7 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\CREATE TABLE sde_types (
     \\    id int4 PRIMARY KEY CHECK (id > 0),
     \\    group_id int4 NOT NULL,
-    \\    name text NOT NULL CHECK (octet_length(name) <= {[name]d}),
+    \\    name text CHECK (octet_length(name) BETWEEN 1 AND {[name]d}),
     \\    published bool NOT NULL,
     \\    volume float8 NOT NULL,
     \\    capacity float8 NOT NULL,
@@ -73,25 +73,25 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\CREATE TABLE sde_groups (
     \\    id int4 PRIMARY KEY CHECK (id > 0),
     \\    category_id int4 NOT NULL,
-    \\    name text NOT NULL CHECK (octet_length(name) <= {[name]d}),
+    \\    name text CHECK (octet_length(name) BETWEEN 1 AND {[name]d}),
     \\    release text NOT NULL
     \\);
     \\CREATE INDEX sde_groups_category ON sde_groups (category_id);
     \\CREATE TABLE sde_categories (
     \\    id int4 PRIMARY KEY CHECK (id > 0),
-    \\    name text NOT NULL CHECK (octet_length(name) <= {[name]d}),
+    \\    name text CHECK (octet_length(name) BETWEEN 1 AND {[name]d}),
     \\    release text NOT NULL
     \\);
     \\CREATE TABLE sde_schematics (
     \\    id int4 PRIMARY KEY CHECK (id > 0),
-    \\    name text NOT NULL CHECK (octet_length(name) <= {[name]d}),
+    \\    name text CHECK (octet_length(name) BETWEEN 1 AND {[name]d}),
     \\    cycle_time int4 NOT NULL,
     \\    types jsonb NOT NULL,
     \\    release text NOT NULL
     \\);
     \\CREATE TABLE sde_systems (
     \\    id int4 PRIMARY KEY CHECK (id > 0),
-    \\    name text NOT NULL CHECK (octet_length(name) <= {[name]d}),
+    \\    name text CHECK (octet_length(name) BETWEEN 1 AND {[name]d}),
     \\    security float8 NOT NULL,
     \\    release text NOT NULL
     \\)
@@ -207,8 +207,9 @@ fn upsertSql(comptime table: Table) []const u8 {
         const comma = if (at == 0) "" else ", ";
         arrays = arrays ++ comma ++ std.fmt.comptimePrint("string_to_array($" ++ "{d}, chr({d}))::{s}[]", .{ at + 1, separator, column.sql_type });
         names = names ++ comma ++ column.name;
-        // A lone empty name reads back as no element: unnest pads it with NULL.
-        picks = picks ++ comma ++ (if (std.mem.eql(u8, column.name, "name")) "coalesce(b.name, '')" else "b." ++ column.name);
+        // A record with no name is stored with none (NULL), as pages show an unread name;
+        // a lone empty name reads back as no element, which unnest pads with NULL too.
+        picks = picks ++ comma ++ (if (std.mem.eql(u8, column.name, "name")) "NULLIF(b.name, '')" else "b." ++ column.name);
         if (at > 0) sets = sets ++ (if (at == 1) "" else ", ") ++ column.name ++ " = EXCLUDED." ++ column.name;
     }
     const n = list.len;
@@ -619,7 +620,7 @@ test "static data store: a schematic's types go as JSON, and a lone empty name i
     try records.parse(.planet_schematics, "{\"_key\":65,\"cycleTime\":1800,\"types\":{\"9828\":{\"isInput\":true,\"quantity\":10}}}", &static.rows[0], &seen);
     try run.begin(.{ .batch = .{ .table = .planet_schematics, .rows = static.rows[0..1], .last = false, .release = "1", .version = "v" } });
     try testing.expect(written(run, "[{\"type_id\":9828,\"quantity\":10,\"input\":true}]"));
-    try testing.expect(written(run, "coalesce(b.name, '')"));
+    try testing.expect(written(run, "NULLIF(b.name, '')"));
     try testing.expect(run.store.busy());
     try testing.expectError(error.Busy, run.store.submit(.{ .versions = undefined }, 1));
 }

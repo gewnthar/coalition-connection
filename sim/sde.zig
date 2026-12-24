@@ -164,7 +164,8 @@ const Store = struct {
             },
             .batch => self.apply(pending),
         }
-        return pending.count;
+        // The real store answers a batch with one row of counts.
+        return 1;
     }
 
     fn apply(self: *Store, pending: *const Pending) void {
