@@ -158,7 +158,7 @@ const Setup = struct {
 
 /// The character connection `index` signs in as: spread over the seed's 75,000 from
 /// character 1,001, so the first connections are people with two or three characters, as
-/// most are, and not the twenty with fifty.
+/// most are. Past 2,000 connections a few land on the twenty with fifty, as they would.
 fn characterOf(index: u32) u32 {
     assert(index < load_type.connections_max);
     const character = character_base + 1 + (1000 + index * 37) % characters_count;
@@ -202,7 +202,7 @@ fn fillSessionIds() void {
     for (&session_ids, 0..) |*id, index| id.* = idOf(characterOf(@intCast(index)));
     for (&admin_ids, 0..) |*id, index| id.* = idOf(character_base + 1 + @as(u32, @intCast(index)));
     assert(!std.mem.eql(u8, &session_ids[0], &session_ids[1]));
-    assert(std.mem.eql(u8, &admin_ids[0], &idOf(character_base + 1)));
+    assert(!std.mem.eql(u8, &admin_ids[0], &session_ids[0]));
 }
 
 /// Prints a SET for every session the load uses, as the app makes them at login.
@@ -283,12 +283,15 @@ fn raiseFileLimit() SpeedError!void {
         std.debug.print("speed: the open-files limit, {d}, is too low for the held run\n", .{limit.cur});
         return error.SetupFailed;
     }
-    assert(limit.cur == limit.max);
 }
 
 /// Starts the server on the config, with no environment, and waits for its version line.
 fn startServer(setup: *const Setup) SpeedError!Server {
-    assert(setup.server[0] != 0 and setup.config[0] == '/');
+    assert(setup.server[0] != 0 and setup.work.len > 0);
+    if (setup.config[0] != '/') {
+        std.debug.print("speed: the config's path must be absolute\n", .{});
+        return error.SetupFailed;
+    }
     var log_path: [4200]u8 = undefined;
     const log = std.fmt.bufPrintSentinel(&log_path, "{s}/server.log", .{setup.work}, 0) catch return error.SetupFailed;
     const log_rc = linux.open(log, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o600);
@@ -311,7 +314,6 @@ fn startServer(setup: *const Setup) SpeedError!Server {
     const server: Server = .{ .pid = @intCast(pid_rc), .stdout = out[0] };
     errdefer _ = stopServer(server);
     try waitReady(server);
-    assert(server.pid > 0);
     return server;
 }
 
@@ -335,7 +337,18 @@ fn waitReady(server: Server) SpeedError!void {
         std.debug.print("speed: the server did not start; see server.log in the work folder\n", .{});
         return error.ServerFailed;
     }
-    assert(len > 0);
+    assert(len <= line.len);
+}
+
+/// Writes long-started in the work folder.
+fn writeMarker(work: []const u8) SpeedError!void {
+    assert(work.len > 0);
+    var path: [4200]u8 = undefined;
+    const name = std.fmt.bufPrintSentinel(&path, "{s}/long-started", .{work}, 0) catch return error.SetupFailed;
+    const rc = linux.open(name, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
+    if (linux.errno(rc) != .SUCCESS) return error.SetupFailed;
+    assert(rc <= std.math.maxInt(linux.fd_t));
+    _ = linux.close(@intCast(rc));
 }
 
 /// Sends SIGTERM and waits up to 30 seconds for the exit; true when it exited 0.
@@ -389,6 +402,7 @@ const Probe = struct {
     fn sampler(probe: *Probe) load_type.Sampler {
         assert(probe.pid > 0);
         probe.count = 0;
+        probe.failed = false;
         return .{ .context = probe, .sample = sample };
     }
 };
@@ -440,7 +454,7 @@ fn openFiles(pid: linux.pid_t) SpeedError!u32 {
 }
 
 fn readFile(path: [*:0]const u8, buffer: []u8) SpeedError!u32 {
-    assert(path[0] == '/');
+    assert(path[0] != 0);
     assert(buffer.len > 0);
     const rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return error.SetupFailed;
@@ -658,7 +672,7 @@ fn measureAll(setup: *const Setup, probe: *Probe, rows: *[rows_max]Row) SpeedErr
         .duration_ns = context.duration_ns,
     }, &held_page, request_writer, probe.sampler());
     var row: Row = .{ .name = "held-4000", .requests_per_second = held_per_second };
-    try fill(&context, &row, &held);
+    try fill(&context, &row, held);
     rows[pages.len] = row;
 }
 
@@ -693,14 +707,14 @@ fn measurePage(context: *const Context, page: []const Page) SpeedError!Row {
         .duration_ns = context.duration_ns,
     }, page, request_writer, context.probe.sampler());
     row.requests_per_second = stats.perSecond(flat.answered, flat.elapsed_ns);
-    try fill(context, &row, &flat);
+    try fill(context, &row, flat);
     const failed_flat = row.failed;
     const fixed = try the_load.run(.{
         .connections = page[0].connections,
         .per_second = @max(row.requests_per_second / 2, 1),
         .duration_ns = context.duration_ns,
     }, page, request_writer, context.probe.sampler());
-    try fill(context, &row, &fixed);
+    try fill(context, &row, fixed);
     row.failed += failed_flat;
     return row;
 }
@@ -791,14 +805,15 @@ fn measureLong(setup: *const Setup, probe: *Probe, row: *Row) SpeedError!void {
         .duration_ns = 10 * std.time.ns_per_s,
     }, &pages, request_writer, probe.sampler());
     const rate = @max(stats.perSecond(flat.answered, flat.elapsed_ns) / 2, 1);
+    // The marker the workflow times its restarts from: the measured hour starts now.
+    try writeMarker(setup.work);
     const result = try the_load.run(.{
         .connections = long_connections,
         .per_second = rate,
         .duration_ns = context.duration_ns,
-        .tolerate_failures = true,
     }, &pages, request_writer, probe.sampler());
     row.* = .{ .name = "long-mix", .requests_per_second = rate };
-    try fill(&context, row, &result);
+    try fill(&context, row, result);
     if (result.longest_outage_ns > outage_ns_max) {
         row.complain("pages failed for {d} s in a row", .{result.longest_outage_ns / std.time.ns_per_s});
     }
@@ -905,6 +920,7 @@ const Out = struct {
 
     fn flush(out: *Out, fd: linux.fd_t) SpeedError!void {
         assert(fd >= 0);
+        assert(out.len <= out.bytes.len);
         var written: u32 = 0;
         var calls: u32 = 0;
         while (written < out.len and calls < 1024) : (calls += 1) {
@@ -964,9 +980,12 @@ test "requests carry the session's cookie, and the form is one the account page 
     const home = out[0..home_len];
     try testing.expect(std.mem.startsWith(u8, home, "GET / HTTP/1.1\r\n"));
     try testing.expect(std.mem.endsWith(u8, home, "\r\n\r\n"));
-    const cookie = (try session.idFromCookies(session.cookie_name ++ "=" ++ session_ids[3])).?;
+    // The server finds the session's ID in the request's own Cookie field.
+    const field = "\r\nCookie: ";
+    const at = std.mem.find(u8, home, field).? + field.len;
+    const end = std.mem.findPos(u8, home, at, "\r\n").?;
+    const cookie = (try session.idFromCookies(home[at..end])).?;
     try testing.expectEqualSlices(u8, &session_ids[3], &cookie);
-    try testing.expect(std.mem.find(u8, home, &session_ids[3]) != null);
     const people_len = writeRequest(&session_ids, &pages[3], 53, &out);
     try testing.expect(std.mem.find(u8, out[0..people_len], &admin_ids[3]) != null);
     const save = pages[5];

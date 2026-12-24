@@ -107,13 +107,26 @@ jobs:
           set -euo pipefail
           sh tools/speed.sh "$RUNNER_TEMP/speed" 3600 long > "$RUNNER_TEMP/speed.out" &
           run=$!
-          # The setup takes a few minutes; these land 15 and 35 minutes into the hour.
-          sleep 1200
-          docker restart speed-postgres > /dev/null
-          sleep 1200
-          docker restart speed-valkey > /dev/null
+          # The measured hour starts when the tool writes its marker; the restarts come 20
+          # and 40 minutes into it. A setup that fails ends the wait early.
+          started=0
+          for _ in $(seq 1 900); do
+            if [ -e "$RUNNER_TEMP/speed/long-started" ]; then started=1; break; fi
+            kill -0 "$run" 2> /dev/null || break
+            sleep 1
+          done
+          restarted=0
+          if [ "$started" -eq 1 ]; then
+            sleep 1200
+            docker restart speed-postgres > /dev/null && sleep 1200 &&
+              docker restart speed-valkey > /dev/null && restarted=1
+          fi
           status=0
           wait "$run" || status=$?
+          if [ "$restarted" -ne 1 ]; then
+            echo "The long run never started, or a restart failed."
+            status=1
+          fi
           cat "$RUNNER_TEMP/speed.out"
           {
             echo "## Speed, the long run"

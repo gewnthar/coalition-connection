@@ -9,6 +9,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const linux = std.os.linux;
 const stats = @import("speed_stats.zig");
+const pages_max = stats.pages_max;
 
 /// The most connections a run opens. Reason: the held run's 4,000, with room; the server's
 /// own limit is 4,096 (http_connections_max).
@@ -46,13 +47,11 @@ pub const Page = struct {
     connections: u32,
 };
 
-/// What a run does: how many connections, the fixed rate (0 for flat out), how long, and
-/// whether failures are expected (the long run, which restarts Postgres and Valkey).
+/// What a run does: how many connections, the fixed rate (0 for flat out) and how long.
 pub const Plan = struct {
     connections: u32,
     per_second: u32,
     duration_ns: u64,
-    tolerate_failures: bool = false,
 };
 
 /// Reads the server's memory and open files, once a second during a run.
@@ -67,7 +66,8 @@ pub const Result = struct {
     answered: u64 = 0,
     failed: u64 = 0,
     elapsed_ns: u64 = 0,
-    /// The longest stretch from a failure to the next answer that worked.
+    /// The longest stretch any one page failed: from its first failed request's due time
+    /// to its next answer that worked.
     longest_outage_ns: u64 = 0,
     first_failure: [160]u8 = @splat(0),
     first_failure_len: u32 = 0,
@@ -89,6 +89,7 @@ const Connection = struct {
     request_len: u32 = 0,
     sent: u32 = 0,
     due_ns: u64 = 0,
+    sent_ns: u64 = 0,
     head: [head_size_max]u8 = undefined,
     head_len: u32 = 0,
     head_done: bool = false,
@@ -104,18 +105,22 @@ pub const Load = struct {
     timer: linux.fd_t = -1,
     socket: linux.sockaddr.un = .{ .path = @splat(0) },
     connections: [connections_max]Connection = @splat(.{}),
+    /// The idle connections, oldest first, in a ring: each is used in turn, so none sits
+    /// idle long enough for the server's idle limit while others work.
     idle: [connections_max]u32 = undefined,
+    idle_head: u32 = 0,
     idle_len: u32 = 0,
     open_count: u32 = 0,
     result: Result = .{},
-    failing_since_ns: u64 = 0,
+    /// When each page started failing (its first failed request's due time), 0 when it works.
+    failing_since_ns: [pages_max]u64 = @splat(0),
     last_sample_ns: u64 = 0,
 
     /// Opens the epoll and timer descriptors for the socket at `path`.
     pub fn init(self: *Load, path: []const u8) LoadError!void {
         assert(self.epoll == -1 and self.timer == -1);
-        assert(path.len > 0 and path[0] == '/');
-        if (path.len >= self.socket.path.len) return error.SetupFailed;
+        assert(self.open_count == 0);
+        if (path.len == 0 or path[0] != '/' or path.len >= self.socket.path.len) return error.SetupFailed;
         @memcpy(self.socket.path[0..path.len], path);
         const epoll = linux.epoll_create1(linux.EPOLL.CLOEXEC);
         if (linux.errno(epoll) != .SUCCESS) return error.SetupFailed;
@@ -131,11 +136,12 @@ pub const Load = struct {
     }
 
     /// Runs `plan` against `pages`, request i asking for pages[i % pages.len].
-    pub fn run(self: *Load, plan: Plan, pages: []const Page, writer: RequestWriter, sampler: Sampler) LoadError!Result {
+    /// The result lives in the load and holds until the next run.
+    pub fn run(self: *Load, plan: Plan, pages: []const Page, writer: RequestWriter, sampler: Sampler) LoadError!*const Result {
         assert(plan.connections > 0 and plan.connections <= connections_max);
-        assert(pages.len > 0 and plan.duration_ns > 0);
+        assert(pages.len > 0 and pages.len <= pages_max and plan.duration_ns > 0);
         self.result = .{};
-        self.failing_since_ns = 0;
+        self.failing_since_ns = @splat(0);
         try self.openAll(plan.connections);
         const started = monotonicNs();
         self.last_sample_ns = started;
@@ -152,34 +158,67 @@ pub const Load = struct {
             if (now >= deadline + drain_ns) break;
             const sending = if (schedule == null) now < deadline else issued < due_total;
             if (!sending and self.busyCount() == 0) break;
-            if (sending) issued = try self.issue(schedule, issued, now, pages, writer);
+            if (sending) issued = try self.issue(schedule, due_total, issued, now, pages, writer);
             try self.expire(now);
             if (now - self.last_sample_ns >= std.time.ns_per_s) {
                 sampler.sample(sampler.context);
                 self.last_sample_ns = now;
             }
-            const next_due: ?u64 = if (schedule != null and sending) schedule.?.dueAt(issued) else null;
+            // With no idle connection, an answer is what can free one: no timer then.
+            const next_due: ?u64 = if (schedule != null and sending and self.idle_len > 0) schedule.?.dueAt(issued) else null;
             try self.wait(next_due, now);
         }
         assert(turns < turns_max);
-        self.closeAll();
+        self.endRun(issued, due_total, deadline);
         self.result.elapsed_ns = @min(monotonicNs(), deadline) - started;
-        if (self.failing_since_ns != 0) self.noteOutage(monotonicNs());
-        return self.result;
+        return &self.result;
+    }
+
+    /// Counts what the run's end leaves undone as failures, so a stall shows as failures and
+    /// not as fewer samples: each request due but never sent, and each still out. Then
+    /// closes every connection and ends each page's outage at now.
+    fn endRun(self: *Load, issued: u64, due_total: u64, deadline: u64) void {
+        assert(issued <= due_total);
+        assert(deadline > 0);
+        const now = monotonicNs();
+        const unsent = if (due_total == std.math.maxInt(u64)) 0 else due_total - issued;
+        if (unsent > 0) self.note("requests due were never sent", "the run's end");
+        self.result.failed += unsent;
+        for (self.connections[0..self.open_count]) |*connection| {
+            if (!connection.busy) continue;
+            self.result.failed += 1;
+            self.note(connection.page_name, "no answer by the run's end");
+        }
+        self.closeAll();
+        for (&self.failing_since_ns) |*since| {
+            if (since.* == 0) continue;
+            self.result.longest_outage_ns = @max(self.result.longest_outage_ns, now -| since.*);
+            since.* = 0;
+        }
+    }
+
+    /// Keeps the first failure's reason.
+    fn note(self: *Load, what: []const u8, reason: []const u8) void {
+        assert(what.len > 0 and reason.len > 0);
+        assert(self.result.first_failure_len <= self.result.first_failure.len);
+        if (self.result.first_failure_len > 0) return;
+        const written = std.fmt.bufPrint(&self.result.first_failure, "{s}: {s}", .{ what, reason }) catch
+            self.result.first_failure[0..0];
+        self.result.first_failure_len = @intCast(written.len);
     }
 
     /// Sends the requests that are due: on every idle connection when flat out, else each
     /// request whose time has come, oldest first, while a connection is idle. Returns how
     /// many requests have gone out in all.
-    fn issue(self: *Load, schedule: ?stats.Schedule, issued_before: u64, now: u64, pages: []const Page, writer: RequestWriter) LoadError!u64 {
+    fn issue(self: *Load, schedule: ?stats.Schedule, due_total: u64, issued_before: u64, now: u64, pages: []const Page, writer: RequestWriter) LoadError!u64 {
         assert(pages.len > 0);
         assert(self.idle_len <= self.open_count);
         var issued = issued_before;
-        const due_by: u64 = if (schedule) |s| s.dueBy(now) else std.math.maxInt(u64);
+        // Never past the requests due before the deadline, even while catching up after it.
+        const due_by: u64 = if (schedule) |s| @min(s.dueBy(now), due_total) else std.math.maxInt(u64);
         var sends: u32 = 0;
         while (self.idle_len > 0 and issued < due_by and sends < connections_max) : (sends += 1) {
-            self.idle_len -= 1;
-            const index = self.idle[self.idle_len];
+            const index = self.popIdle();
             const due = if (schedule) |s| s.dueAt(issued) else now;
             const page: u32 = @intCast(issued % pages.len);
             self.start(index, page, &pages[page], due, writer);
@@ -199,6 +238,8 @@ pub const Load = struct {
         connection.request_len = writer.write(writer.context, page, index, &connection.request);
         connection.sent = 0;
         connection.due_ns = due;
+        // The answer's timeout counts from when it went out; its latency from when it was due.
+        connection.sent_ns = monotonicNs();
         connection.head_len = 0;
         connection.head_done = false;
         connection.status = 0;
@@ -312,7 +353,11 @@ pub const Load = struct {
         }
         self.result.latencies.record(stats.latencyUs(connection.due_ns, now));
         self.result.answered += 1;
-        if (self.failing_since_ns != 0) self.noteOutage(now);
+        const since = &self.failing_since_ns[connection.page];
+        if (since.* != 0) {
+            self.result.longest_outage_ns = @max(self.result.longest_outage_ns, now -| since.*);
+            since.* = 0;
+        }
         connection.busy = false;
         if (connection.close) {
             // The server ends a connection after its 1,000th request: open it again.
@@ -320,9 +365,7 @@ pub const Load = struct {
             connection.fd = -1;
             try self.connect(index);
         }
-        self.idle[self.idle_len] = index;
-        self.idle_len += 1;
-        assert(self.idle_len <= self.open_count);
+        self.pushIdle(index);
     }
 
     /// Counts a failure, remembers the first one's reason, and opens the connection again.
@@ -332,45 +375,42 @@ pub const Load = struct {
         const connection = &self.connections[index];
         const was_busy = connection.busy;
         self.result.failed += 1;
-        if (self.failing_since_ns == 0) self.failing_since_ns = now;
-        if (self.result.first_failure_len == 0) {
-            const page_name = if (was_busy) connection.page_name else "an idle connection";
-            const written = std.fmt.bufPrint(&self.result.first_failure, "{s}: {s}", .{ page_name, reason }) catch
-                self.result.first_failure[0..0];
-            self.result.first_failure_len = @intCast(written.len);
+        // A page's outage starts when its failed request was due, not when the failure
+        // showed, so a hung request's ten seconds count.
+        if (was_busy and self.failing_since_ns[connection.page] == 0) {
+            self.failing_since_ns[connection.page] = @min(connection.due_ns, now);
         }
+        self.note(if (was_busy) connection.page_name else "an idle connection", reason);
         _ = linux.close(connection.fd);
         connection.fd = -1;
         connection.busy = false;
-        if (!was_busy) self.removeIdle(index);
         try self.connect(index);
-        self.idle[self.idle_len] = index;
+        // An idle connection is still in the ring, opened again in its place.
+        if (was_busy) self.pushIdle(index);
+        assert(self.idle_len <= self.open_count);
+    }
+
+    fn popIdle(self: *Load) u32 {
+        assert(self.idle_len > 0 and self.idle_len <= self.open_count);
+        const index = self.idle[self.idle_head];
+        self.idle_head = (self.idle_head + 1) % connections_max;
+        self.idle_len -= 1;
+        assert(index < self.open_count);
+        return index;
+    }
+
+    fn pushIdle(self: *Load, index: u32) void {
+        assert(index < self.open_count);
+        assert(self.idle_len < self.open_count);
+        self.idle[(self.idle_head + self.idle_len) % connections_max] = index;
         self.idle_len += 1;
     }
 
-    fn removeIdle(self: *Load, index: u32) void {
-        assert(self.idle_len <= self.open_count);
-        for (self.idle[0..self.idle_len], 0..) |entry, at| {
-            if (entry == index) {
-                self.idle[at] = self.idle[self.idle_len - 1];
-                self.idle_len -= 1;
-                return;
-            }
-        }
-    }
-
-    fn noteOutage(self: *Load, now: u64) void {
-        assert(self.failing_since_ns != 0);
-        assert(now >= self.failing_since_ns);
-        self.result.longest_outage_ns = @max(self.result.longest_outage_ns, now - self.failing_since_ns);
-        self.failing_since_ns = 0;
-    }
-
-    /// Fails each request out longer than `answer_timeout_ns`.
+    /// Fails each request out longer than `answer_timeout_ns` since it was sent.
     fn expire(self: *Load, now: u64) LoadError!void {
         assert(self.open_count <= connections_max);
         for (self.connections[0..self.open_count], 0..) |*connection, index| {
-            if (connection.busy and connection.sent > 0 and now > connection.due_ns + answer_timeout_ns) {
+            if (connection.busy and now > connection.sent_ns + answer_timeout_ns) {
                 try self.fail(@intCast(index), "no answer in 10 seconds", now);
             }
         }
@@ -388,12 +428,12 @@ pub const Load = struct {
         assert(self.open_count == 0 and self.idle_len == 0);
         assert(count <= connections_max);
         self.open_count = count;
+        self.idle_head = 0;
         var index: u32 = 0;
         while (index < count) : (index += 1) {
             self.connections[index] = .{};
             try self.connect(index);
-            self.idle[self.idle_len] = count - 1 - index;
-            self.idle_len += 1;
+            self.pushIdle(index);
         }
         assert(self.idle_len == count);
     }
@@ -407,6 +447,7 @@ pub const Load = struct {
         }
         self.open_count = 0;
         self.idle_len = 0;
+        self.idle_head = 0;
         assert(self.busyCount() == 0);
     }
 
@@ -445,6 +486,7 @@ const timer_data: u64 = std.math.maxInt(u64);
 /// The status the connection's page must answer, kept while its request is out.
 fn expectedStatus(connection: *const Connection) u16 {
     assert(connection.busy);
+    assert(connection.expected >= 100 and connection.expected <= 599);
     return connection.expected;
 }
 
@@ -488,7 +530,7 @@ pub fn parseHead(head: []const u8) ?Head {
     assert(std.mem.endsWith(u8, head, "\r\n\r\n"));
     assert(head.len <= head_size_max);
     if (head.len < 16 or !std.mem.startsWith(u8, head, "HTTP/1.1 ") or head[12] != ' ') return null;
-    const status = std.fmt.parseInt(u16, head[9..12], 10) catch return null;
+    const status = digitsOf(u16, head[9..12]) orelse return null;
     const field = "\r\ncontent-length:";
     var at: usize = 0;
     var found: ?u64 = null;
@@ -502,13 +544,26 @@ pub fn parseHead(head: []const u8) ?Head {
         if (line.len > field.len and std.ascii.startsWithIgnoreCase(line, field)) {
             const digits = std.mem.trim(u8, line[field.len..], " \t");
             if (found != null) return null;
-            found = std.fmt.parseInt(u64, digits, 10) catch return null;
+            found = digitsOf(u64, digits) orelse return null;
         }
         if (std.ascii.eqlIgnoreCase(line, "\r\nconnection: close")) close = true;
         at = line_end;
     }
     const length = found orelse return null;
     return .{ .status = status, .length = length, .close = close };
+}
+
+/// A number of plain ASCII digits, at most 15 (no sign, no underscores); null otherwise.
+fn digitsOf(comptime T: type, text: []const u8) ?T {
+    assert(@typeInfo(T).int.signedness == .unsigned);
+    assert(@typeInfo(T).int.bits <= 64);
+    if (text.len == 0 or text.len > 15) return null;
+    var value: u64 = 0;
+    for (text) |byte| {
+        if (byte < '0' or byte > '9') return null;
+        value = value * 10 + (byte - '0');
+    }
+    return std.math.cast(T, value);
 }
 
 pub fn monotonicNs() u64 {
@@ -541,6 +596,9 @@ test "a head without a length, with two, or with a bad status is refused" {
     try testing.expect(parseHead("HTTP/1.1 2x0 OK\r\nContent-Length: 1\r\n\r\n") == null);
     try testing.expect(parseHead("HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\n") == null);
     try testing.expect(parseHead("HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n") == null);
+    try testing.expect(parseHead("HTTP/1.1 200 OK\r\nContent-Length: 1_0\r\n\r\n") == null);
+    try testing.expect(parseHead("HTTP/1.1 200 OK\r\nContent-Length: +1\r\n\r\n") == null);
+    try testing.expect(parseHead("HTTP/1.1 +20 OK\r\nContent-Length: 1\r\n\r\n") == null);
 }
 
 test "an answer fed in pieces is done when its body is whole, and extra bytes are bad" {

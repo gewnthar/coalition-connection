@@ -33,7 +33,7 @@ pub const Latencies = struct {
         self.counts[index] += 1;
         self.total += 1;
         self.slowest_us = @max(self.slowest_us, kept);
-        assert(self.counts[index] <= self.total);
+        assert(self.slowest_us <= latency_us_max);
     }
 
     /// The latency at or below which `per_mille` thousandths of the values fall, as its
@@ -115,16 +115,15 @@ pub const Schedule = struct {
 /// which only a clock fault could cause.
 pub fn latencyUs(due_ns: u64, done_ns: u64) u64 {
     assert(due_ns > 0);
-    const us = if (done_ns > due_ns) (done_ns - due_ns) / std.time.ns_per_us else 0;
-    assert(us <= done_ns / std.time.ns_per_us);
-    return us;
+    assert(done_ns > 0);
+    return if (done_ns > due_ns) (done_ns - due_ns) / std.time.ns_per_us else 0;
 }
 
 /// Requests a second, from `count` answers in `elapsed_ns`.
 pub fn perSecond(count: u64, elapsed_ns: u64) u32 {
     assert(elapsed_ns > 0);
+    assert(count < (1 << 32)); // No run answers four billion requests.
     const rate = count * std.time.ns_per_s / elapsed_ns;
-    assert(rate <= count * std.time.ns_per_s);
     return @intCast(@min(rate, std.math.maxInt(u32)));
 }
 
