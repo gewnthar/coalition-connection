@@ -75,6 +75,8 @@ pub const leave = @import("leave.zig");
 pub const contact = @import("contact.zig");
 /// The pilot's email choices: migration 13 and their statements.
 pub const contact_choices = @import("contact_choices.zig");
+/// Features, the scopes each reads with, and each person's choices (migration 15).
+pub const features = @import("features.zig");
 
 /// A user's ID, as the users table numbers them from 1.
 pub const UserId = u64;
@@ -257,17 +259,20 @@ comptime {
 /// Characters one user may have, and so the rows `ListCharacters` may return.
 pub const characters_per_user_max: u32 = constants.characters_per_user_max;
 
-/// Every character of user `$1`: its ID, its name, whether it is their main, and its
-/// label. The main comes first, then the rest grouped by label, the labelled ones by
-/// label and those with none last, each group by name, byte for byte (the "C" collation,
+/// Every character of user `$1`: its ID, its name, whether it is their main, its
+/// label, the scopes its stored token holds (0 with none), and the user's chosen features
+/// as a set (src/users/features.zig), the same on every row. The main comes first, then
+/// the rest grouped by label, the labelled ones by label and those with none last, each group by name, byte for byte (the "C" collation,
 /// so the order doesn't hang on the database's locale), then by ID. It asks for one row
 /// past the per-user limit, so a user over it is told apart from one at it.
 pub const ListCharacters = query.Statement(std.fmt.comptimePrint(
-    "SELECT c.character_id, c.name, coalesce(c.character_id = u.main_character_id, false), c.label " ++
-        "FROM characters c JOIN users u ON u.id = c.user_id WHERE c.user_id = $1 " ++
+    "SELECT c.character_id, c.name, coalesce(c.character_id = u.main_character_id, false), c.label, " ++
+        "coalesce(t.scopes, 0), (SELECT coalesce(bit_or(1::int8 << f.feature), 0) FROM user_features f WHERE f.user_id = $1) " ++
+        "FROM characters c JOIN users u ON u.id = c.user_id LEFT JOIN esi_tokens t ON t.character_id = c.character_id " ++
+        "WHERE c.user_id = $1 " ++
         "ORDER BY 3 DESC, c.label IS NULL, c.label COLLATE \"C\", c.name COLLATE \"C\", c.character_id LIMIT {d}",
     .{characters_per_user_max + 1},
-), &.{.int8}, &.{ .int8, .text, .bool, .text });
+), &.{.int8}, &.{ .int8, .text, .bool, .text, .int8, .int8 });
 
 pub const Error = error{
     /// A character ID above int8's range, which the table can't hold; or one read back
@@ -280,6 +285,11 @@ pub const Error = error{
     OwnerHashInvalid,
     /// A name read back that is null, empty, too long, or not a name EVE allows.
     NameInvalid,
+    /// A token's scopes read back that are null, not an int8, or below zero.
+    ScopesInvalid,
+    /// A feature set read back that is null, not an int8, or names a feature the table
+    /// doesn't.
+    FeaturesInvalid,
     /// A main flag read back that is null or not a binary bool.
     MainFlagInvalid,
     /// A label read back that the app would not store (label.zig).
@@ -294,6 +304,9 @@ pub const Listed = struct {
     main: bool,
     /// The character's label; empty when it has none.
     label: label.Label,
+    /// The known scopes its stored token holds; 0 with no token. Read by the characters
+    /// page's list (list.zig) only.
+    scopes: u64 = 0,
 
     pub fn nameSlice(listed: *const Listed) []const u8 {
         assert(listed.name_len > 0 and listed.name_len <= name_size_max);
@@ -473,6 +486,25 @@ pub fn listParameters(user: UserId) Error!ListCharacters.Parameters {
 }
 
 /// `ListCharacters`'s row, from its four fields as `query.Row.field` gives them.
+/// A token's scopes read back: bits of scopes the app doesn't know are ignored.
+pub fn decodeScopes(field: ?[]const u8) Error!u64 {
+    const bytes = field orelse return error.ScopesInvalid;
+    const value = query.decodeInt(i64, bytes) catch return error.ScopesInvalid;
+    if (value < 0) return error.ScopesInvalid;
+    const mask = @as(u64, @intCast(value)) & features.scopes.known;
+    assert(mask & ~features.scopes.known == 0);
+    return mask;
+}
+
+/// A user's chosen features read back, refused when they name a feature the table doesn't.
+pub fn decodeFeatures(field: ?[]const u8) Error!u64 {
+    const bytes = field orelse return error.FeaturesInvalid;
+    const value = query.decodeInt(i64, bytes) catch return error.FeaturesInvalid;
+    const set = features.setOf(value) catch return error.FeaturesInvalid;
+    assert(set & ~features.known == 0);
+    return set;
+}
+
 pub fn decodeListed(
     id_field: ?[]const u8,
     name_field: ?[]const u8,
@@ -552,6 +584,7 @@ test {
     _ = leave;
     _ = contact;
     _ = contact_choices;
+    _ = features;
 }
 
 const testing = std.testing;
@@ -768,6 +801,25 @@ test "decodeListed: a list row read back is checked field by field" {
     }
     // The flag is checked before the label.
     try testing.expectError(error.MainFlagInvalid, decodeListed(&id, "Ann Bee", null, ""));
+}
+
+test "decodeScopes, decodeFeatures: a token's scopes and a user's features read back" {
+    const zero: [8]u8 = @splat(0);
+    // A token's scopes keep only the bits the app knows; a negative is refused.
+    var field: [8]u8 = undefined;
+    std.mem.writeInt(i64, &field, 0b100 | (1 << 40), .big);
+    try testing.expectEqual(@as(u64, 0b100), try decodeScopes(&field));
+    std.mem.writeInt(i64, &field, -1, .big);
+    try testing.expectError(error.ScopesInvalid, decodeScopes(&field));
+    try testing.expectError(error.ScopesInvalid, decodeScopes(null));
+    // Features must all be the table's.
+    std.mem.writeInt(i64, &field, 0b10, .big);
+    try testing.expectEqual(@as(u64, 0b10), try decodeFeatures(&field));
+    std.mem.writeInt(i64, &field, 0b1000, .big);
+    try testing.expectError(error.FeaturesInvalid, decodeFeatures(&field));
+    try testing.expectError(error.FeaturesInvalid, decodeFeatures(null));
+    try testing.expectEqual(@as(u64, 0), try decodeScopes(&zero));
+    try testing.expectEqual(@as(u64, 0), try decodeFeatures(&zero));
 }
 
 test "SetLabel: limited to the user's own characters, with an empty label stored as NULL" {

@@ -65,6 +65,7 @@ const http_response = @import("http_response.zig");
 const outgoing_type = @import("outgoing.zig");
 const esi_queue = @import("../esi/queue.zig");
 const authorize = @import("../sso/authorize.zig");
+const scopes = @import("../sso/scopes.zig");
 const keys = @import("../sso/keys.zig");
 const jwt = @import("../sso/jwt.zig");
 const token_endpoint = @import("../sso/token_endpoint.zig");
@@ -159,6 +160,8 @@ pub const choose_path = "/characters/main";
 pub const remove_path = "/characters/remove";
 /// Where the characters page's forms post a character's label.
 pub const label_path = "/characters/label";
+pub const features_path = "/characters/features";
+pub const access_path = "/characters/access";
 /// The page with the user's timezone and availability.
 pub const account_path = "/account";
 /// Where the account page's form posts.
@@ -229,6 +232,8 @@ pub const Route = enum(u8) {
     choose_main,
     remove_character,
     label_character,
+    choose_features,
+    remove_access,
     account,
     save_account,
     save_leave,
@@ -364,6 +369,10 @@ pub const Wait = struct {
     clear_session: bool = false,
     /// The characters page lists the rest Z to A.
     descending: bool = false,
+    /// A login: the features whose scopes it asks EVE for (users/features.zig).
+    features: u64 = 0,
+    /// A login: every scope it asks EVE for, the features' and those a Grant keeps.
+    asked: u64 = 0,
     /// The characters page: the list slot it holds once its job ended, until released.
     listing: ?u8 = null,
     /// A choice of main, a removal or a label: the character it names. A groups form that
@@ -509,6 +518,8 @@ pub const Counts = struct {
     choices: u64 = 0,
     removals: u64 = 0,
     labels: u64 = 0,
+    /// Posts of the features form and of Remove access.
+    features: u64 = 0,
     accounts: u64 = 0,
     saves: u64 = 0,
     leaves: u64 = 0,
@@ -660,13 +671,15 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             return result;
         }
 
-        /// Checks that a redirect to EVE can be written: the scopes are the code's own, and
-        /// `response` writes every redirect with them.
+        /// Checks that a redirect to EVE can be written with every scope the code knows:
+        /// `response` writes every redirect with some of them.
         fn checkRedirect(settings: *const Settings, buffer: *[constants.sso_authorize_url_size_max]u8) void {
             assert(settings.callback_path.len > 1);
             const state: Token = @splat('A');
             const verifier: Token = @splat('B');
-            const checked = authorize.urlFor(&settings.sso, settings.scopes, &state, &verifier, buffer);
+            var names: [scopes.all.len][]const u8 = undefined;
+            const all = scopes.names(scopes.known, &names);
+            const checked = authorize.urlFor(&settings.sso, all, &state, &verifier, buffer);
             assert(if (checked) |_| true else |_| false);
         }
 
@@ -805,6 +818,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (std.mem.eql(u8, path, choose_path)) return .choose_main;
             if (std.mem.eql(u8, path, remove_path)) return .remove_character;
             if (std.mem.eql(u8, path, label_path)) return .label_character;
+            if (std.mem.eql(u8, path, features_path)) return .choose_features;
+            if (std.mem.eql(u8, path, access_path)) return .remove_access;
             if (std.mem.eql(u8, path, account_path)) return .account;
             if (std.mem.eql(u8, path, save_account_path)) return .save_account;
             if (std.mem.eql(u8, path, save_leave_path)) return .save_leave;
@@ -845,6 +860,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .choose_main => self.counts.choices += 1,
                 .remove_character => self.counts.removals += 1,
                 .label_character => self.counts.labels += 1,
+                .choose_features, .remove_access => self.counts.features += 1,
                 .account => self.counts.accounts += 1,
                 .save_account => self.counts.saves += 1,
                 .save_leave => self.counts.leaves += 1,
@@ -858,12 +874,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (!methodAllowed(route, request.method)) {
                 self.settle(wait, .not_allowed);
             } else switch (route) {
-                .login => login_callback.startLogin(self, index, now),
+                .login => login_callback.startLogin(self, index, request, now),
                 .callback => login_callback.startCallback(self, index, request, now),
                 .home => login_callback.startHome(self, index, request, now),
                 .logout => login_callback.startLogout(self, index, request, now),
                 .characters => login_characters.startCharacters(self, index, request, now),
-                .choose_main, .remove_character, .label_character => login_characters.startChoice(self, index, request, body, now),
+                .choose_main, .remove_character, .label_character, .choose_features, .remove_access => login_characters.startChoice(self, index, request, body, now),
                 .account => self.startUserLookup(index, request, now),
                 .save_account => login_account.startSaveAccount(self, index, request, body, now),
                 .save_leave => login_account.startSaveLeave(self, index, request, body, now),
@@ -1131,6 +1147,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const wait = &self.waits[index];
             assert(wait.route == .characters or wait.route == .choose_main or
                 wait.route == .remove_character or wait.route == .label_character or
+                wait.route == .choose_features or wait.route == .remove_access or
                 wait.route == .account or wait.route == .save_account or wait.route == .save_leave or
                 wait.route == .admin or wait.route == .admin_form or wait.route == .groups or wait.route == .group_change or
                 wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact or
@@ -1468,6 +1485,7 @@ fn methodAllowed(route: Route, method: http_request.Method) bool {
         .login, .callback => method == .get,
         .home, .characters, .account, .admin, .groups, .confirm_page, .privacy => method == .get or method == .head,
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => method == .post,
+        .choose_features, .remove_access => method == .post,
         .set_contact, .remove_contact, .confirm_contact, .set_choices => method == .post,
         .unsubscribe => method == .get or method == .head or method == .post,
     };
@@ -1502,6 +1520,7 @@ fn allowedMethods(route: Route) []const u8 {
         .login, .callback => "GET",
         .home, .characters, .account, .admin, .groups, .confirm_page, .privacy => "GET, HEAD",
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => "POST",
+        .choose_features, .remove_access => "POST",
         .set_contact, .remove_contact, .confirm_contact, .set_choices => "POST",
         // The page opens on GET; mail apps post to the same link (RFC 8058).
         .unsubscribe => "GET, HEAD, POST",
@@ -1509,6 +1528,7 @@ fn allowedMethods(route: Route) []const u8 {
     // The form routes take only POST; every other route takes GET and never POST.
     const posted = route == .logout or route == .choose_main or route == .remove_character or
         route == .label_character or route == .save_account or route == .save_leave or route == .admin_form or
+        route == .choose_features or route == .remove_access or
         route == .group_change or route == .set_contact or route == .remove_contact or route == .confirm_contact or
         route == .set_choices;
     assert(route == .unsubscribe or listsMethod(methods, .get) != posted);

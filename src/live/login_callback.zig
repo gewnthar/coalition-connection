@@ -58,6 +58,8 @@ const contact_page = @import("contact_page.zig");
 const groups_page = @import("groups_page.zig");
 const admin = @import("../admin/root.zig");
 const html = @import("../html/root.zig");
+const features = @import("../users/features.zig");
+const scopes = @import("../sso/scopes.zig");
 const code_size_max = constants.sso_code_size_max;
 const secret_size_max = constants.sso_client_secret_size_max;
 const request_size = constants.sso_exchange_request_size_max;
@@ -87,6 +89,8 @@ const form_code = login.form_code;
 const form_verifier = login.form_verifier;
 const home_path = login.home_path;
 const label_path = login.label_path;
+const features_path = login.features_path;
+const access_path = login.access_path;
 const link_timeout_ns = login.link_timeout_ns;
 const login_path = login.login_path;
 const logout_path = login.logout_path;
@@ -99,7 +103,7 @@ pub const SettingsError = authorize.SettingsError || error{
     /// The secret holds a character other than a letter, a digit, `-`, `.`, `_` or `~`.
     ClientSecretInvalid,
     /// The callback URL's path is "/", "/login", "/logout", "/characters", "/characters/main",
-    /// "/characters/remove", "/characters/label", "/account", "/account/save", "/admin/", "/groups",
+    /// "/characters/remove", "/characters/label", "/characters/features", "/characters/access", "/account", "/account/save", "/admin/", "/groups",
     /// "/groups/change", "/account/contact", "/account/contact/remove", "/contact",
     /// "/contact/confirm", "/privacy", or holds a character other
     /// than a letter, a digit, `/`, `-`, `.`, `_` or `~`, or a "." segment: no request
@@ -115,8 +119,6 @@ pub const Settings = struct {
     /// The callback URL's scheme and host ("https://example.org"): the Origin a logout, a
     /// choice of main or a removal must carry.
     origin: []const u8,
-    /// Scopes every login asks for; none yet, as the login only names the character.
-    scopes: []const []const u8 = &.{},
     /// Unix seconds when the I/O type's clock read `clock_start_ns`.
     unix_start: i64,
     clock_start_ns: u64,
@@ -165,7 +167,7 @@ fn callbackPath(url: []const u8) SettingsError![]const u8 {
     const end = std.mem.findScalar(u8, rest, '?') orelse rest.len;
     if (end < start) return error.CallbackPathInvalid; // A query before any path.
     const path = rest[start..end];
-    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path, remove_path, label_path, account_path, save_account_path, save_leave_path, admin_path, groups_path, change_groups_path, set_contact_path, remove_contact_path, confirm_page_path, confirm_contact_path, privacy_path };
+    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path, remove_path, label_path, features_path, access_path, account_path, save_account_path, save_leave_path, admin_path, groups_path, change_groups_path, set_contact_path, remove_contact_path, confirm_page_path, confirm_contact_path, privacy_path };
     for (taken) |route_path| if (std.mem.eql(u8, path, route_path)) return error.CallbackPathInvalid;
     for (path, 0..) |byte, index| {
         if (byte != '/' and !isUnreserved(byte)) return error.CallbackPathInvalid;
@@ -213,9 +215,24 @@ pub const Held = struct {
     job: link_type.Link = undefined,
 };
 
-pub fn startLogin(self: anytype, index: u32, now: u64) void {
+/// `/login`, and `/login?features=<set>` from the characters page's Add and Grant
+/// buttons: the set (bit n for feature n, in decimal) names the features whose scopes the
+/// login asks EVE for; none asks for no scope. A Grant also sends `scopes=<mask>`, the
+/// known scopes the character's token holds already, asked for too, so the new token
+/// holds every scope the stored one does and replaces it. A set naming a feature the table
+/// doesn't, or a mask naming a scope the code doesn't know, is refused (400).
+pub fn startLogin(self: anytype, index: u32, request: *const http_request.Request, now: u64) void {
     const wait = &self.waits[index];
     assert(wait.route == .login and wait.step == .free);
+    assert(wait.features == 0);
+    const end = std.mem.findScalar(u8, request.target, '?') orelse request.target.len;
+    const query = request.target[@min(end + 1, request.target.len)..];
+    const text = queryValue(query, "features") catch return self.settle(wait, .refused);
+    if (text) |digits| wait.features = featuresOf(digits) orelse return self.settle(wait, .refused);
+    const kept = queryValue(query, "scopes") catch return self.settle(wait, .refused);
+    const extra: u64 = if (kept) |digits| scopesOf(digits) orelse return self.settle(wait, .refused) else 0;
+    wait.asked = features.scopesFor(wait.features) | extra;
+    assert(wait.asked & ~scopes.known == 0);
     authorize.drawToken(@TypeOf(self.*).Io, self.io, &wait.state) catch return self.settle(wait, .unavailable);
     authorize.drawToken(@TypeOf(self.*).Io, self.io, &wait.verifier) catch return self.settle(wait, .unavailable);
     const key = login_wait.keyFor(&wait.state);
@@ -223,6 +240,28 @@ pub fn startLogin(self: anytype, index: u32, now: u64) void {
     const command = login_wait.store(wait.key[0..login_wait.key_len], &wait.verifier);
     self.send(index, .storing, command, now);
     assert(wait.step == .storing or wait.step == .answered);
+}
+
+/// A feature set in decimal, as the characters page writes it, if it names only features
+/// the table has.
+pub fn featuresOf(text: []const u8) ?features.Set {
+    if (text.len == 0 or text.len > 19) return null;
+    for (text) |byte| if (!std.ascii.isDigit(byte)) return null;
+    const value = std.fmt.parseUnsigned(i64, text, 10) catch return null;
+    const set = features.setOf(value) catch return null;
+    assert(set & ~features.known == 0);
+    assert((set & 1) == 0);
+    return set;
+}
+
+/// A mask of known scopes in decimal, as a Grant button writes it.
+pub fn scopesOf(text: []const u8) ?u64 {
+    if (text.len == 0 or text.len > 19) return null;
+    for (text) |byte| if (!std.ascii.isDigit(byte)) return null;
+    const value = std.fmt.parseUnsigned(u64, text, 10) catch return null;
+    if ((value & ~scopes.known) != 0) return null;
+    assert(value <= scopes.known);
+    return value;
 }
 
 pub fn startCallback(self: anytype, index: u32, request: *const http_request.Request, now: u64) void {
@@ -543,8 +582,12 @@ pub fn page(self: anytype, wait: *const Wait, count: *u32) []const u8 {
 pub fn redirectEve(self: anytype, wait: *const Wait, count: *u32) http_response.Status {
     assert(wait.route == .login and count.* == 1);
     const settings = &self.settings;
-    // The scopes were checked when the server started (`checkScopes` in tests).
-    const url = authorize.urlFor(&settings.sso, settings.scopes, &wait.state, &wait.verifier, &self.url_buffer) catch unreachable;
+    // The scopes the chosen features read with: names from the code's own list, every one
+    // of which was checked when the server started (`checkRedirect`).
+    var names: [scopes.all.len][]const u8 = undefined;
+    assert(wait.asked & ~scopes.known == 0);
+    const asked = scopes.names(wait.asked, &names);
+    const url = authorize.urlFor(&settings.sso, asked, &wait.state, &wait.verifier, &self.url_buffer) catch unreachable;
     const cookie = login_wait.setCookie(&wait.state, self.cookie_buffer[0..login_wait.set_cookie_len]);
     self.headers[1] = .{ .name = "Location", .value = url };
     self.headers[2] = .{ .name = "Set-Cookie", .value = cookie };

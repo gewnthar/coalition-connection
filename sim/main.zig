@@ -32,7 +32,8 @@
 //! out of order (sim/esi_queue.zig), and a fourteenth runs it against a scripted ESI
 //! that keeps its own rate-limit windows and misbehaves (sim/esi_limits.zig), and a
 //! fifteenth reads paged data that changes between pages, through restarts
-//! (sim/esi_pages.zig). As
+//! (sim/esi_pages.zig). The scope-grant workload runs pilots' feature choices, grants,
+//! racing logins, removals and revoked tokens against the stand-in (sim/grants.zig). As
 //! components land, each one joins this loop as a real workload (logins, ESI polling, live
 //! updates). A failing seed replays exactly. On seed 1, the seed CI runs, each workload's
 //! trace and counts must also equal the values pinned below, so a change in what a run
@@ -59,6 +60,7 @@ const esi_limits_workload = @import("esi_limits.zig");
 const esi_pages_workload = @import("esi_pages.zig");
 const affiliation_workload = @import("affiliation.zig");
 const contact_keys_workload = @import("contact_keys.zig");
+const grants_workload = @import("grants.zig");
 
 const io = cc.io;
 const constants = cc.constants;
@@ -136,6 +138,8 @@ const pinned = struct {
     const affiliation: Pin = .{ .trace = 0x30fd5f53032d57f2, .counts = 0x4f7ff77790c603c5 };
     /// The key-rotation workload (sim/contact_keys.zig).
     const contact_keys: Pin = .{ .trace = 0x2f1aec51a81e5aea, .counts = 0xddc80424db85ee40 };
+    /// The scope-grant workload (sim/grants.zig).
+    const grants: Pin = .{ .trace = 0x2033390562de193a, .counts = 0x37fab2bff994f1f2 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -367,6 +371,7 @@ pub fn main() SimError!void {
     try runEsiPages(seed);
     try runAffiliation(seed);
     try runContactKeys(seed);
+    try runGrants(seed);
 }
 
 /// Runs the placeholder send workload above on its own table and prints what it did.
@@ -684,6 +689,25 @@ fn runContactKeys(seed: u64) SimError!void {
     try checkPinned(seed, "contact keys", "trace", c.trace, pinned.contact_keys.trace);
     try checkPinned(seed, "contact keys", "counts", digest(c), pinned.contact_keys.counts);
     std.debug.print("sim: contact keys trace={x:0>16} ok\n", .{c.trace});
+}
+
+/// Runs the scope-grant workload (sim/grants.zig) and prints what it did.
+fn runGrants(seed: u64) SimError!void {
+    const g = grants_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the scope-grant workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: grants plain={d} grants={d} refused={d} other={d} partial={d} stored={d} kept_fuller={d} concurrent={d} removed_during={d} revoked={d} choices={d} lists={d}\n", .{
+        g.plain, g.grants, g.refused, g.other_character, g.partial, g.stored, g.kept_fuller, g.concurrent, g.removed_during, g.revoked, g.choices, g.lists,
+    });
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ g.plain, g.refused, g.other_character, g.partial, g.stored, g.kept_fuller, g.concurrent, g.removed_during, g.revoked, g.choices, g.lists };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "grants", "trace", g.trace, pinned.grants.trace);
+    try checkPinned(seed, "grants", "counts", digest(g), pinned.grants.counts);
+    std.debug.print("sim: grants trace={x:0>16} ok\n", .{g.trace});
 }
 
 /// Runs the ESI paged-read workload (sim/esi_pages.zig) and prints what it did.

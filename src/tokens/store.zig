@@ -85,15 +85,26 @@ pub const InsertCheck = query.Statement(
     &.{.int2},
 );
 
-/// A character's refresh token, sealed, replacing any it had.
+/// A character's refresh token, sealed, with the scopes it holds ($7): a new row, or one
+/// that replaces the row there only when the new token holds every scope the stored one
+/// does, so a login that granted less never replaces a fuller token. A token stored writes
+/// its audit entry (actor and subject $8, detail $9) in the same statement. Returns the
+/// character's ID when the token was stored, and no row when the stored one was kept.
 pub const Store = query.Statement(
-    "INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext) " ++
-        "VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (character_id) DO UPDATE SET " ++
+    "WITH stored AS (INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext, scopes) " ++
+        "VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (character_id) DO UPDATE SET " ++
         "version = EXCLUDED.version, key_id = EXCLUDED.key_id, nonce = EXCLUDED.nonce, " ++
-        "tag = EXCLUDED.tag, ciphertext = EXCLUDED.ciphertext, stored_at = now()",
-    &.{ .int8, .int2, .int2, .bytea, .bytea, .bytea },
-    &.{},
+        "tag = EXCLUDED.tag, ciphertext = EXCLUDED.ciphertext, scopes = EXCLUDED.scopes, stored_at = now() " ++
+        "WHERE esi_tokens.scopes & EXCLUDED.scopes = esi_tokens.scopes RETURNING character_id), " ++
+        "logged AS (INSERT INTO audit_log (actor_user_id, action, subject_user_id, detail) " ++
+        "SELECT $8, '" ++ granted_action ++ "', $8, $9 FROM stored RETURNING id) " ++
+        "SELECT character_id FROM stored",
+    &.{ .int8, .int2, .int2, .bytea, .bytea, .bytea, .int8, .int8, .text },
+    &.{.int8},
 );
+
+/// The audit action a stored token logs.
+pub const granted_action = "access.granted";
 
 /// Up to `sweep_rows_max` token rows sealed under the previous key ($1), after character
 /// $2, in character order: the sweep's cursor, so a row that doesn't open is passed once
@@ -250,11 +261,21 @@ pub fn insertCheckParameters(sealed: *const seal.Sealed) InsertCheck.Parameters 
     };
 }
 
-/// The parameters that store `sealed` as `character_id`'s refresh token.
-pub fn storeParameters(character_id: u64, sealed: *const seal.Sealed) error{CharacterIdInvalid}!Store.Parameters {
+/// The parameters that store `sealed` as `character_id`'s refresh token, holding
+/// `scopes`, for `user`, logged with `detail`.
+pub fn storeParameters(
+    character_id: u64,
+    sealed: *const seal.Sealed,
+    scopes: u64,
+    user: u64,
+    detail: []const u8,
+) error{ CharacterIdInvalid, ScopesInvalid, UserIdInvalid }!Store.Parameters {
     assert(sealed.version == seal.version);
     assert(sealed.len > 0 and sealed.len <= seal.token_size_max);
     if (character_id == 0 or character_id > std.math.maxInt(i64)) return error.CharacterIdInvalid;
+    // A token is stored only when it holds some scope, as the column's check repeats.
+    if (scopes == 0 or scopes > std.math.maxInt(i64)) return error.ScopesInvalid;
+    if (user == 0 or user > std.math.maxInt(i64)) return error.UserIdInvalid;
     return .{
         .{ .int8 = @intCast(character_id) },
         .{ .int2 = sealed.version },
@@ -262,6 +283,9 @@ pub fn storeParameters(character_id: u64, sealed: *const seal.Sealed) error{Char
         .{ .bytea = &sealed.nonce },
         .{ .bytea = &sealed.tag },
         .{ .bytea = sealed.ciphertextSlice() },
+        .{ .int8 = @intCast(scopes) },
+        .{ .int8 = @intCast(user) },
+        .{ .text = detail },
     };
 }
 
@@ -370,12 +394,19 @@ test "parameters: each statement's values, written as an extended query" {
     try testing.expectEqual(@as(i16, 3), check[0].?.int2);
     try testing.expectEqual(@as(usize, 5), check[4].?.bytea.len);
     _ = try query.startExtended(&writer, InsertCheck, &check);
-    const store = try storeParameters(2112345678, &sealed);
+    const store = try storeParameters(2112345678, &sealed, 0b11, 4, "character 2112345678: My characters");
     try testing.expectEqual(@as(i64, 2112345678), store[0].?.int8);
     try testing.expectEqual(@as(i16, 3), store[2].?.int2);
+    try testing.expectEqual(@as(i64, 0b11), store[6].?.int8);
+    try testing.expectEqual(@as(i64, 4), store[7].?.int8);
     _ = try query.startExtended(&writer, Store, &store);
-    try testing.expectError(error.CharacterIdInvalid, storeParameters(0, &sealed));
-    try testing.expectError(error.CharacterIdInvalid, storeParameters(@as(u64, std.math.maxInt(i64)) + 1, &sealed));
+    const too_big = @as(u64, std.math.maxInt(i64)) + 1;
+    try testing.expectError(error.CharacterIdInvalid, storeParameters(0, &sealed, 1, 4, "d"));
+    try testing.expectError(error.CharacterIdInvalid, storeParameters(too_big, &sealed, 1, 4, "d"));
+    // No scope, or one past an int8, is never stored; nor is a token for no user.
+    try testing.expectError(error.ScopesInvalid, storeParameters(9, &sealed, 0, 4, "d"));
+    try testing.expectError(error.ScopesInvalid, storeParameters(9, &sealed, too_big, 4, "d"));
+    try testing.expectError(error.UserIdInvalid, storeParameters(9, &sealed, 1, 0, "d"));
     const old: [seal.nonce_length]u8 = @splat(0x11);
     const moved = resealParameters(9, &sealed, &old);
     try testing.expectEqual(@as(i64, 9), moved[0].?.int8);
