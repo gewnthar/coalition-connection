@@ -55,6 +55,11 @@ explicit inputs and outputs. The rules that keep it that way:
   `io.sim.Sim`. Nothing else opens a socket, reads the clock or draws random bytes.
 - **Only `storage` speaks Postgres and Valkey.** Postgres is the source of truth. Valkey
   holds sessions, queues and pub/sub, and can be wiped without losing anything.
+- **The app's Postgres role owns nothing.** `coalition_owner` owns the database and every
+  table; only the one-shot `coalition-connection migrate` signs in as it, migrates, and
+  grants `coalition_app` row access to every table but only SELECT and INSERT on the audit
+  log. The server signs in as `coalition_app`, waits for exactly its own schema version,
+  and refuses to start if its role could change the audit log.
 - **Only `esi` calls ESI.** Other components queue requests and get back a body or an
   error. The ESI client alone knows the rate-limit state, so no component can starve
   another or trip the error limit.
@@ -97,7 +102,8 @@ importer --> storage <-- every component (Postgres, Valkey, audit log)
 
 1. **Login.** A browser goes through EVE SSO. `sso` verifies the token, links the
    character to a user as main or alt, and stores the refresh token, encrypted
-   ([Tokens at rest](#tokens-at-rest)), through `storage`.
+   ([Tokens at rest](#tokens-at-rest)), through `storage`, but only when the access token's
+   `scp` claim granted some scope the app knows ([Scope grants](#scope-grants)).
 2. **Affiliation.** `esi` polls each character's corporation and alliance. `access`
    recomputes the user's state, groups and permissions and emits change events.
 3. **Fan-out.** Change events go through Valkey pub/sub. `services` updates Mumble and XMPP
@@ -108,6 +114,22 @@ importer --> storage <-- every component (Postgres, Valkey, audit log)
 6. **Import and shadow run.** `importer` loads an Alliance Auth export. During the shadow
    run it re-imports nightly, and the results of steps 2 and 5 are compared with Alliance
    Auth's without acting on them.
+
+## Scope grants
+
+Roadmap core 67. Features are a compile-time table (`src/users/features.zig`): a stable
+number, a name, one sentence on what it reads, and its scopes. Scopes are a compile-time list
+too (`src/sso/scopes.zig`), each with a stable bit, so what a token holds is one int8,
+`esi_tokens.scopes`. A pilot ticks features on `/characters`; the choices live in
+`user_features`, one row per person and feature. Adding a character and a character's Grant
+button are one login, `/login?features=<set>`, which asks EVE for every scope the set needs,
+or for none. What was granted is read from the access token's `scp` claim, never from what
+was asked; unknown scopes are ignored. A login's token is stored only when it holds at least
+one known scope and every scope the stored one holds, so a plain login stores nothing and
+never replaces a fuller token. Unticking a feature stops its reads for every character at
+once; Remove access deletes a character's token here, and the page says how to revoke it at
+EVE. Choices, grants and removals each write an audit entry, never with a token. Nothing
+reads ESI with a token yet: core 59 does, and wires in `src/tokens/refresh.zig`.
 
 ## Tokens at rest
 
@@ -350,6 +372,7 @@ public one, so Mumble on the voice server can reach it through the tunnel.
 | `coalition-connection.pod` | The shared network namespace; publishes nginx's web port only | - |
 | `nginx.container` | nginx: ends TLS, applies the Cloudflare rules, proxies to the app | Cloudflare, through the web port |
 | `coalition-connection.container` | The Zig binary: web requests only on a local socket, Ice only on the tunnel address | nginx; Mumble on the voice server, through the tunnel, for Ice |
+| `coalition-connection-migrate.container` | The same binary's `migrate` command, once per start, before the app: migrates the schema as the database's owner and grants the app's role what it uses | - |
 | `postgres.container` | Postgres, listening on `localhost` only | The app only |
 | `valkey.container` | Valkey, listening on `localhost` only | The app only |
 

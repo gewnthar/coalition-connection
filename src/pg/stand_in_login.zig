@@ -29,14 +29,22 @@ pub fn bindToken(self: anytype, body: []const u8) Error!void {
     if (lengths[0] != 8 or lengths[1] != 2 or lengths[2] != 2) return error.Malformed;
     if (lengths[3] != 24 or lengths[4] != 16) return error.Malformed;
     if (lengths[5] == 0 or lengths[5] > token_bytes_max) return error.Malformed;
+    if (lengths[6] != 8 or lengths[7] != 8) return error.Malformed;
+    if (!stand_in_account.auditDetailAllowed(values[8].?)) return error.Malformed;
     const character = std.mem.readInt(i64, values[0].?[0..8], .big);
     if (character <= 0) return error.Malformed;
+    const scopes = std.mem.readInt(i64, values[6].?[0..8], .big);
+    const user = std.mem.readInt(i64, values[7].?[0..8], .big);
+    // The column's check: a token holds some scope.
+    if (scopes <= 0 or user <= 0) return error.Malformed;
     const token = &self.bound_token;
     token.* = .{
         .character = character,
         .version = std.mem.readInt(i16, values[1].?[0..2], .big),
         .key_id = std.mem.readInt(i16, values[2].?[0..2], .big),
         .len = @intCast(lengths[5]),
+        .scopes = scopes,
+        .user = user,
     };
     @memcpy(&token.nonce, values[3].?);
     @memcpy(&token.tag, values[4].?);
@@ -44,8 +52,10 @@ pub fn bindToken(self: anytype, body: []const u8) Error!void {
     assert(std.mem.eql(u8, token.ciphertextSlice(), values[5].?));
 }
 
-/// A token store, against the store: the character's row replaced, or a new one. A
-/// character Postgres doesn't hold breaks the foreign key (23503).
+/// A token store, against the store: a new row, or the character's row replaced when the
+/// new token holds every scope the stored one does, with its audit entry; the character's
+/// ID comes back when it was stored. A character Postgres doesn't hold breaks the foreign
+/// key (23503).
 pub fn storeToken(self: anytype, out: *Output) Error!void {
     assert(self.state == .ready);
     assert(self.extended == .store_token);
@@ -56,22 +66,34 @@ pub fn storeToken(self: anytype, out: *Output) Error!void {
     };
     try out.message('1', "");
     try out.message('2', "");
-    try out.message('n', "");
+    try out.message('T', "\x00\x01character_id\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01");
     const bound = self.bound_token;
     self.bound_token = .{};
     // A Sync with no Bind of its own: Postgres would refuse the unbound portal.
     if (bound.character == 0) return error.Malformed;
+    var stored = false;
     const refused: ?*const [5]u8 = refused: {
         if (store.token_refusal) |code| break :refused code;
         if (store.characterRow(bound.character) == null) break :refused "23503";
         const row = store.tokenRow(bound.character) orelse for (&store.tokens) |*free| {
             if (free.character == 0) break free;
         } else break :refused "53100";
+        // The conflict's WHERE: a fuller stored token stays.
+        if (row.character != 0 and (row.scopes & bound.scopes) != row.scopes) break :refused null;
         const stores = row.stores;
         row.* = bound;
+        row.user = 0;
         row.stores = stores + 1;
+        stored = true;
+        store.audits += 1;
+        store.audit_actor = bound.user;
+        store.audit_subject = bound.user;
+        const action = "access.granted";
+        @memcpy(store.audit_action[0..action.len], action);
+        store.audit_action_len = action.len;
         break :refused null;
     };
+    if (stored) try idRow(out, bound.character);
     if (refused) |code| {
         try out.begin('E');
         try out.string("SERROR");
@@ -79,7 +101,7 @@ pub fn storeToken(self: anytype, out: *Output) Error!void {
         try out.string(code);
         try out.bytes("Mrefused\x00\x00");
         out.finish();
-    } else try out.message('C', "INSERT 0 1\x00");
+    } else try out.message('C', if (stored) "SELECT 1\x00" else "SELECT 0\x00");
     try out.ready();
     assert(self.extended == .unknown and self.bound_token.character == 0);
 }
@@ -100,10 +122,10 @@ pub fn login(self: anytype, out: *Output) Error!void {
     const text = "\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x01";
     try out.message('T', switch (kind) {
         .find_character => "\x00\x02user_id" ++ column ++ int8 ++ "owner_hash" ++ column ++ text,
-        .name_main, .choose_main, .remove_character, .set_label => "\x00\x01name" ++ column ++ text,
-        .list_characters => "\x00\x04character_id" ++ column ++ int8 ++ "name" ++ column ++ text ++
+        .name_main, .choose_main, .remove_character, .set_label, .set_features, .remove_access => "\x00\x01name" ++ column ++ text,
+        .list_characters => "\x00\x06character_id" ++ column ++ int8 ++ "name" ++ column ++ text ++
             "coalesce" ++ column ++ "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01" ++
-            "label" ++ column ++ text,
+            "label" ++ column ++ text ++ "coalesce" ++ column ++ int8 ++ "features" ++ column ++ int8,
         .read_account => "\x00\x02timezone" ++ column ++ text ++ "availability" ++ column ++ text,
         .save_account, .save_leave => "\x00\x01id" ++ column ++ int8,
         .read_leave => "\x00\x03leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++
@@ -124,6 +146,8 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .choose_main => try chooseMain(self, store, out),
         .remove_character => try removeCharacter(self, store, out),
         .set_label => try setLabel(self, store, out),
+        .set_features => try setFeatures(self, store, out),
+        .remove_access => try removeAccess(self, store, out),
         .read_account => try stand_in_account.readAccount(self, store, out),
         .save_account => try stand_in_account.saveAccount(self, store, out),
         .read_leave => try stand_in_account.readLeave(self, store, out),
@@ -210,6 +234,7 @@ pub fn nameMain(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 
         user.main = id;
     }
     // The main is one of the user's own characters: the two-column foreign key.
+    if (user.main == 0) return null;
     const main = store.characterRow(user.main) orelse return null;
     assert(main.user == user.id);
     try out.begin('D');
@@ -300,6 +325,78 @@ pub fn setLabel(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 
     return null;
 }
 
+/// The user's chosen features made the bound set, an audit entry for each feature
+/// chosen or dropped, and the main's name back when the user has one.
+pub fn setFeatures(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const owner_of = try self.boundId(0);
+    const bytes = try self.boundText(1);
+    if (bytes.len != 8) return error.Malformed;
+    const set = std.mem.readInt(i64, bytes[0..8], .big);
+    // Bits 1 to 62 only, as generate_series(1, 62) reads them.
+    if (set < 0 or (set & 1) != 0) return error.Malformed;
+    if (store.refuse_features) {
+        store.refuse_features = false;
+        return "57014";
+    }
+    // The foreign key: a user Postgres doesn't hold can't choose.
+    const user = store.userRow(owner_of) orelse return if (set == 0) null else "23503";
+    const changed: u64 = @intCast(user.features ^ set);
+    user.features = set;
+    // One entry per feature chosen and per feature dropped, as the CTE writes them.
+    const added = changed & @as(u64, @intCast(set));
+    if (added != 0) featuresAudit(store, owner_of, "feature.chosen", @popCount(added));
+    if ((changed & ~added) != 0) featuresAudit(store, owner_of, "feature.dropped", @popCount(changed & ~added));
+    // The user's character with the lowest ID.
+    var lowest: ?*const Users.Character = null;
+    for (&store.characters) |*row| {
+        if (row.id == 0 or row.user != owner_of) continue;
+        if (lowest == null or row.id < lowest.?.id) lowest = row;
+    }
+    const first = lowest orelse return null;
+    try out.begin('D');
+    try out.int(i16, 1);
+    try out.int(i32, first.name_len);
+    try out.bytes(first.nameSlice());
+    out.finish();
+    return null;
+}
+
+/// The bound character's token deleted when the character is the bound user's, with its
+/// audit entry, and its name back when it is theirs.
+pub fn removeAccess(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const owner_of = try self.boundId(0);
+    const id = try self.boundId(1);
+    if (store.refuse_features) {
+        store.refuse_features = false;
+        return "57014";
+    }
+    const row = store.characterRow(id) orelse return null;
+    if (row.user != owner_of) return null;
+    if (store.tokenRow(id)) |token| {
+        token.* = .{};
+        featuresAudit(store, owner_of, "access.removed", 1);
+    }
+    try out.begin('D');
+    try out.int(i16, 1);
+    try out.int(i32, row.name_len);
+    try out.bytes(row.nameSlice());
+    out.finish();
+    return null;
+}
+
+/// `count` audit entries of `action` by `user` about themselves.
+fn featuresAudit(store: *Users, user: i64, action: []const u8, count: u32) void {
+    assert(action.len <= bound_size_max);
+    assert(count > 0);
+    store.audits += count;
+    store.audit_actor = user;
+    store.audit_subject = user;
+    @memcpy(store.audit_action[0..action.len], action);
+    store.audit_action_len = @intCast(action.len);
+}
+
 /// The user's characters, as `ListCharacters` sorts them: the main first, then grouped
 /// by label byte for byte with those with none last, then by name byte for byte, then
 /// by ID.
@@ -311,7 +408,8 @@ pub fn listCharacters(self: anytype, store: *Users, out: *Output) Error!?*const 
         return "57014";
     }
     // The join: a user Postgres doesn't hold has no rows.
-    const main: i64 = if (store.userRowConst(owner_of)) |user| user.main else return null;
+    const user = store.userRowConst(owner_of) orelse return null;
+    const main = user.main;
     var picked: [Users.characters_max]*const Users.Character = undefined;
     var count: u32 = 0;
     for (&store.characters) |*row| {
@@ -325,7 +423,7 @@ pub fn listCharacters(self: anytype, store: *Users, out: *Output) Error!?*const 
     assert(count == store.countOf(owner_of));
     for (picked[0..count]) |row| {
         try out.begin('D');
-        try out.int(i16, 4);
+        try out.int(i16, 6);
         try out.int(i32, 8);
         try out.int(i64, row.id);
         try out.int(i32, row.name_len);
@@ -336,6 +434,11 @@ pub fn listCharacters(self: anytype, store: *Users, out: *Output) Error!?*const 
             try out.int(i32, @intCast(label.len));
             try out.bytes(label);
         } else try out.int(i32, -1);
+        const token: i64 = if (store.tokenRowConst(row.id)) |held| held.scopes else 0;
+        try out.int(i32, 8);
+        try out.int(i64, token);
+        try out.int(i32, 8);
+        try out.int(i64, user.features);
         out.finish();
     }
     return null;

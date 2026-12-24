@@ -2,8 +2,11 @@
 # CI check for the app's image: starts it as the app's unit runs it (its user, a read-only
 # root, no capabilities, no new privileges, no core dumps, the socket directory and the
 # config mounted where the unit mounts them), beside the Postgres image postgres.container
-# pins, in that container's network namespace as in the pod, with the app's role made by
-# deploy/postgres/app-role.sh, and checks that it migrates the schema, says it is ready, answers a
+# pins, in that container's network namespace as in the pod, with the owner's and the app's
+# roles made by deploy/postgres/app-role.sh. It first runs the image's migrate command as
+# the migrate unit does, as the owner's role, and checks it exits 0 having migrated the
+# schema and granted the app's role, which may then change none of the audit log, nor
+# create anything. Then it checks that the server says it is ready, answers a
 # request on its local socket with the page, answers /login 503 with no Valkey to keep the
 # login in (the SELinux smoke test checks the redirect with Valkey up), and stops in order
 # on SIGTERM, exiting 0 with
@@ -23,7 +26,8 @@ schema_version=$(sh "$here/schema-version.sh" "$here/../../src/pg/migrate.zig")
 config="$work/config"
 run="$work/run"
 secrets="$work/secrets"
-mkdir -p "$config" "$run" "$secrets"
+owner_secrets="$work/owner-secrets"
+mkdir -p "$config" "$run" "$secrets" "$owner_secrets"
 # The config belongs to root, as the service user's files do inside a rootless container,
 # and the socket directory to the app's user, as the unit's volume makes it.
 cat > "$config/config.zon" <<'ZON'
@@ -50,20 +54,26 @@ chmod 0755 "$run"
 openssl rand -hex 32 > "$secrets/eve-client-secret"
 openssl rand -hex 32 > "$secrets/valkey-password"
 openssl rand -hex 32 > "$secrets/postgres-app-password"
+# The owner role's password, the migrate unit's alone, as its Secret= line mounts it.
+openssl rand -hex 32 > "$owner_secrets/postgres-owner-password"
+chown 10001:10001 "$owner_secrets/postgres-owner-password"
+chmod 0400 "$owner_secrets/postgres-owner-password"
 # The token key file: key ID 1, then 32 random bytes.
 { printf '\001'; openssl rand 32; } > "$secrets/token-key"
 chown 10001:10001 "$secrets/eve-client-secret" "$secrets/valkey-password" "$secrets/postgres-app-password" "$secrets/token-key"
 chmod 0400 "$secrets/eve-client-secret" "$secrets/valkey-password" "$secrets/postgres-app-password" "$secrets/token-key"
-# Postgres's own: the superuser's password, the app role's, and the script that makes the
-# role, as postgres.container mounts them for the image's user, 999.
+# Postgres's own: the superuser's password, the app role's, the owner role's, and the
+# script that makes the roles, as postgres.container mounts them for the image's user, 999.
 postgres_secrets="$work/postgres-secrets"
 postgres_init="$work/postgres-init"
 mkdir -p "$postgres_secrets" "$postgres_init"
 openssl rand -hex 32 > "$postgres_secrets/postgres-password"
 cp "$secrets/postgres-app-password" "$postgres_secrets/postgres-app-password"
+cp "$owner_secrets/postgres-owner-password" "$postgres_secrets/postgres-owner-password"
 cp "$here/../postgres/app-role.sh" "$postgres_init/"
 chown -R 999:999 "$postgres_secrets" "$postgres_init"
-chmod 0400 "$postgres_secrets/postgres-password" "$postgres_secrets/postgres-app-password"
+chmod 0400 "$postgres_secrets/postgres-password" "$postgres_secrets/postgres-app-password" \
+    "$postgres_secrets/postgres-owner-password"
 # The runner's CA bundle stands in for the host's, copied beside the config as the unit's
 # start copies it.
 bundle=/etc/ssl/certs/ca-certificates.crt
@@ -73,7 +83,7 @@ bundle=/etc/ssl/certs/ca-certificates.crt
 }
 install -m 0644 -o 0 -g 0 "$bundle" "$config/ca-bundle.pem"
 
-cleanup() { docker rm -f "$name" "$postgres_name" > /dev/null 2>&1 || true; }
+cleanup() { docker rm -f "$name" "$name-migrate" "$postgres_name" > /dev/null 2>&1 || true; }
 trap cleanup EXIT
 # Postgres as its unit runs it: the image's user, SCRAM for every connection, 127.0.0.1
 # alone. Healthy once the server itself takes connections, after the first start's init.
@@ -93,6 +103,51 @@ until docker exec "$postgres_name" pg_isready -q -h 127.0.0.1 -p 5432 -U coaliti
     fi
     sleep 0.5
 done
+# The migrate step, as its unit runs it: the server's config, and the owner's password
+# alone. It exits 0 once the schema is the image's and the app's role has its grants.
+migrate_status=0
+migrate_stderr=$(docker run --name "$name-migrate" --user 10001:10001 --read-only --cap-drop all \
+    --network "container:$postgres_name" \
+    --security-opt no-new-privileges --ulimit core=0 \
+    -v "$config:/etc/coalition-connection/app:ro" -v "$owner_secrets:/run/secrets:ro" \
+    "$image" migrate /etc/coalition-connection/app/config.zon /run/secrets/postgres-owner-password 2>&1 > /dev/null) ||
+    migrate_status=$?
+if [ "$migrate_status" -ne 0 ]; then
+    echo "image check: migrate exited $migrate_status:" >&2
+    echo "$migrate_stderr" >&2
+    exit 1
+fi
+if [ "$migrate_stderr" != "info: Postgres: the schema is at version $schema_version, and coalition_app has its grants" ]; then
+    echo "image check: migrate logged more, or other, than its one line:" >&2
+    echo "$migrate_stderr" >&2
+    exit 1
+fi
+
+# $1 the SQL, holding no single quote. Runs it as the app's role, with its password from
+# its secret inside the container, and prints psql's output and errors.
+app_query() {
+    docker exec "$postgres_name" sh -c "export PGPASSWORD=\$(cat /run/secrets/postgres-app-password); exec psql -w -X -tA -v ON_ERROR_STOP=1 -h 127.0.0.1 -U coalition_app -d coalition -c '$1'" 2>&1
+}
+# The app's role signs in and reads the audit log, so each refusal below is
+# Postgres refusing the statement, not the login.
+reply=$(app_query 'select count(*) from audit_log') || true
+[ "$reply" = 0 ] || {
+    echo "image check: the app's role can't read the audit log: $reply" >&2
+    exit 1
+}
+for statement in 'alter table audit_log disable trigger all' 'update audit_log set detail = detail' \
+    'delete from audit_log' 'truncate audit_log' 'drop table audit_log' 'create table smoke (id int)' \
+    'update schema_migrations set applied_at = now()'; do
+    reply=$(app_query "$statement") && {
+        echo "image check: the app's role may run: $statement" >&2
+        exit 1
+    }
+    case "$reply" in
+        *'permission denied'* | *'must be owner'*) ;;
+        *) echo "image check: $statement failed, but not as refused: $reply" >&2; exit 1 ;;
+    esac
+done
+
 docker run -d --name "$name" --user 10001:10001 --read-only --cap-drop all \
     --network "container:$postgres_name" \
     --security-opt no-new-privileges --ulimit core=0 --stop-timeout 250 \
@@ -138,13 +193,13 @@ case "$page" in
     *) echo "image check: the page didn't come back: $page" >&2; exit 1 ;;
 esac
 
-# Before it said it was ready, the app brought the schema to its version, as its own role.
+# The migrate step brought the schema to the image's version, as the owner's role.
 # The superuser's password is read inside the container, never put on a command line here.
 # The token check wrote the key file's one key, ID 1, a check value.
 schema=$(docker exec "$postgres_name" sh -c 'export PGPASSWORD=$(cat /run/secrets/postgres-password); exec psql -w -X -tA -h 127.0.0.1 -U coalition -d coalition -c "select (select max(version) from schema_migrations), (select pg_get_userbyid(relowner) from pg_class where oid = \$\$schema_migrations\$\$::regclass), (select string_agg(key_id::text, \$\$,\$\$) from token_key_checks)"' 2>&1) ||
     true
-if [ "$schema" != "$schema_version|coalition_app|1" ]; then
-    echo "image check: the schema isn't at version $schema_version, owned by the app's role, with key 1's check value: $schema" >&2
+if [ "$schema" != "$schema_version|coalition_owner|1" ]; then
+    echo "image check: the schema isn't at version $schema_version, owned by the owner's role, with key 1's check value: $schema" >&2
     exit 1
 fi
 

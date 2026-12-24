@@ -6,8 +6,11 @@
 //!   it on the same connection: `Unlink` when the character changed EVE accounts, then
 //!   `CreateUser` or `LinkAlt`, or nothing when it is already the user's. Then `NameMain`
 //!   names the character the user's main when they have none and reads the main's name,
-//!   which the session keeps. Last, the token module's `Store` keeps the login's sealed
-//!   refresh token for the character, replacing any older one, so a login that ends well has always stored its token. A character another user holds
+//!   which the session keeps. Last, when the token's `scp` claim granted some scope the app
+//!   knows (src/sso/scopes.zig), the token module's `Store` keeps the login's sealed refresh
+//!   token for the character with those scopes and its audit entry, replacing an older one
+//!   only when the new one holds every scope the old one did. A login that granted no known
+//!   scope stores nothing, and never replaces a fuller token. A character another user holds
 //!   under the same owner ends the job with `elsewhere`, having changed and stored nothing.
 //!   A `LinkAlt` to a user who already has as many characters as one user may is refused
 //!   by the cap's trigger (root.zig), and the job ends with `full`, storing nothing.
@@ -48,6 +51,7 @@ const driver = @import("../pg/driver.zig");
 const jwt = @import("../sso/jwt.zig");
 const seal = @import("../tokens/seal.zig");
 const token_store = @import("../tokens/store.zig");
+const features = @import("features.zig");
 
 const UserId = users.UserId;
 
@@ -55,7 +59,9 @@ const UserId = users.UserId;
 /// when the session's user is gone, `NameMain` twice, and `Store`.
 pub const statements_max: u32 = 7;
 
-pub const Error = users.Error || query.Error || error{
+pub const Error = users.Error || query.Error || token_store.RowError || error{
+    /// A token to store holds no known scope: the job stores none such.
+    ScopesInvalid,
     /// A statement returned more rows than it can.
     RowsTooMany,
     /// A statement that must return its row returned none: a racing login or a deleted
@@ -66,6 +72,10 @@ pub const Error = users.Error || query.Error || error{
     /// Postgres refused a statement (its SQLSTATE in `sqlstate`).
     QueryRefused,
 };
+
+/// "character <id>: " and every feature's name, or "no whole feature".
+const detail_size_max: u32 = "character : ".len + 19 + @max(features.names_text_size_max, no_feature.len);
+const no_feature = "no whole feature";
 
 pub const Phase = enum(u8) { finding, unlinking, creating, linking, naming, storing, done };
 
@@ -110,6 +120,11 @@ pub const Link = struct {
     statements: u32 = 0,
     /// `NameMain` already ran once and found no row.
     renamed: bool = false,
+    /// `Store` wrote the token: it held every scope a stored one did.
+    token_stored: bool = false,
+    /// The audit entry's detail for a stored token, kept while the statement's writer
+    /// points into it.
+    detail: [detail_size_max]u8 = undefined,
     sqlstate: ?[5]u8 = null,
     failure: ?Error = null,
     result: ?Result = null,
@@ -170,7 +185,13 @@ pub const Link = struct {
             .creating => try query.startExtended(writer, users.CreateUser, &try users.createParameters(character)),
             .linking => try query.startExtended(writer, users.LinkAlt, &try users.linkParameters(character, self.user)),
             .naming => try query.startExtended(writer, users.NameMain, &try users.nameMainParameters(self.user, character)),
-            .storing => try query.startExtended(writer, token_store.Store, &try token_store.storeParameters(character.id, &self.sealed)),
+            .storing => try query.startExtended(writer, token_store.Store, &try token_store.storeParameters(
+                character.id,
+                &self.sealed,
+                character.scopes,
+                self.user,
+                self.grantDetail(),
+            )),
             .done => unreachable,
         };
         assert(writer.written().len > 0);
@@ -234,8 +255,10 @@ pub const Link = struct {
                 @memcpy(self.name[0..name.len], name);
                 self.name_len = @intCast(name.len);
             },
-            // `Store` returns no rows: one with no columns is the backend's error.
-            .storing => return error.RowsTooMany,
+            .storing => {
+                if (try token_store.decodeCharacterId(try row.field()) != self.character.id) return error.UserUnexpected;
+                self.token_stored = true;
+            },
             .done => unreachable,
         }
         assert(self.phase != .naming or self.name_len > 0);
@@ -267,22 +290,47 @@ pub const Link = struct {
                     return .pending;
                 }
                 if (self.rows == 0) return error.RowMissing;
+                // A login that granted no known scope keeps no token.
+                if (self.character.scopes == 0) return self.settleLinked(status);
                 self.phase = .storing;
             },
             .storing => {
                 // `Find`, at least, ran before; and the main was named.
                 assert(self.statements >= 3 and self.statements <= statements_max);
-                assert(self.user > 0 and self.name_len > 0);
-                var linked: Linked = .{ .user = self.user, .name = undefined, .name_len = self.name_len };
-                @memcpy(linked.name[0..self.name_len], self.name[0..self.name_len]);
-                self.result = .{ .linked = linked };
-                self.phase = .done;
+                assert(self.token_stored == (self.rows == 1));
+                return self.settleLinked(status);
             },
             .done => unreachable,
         }
         if (self.phase == .done) return .{ .done = status };
         try self.write(writer);
         return .pending;
+    }
+
+    /// Ends the job well: the user and their main's name.
+    fn settleLinked(self: *Link, status: query.TransactionStatus) driver.Exchange.Step {
+        assert(self.phase == .naming or self.phase == .storing);
+        assert(self.user > 0 and self.name_len > 0);
+        var linked: Linked = .{ .user = self.user, .name = undefined, .name_len = self.name_len };
+        @memcpy(linked.name[0..self.name_len], self.name[0..self.name_len]);
+        self.result = .{ .linked = linked };
+        self.phase = .done;
+        return .{ .done = status };
+    }
+
+    /// Writes the audit detail of a stored token into `self.detail`: the character, and
+    /// the features its scopes cover whole.
+    fn grantDetail(self: *Link) []const u8 {
+        assert(self.character.scopes != 0);
+        assert(self.character.id > 0);
+        var writer: std.Io.Writer = .fixed(&self.detail);
+        const whole = features.covered(features.known, self.character.scopes);
+        // The detail's size counts the longest ID and every name (`detail_size_max`).
+        writer.print("character {d}: ", .{self.character.id}) catch unreachable;
+        var names: [features.names_text_size_max]u8 = undefined;
+        const text = if (whole == 0) no_feature else features.namesText(whole, &names) catch unreachable;
+        writer.writeAll(text) catch unreachable;
+        return writer.buffered();
     }
 
     /// Takes the plan's action, once no unlink is left to run.
@@ -351,6 +399,8 @@ fn testCharacter(id: u64, name: []const u8, owner_hash: []const u8) jwt.Characte
         .name_len = @intCast(name.len),
         .owner_hash = undefined,
         .owner_hash_len = @intCast(owner_hash.len),
+        // Every scope a feature asks for: a login that grants them all.
+        .scopes = features.scopesFor(features.known),
     };
     @memcpy(character.name[0..name.len], name);
     @memcpy(character.owner_hash[0..owner_hash.len], owner_hash);
@@ -596,10 +646,8 @@ test "link: NameMain finding no row runs once more with a fresh snapshot, then f
             try testing.expectEqual(Phase.storing, job.phase);
             try testing.expect(job.result == null);
             var stored: test_backend.Backend = .{};
-            stored.message('1', "");
-            stored.message('2', "");
-            stored.message('n', "");
-            stored.end("INSERT 0 1\x00");
+            stored.head(&.{20});
+            stored.end("SELECT 0\x00");
             try testing.expect(try stored.feed(&job, Link.receive, &writer) == .done);
             try testing.expectEqualStrings("Ann Bee", (try linkedOf(&job)).nameSlice());
         } else {
@@ -636,6 +684,52 @@ test "link: a login that ends well has stored its sealed token, one row per char
     // The row goes with its character when the character changes accounts.
     _ = try logIn(&store, &testCharacter(90000001, "Ann Bee", "hashZ"), null);
     try testing.expectEqual(@as(u32, 1), store.tokenRow(90000001).?.stores);
+}
+
+test "link: a login that granted no known scope links but keeps no token" {
+    var store: stand_in.Users = .{};
+    var ann = testCharacter(90000001, "Ann Bee", "hashA");
+    ann.scopes = 0;
+    const job = try logIn(&store, &ann, null);
+    try testing.expectEqualStrings("Ann Bee", (try linkedOf(&job)).nameSlice());
+    try testing.expect(!job.token_stored);
+    try testing.expectEqual(@as(u32, 0), store.tokenCount());
+    try testing.expectEqual(@as(u32, 0), store.audits);
+    // `Find`, `CreateUser` and `NameMain`, never `Store`.
+    try testing.expectEqual(@as(u32, 3), job.statements);
+}
+
+test "link: a token that holds less never replaces a fuller one, and a grant is logged" {
+    var store: stand_in.Users = .{};
+    var ann = testCharacter(90000001, "Ann Bee", "hashA");
+    ann.scopes = 0b011;
+    var job = try logIn(&store, &ann, null);
+    try testing.expect(job.token_stored);
+    try testing.expectEqual(@as(i64, 0b011), store.tokenRow(90000001).?.scopes);
+    try testing.expectEqual(@as(u32, 1), store.audits);
+    try testing.expectEqualStrings("access.granted", store.audit_action[0..store.audit_action_len]);
+    // A token one scope short of the whole feature names none.
+    try testing.expectEqualStrings("character 90000001: no whole feature", job.grantDetail());
+    // Fewer scopes, or other ones: the login ends well, the stored token stays.
+    for ([_]u64{ 0b001, 0b100, 0b110 }) |fewer| {
+        ann.scopes = fewer;
+        job = try logIn(&store, &ann, null);
+        _ = try linkedOf(&job);
+        try testing.expect(!job.token_stored);
+        try testing.expectEqual(@as(i64, 0b011), store.tokenRow(90000001).?.scopes);
+        try testing.expectEqual(@as(u32, 1), store.tokenRow(90000001).?.stores);
+    }
+    try testing.expectEqual(@as(u32, 1), store.audits);
+    // The same scopes, or more, replace it.
+    ann.scopes = 0b011;
+    job = try logIn(&store, &ann, null);
+    try testing.expect(job.token_stored);
+    ann.scopes = features.scopesFor(features.known);
+    job = try logIn(&store, &ann, null);
+    try testing.expect(job.token_stored);
+    try testing.expectEqual(@as(u32, 3), store.tokenRow(90000001).?.stores);
+    try testing.expectEqual(@as(u32, 3), store.audits);
+    try testing.expectEqualStrings("character 90000001: My characters", job.grantDetail());
 }
 
 test "link: a character another user holds stores no token" {
@@ -747,20 +841,21 @@ test "link: a refused store fails the job at its ReadyForQuery, with no result" 
     try testing.expectEqual(@as(u32, 1), store.tokenCount());
 }
 
-test "link: a row back from the store fails the job" {
+test "link: a store that answers another character, or two rows, fails the job" {
     const ann = testCharacter(90000001, "Ann Bee", "hashA");
-    var job: Link = .init(&ann, null, &test_sealed);
-    job.phase = .storing;
-    job.user = 1;
-    job.name_len = 1;
-    var sent: [1024]u8 = undefined;
-    var writer: wire.Writer = .init(&sent);
-    try job.write(&writer);
-    var backend: test_backend.Backend = .{};
-    backend.message('1', "");
-    backend.message('2', "");
-    backend.message('n', "");
-    backend.message('D', "\x00\x00");
-    try testing.expectError(error.ExchangeFailed, backend.feed(&job, Link.receive, &writer));
-    try testing.expectEqual(error.RowsTooMany, job.failure.?);
+    for ([_]i64{ 90000002, 90000001 }, [_]Error{ error.UserUnexpected, error.RowsTooMany }) |first, expected| {
+        var job: Link = .init(&ann, null, &test_sealed);
+        job.phase = .storing;
+        job.user = 1;
+        job.name_len = 1;
+        var sent: [1024]u8 = undefined;
+        var writer: wire.Writer = .init(&sent);
+        try job.write(&writer);
+        var backend: test_backend.Backend = .{};
+        backend.head(&.{20});
+        backend.idRow(first);
+        backend.idRow(90000001);
+        try testing.expectError(error.ExchangeFailed, backend.feed(&job, Link.receive, &writer));
+        try testing.expectEqual(expected, job.failure.?);
+    }
 }

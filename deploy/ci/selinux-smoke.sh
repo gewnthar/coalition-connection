@@ -120,20 +120,28 @@ app_role_query() {
         "export PGPASSWORD=\$(cat /run/secrets/postgres-app-password); exec psql -w -X -tA -v ON_ERROR_STOP=1 -h 127.0.0.1 -U coalition_app -d $1 -c '$2'" 2>&1
 }
 
-# The app's own role, made on the fresh volume, signs in with its password, can make a
-# table in its database, and can neither make a role nor connect to another database.
+# The app's own role, made on the fresh volume, signs in with its password, reads the
+# schema the migrate unit left, owned by the owner's role, and can make nothing, change
+# none of the audit log, make no role and connect to no other database.
 check_app_role() {
-    reply=$(app_role_query coalition 'create table smoke (id int); drop table smoke; select current_user') ||
-        true
-    [ "$(echo "$reply" | tail -n 1)" = coalition_app ] ||
-        fail "the app's role couldn't make a table in its database: $reply"
+    reply=$(app_role_query coalition 'select current_user') || true
+    [ "$reply" = coalition_app ] || fail "the app's role couldn't sign in: $reply"
     reply=$(app_role_query coalition 'select rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls from pg_roles where rolname = current_user') ||
         true
     [ "$reply" = 'f|f|f|f|f' ] || fail "the app's role holds a right it shouldn't: $reply"
-    reply=$(app_role_query coalition 'select (select max(version) from schema_migrations), (select pg_get_userbyid(relowner) from pg_class where oid = (select tableoid from schema_migrations limit 1))') ||
+    # app_role_query takes no single quote, so the last column names no table: it lists who
+    # owns anything in the schema, which must be the owner's role alone, audit_log included.
+    reply=$(app_role_query coalition 'select (select max(version) from schema_migrations), (select pg_get_userbyid(relowner) from pg_class where oid = (select tableoid from schema_migrations limit 1)), (select string_agg(distinct pg_get_userbyid(relowner)::text, chr(44)) from pg_class where relnamespace = (select oid from pg_namespace where nspname = current_schema))') ||
         true
-    [ "$reply" = "$schema_version|coalition_app" ] ||
-        fail "the app didn't migrate the schema to version $schema_version as its role: $reply"
+    [ "$reply" = "$schema_version|coalition_owner|coalition_owner" ] ||
+        fail "the migrate unit didn't bring the schema to version $schema_version as the owner's role: $reply"
+    for statement in 'alter table audit_log disable trigger all' 'update audit_log set detail = detail' \
+        'delete from audit_log' 'truncate audit_log' 'drop table audit_log' 'create table smoke (id int)' \
+        'update schema_migrations set applied_at = now()'; do
+        reply=$(app_role_query coalition "$statement") && fail "the app's role may run: $statement"
+        echo "$reply" | grep -Eq 'permission denied|must be owner' ||
+            fail "$statement failed, but not as refused: $reply"
+    done
     # The token check wrote the key file's key a check value before it served.
     reply=$(app_role_query coalition 'select key_id from token_key_checks') || true
     [ "$reply" = 1 ] || fail "the app didn't write the token key's check value: $reply"
@@ -288,6 +296,7 @@ openssl x509 -req -days 1 -in "$work/client.csr" -CA "$config/nginx/cloudflare/o
 openssl rand -hex 32 > "$work/valkey-password"
 openssl rand -hex 32 > "$work/postgres-password"
 openssl rand -hex 32 > "$work/postgres-app-password"
+openssl rand -hex 32 > "$work/postgres-owner-password"
 openssl rand -hex 32 > "$work/eve-client-secret"
 { printf '\001'; openssl rand 32; } > "$work/token-key"
 cp "$files/app-image.tar" "$work/"
@@ -340,6 +349,7 @@ missing=$(echo "$checked" | grep '^check-host: FAIL: ' | sort)
 expected=$({
     for name in coalition-connection-eve-client-secret coalition-connection-origin-cert \
         coalition-connection-origin-key coalition-connection-postgres-app-password \
+        coalition-connection-postgres-owner-password \
         coalition-connection-postgres-password coalition-connection-token-key \
         coalition-connection-valkey-password; do
         echo "check-host: FAIL: $user has no Podman secret named $name"
@@ -347,7 +357,7 @@ expected=$({
     echo "check-host: FAIL: $forward_missing (now: no, permanent: no)"
 } | sort)
 [ "$missing" = "$expected" ] ||
-    fail "the host check didn't fail on exactly the seven missing secrets and the missing forward"
+    fail "the host check didn't fail on exactly the eight missing secrets and the missing forward"
 
 # The forward in the running config alone, which a reload or reboot would drop: the host
 # check must still fail on it.
@@ -396,6 +406,7 @@ as_user podman secret create coalition-connection-origin-key "$work/origin.key" 
 as_user podman secret create coalition-connection-valkey-password "$work/valkey-password" > /dev/null
 as_user podman secret create coalition-connection-postgres-password "$work/postgres-password" > /dev/null
 as_user podman secret create coalition-connection-postgres-app-password "$work/postgres-app-password" > /dev/null
+as_user podman secret create coalition-connection-postgres-owner-password "$work/postgres-owner-password" > /dev/null
 as_user podman secret create coalition-connection-eve-client-secret "$work/eve-client-secret" > /dev/null
 as_user podman secret create coalition-connection-token-key "$work/token-key" > /dev/null
 sh "$files/check-host.sh" "$user" "$units" || fail "the host check failed with every secret and the forward made"

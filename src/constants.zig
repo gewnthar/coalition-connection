@@ -161,9 +161,10 @@ pub const login_link_size_max: u32 = 1152;
 pub const login_lists_max: u32 = 16;
 
 /// The login routes' copy of one character list: every character one user may have, each
-/// an ID, a name, a main flag and a label, and the query's state. Reason: 256 rows of 208
-/// bytes and the query come to under 54 KiB; src/live/login.zig checks it at compile time.
-pub const login_list_size_max: u32 = 54 * 1024;
+/// an ID, a name, a main flag, a label and its token's scopes, and the query's state.
+/// Reason: 256 rows of 216 bytes and the query come to under 56 KiB; src/live/login.zig
+/// checks it at compile time.
+pub const login_list_size_max: u32 = 56 * 1024;
 
 /// Main choices and removals the login routes hold at once (src/live/login.zig): one per
 /// request to choose a main or remove a character, while Postgres runs its one statement.
@@ -696,10 +697,18 @@ pub const postgres_login_timeout_ns: u64 = 10 * std.time.ns_per_s;
 pub const postgres_address_ipv4 = [4]u8{ 127, 0, 0, 1 };
 
 /// The Postgres role and database the app signs in to. Reason: deploy/postgres/app-role.sh
-/// makes this role, with the app's own password secret, and gives it the database the
+/// makes this role, with the app's own password secret; it owns nothing and may create
+/// nothing, and `coalition-connection migrate` grants it what it uses of the database the
 /// image makes (POSTGRES_DB in deploy/postgres.container).
 pub const postgres_username = "coalition_app";
 pub const postgres_database = "coalition";
+
+/// The Postgres role `coalition-connection migrate` signs in as. Reason:
+/// deploy/postgres/app-role.sh makes it, with its own password secret, and gives it the
+/// database, so it owns every table the migrations make; the app's container never gets
+/// its password, so the app can't switch off the triggers that keep the audit log
+/// append-only.
+pub const postgres_owner_username = "coalition_owner";
 
 /// Largest batch of frontend messages one connection sends at once. Reason: the longest is
 /// a migration step, at most `migrate.migration_size_max` (64 KiB) with its INSERT; queries
@@ -726,11 +735,12 @@ pub const postgres_connection_wait_ns: u64 = 2 * std.time.ns_per_s;
 /// coalition brings; one past it is refused at once with `error.QueueFull`.
 pub const postgres_jobs_max: u32 = 256;
 
-/// How long startup waits for the schema to reach the binary's version before it gives up
-/// and exits. Reason: the app's unit starts after Postgres reports healthy, so a migration
-/// starts at once and runs in well under a second; a minute covers a slow first start and
-/// a Postgres restarting under it, and a database still unreachable after it needs an
-/// admin, not a longer wait.
+/// How long `coalition-connection migrate` waits for the schema to reach the binary's
+/// version, and the server for the schema to be exactly its own, before either gives up
+/// and exits. Reason: both units start after Postgres reports healthy, and the server's
+/// after the migrate unit's, so a migration starts at once and runs in well under a
+/// second; a minute covers a slow first start and a Postgres restarting under it, and a
+/// database still unreachable after it needs an admin, not a longer wait.
 pub const postgres_migration_wait_ns: u64 = 60 * std.time.ns_per_s;
 
 /// How long one migration attempt may run on its connection, from its first statement to
@@ -738,6 +748,12 @@ pub const postgres_migration_wait_ns: u64 = 60 * std.time.ns_per_s;
 /// take far longer than an ordinary query's deadline; an attempt cut off is tried again
 /// within `postgres_migration_wait_ns`, and reads the schema's version afresh.
 pub const postgres_migration_timeout_ns: u64 = 30 * std.time.ns_per_s;
+
+/// How long the server waits after its schema check finds an older schema, or none, before
+/// it checks again. Reason: the migrate unit runs before the server's, so the wait is rare
+/// and short; one check a second finds the new version soon after it commits, without a
+/// query per tick for up to `postgres_migration_wait_ns`.
+pub const postgres_schema_retry_ns: u64 = 1 * std.time.ns_per_s;
 
 /// Valkey connections, including one for pub/sub. Reason: Valkey is single-threaded, so
 /// more connections add no throughput.
@@ -1467,6 +1483,7 @@ comptime {
     assert(postgres_migration_wait_ns > 2 * (postgres_login_timeout_ns + postgres_connection_wait_ns));
     assert(postgres_migration_timeout_ns % tick_ns == 0 and postgres_migration_timeout_ns >= postgres_query_timeout_ns);
     assert(postgres_migration_timeout_ns < postgres_migration_wait_ns);
+    assert(postgres_schema_retry_ns % tick_ns == 0 and postgres_schema_retry_ns < postgres_migration_wait_ns);
     assert(postgres_jobs_max > 0 and postgres_send_size_max <= http_response_size_max);
     // A Valkey deadline is a whole number of simulated ticks, and a command gets less time
     // than a login.

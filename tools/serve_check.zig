@@ -15,8 +15,9 @@
 //! Postgres port and password file at it and a made-up password. It writes a made-up token
 //! key file (key ID 1 and 32 bytes) and points the config at it. Everything else in the
 //! example reaches the server unchanged; with no Valkey to reach and the made-up client,
-//! the server keeps serving the page. The server must have brought the stand-in's schema
-//! up from nothing before it says it is ready.
+//! the server keeps serving the page. First the program's migrate command must bring a
+//! stand-in's schema up from nothing as the owner's role and exit 0; the server then serves
+//! on a second stand-in at that version, as the app's role.
 //!
 //! The server must print its version line once it is ready, answer a kept-alive GET of /
 //! with 200 OK, then on SIGTERM close that connection (the client reads to end of stream)
@@ -176,17 +177,26 @@ fn makePaths(paths: *Paths) CheckError!void {
     assert(std.mem.sliceTo(&paths.socket, 0).len <= 107);
 }
 
-/// Removes the check's files and directory; what is missing already is skipped.
-fn removePaths(paths: *const Paths) void {
+/// Removes the files `writeConfig` wrote, so it can write them again for the next run.
+/// They are the check's own: it made the directory they are in, 0700, and writes each as a
+/// new file.
+fn removeWritten(paths: *const Paths) void {
     assert(paths.dir[0] == '/');
-    assert(std.mem.startsWith(u8, std.mem.sliceTo(&paths.config, 0), std.mem.sliceTo(&paths.dir, 0)));
+    assert(std.mem.startsWith(u8, std.mem.sliceTo(&paths.postgres, 0), std.mem.sliceTo(&paths.dir, 0)));
     _ = linux.unlink(&paths.config);
-    _ = linux.unlink(&paths.socket);
-    _ = linux.unlink(&paths.lock);
     _ = linux.unlink(&paths.secret);
     _ = linux.unlink(&paths.password);
     _ = linux.unlink(&paths.postgres);
     _ = linux.unlink(&paths.token_key);
+}
+
+/// Removes the check's files and directory; what is missing already is skipped.
+fn removePaths(paths: *const Paths) void {
+    assert(paths.dir[0] == '/');
+    assert(std.mem.startsWith(u8, std.mem.sliceTo(&paths.config, 0), std.mem.sliceTo(&paths.dir, 0)));
+    removeWritten(paths);
+    _ = linux.unlink(&paths.socket);
+    _ = linux.unlink(&paths.lock);
     if (linux.errno(linux.rmdir(&paths.dir)) != .SUCCESS) {
         std.debug.print("serve_check: {s}: rmdir failed\n", .{std.mem.sliceTo(&paths.dir, 0)});
     }
@@ -196,17 +206,51 @@ fn removePaths(paths: *const Paths) void {
 fn check(server: [:0]const u8, example: [:0]const u8, version: []const u8, io: Io, paths: *const Paths) CheckError!void {
     assert(server.len > 0 and example.len > 0);
     assert(version.len > 0);
+    const owner = stand_in.Process.start(.{
+        .user = "coalition_owner",
+        .database = "coalition",
+        .password = made_up_postgres_password,
+    }, 0) catch return error.SetupFailed;
+    const migrated = migrateOn(server, example, paths, owner.port);
+    const schema = owner.stop();
+    try migrated;
+    // The migrate command brought the empty database up before it exited 0.
+    if (schema == null or schema.? == 0) {
+        std.debug.print("serve_check: the stand-in Postgres's schema is at {?d}, not migrated\n", .{schema});
+        return error.ServerFailed;
+    }
     const postgres = stand_in.Process.start(.{
         .user = "coalition_app",
         .database = "coalition",
         .password = made_up_postgres_password,
-    }, 0) catch return error.SetupFailed;
+    }, schema.?) catch return error.SetupFailed;
     const served = serveOn(server, example, version, io, paths, postgres.port);
-    const schema = postgres.stop();
+    const left = postgres.stop();
     try served;
-    // The server migrated the empty database before it said it was ready.
-    if (schema == null or schema.? == 0) {
-        std.debug.print("serve_check: the stand-in Postgres's schema is at {?d}, not migrated\n", .{schema});
+    // The server only checked the schema; it changed nothing.
+    if (left != schema) {
+        std.debug.print("serve_check: the server moved the schema from {?d} to {?d}\n", .{ schema, left });
+        return error.ServerFailed;
+    }
+}
+
+/// Runs the program's migrate command on the check's config, pointed at the owner's
+/// stand-in at `port`, with the made-up password file as the owner's, and checks it exits 0.
+fn migrateOn(server: [:0]const u8, example: [:0]const u8, paths: *const Paths, port: u16) CheckError!void {
+    assert(port > 0);
+    assert(server.len > 0);
+    try writeConfig(example, paths, port);
+    // serveOn writes them again, for the app's stand-in.
+    defer removeWritten(paths);
+    const argv = [_:null]?[*:0]const u8{ server, "migrate", &paths.config, &paths.postgres };
+    const child = try spawnArgv(server, &argv);
+    defer _ = linux.close(child.stdout);
+    defer _ = linux.close(child.stderr);
+    const status = waitExit(child.pid);
+    var stderr: [4096]u8 = undefined;
+    const stderr_len = readAll(child.stderr, &stderr) catch 0;
+    if (status != 0) {
+        std.debug.print("serve_check: migrate exited {?d}; its stderr:\n{s}\n", .{ status, stderr[0..stderr_len] });
         return error.ServerFailed;
     }
 }
@@ -349,6 +393,13 @@ fn spawn(server: [:0]const u8, config: [*:0]const u8, io: Io) CheckError!Child {
     };
     // The check's own config, in its own directory under /tmp.
     assert(config[0] == '/');
+    return spawnArgv(server, argv);
+}
+
+/// Starts `server` with `argv`, its stdout and stderr on pipes, and no environment.
+fn spawnArgv(server: [:0]const u8, argv: [*:null]const ?[*:0]const u8) CheckError!Child {
+    assert(server.len > 0);
+    assert(argv[0] != null);
     var out: [2]linux.fd_t = undefined;
     var err: [2]linux.fd_t = undefined;
     if (linux.errno(linux.pipe2(&out, .{ .CLOEXEC = true })) != .SUCCESS) return error.SetupFailed;

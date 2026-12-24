@@ -8,13 +8,14 @@ This folder holds the units as they are written. The units need Podman 5.1 or la
 | --- | --- | --- | --- |
 | `coalition-connection.pod` | The pod: the network its containers share, on pasta, publishing nginx's port 8443 alone | `~/.config/containers/systemd/` | `coalition-connection-pod.service` |
 | `coalition-connection.container` | The server: serves web requests on its local socket only | `~/.config/containers/systemd/` | `coalition-connection.service` |
+| `coalition-connection-migrate.container` | One-shot, before the server: migrates the schema as the database's owner and grants the app's role what it uses | `~/.config/containers/systemd/` | `coalition-connection-migrate.service` |
 | `Containerfile` | The server's image: the ReleaseSafe binary on an empty base | - | - |
 | `nginx.container` | nginx: ends TLS from Cloudflare, applies the Cloudflare rules, proxies to the app's local socket | `~/.config/containers/systemd/` | `nginx.service` |
 | `coalition-connection-run.volume` | The directory the app makes its socket in, shared with nginx | `~/.config/containers/systemd/` | `coalition-connection-run-volume.service` |
 | `nginx/nginx.conf` | nginx's config | `~/.config/coalition-connection/nginx/` | - |
 | `postgres.container` | Postgres, on 127.0.0.1 inside the pod only | `~/.config/containers/systemd/` | `postgres.service` |
 | `coalition-connection-postgres.volume` | Postgres's data | `~/.config/containers/systemd/` | `coalition-connection-postgres-volume.service` |
-| `postgres/` | `app-role.sh`, which makes the app's own Postgres role on a fresh data volume | `~/.config/coalition-connection/postgres/` | - |
+| `postgres/` | `app-role.sh`, which makes the owner's and the app's Postgres roles on a fresh data volume | `~/.config/coalition-connection/postgres/` | - |
 | `valkey.container` | Valkey, on 127.0.0.1 inside the pod only | `~/.config/containers/systemd/` | `valkey.service` |
 | `coalition-connection-valkey.volume` | Valkey's snapshots | `~/.config/containers/systemd/` | `coalition-connection-valkey-volume.service` |
 | `valkey/` | Valkey's config (`valkey.conf`), its start script and its health check | `~/.config/coalition-connection/valkey/` | - |
@@ -50,46 +51,86 @@ Both run the images' own unprivileged users, 999, with read-only roots and no
 capabilities, and listen on 127.0.0.1 inside the pod: the pod publishes nginx's port alone,
 so nothing outside the pod reaches either. Each keeps its data on a named volume of its
 own, labeled `:Z`, and each reads its password from a Podman secret readable by its user
-alone. Make the three secrets before the first start, from long random passwords of
+alone. Make the four secrets before the first start, from long random passwords of
 letters and digits only (Valkey refuses any other, and one shorter than 32 characters):
 
 ```sh
 openssl rand -hex 32 > postgres-password
+openssl rand -hex 32 > postgres-owner-password
 openssl rand -hex 32 > postgres-app-password
 openssl rand -hex 32 > valkey-password
 podman secret create coalition-connection-postgres-password postgres-password
+podman secret create coalition-connection-postgres-owner-password postgres-owner-password
 podman secret create coalition-connection-postgres-app-password postgres-app-password
 podman secret create coalition-connection-valkey-password valkey-password
-shred -u postgres-password postgres-app-password valkey-password
+shred -u postgres-password postgres-owner-password postgres-app-password valkey-password
 ```
 
-Postgres has two passwords:
+Postgres has three passwords:
 
 | Secret | Whose | Mounted for |
 | --- | --- | --- |
 | `coalition-connection-postgres-password` | `coalition`, the superuser: backups, upgrades and anything else an admin does | Postgres alone |
+| `coalition-connection-postgres-owner-password` | `coalition_owner`, which owns the database and every table in it | Postgres (read on the first start) and the migrate unit |
 | `coalition-connection-postgres-app-password` | `coalition_app`, the app's own role | Postgres (read on the first start) and the app |
 
 On its first start Postgres makes the `coalition` superuser and the `coalition` database,
-then runs `postgres/app-role.sh`, which makes `coalition_app` and gives it the database.
-That role can make and change tables in its own database and nothing more: it is no
-superuser, can't create databases or roles, replicate or bypass row security, and only a
-superuser may connect to the `postgres` and `template1` databases. Postgres asks for the
-password on every connection, its local socket's too.
+then runs `postgres/app-role.sh`, which makes `coalition_owner` and `coalition_app` and
+gives the database to the owner. Neither role is a superuser, and neither can create
+databases or roles, replicate or bypass row security; only a superuser may connect to the
+`postgres` and `template1` databases. Postgres asks for the password on every connection,
+its local socket's too.
 
-The script runs only while the data volume is empty. On a volume made before it existed,
-make the secret as above, put `postgres/` in place and restart Postgres, then make the role
-by hand once, as the superuser:
+Each time the server's unit starts, the migrate unit runs first: `coalition-connection migrate` from the
+app's image as `coalition_owner`, which brings the schema to the image's version, then grants
+`coalition_app` what the app uses. That is SELECT, INSERT, UPDATE and DELETE on every
+table, but only SELECT and INSERT on `audit_log` and only SELECT on `schema_migrations`,
+with the sequences and functions the tables use. `coalition_app` owns nothing and can
+create nothing, so it can't change or remove an audit log entry, nor switch off the
+triggers that keep the log append-only. The server's unit requires the migrate unit and
+starts after it. The server itself only checks: it waits up to a minute for exactly its
+own schema version, and refuses to start, naming why, when its role owns `audit_log` or
+may update, delete or truncate it. Its container never gets the owner's password.
+
+The script runs only while the data volume is empty.
+
+### Moving a database from 0.1.0
+
+A database the 0.1.0 release made has `coalition_app` owning the database and every table,
+and the server migrated it itself. Stop the app, make the owner's secret as above, put the
+new `postgres/app-role.sh` and both units in place, including the new
+`postgres.container`, which mounts the owner's secret. Reload systemd and restart Postgres,
+then, as the superuser, make the owner's role with its password, and hand it the database
+and everything `coalition_app` owns:
 
 ```sh
-podman exec -it coalition-connection-postgres sh -c \
-    'POSTGRES_USER=coalition POSTGRES_DB=coalition PGHOST=127.0.0.1 \
-    PGPASSWORD=$(cat /run/secrets/postgres-password) \
-    sh /docker-entrypoint-initdb.d/app-role.sh'
+systemctl --user stop coalition-connection.service
+systemctl --user daemon-reload
+systemctl --user restart postgres.service
+podman exec -i coalition-connection-postgres sh -c \
+    'PGPASSWORD=$(cat /run/secrets/postgres-password) exec psql -v ON_ERROR_STOP=1 -X -h 127.0.0.1 \
+    -U coalition -d coalition --set=owner_password_file=/run/secrets/postgres-owner-password' <<'SQL'
+SET log_min_error_statement = panic;
+SET log_statement = 'none';
+\set owner_password `cat :'owner_password_file'`
+CREATE ROLE coalition_owner LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+    PASSWORD :'owner_password';
+\unset owner_password
+ALTER DATABASE coalition OWNER TO coalition_owner;
+REASSIGN OWNED BY coalition_app TO coalition_owner;
+REVOKE CREATE, TEMPORARY ON DATABASE coalition FROM PUBLIC;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+SQL
+systemctl --user start coalition-connection.service
 ```
 
-Tables the superuser made before then stay the superuser's; hand each to the app's role
-with `ALTER TABLE ... OWNER TO coalition_app`.
+Starting the app starts the migrate unit first, which migrates and grants. A volume made
+before `app-role.sh` existed has no `coalition_app` either: make it first, as the
+superuser, with `CREATE ROLE coalition_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+NOREPLICATION NOBYPASSRLS PASSWORD :'app_password'`, reading the password from its secret
+the same way, in a session with the same two `SET` lines first so a failure never logs
+the password, and hand any table the superuser made to `coalition_owner` with
+`ALTER TABLE ... OWNER TO coalition_owner`.
 
 Valkey's default user is off; the
 app signs in as the ACL user `coalition`, which may run only what the app and the health
@@ -101,7 +142,8 @@ in a file or on a command line.
 Both report healthy only once they answer (`pg_isready` on 127.0.0.1, and a signed-in
 `PING`), and systemd counts their units started only then. The app's unit requires both
 and starts after them, so it never starts before they answer, and on a stop systemd stops
-it first, while both are still up for its drain.
+it first, while both are still up for its drain. The migrate unit requires Postgres and
+starts after it too.
 
 ## Checking the host
 
