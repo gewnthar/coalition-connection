@@ -21,7 +21,7 @@ pub const assertion_lines_min: u32 = 8;
 
 /// The app functions of 8 lines or more with just one assertion. Later changes may only
 /// lower it.
-pub const one_assertion_max: u32 = 130;
+pub const one_assertion_max: u32 = 102;
 
 /// An app function of 8 lines or more that has nothing honest to assert, and why.
 pub const Exempt = struct {
@@ -30,7 +30,33 @@ pub const Exempt = struct {
     reason: []const u8,
 };
 
-pub const exempt = [_]Exempt{};
+pub const exempt = [_]Exempt{
+    .{ .path = "src/admin/group_reads.zig", .name = "decode", .reason = "decodes a stored value: every check is a named error" },
+    .{ .path = "src/esi/character_parts.zig", .name = "routeOf", .reason = "a table: one switch over every case" },
+    .{ .path = "src/esi/character_parts.zig", .name = "scope", .reason = "a table: one switch over every case" },
+    .{ .path = "src/esi/character_store.zig", .name = "planTypes", .reason = "builds a fixed list of column types at compile time" },
+    .{ .path = "src/esi/route.zig", .name = "info", .reason = "a table: one switch over every case" },
+    .{ .path = "src/esi/route.zig", .name = "tokenValid", .reason = "checks outside input: answers false instead of asserting" },
+    .{ .path = "src/html/render.zig", .name = "markup", .reason = "runs at compile time: its checks are compile errors" },
+    .{ .path = "src/html/render.zig", .name = "rawTextName", .reason = "reads outside text: every path is an answer" },
+    .{ .path = "src/live/account_page.zig", .name = "buildRegions", .reason = "runs at compile time: its checks are compile errors" },
+    .{ .path = "src/live/connection_state.zig", .name = "transition", .reason = "its check is the panic on a step the table doesn't allow" },
+    .{ .path = "src/live/my_characters_page.zig", .name = "numberKey", .reason = "a table: one switch over every case" },
+    .{ .path = "src/live/my_characters_page.zig", .name = "reasonText", .reason = "a table: one switch over every case" },
+    .{ .path = "src/live/my_characters_page.zig", .name = "textKey", .reason = "a table: one switch over every case" },
+    .{ .path = "src/mail/queue.zig", .name = "refusal", .reason = "a table: looks up a code Postgres sent" },
+    .{ .path = "src/net/hosts.zig", .name = "name", .reason = "a table: one switch over every case" },
+    .{ .path = "src/pg/query.zig", .name = "decodeBool", .reason = "decodes a stored value: every check is a named error" },
+    .{ .path = "src/storage/groups.zig", .name = "act", .reason = "the test model's table: one switch over every case" },
+    .{ .path = "src/storage/groups.zig", .name = "after", .reason = "the test model's table: one switch over every case" },
+    .{ .path = "src/storage/groups.zig", .name = "parameterTypes", .reason = "a table: one switch over every case" },
+    .{ .path = "src/storage/groups.zig", .name = "shapeOf", .reason = "a table: one switch over every case" },
+    .{ .path = "src/tokens/store.zig", .name = "decodeSealed", .reason = "decodes a stored value: every check is a named error" },
+    .{ .path = "src/users/contact.zig", .name = "decodeOptional", .reason = "decodes a stored value: every check is a named error" },
+    .{ .path = "src/users/contact.zig", .name = "sealedColumns", .reason = "builds SQL text at compile time" },
+    .{ .path = "src/users/my_characters.zig", .name = "listTypes", .reason = "builds a fixed list of column types at compile time" },
+    .{ .path = "src/users/my_characters.zig", .name = "testListRow", .reason = "a test helper other files' tests share" },
+};
 
 const directories = [_][]const u8{ "src", "fuzz", "sim", "tools" };
 const files_max: u32 = 2048;
@@ -78,6 +104,17 @@ const Function = struct {
     body_last: Ast.TokenIndex,
     parameters: []const Parameter,
     callees: std.ArrayList(u32) = .empty,
+    /// The functions it names as values, as in `runInChild(child)`: never a call, so only
+    /// for telling test code apart.
+    named: std.ArrayList(u32) = .empty,
+    /// The function whose body declares this one, or `none`.
+    parent: u32 = none,
+    /// A test block, kept only for the calls it makes.
+    test_block: bool = false,
+    /// An app file's function that only tests call, judged as test code.
+    test_only: bool = false,
+    /// Declared `pub`, so callers this checker can't follow may exist: never test only.
+    public: bool = false,
 };
 
 const File = struct {
@@ -212,6 +249,7 @@ pub const Checker = struct {
         const functions_before = checker.functions.items.len;
         for (0..tree.nodes.len) |index| {
             const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
+            if (tree.nodeTag(node) == .test_decl) try checker.addTest(file, node);
             if (tree.nodeTag(node) != .fn_decl) continue;
             const proto_node, const body = tree.nodeData(node).node_and_node;
             var buffer: [1]Ast.Node.Index = undefined;
@@ -230,13 +268,69 @@ pub const Checker = struct {
                 .assertions = countAssertions(tree, tree.firstToken(body), body_last),
                 .returns_type = returns != null and tree.nodeTag(returns.?) == .identifier and
                     std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(returns.?)), "type"),
-                .app = app and !insideTest(tree, fn_token),
+                .app = app and !insideTest(tree, fn_token) and !usesTesting(tree, tree.firstToken(body), body_last),
                 .body_first = tree.firstToken(body),
                 .body_last = body_last,
                 .parameters = try parametersOf(checker.arena, tree, fn_token, tree.firstToken(body)),
+                .public = isPublic(tree, fn_token),
             });
         }
         assert(checker.functions.items.len >= functions_before);
+    }
+
+    fn addTest(checker: *Checker, file: u32, node: Ast.Node.Index) !void {
+        const tree = &checker.files.items[file].tree;
+        assert(tree.nodeTag(node) == .test_decl);
+        const body = tree.nodeData(node).opt_token_and_node[1];
+        const first = tree.firstToken(node);
+        try checker.functions.append(checker.arena, .{
+            .file = file,
+            .scope = checker.scopeOf(file, first),
+            .name = "test",
+            .line = checker.lineOf(file, first),
+            .lines = 0,
+            .assertions = 0,
+            .returns_type = false,
+            .app = false,
+            .body_first = tree.firstToken(body),
+            .body_last = tree.lastToken(body),
+            .parameters = &.{},
+            .test_block = true,
+        });
+        assert(tree.firstToken(body) < tree.lastToken(body));
+    }
+
+    /// Marks the app files' functions that tests call and app code doesn't, after the
+    /// calls are resolved. Marking one can leave its own callees with only test callers, so
+    /// it repeats until nothing changes.
+    fn markTestOnly(checker: *Checker) !void {
+        const functions = checker.functions.items;
+        const by_app = try checker.arena.alloc(bool, functions.len);
+        const by_test = try checker.arena.alloc(bool, functions.len);
+        for (0..functions.len + 1) |_| {
+            @memset(by_app, false);
+            @memset(by_test, false);
+            for (functions) |caller| {
+                const app_side = caller.app and !caller.test_only and !caller.test_block;
+                const seen = if (app_side) by_app else by_test;
+                for (caller.callees.items) |callee| seen[callee] = true;
+                for (caller.named.items) |named| seen[named] = true;
+            }
+            for (functions, 0..) |function, index| {
+                if (function.parent == none) continue;
+                const parent = functions[function.parent];
+                const app_side = parent.app and !parent.test_only and !parent.test_block;
+                if (app_side) by_app[index] = true else by_test[index] = true;
+            }
+            var changed = false;
+            for (functions, by_app, by_test) |*function, app, tested| {
+                if (!function.app or function.public or function.test_only or app or !tested) continue;
+                function.test_only = true;
+                changed = true;
+            }
+            if (!changed) break;
+        } else unreachable;
+        assert(by_app.len == functions.len);
     }
 
     /// The smallest container of `file` around `token`.
@@ -285,6 +379,8 @@ pub const Checker = struct {
         for (checker.functions.items, 0..) |*function, index| {
             try checker.resolveCalls(@intCast(index), function);
         }
+        checker.findParents();
+        try checker.markTestOnly();
         var result: Result = .{};
         try checker.checkFunctions(writer, exempted, &result);
         try checker.checkCircles(writer, &result);
@@ -301,13 +397,13 @@ pub const Checker = struct {
         const used = try checker.arena.alloc(bool, exempted.len);
         @memset(used, false);
         for (checker.functions.items) |function| {
-            if (function.returns_type) continue;
+            if (function.returns_type or function.test_block) continue;
             const path = checker.files.items[function.file].path;
             if (function.lines > function_lines_max) {
                 try writer.print("{s}:{d}: length: {s} has {d} lines, more than {d}\n", .{ path, function.line, function.name, function.lines, function_lines_max });
                 result.breaches += 1;
             }
-            if (!function.app or function.lines < assertion_lines_min) continue;
+            if (!function.app or function.test_only or function.lines < assertion_lines_min) continue;
             if (function.assertions == 1) result.one_assertion += 1;
             if (function.assertions > 0) continue;
             if (findExempt(exempted, path, function.name)) |index| {
@@ -332,10 +428,35 @@ pub const Checker = struct {
         assert(caller < checker.functions.items.len);
         var token = function.body_first + 1;
         while (token < function.body_last) : (token += 1) {
-            if (tree.tokenTag(token) != .identifier or tree.tokenTag(token + 1) != .l_paren) continue;
-            if (tree.tokenTag(token - 1) == .keyword_fn) continue;
-            const callee = checker.resolveCall(function, token) orelse continue;
-            try function.callees.append(checker.arena, callee);
+            if (tree.tokenTag(token) != .identifier) continue;
+            switch (tree.tokenTag(token + 1)) {
+                .l_paren => {
+                    if (tree.tokenTag(token - 1) == .keyword_fn) continue;
+                    const callee = checker.resolveCall(function, token) orelse continue;
+                    try function.callees.append(checker.arena, callee);
+                },
+                .comma, .r_paren, .r_brace, .r_bracket, .semicolon => {
+                    if (tree.tokenTag(token - 1) == .period) continue;
+                    const named = checker.findFunction(function.scope, tree.tokenSlice(token), true) orelse continue;
+                    try function.named.append(checker.arena, named);
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Sets each function's `parent`: the innermost function of the same file around it.
+    fn findParents(checker: *Checker) void {
+        const functions = checker.functions.items;
+        assert(functions.len <= std.math.maxInt(u32));
+        for (functions) |*function| {
+            const at = function.body_first;
+            for (functions, 0..) |outer, index| {
+                if (outer.file != function.file or outer.body_first >= at or outer.body_last <= at) continue;
+                if (function.parent != none and functions[function.parent].body_first > outer.body_first) continue;
+                function.parent = @intCast(index);
+            }
+            assert(function.parent == none or functions[function.parent].file == function.file);
         }
     }
 
@@ -570,7 +691,8 @@ fn countAssertions(tree: *const Ast, first: Ast.TokenIndex, last: Ast.TokenIndex
     var token = first;
     while (token < last) : (token += 1) {
         if (tree.tokenTag(token) != .identifier or tree.tokenTag(token + 1) != .l_paren) continue;
-        if (std.mem.eql(u8, tree.tokenSlice(token), "assert")) count += 1;
+        // `assert`, or a helper of the code's own that asserts, such as `assertOpen`.
+        if (std.mem.startsWith(u8, tree.tokenSlice(token), "assert")) count += 1;
     }
     assert(count <= last - first);
     return count;
@@ -641,6 +763,34 @@ fn joinPath(arena: Allocator, directory: []const u8, relative: []const u8) !?[]c
     return try std.mem.join(arena, "/", parts[0..count]);
 }
 
+/// Whether `pub` comes before `fn`, perhaps with `inline`, `export` or `extern` between.
+fn isPublic(tree: *const Ast, fn_token: Ast.TokenIndex) bool {
+    assert(tree.tokenTag(fn_token) == .keyword_fn);
+    var token = fn_token;
+    for (0..3) |_| {
+        if (token == 0) return false;
+        token -= 1;
+        switch (tree.tokenTag(token)) {
+            .keyword_pub => return true,
+            .keyword_inline, .keyword_noinline, .keyword_export, .keyword_extern => {},
+            else => return false,
+        }
+    }
+    return false;
+}
+
+/// Whether a body names `testing`, as std.testing is imported: only test code does.
+fn usesTesting(tree: *const Ast, first: Ast.TokenIndex, last: Ast.TokenIndex) bool {
+    assert(first <= last and last < tree.tokens.len);
+    var token = first;
+    while (token < last) : (token += 1) {
+        if (tree.tokenTag(token) != .identifier) continue;
+        if (std.mem.eql(u8, tree.tokenSlice(token), "testing")) return true;
+    }
+    assert(token == last);
+    return false;
+}
+
 fn insideTest(tree: *const Ast, token: Ast.TokenIndex) bool {
     assert(token < tree.tokens.len);
     for (0..tree.nodes.len) |index| {
@@ -655,6 +805,7 @@ fn insideTest(tree: *const Ast, token: Ast.TokenIndex) bool {
 const not_app = [_]Exempt{
     .{ .path = "src/io/sim.zig", .name = "", .reason = "the simulator's stand-in for the I/O boundary" },
     .{ .path = "src/live/server_differential.zig", .name = "", .reason = "test only: the server's differential test" },
+    .{ .path = "src/live/login_world.zig", .name = "", .reason = "test only: the login routes' scripted world" },
 };
 
 /// App code is src/, without its tests and stand-ins.
@@ -890,4 +1041,38 @@ test "a function that returns a type is judged by the functions inside it" {
     const wrapped = try std.mem.concat(a, u8, &.{ "fn T() type {\n    return struct {\n", inner[std.mem.findScalar(u8, inner, '\n').? + 1 ..], "    };\n}\n" });
     const failed = try checkSources(a, &.{.{ .path = "tools/x.zig", .source = wrapped }}, &.{}, 0);
     try expectOne(failed, "tools/x.zig:3: length: f has 71 lines");
+}
+
+test "assertions: test code in app files is left out, app code isn't" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const eight = try functionOf(a, 8, 0);
+    const helper = eight["const assert = @import(\"std\").debug.assert;\n".len..];
+    // Only a test calls f, or names it, or f uses std.testing: test code.
+    const called = try std.mem.concat(a, u8, &.{ helper, "test \"t\" {\n    f(1);\n}\n" });
+    const named = try std.mem.concat(a, u8, &.{ helper, "test \"t\" {\n    run(f);\n}\n" });
+    const tester = try std.mem.concat(a, u8, &.{ "fn f(a: u32) void {\n", "    testing.x(a);\n" ++ "    testing.x(a);\n" ++ "    testing.x(a);\n" ++
+        "    testing.x(a);\n" ++ "    testing.x(a);\n" ++ "    testing.x(a);\n", "}\n" });
+    for ([_][]const u8{ called, named, tester }) |source| {
+        const checked = try checkSources(a, &.{.{ .path = "src/x.zig", .source = source }}, &.{}, 0);
+        try std.testing.expectEqualStrings("", checked.output);
+    }
+    // A pub function, or one app code calls too, stays app code.
+    const public = try std.mem.concat(a, u8, &.{ "pub ", called });
+    const both = try std.mem.concat(a, u8, &.{ called, "fn g() void {\n    f(1);\n}\n" });
+    for ([_][]const u8{ public, both }) |source| {
+        const checked = try checkSources(a, &.{.{ .path = "src/x.zig", .source = source }}, &.{}, 0);
+        try expectOne(checked, "assertions: f has 8 lines");
+    }
+}
+
+test "assertions: a helper whose name starts with assert counts" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = try std.mem.concat(a, u8, &.{ "pub fn f(s: *S) void {\n    s.assertOpen();\n", "    s.x();\n    s.x();\n    s.x();\n    s.x();\n    s.x();\n", "}\n" });
+    const checked = try checkSources(a, &.{.{ .path = "src/x.zig", .source = source }}, &.{}, 1);
+    try std.testing.expectEqual(@as(u32, 0), checked.result.breaches);
+    try std.testing.expectEqual(@as(u32, 1), checked.result.one_assertion);
 }

@@ -726,6 +726,8 @@ const World = struct {
 
     /// Runs `change` as `job`, which ends done: well, or refused by Postgres.
     fn run(world: *World, change: *const Change, job: *Job) !void {
+        // Every change has someone acting.
+        assert(change.actor > 0);
         job.* = .init(change);
         runJob(&world.store, &world.groups, job) catch |err| {
             std.debug.print("groups job failed: {t}, {?}\n", .{ err, job.failure });
@@ -1049,6 +1051,8 @@ const Model = struct {
     /// What `change` should come to, applied to the model; null for a refusal by Postgres
     /// (a create with a name in use).
     fn apply(model: *Model, change: *const Change, name: u8) ?Outcome {
+        assert(change.actor >= 1 and change.actor <= people);
+        assert(model.next < ids_max);
         const actor: usize = @intCast(change.actor - 1);
         if (change.action == .create) {
             if (!change.admin) return .refused;
