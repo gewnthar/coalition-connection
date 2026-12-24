@@ -44,7 +44,9 @@ jobs:
       - name: Install Zig ${{ env.ZIG_VERSION }} (signature and SHA-256 checked)
         run: bash .github/install-zig.sh
 
-      # Postgres keeps its data in the container, so a restart keeps it. Valkey gets the
+      # Postgres keeps its data in the container, so a restart keeps it. It doesn't wait for
+      # the disk (fsync=off): a shared runner's disk stalls for a third of a second now and
+      # then, and a page that writes would show that and not the app. Valkey gets the
       # app's user from its config, as deploy/valkey/start.sh gives it, and an append-only
       # file, so a restart keeps the user and the sessions.
       - name: Start Postgres and Valkey
@@ -53,7 +55,7 @@ jobs:
           shellcheck tools/speed.sh tools/speed_plans.sh
           docker run -d --name speed-postgres -p 127.0.0.1:5432:5432 \
             -e POSTGRES_PASSWORD=madeUpSpeedSuperuserPassword0123456789 -e POSTGRES_DB=coalition \
-            "$POSTGRES_IMAGE" > /dev/null
+            "$POSTGRES_IMAGE" -c fsync=off > /dev/null
           docker run -d --name speed-valkey -p 127.0.0.1:6379:6379 --entrypoint sh "$VALKEY_IMAGE" -c \
             'printf "%s\n" "port 6379" "bind 0.0.0.0" "protected-mode no" "appendonly yes" "dir /data" "user coalition on >madeUpSpeedValkeyPassword0123456789ab resetchannels -@all +hello +auth +ping +get +set +del ~login:* ~session:*" | exec valkey-server -' \
             > /dev/null

@@ -1,14 +1,15 @@
 // The speed test's baseline (tools/speed.zig): each page's flat-out requests a second and
 // its half-rate run's p50 and p99 in microseconds, from the test's first green run (10
-// seconds a run, on a 2-core machine with Postgres 16 and a local Valkey). A run fails when
-// it is three times worse than these. Write a new one with BASELINE=none sh tools/speed.sh,
-// which prints it after the table, when a change makes the app faster or slower on purpose.
+// seconds a run, on GitHub's runner with the images the units pin). A run fails when it
+// is three times worse than these. Write a new one with BASELINE=none sh tools/speed.sh,
+// which prints it after the table, when a change makes the app faster or slower on
+// purpose.
 .{ .pages = .{
-    .{ .name = "home", .requests_per_second = 1694, .p50_us = 4607, .p99_us = 10239 },
-    .{ .name = "account", .requests_per_second = 1739, .p50_us = 5631, .p99_us = 10239 },
-    .{ .name = "my-characters", .requests_per_second = 129, .p50_us = 14847, .p99_us = 23551 },
-    .{ .name = "people", .requests_per_second = 59, .p50_us = 34815, .p99_us = 53247 },
-    .{ .name = "people-search", .requests_per_second = 26, .p50_us = 69631, .p99_us = 99861 },
-    .{ .name = "account-save", .requests_per_second = 3909, .p50_us = 2815, .p99_us = 6911 },
-    .{ .name = "held-4000", .requests_per_second = 200, .p50_us = 3967, .p99_us = 6143 },
+    .{ .name = "home", .requests_per_second = 2349, .p50_us = 3711, .p99_us = 5375 },
+    .{ .name = "account", .requests_per_second = 2232, .p50_us = 5375, .p99_us = 6655 },
+    .{ .name = "my-characters", .requests_per_second = 163, .p50_us = 15359, .p99_us = 17407 },
+    .{ .name = "people", .requests_per_second = 113, .p50_us = 23551, .p99_us = 28671 },
+    .{ .name = "people-search", .requests_per_second = 54, .p50_us = 49151, .p99_us = 57314 },
+    .{ .name = "account-save", .requests_per_second = 6228, .p50_us = 2303, .p99_us = 3583 },
+    .{ .name = "held-4000", .requests_per_second = 200, .p50_us = 3711, .p99_us = 4991 },
 } }
