@@ -85,7 +85,13 @@ test "login: the home page links the characters page, which lists a new user's o
         "<p><a href=\"/account\">Your account: timezone and when you play</a></p>\n") != null);
     const page = try std.fmt.bufPrint(&buffer, "GET /characters HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{line});
     try testing.expectEqual(http_response.Status.ok, try f.ask(2, page));
-    try testing.expect(std.mem.find(u8, body(&f), comptime "<ul>\n" ++ mainRow(world_type.character_name, std.fmt.comptimePrint("{d}", .{world_type.character_id}), "") ++ "</ul>\n") != null);
+    // The vectors' token was granted one known scope, so its character holds a token.
+    const id = comptime std.fmt.comptimePrint("{d}", .{world_type.character_id});
+    const row = comptime mainRow(world_type.character_name, id, "");
+    const with_access = comptime row[0 .. row.len - "</li>\n".len] ++ " <form method=\"post\" action=\"/characters/access\">" ++
+        "<button type=\"submit\" name=\"character\" value=\"" ++ id ++ "\">Remove access</button></form></li>\n";
+    try testing.expect(std.mem.find(u8, body(&f), comptime "<ul>\n" ++ with_access ++ "</ul>\n") != null);
+    try testing.expectEqual(@as(i64, 1), f.world.users.tokenRow(world_type.character_id).?.scopes);
 }
 
 test "login: the characters page with no session goes home, clearing a cookie that names none" {
@@ -583,7 +589,7 @@ test "login: labelling characters groups the page by label, and an empty label c
     const plain = comptime "<ul>\n" ++ mainRow("Ann Bee", "90000001", "Account 1") ++ altRow("Dan Eff", "90000004") ++
         altRow("Cid Dee", "90000003") ++ altRow("Bob Cee", "90000002") ++ "</ul>\n";
     try testing.expect(std.mem.find(u8, body(&f), plain) != null);
-    try testing.expect(std.mem.find(u8, body(&f), "<h2>") == null);
+    try testing.expect(std.mem.find(u8, body(&f), "<li><h2>") == null);
     try testing.expectEqual(@as(u64, forms.len + 2), f.login.counts.labels);
     try testing.expectEqual(@as(u32, 0), f.login.activeCount());
     try testing.expect(choicesFree(&f));
@@ -634,4 +640,77 @@ test "login: a label from another site, refused by the rules, or on no character
     try testing.expectEqualStrings("POST", f.field("Allow: ").?);
     try testing.expectEqual(@as(u64, 2 + forms.len + 2 + 2 + 1), f.login.counts.labels);
     try testing.expect(choicesFree(&f));
+}
+
+fn featuresText(buffer: *[512]u8, path: []const u8, origin: []const u8, form: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "POST {s} HTTP/1.1\r\nHost: a\r\n{s}{s}" ++
+        "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n{s}", .{ path, origin, planted_cookie, form.len, form });
+}
+
+test "login: chosen features show on every character, a grant asks for them, and access is removed" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000002, user, "hashB", "Bob Cee"));
+    f.world.users.plantToken(90000002);
+    f.world.users.tokenRow(90000002).?.scopes = 0b11111;
+    var buffer: [512]u8 = undefined;
+    const page = "GET /characters HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n";
+    // Nothing chosen: no box ticked, no state on any row, but a token can still go.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, page));
+    try testing.expect(std.mem.find(u8, body(&f), "name=\"feature\" value=\"1\">") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "needs a grant") == null);
+    try testing.expect(std.mem.find(u8, body(&f), "<a href=\"/login\">Add a character</a>") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "name=\"character\" value=\"90000002\">Remove access") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "esi-wallet.read_character_wallet.v1") != null);
+
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(1, try featuresText(&buffer, "/characters/features", site_origin, "feature=1")));
+    try testing.expectEqualStrings("/characters", f.field("Location: ").?);
+    try testing.expectEqual(@as(i64, 0b10), f.world.users.userRow(user).?.features);
+    try testing.expectEqual(@as(u32, 1), f.world.users.audits);
+    try testing.expectEqualStrings("feature.chosen", f.world.users.audit_action[0..f.world.users.audit_action_len]);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, page));
+    try testing.expect(std.mem.find(u8, body(&f), "name=\"feature\" value=\"1\" checked>") != null);
+    // The main holds no token and needs a grant; the alt's token covers the feature.
+    const ann = comptime "<span>My characters: needs a grant</span> <form method=\"get\" action=\"/login\">" ++
+        "<input type=\"hidden\" name=\"features\" value=\"2\"> <button type=\"submit\">Grant</button>";
+    try testing.expect(std.mem.find(u8, body(&f), ann) != null);
+    try testing.expect(std.mem.find(u8, body(&f), "<span>My characters: granted</span> <form method=\"post\" action=\"/characters/access\">") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "name=\"features\" value=\"2\"> <button type=\"submit\">Add a character") != null);
+
+    // Remove access takes the token, logged; another's character or none is refused.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(3, try featuresText(&buffer, "/characters/access", site_origin, "character=90000002")));
+    try testing.expect(f.world.users.tokenRow(90000002) == null);
+    try testing.expectEqual(@as(u32, 2), f.world.users.audits);
+    try testing.expectEqualStrings("access.removed", f.world.users.audit_action[0..f.world.users.audit_action_len]);
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, try featuresText(&buffer, "/characters/access", site_origin, "character=90000009")));
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, try featuresText(&buffer, "/characters/access", site_origin, "x=1")));
+    // A character of theirs with no token: nothing to remove, nothing logged.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, try featuresText(&buffer, "/characters/access", site_origin, "character=90000002")));
+    try testing.expectEqual(@as(u32, 2), f.world.users.audits);
+
+    // A form naming anything but known features, once each, is refused; another site too.
+    for ([_][]const u8{ "feature=2", "feature=1&feature=1", "x=1", "feature=", "feature=01x", "feature=1&" }) |form| {
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, try featuresText(&buffer, "/characters/features", site_origin, form)));
+    }
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, try featuresText(&buffer, "/characters/features", "Origin: https://evil.example\r\n", "")));
+    try testing.expectEqual(@as(i64, 0b10), f.world.users.userRow(user).?.features);
+    // No box ticked drops every feature.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(1, try featuresText(&buffer, "/characters/features", site_origin, "")));
+    try testing.expectEqual(@as(i64, 0), f.world.users.userRow(user).?.features);
+    try testing.expectEqualStrings("feature.dropped", f.world.users.audit_action[0..f.world.users.audit_action_len]);
+    // Features posted: one choice, six refused, one from another site, one emptied; and
+    // four removals.
+    try testing.expectEqual(@as(u64, 1 + 6 + 1 + 1 + 4), f.login.counts.features);
+    try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(0, "GET /characters/features HTTP/1.1\r\nHost: a\r\n\r\n"));
+}
+
+test "login: the features form's body is read field by field" {
+    const characters = @import("login_characters.zig");
+    try testing.expectEqual(@as(?u64, 0), characters.featuresOfForm(""));
+    try testing.expectEqual(@as(?u64, 0b10), characters.featuresOfForm("feature=1"));
+    for ([_][]const u8{ "feature=0", "feature=2", "feature=63", "feature=100", "feature=1&feature=1", "&", "feature=1&x=2", "Feature=1" }) |text| {
+        try testing.expectEqual(@as(?u64, null), characters.featuresOfForm(text));
+    }
 }

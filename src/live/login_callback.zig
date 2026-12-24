@@ -89,6 +89,8 @@ const form_code = login.form_code;
 const form_verifier = login.form_verifier;
 const home_path = login.home_path;
 const label_path = login.label_path;
+const features_path = login.features_path;
+const access_path = login.access_path;
 const link_timeout_ns = login.link_timeout_ns;
 const login_path = login.login_path;
 const logout_path = login.logout_path;
@@ -101,7 +103,7 @@ pub const SettingsError = authorize.SettingsError || error{
     /// The secret holds a character other than a letter, a digit, `-`, `.`, `_` or `~`.
     ClientSecretInvalid,
     /// The callback URL's path is "/", "/login", "/logout", "/characters", "/characters/main",
-    /// "/characters/remove", "/characters/label", "/account", "/account/save", "/admin/", "/groups",
+    /// "/characters/remove", "/characters/label", "/characters/features", "/characters/access", "/account", "/account/save", "/admin/", "/groups",
     /// "/groups/change", "/account/contact", "/account/contact/remove", "/contact",
     /// "/contact/confirm", "/privacy", or holds a character other
     /// than a letter, a digit, `/`, `-`, `.`, `_` or `~`, or a "." segment: no request
@@ -165,7 +167,7 @@ fn callbackPath(url: []const u8) SettingsError![]const u8 {
     const end = std.mem.findScalar(u8, rest, '?') orelse rest.len;
     if (end < start) return error.CallbackPathInvalid; // A query before any path.
     const path = rest[start..end];
-    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path, remove_path, label_path, account_path, save_account_path, save_leave_path, admin_path, groups_path, change_groups_path, set_contact_path, remove_contact_path, confirm_page_path, confirm_contact_path, privacy_path };
+    const taken = [_][]const u8{ home_path, login_path, logout_path, characters_path, choose_path, remove_path, label_path, features_path, access_path, account_path, save_account_path, save_leave_path, admin_path, groups_path, change_groups_path, set_contact_path, remove_contact_path, confirm_page_path, confirm_contact_path, privacy_path };
     for (taken) |route_path| if (std.mem.eql(u8, path, route_path)) return error.CallbackPathInvalid;
     for (path, 0..) |byte, index| {
         if (byte != '/' and !isUnreserved(byte)) return error.CallbackPathInvalid;

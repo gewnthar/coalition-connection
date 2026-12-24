@@ -160,6 +160,8 @@ pub const choose_path = "/characters/main";
 pub const remove_path = "/characters/remove";
 /// Where the characters page's forms post a character's label.
 pub const label_path = "/characters/label";
+pub const features_path = "/characters/features";
+pub const access_path = "/characters/access";
 /// The page with the user's timezone and availability.
 pub const account_path = "/account";
 /// Where the account page's form posts.
@@ -230,6 +232,8 @@ pub const Route = enum(u8) {
     choose_main,
     remove_character,
     label_character,
+    choose_features,
+    remove_access,
     account,
     save_account,
     save_leave,
@@ -512,6 +516,8 @@ pub const Counts = struct {
     choices: u64 = 0,
     removals: u64 = 0,
     labels: u64 = 0,
+    /// Posts of the features form and of Remove access.
+    features: u64 = 0,
     accounts: u64 = 0,
     saves: u64 = 0,
     leaves: u64 = 0,
@@ -810,6 +816,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (std.mem.eql(u8, path, choose_path)) return .choose_main;
             if (std.mem.eql(u8, path, remove_path)) return .remove_character;
             if (std.mem.eql(u8, path, label_path)) return .label_character;
+            if (std.mem.eql(u8, path, features_path)) return .choose_features;
+            if (std.mem.eql(u8, path, access_path)) return .remove_access;
             if (std.mem.eql(u8, path, account_path)) return .account;
             if (std.mem.eql(u8, path, save_account_path)) return .save_account;
             if (std.mem.eql(u8, path, save_leave_path)) return .save_leave;
@@ -850,6 +858,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .choose_main => self.counts.choices += 1,
                 .remove_character => self.counts.removals += 1,
                 .label_character => self.counts.labels += 1,
+                .choose_features, .remove_access => self.counts.features += 1,
                 .account => self.counts.accounts += 1,
                 .save_account => self.counts.saves += 1,
                 .save_leave => self.counts.leaves += 1,
@@ -868,7 +877,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .home => login_callback.startHome(self, index, request, now),
                 .logout => login_callback.startLogout(self, index, request, now),
                 .characters => login_characters.startCharacters(self, index, request, now),
-                .choose_main, .remove_character, .label_character => login_characters.startChoice(self, index, request, body, now),
+                .choose_main, .remove_character, .label_character, .choose_features, .remove_access => login_characters.startChoice(self, index, request, body, now),
                 .account => self.startUserLookup(index, request, now),
                 .save_account => login_account.startSaveAccount(self, index, request, body, now),
                 .save_leave => login_account.startSaveLeave(self, index, request, body, now),
@@ -1136,6 +1145,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const wait = &self.waits[index];
             assert(wait.route == .characters or wait.route == .choose_main or
                 wait.route == .remove_character or wait.route == .label_character or
+                wait.route == .choose_features or wait.route == .remove_access or
                 wait.route == .account or wait.route == .save_account or wait.route == .save_leave or
                 wait.route == .admin or wait.route == .admin_form or wait.route == .groups or wait.route == .group_change or
                 wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact or
@@ -1473,6 +1483,7 @@ fn methodAllowed(route: Route, method: http_request.Method) bool {
         .login, .callback => method == .get,
         .home, .characters, .account, .admin, .groups, .confirm_page, .privacy => method == .get or method == .head,
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => method == .post,
+        .choose_features, .remove_access => method == .post,
         .set_contact, .remove_contact, .confirm_contact, .set_choices => method == .post,
         .unsubscribe => method == .get or method == .head or method == .post,
     };
@@ -1507,6 +1518,7 @@ fn allowedMethods(route: Route) []const u8 {
         .login, .callback => "GET",
         .home, .characters, .account, .admin, .groups, .confirm_page, .privacy => "GET, HEAD",
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => "POST",
+        .choose_features, .remove_access => "POST",
         .set_contact, .remove_contact, .confirm_contact, .set_choices => "POST",
         // The page opens on GET; mail apps post to the same link (RFC 8058).
         .unsubscribe => "GET, HEAD, POST",
@@ -1514,6 +1526,7 @@ fn allowedMethods(route: Route) []const u8 {
     // The form routes take only POST; every other route takes GET and never POST.
     const posted = route == .logout or route == .choose_main or route == .remove_character or
         route == .label_character or route == .save_account or route == .save_leave or route == .admin_form or
+        route == .choose_features or route == .remove_access or
         route == .group_change or route == .set_contact or route == .remove_contact or route == .confirm_contact or
         route == .set_choices;
     assert(route == .unsubscribe or listsMethod(methods, .get) != posted);

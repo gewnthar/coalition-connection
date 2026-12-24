@@ -618,6 +618,8 @@ test "jwt: a token shaped like EVE's passes and names its character" {
     try testing.expectEqual(@as(u64, 2112625428), character.id);
     try testing.expectEqualStrings("Gewnthar Test", character.nameSlice());
     try testing.expectEqualStrings("8PmzCeTKb4VFUDrHLc/AeZXDSWM=", character.ownerHashSlice());
+    // Its scp grants publicData, which the app doesn't know, and one skills scope.
+    try testing.expectEqual(@as(scopes.Mask, 1), character.scopes);
     // The last second before expiry passes; the expiry itself doesn't.
     try verify(vectors.valid, &keys, vectors.client_id, vectors.now + 1199, &character);
     var kept = untouched();

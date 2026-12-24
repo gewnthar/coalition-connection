@@ -38,6 +38,20 @@
 //!   The session's name is the main's, which a removal never changes, so nothing is
 //!   renamed.
 //!
+//!   Above the list, a form posts the pilot's chosen features (users/features.zig) to
+//!   `/characters/features`: a checkbox for each, with its sentence and scope names, ticked
+//!   when chosen. Each row then names every chosen feature as granted (its token holds all
+//!   the feature's scopes) or needing a grant, with a Grant button when one needs it, and a
+//!   Remove access button when the character holds a token. Grant and Add a character are
+//!   the same login: `/login?features=<set>`, asking EVE for every chosen feature's scopes.
+//!
+//!   `/characters/features` is a POST from that form, refused 403 unless its Origin is the
+//!   site's, then 400 unless every field is `feature=<number>` naming a feature the table
+//!   has, once. After the session's lookup, the job makes them the person's choices, logging
+//!   each one chosen or dropped, and the browser goes to the characters page (303).
+//!   `/characters/access` is the same with `character=<id>`: the job deletes the
+//!   character's token when it is the user's (400 when it isn't), logging the removal.
+//!
 //!   `/characters/label` is the same again: a POST from the characters page, refused 403
 //!   unless its Origin is the site's, then 400 unless the body names a character ID and
 //!   carries one `label` field that the label's rules take (users/label.zig: decoded from
@@ -57,6 +71,8 @@ const choose_type = @import("../users/choose.zig");
 const form = @import("form.zig");
 const users = @import("../users/root.zig");
 const html = @import("../html/root.zig");
+const features = @import("../users/features.zig");
+const scopes = @import("../sso/scopes.zig");
 const choices_max = constants.login_choices_max;
 const list_timeout_ns = constants.postgres_query_timeout_ns;
 const login = @import("login.zig");
@@ -87,7 +103,8 @@ pub fn startCharacters(self: anytype, index: u32, request: *const http_request.R
     assert(wait.step == .looking_up or wait.step == .answered);
 }
 
-/// `/characters/main`, `/characters/remove` or `/characters/label`, posted with
+/// `/characters/features`, posted with its ticked boxes, or `/characters/main`,
+/// `/characters/remove`, `/characters/label` or `/characters/access`, posted with
 /// `character=<id>` from the characters page (a removal with `confirm=yes` too, a
 /// label with `label=<text>`): refused unless the Origin is the site's, 400 for a
 /// character that can't be an ID, a removal not confirmed or a label the rules
@@ -95,9 +112,15 @@ pub fn startCharacters(self: anytype, index: u32, request: *const http_request.R
 /// session's lookup, for its user.
 pub fn startChoice(self: anytype, index: u32, request: *const http_request.Request, body: []const u8, now: u64) void {
     const wait = &self.waits[index];
-    assert(wait.route == .choose_main or wait.route == .remove_character or wait.route == .label_character);
+    assert(isChoice(wait.route));
     assert(wait.step == .free and wait.chosen == 0 and !wait.clear_session);
     if (!self.sameOrigin(request)) return self.settle(wait, .forbidden);
+    if (wait.route == .choose_features) {
+        // The ticked boxes, each "feature=<number>"; none ticked sends an empty body.
+        wait.features = featuresOfForm(body) orelse return self.settle(wait, .refused);
+        self.startUserLookup(index, request, now);
+        return assert(wait.step == .looking_up or wait.step == .answered);
+    }
     // The form's body, as a browser encodes it: "character=<digits>", and for a
     // removal "confirm=yes" from its required box.
     const text = (queryValue(body, "character") catch null) orelse return self.settle(wait, .refused);
@@ -115,12 +138,42 @@ pub fn startChoice(self: anytype, index: u32, request: *const http_request.Reque
     assert(wait.step == .looking_up or wait.step == .answered);
 }
 
-/// Submits the job that makes the wait's character its user's main, removes it, or
-/// labels it.
+/// Whether `route` is one of the characters page's forms, which `startChoice` takes.
+fn isChoice(route: login.Route) bool {
+    return route == .choose_main or route == .remove_character or route == .label_character or
+        route == .choose_features or route == .remove_access;
+}
+
+/// The features form's body as a set: every field is "feature=<number>" naming a feature
+/// the table has, each at most once. Null for any other body.
+pub fn featuresOfForm(body: []const u8) ?features.Set {
+    var set: features.Set = 0;
+    if (body.len == 0) return set;
+    var fields = std.mem.splitScalar(u8, body, '&');
+    var count: u32 = 0;
+    while (fields.next()) |field| : (count += 1) {
+        assert(count <= body.len);
+        const prefix = "feature=";
+        if (!std.mem.startsWith(u8, field, prefix)) return null;
+        const digits = field[prefix.len..];
+        if (digits.len == 0 or digits.len > 2) return null;
+        const id = std.fmt.parseUnsigned(u8, digits, 10) catch return null;
+        const feature = features.byId(id) catch return null;
+        const bit = @as(features.Set, 1) << feature.id;
+        if (set & bit != 0) return null;
+        set |= bit;
+    }
+    assert(set & ~features.known == 0);
+    assert(count > 0);
+    return set;
+}
+
+/// Submits the job that makes the wait's character its user's main, removes it, labels
+/// it or removes its token, or that sets the user's features.
 pub fn startChoosing(self: anytype, index: u32, now: u64) void {
     const wait = &self.waits[index];
     assert(wait.step == .looking_up and wait.tag == 0);
-    assert(wait.user != 0 and wait.chosen != 0);
+    assert(wait.user != 0 and (wait.chosen != 0) == (wait.route != .choose_features));
     const storage = self.storage orelse return self.finish(index, .unavailable);
     if (storage.stopping) return self.finish(index, .unavailable);
     const slot = for (self.choices, 0..) |choice, at| {
@@ -131,6 +184,8 @@ pub fn startChoosing(self: anytype, index: u32, now: u64) void {
         .choose_main => .init(.make_main, wait.user, wait.chosen),
         .remove_character => .init(.remove, wait.user, wait.chosen),
         .label_character => .initLabel(wait.user, wait.chosen, &wait.label),
+        .remove_access => .init(.remove_access, wait.user, wait.chosen),
+        .choose_features => .initFeatures(wait.user, wait.features),
         else => unreachable, // onUserLookup starts a choice only for these.
     };
     const tag = self.nextTag(index);
@@ -156,12 +211,15 @@ pub fn onChosen(self: anytype, slot: usize, now: u64) void {
     const index = self.waitOf(tag) orelse return;
     const wait = &self.waits[index];
     assert(wait.step == .choosing);
-    assert(wait.route == .choose_main or wait.route == .remove_character or wait.route == .label_character);
+    assert(isChoice(wait.route));
     wait.tag = 0;
     // Postgres down, slow or refusing: a retry may work.
     if (!ended_well) return self.finish(index, .unavailable);
     // A character that isn't the user's, or for a removal their main: nothing changed.
+    // Features chosen by a user with no main: there is no page to go back to.
     if (!job.chosen()) return self.finish(index, .refused);
+    assert((job.action == .remove_access) == (wait.route == .remove_access));
+    assert((job.action == .set_features) == (wait.route == .choose_features));
     assert((job.action == .remove) == (wait.route == .remove_character));
     assert((job.action == .set_label) == (wait.route == .label_character));
     // A removal or a label leaves the main, and so the session's name, as it was.
@@ -181,7 +239,7 @@ pub fn charactersPage(self: anytype, wait: *const Wait, count: *u32) []const u8 
     count.* = 2;
     const buffer = self.characters_buffer[0..characters_page_size_max];
     // The page's fixed parts and every row at its longest fit (`characters_page_size_max`).
-    const written = renderCharacters(buffer, listing.job.listed(), wait.descending) catch unreachable;
+    const written = renderCharacters(buffer, listing.job.listed(), listing.job.features, wait.descending) catch unreachable;
     assert(written.len > 0 and written.ptr == self.characters_buffer.ptr);
     return written;
 }
@@ -234,13 +292,72 @@ const characters_group_none = html.markup("<li><h2>No label</h2></li>\n");
 /// Digits in the largest character ID, an int8 above zero.
 const character_digits_max: u32 = 19;
 const characters_list_end = html.markup("</ul>\n");
-const characters_end = html.markup(
+const characters_add_plain = html.markup(
     \\<p><a href="/login">Add a character</a>: log in with it while logged in here.</p>
-    \\<p><a href="/">Home</a></p>
+    \\
+);
+/// Adding a character with features chosen asks EVE for their scopes: a GET form, so the
+/// set rides in the login's query.
+const characters_add_start = html.markup("<form method=\"get\" action=\"/login\"><input type=\"hidden\" name=\"features\"");
+const characters_add_end = html.markup("> <button type=\"submit\">Add a character</button>: log in with it while logged in here, " ++
+    "and grant it what your chosen features read.</form>\n");
+const characters_end = html.markup(
+    \\<p>Remove access deletes the character's token here. To take access back at EVE too, sign in to
+    \\your EVE Online account management on EVE's own site and revoke this app under its third-party
+    \\applications.</p>
+    \\<p><a href="/privacy">What the app reads and keeps</a> · <a href="/">Home</a></p>
     \\</body>
     \\</html>
     \\
 );
+/// The features form: a checkbox for each feature, none ticked at first, with its
+/// sentence and its scope names.
+const features_start = html.markup(
+    \\<h2>What the app may read</h2>
+    \\<p>Nothing is read from EVE for a feature until you tick it here and grant it to a character.
+    \\Unticking one stops its reads for every character at once.</p>
+    \\<form method="post" action="/characters/features">
+    \\
+);
+const features_end = html.markup("<p><button type=\"submit\">Save choices</button></p></form>\n");
+/// Each feature's checkbox line, ticked and not.
+const feature_lines: [features.all.len][2]html.render.Markup = lines: {
+    var lines: [features.all.len][2]html.render.Markup = undefined;
+    for (features.all, 0..) |feature, index| {
+        var names: [scopes.all.len][]const u8 = undefined;
+        var listed: []const u8 = "";
+        for (scopes.names(feature.scopes, &names), 0..) |name, at| listed = listed ++ (if (at == 0) "" else ", ") ++ name;
+        for ([_][]const u8{ "", " checked" }, 0..) |checked, state| {
+            lines[index][state] = html.markup(std.fmt.comptimePrint(
+                "<p><label><input type=\"checkbox\" name=\"feature\" value=\"{d}\"{s}> <strong>{s}</strong></label>: {s} " ++
+                    "Scopes: <code>{s}</code></p>\n",
+                .{ feature.id, checked, feature.name, feature.reads, listed },
+            ));
+        }
+    }
+    break :lines lines;
+};
+const features_size_max: u32 = size: {
+    var size: u32 = features_start.trusted_bytes.len + features_end.trusted_bytes.len;
+    for (feature_lines) |pair| size += pair[1].trusted_bytes.len;
+    break :size size;
+};
+/// A chosen feature's state on a character's row.
+const access_granted_end = html.markup(": granted</span>");
+const access_needed_end = html.markup(": needs a grant</span>");
+const access_start = html.markup(" <span>");
+const access_grant_start = html.markup(" <form method=\"get\" action=\"/login\"><input type=\"hidden\" name=\"features\"");
+const access_grant_end = html.markup("> <button type=\"submit\">Grant</button> (log in with this character on EVE's page)</form>");
+const access_remove_start = html.markup(" <form method=\"post\" action=\"/characters/access\"><button type=\"submit\" name=\"character\"");
+const access_remove_end = html.markup(">Remove access</button></form>");
+/// The access part of a row at its longest: every feature's state, the grant form with
+/// the longest set, and the removal form with the longest ID.
+const access_size_max: u32 = size: {
+    var size: u32 = access_grant_start.trusted_bytes.len + access_grant_end.trusted_bytes.len +
+        access_remove_start.trusted_bytes.len + access_remove_end.trusted_bytes.len + 2 * (" value=\"\"".len + character_digits_max);
+    for (features.all) |feature| size += access_start.trusted_bytes.len + feature.name.len + access_needed_end.trusted_bytes.len;
+    break :size size;
+};
 /// A label written into a page at its longest. Only ASCII bytes are escaped, each to at
 /// most `escape_expansion_max` bytes, and every other code point takes 2 to 4 bytes, left
 /// as they are. With `a` ASCII code points of at most `code_points_max`, the rest come to
@@ -272,12 +389,14 @@ const characters_row_size_max: u32 = characters_group_size_max + characters_alt_
     characters_choose_start.trusted_bytes.len + characters_choose_end.trusted_bytes.len +
     characters_remove_start.trusted_bytes.len + characters_remove_end.trusted_bytes.len +
     2 * (" value=\"\"".len + character_digits_max) + characters_label_size_max +
-    characters_row_end.trusted_bytes.len;
+    access_size_max + characters_row_end.trusted_bytes.len;
 
 pub const characters_page_size_max: u32 = characters_start.trusted_bytes.len +
     @max(characters_sort_descending.trusted_bytes.len, characters_sort_ascending.trusted_bytes.len) +
     characters_list_start.trusted_bytes.len + users.characters_per_user_max * characters_row_size_max +
-    characters_list_end.trusted_bytes.len + characters_end.trusted_bytes.len;
+    characters_list_end.trusted_bytes.len + features_size_max +
+    @max(characters_add_plain.trusted_bytes.len, characters_add_start.trusted_bytes.len + characters_add_end.trusted_bytes.len +
+        " value=\"\"".len + character_digits_max) + characters_end.trusted_bytes.len;
 
 comptime {
     // The main's row, which has no heading of its own, is never longer than an alt's.
@@ -294,11 +413,17 @@ comptime {
 /// every other with buttons that make it the main or remove it, each with a form that sets
 /// its label, the rows after the main under a heading per label group, every name and
 /// label escaped, with a link that sorts the other way.
-fn renderCharacters(buffer: []u8, rows: []const users.Listed, descending: bool) html.render.Error![]const u8 {
+fn renderCharacters(buffer: []u8, rows: []const users.Listed, chosen: features.Set, descending: bool) html.render.Error![]const u8 {
     assert(buffer.len == characters_page_size_max);
     assert(rows.len <= users.characters_per_user_max);
+    assert(chosen & ~features.known == 0);
     var writer: html.Writer = .init(buffer);
     try writer.raw(characters_start);
+    try writer.raw(features_start);
+    inline for (features.all, feature_lines) |feature, pair| {
+        if (chosen & (@as(features.Set, 1) << feature.id) != 0) try writer.raw(pair[1]) else try writer.raw(pair[0]);
+    }
+    try writer.raw(features_end);
     if (descending) try writer.raw(characters_sort_ascending) else try writer.raw(characters_sort_descending);
     if (rows.len == 0) {
         try writer.raw(characters_none);
@@ -307,9 +432,17 @@ fn renderCharacters(buffer: []u8, rows: []const users.Listed, descending: bool) 
         for (rows, 0..) |*row, at| {
             const previous: ?*const users.Listed = if (at == 0 or rows[at - 1].main) null else &rows[at - 1];
             if (!row.main) try renderGroup(&writer, row, previous);
-            try renderRow(&writer, row);
+            try renderRow(&writer, row, chosen);
         }
         try writer.raw(characters_list_end);
+    }
+    var digits: [character_digits_max]u8 = undefined;
+    if (chosen == 0) {
+        try writer.raw(characters_add_plain);
+    } else {
+        try writer.raw(characters_add_start);
+        try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{chosen}) catch unreachable);
+        try writer.raw(characters_add_end);
     }
     try writer.raw(characters_end);
     const written = writer.written();
@@ -334,7 +467,7 @@ fn renderGroup(writer: *html.Writer, row: *const users.Listed, previous: ?*const
 
 /// Writes one row of the characters page: the main marked, or an alt with its buttons;
 /// either with its label's form.
-fn renderRow(writer: *html.Writer, row: *const users.Listed) html.render.Error!void {
+fn renderRow(writer: *html.Writer, row: *const users.Listed, chosen: features.Set) html.render.Error!void {
     assert(row.id > 0 and row.id <= std.math.maxInt(i64));
     assert(row.name_len > 0);
     var digits: [character_digits_max]u8 = undefined;
@@ -359,7 +492,35 @@ fn renderRow(writer: *html.Writer, row: *const users.Listed) html.render.Error!v
     try writer.raw(characters_label_middle);
     try writer.attribute("value", row.label.slice());
     try writer.raw(characters_label_end);
+    try renderAccess(writer, row, chosen, id);
     try writer.raw(characters_row_end);
+}
+
+/// Writes which chosen features a character has and which need a grant, a Grant button
+/// when any does (the add-a-character login, asking for every chosen feature's scopes),
+/// and a Remove access button when it holds a token.
+fn renderAccess(writer: *html.Writer, row: *const users.Listed, chosen: features.Set, id: []const u8) html.render.Error!void {
+    assert(chosen & ~features.known == 0);
+    assert(row.scopes & ~scopes.known == 0);
+    const has = features.covered(chosen, row.scopes);
+    for (features.all) |feature| {
+        const bit = @as(features.Set, 1) << feature.id;
+        if (chosen & bit == 0) continue;
+        try writer.raw(access_start);
+        try writer.text(feature.name);
+        if (has & bit != 0) try writer.raw(access_granted_end) else try writer.raw(access_needed_end);
+    }
+    if (has != chosen) {
+        var digits: [character_digits_max]u8 = undefined;
+        try writer.raw(access_grant_start);
+        try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{chosen}) catch unreachable);
+        try writer.raw(access_grant_end);
+    }
+    if (row.scopes != 0) {
+        try writer.raw(access_remove_start);
+        try writer.attribute("value", id);
+        try writer.raw(access_remove_end);
+    }
 }
 
 test "login: the longest labels write within the page's bound for one" {
