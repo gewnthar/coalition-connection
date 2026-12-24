@@ -495,12 +495,18 @@ const privacy_page = html.markup(
     \\<li>If this site sends email: which emails you want at your confirmed address, messages from leadership and
     \\alerts, each off until you turn it on. A message about one of them that is still waiting when you turn it off
     \\is dropped unsent. Removing your address turns both off.</li>
+    \\<li>If this site sends email and you ticked messages from leadership: admins with the inactivity permission
+    \\can send you a check-in when you haven't been seen here or in the game for at least 14 days. It names your
+    \\main and how long since you were seen, and links to log in and to set a leave. They never see your address:
+    \\the list says only whether you can be emailed. At most one every 14 days, none while a leave of yours hasn't
+    \\ended, and at most 100 a day from one admin. Each one is written in the audit log with who sent it and to
+    \\whom, and the time is kept as your last check-in.</li>
     \\<li>While you are logged in: a session, holding your account's number and your main's name, which ends
     \\7 days after you log in or when you log out.</li>
     \\<li>An audit log: an entry each time an admin opens your page, the do-not-kick list, the availability
     \\overview or the list of who hasn't been seen (naming the days and the page it shows); each time you join or leave a group, a request of yours is approved or refused, or an admin adds
     \\you, removes you or changes whether you lead; each time your contact address is confirmed, changed or
-    \\removed; each time you turn one of your email choices on or off, on your account page or by its link,
+    \\removed; each time an admin sends you a check-in; each time you turn one of your email choices on or off, on your account page or by its link,
     \\naming which (removing your address turns both off under its own entry); each time you tick or untick a
     \\feature, naming it; and each time a token is kept for one of your characters, naming the character and the
     \\features it covers, or you remove a character's access, naming the character and the features its token

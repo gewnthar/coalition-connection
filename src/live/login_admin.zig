@@ -24,6 +24,12 @@
 //!   `days=14|30|60|90` and `page=N`; any other value of either is answered 400, once the
 //!   session and the permission are checked.
 //!
+//!   `/admin/inactive/checkin` is its check-in form (admin/checkin.zig), posted from the
+//!   list with its filter and page, and a person or none for everyone on it who can get
+//!   one. Refused unless the Origin is the site's, and 404 with email off. One view slot
+//!   holds the job from the read of who can get one, through each check-in sealed here and
+//!   queued, to the page that says how they went.
+//!
 //!   `/admin/users` lists the people (core 57, admin/user_pages.zig): one page of them by
 //!   their main's name, found by the start of any of their characters' names (`?name=`),
 //!   with `?page=N`; `/admin/user?id=N` is one person's page, whose audit entry naming them

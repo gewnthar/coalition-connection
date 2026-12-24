@@ -23,8 +23,8 @@
 //!   error.
 //!
 //!   It does no I/O and imports nothing but std and its own files beside it, one of
-//!   answers per area (stand_in_login.zig, stand_in_account.zig, stand_in_contact.zig and
-//!   stand_in_groups.zig), so a build tool can take this file as a module's root alone.
+//!   answers per area (stand_in_login.zig, stand_in_account.zig, stand_in_contact.zig,
+//!   stand_in_checkin.zig and stand_in_groups.zig), so a build tool can take this file as a module's root alone.
 //!   The schema's version is the caller's, so every connection to one stand-in database
 //!   shares it.
 //!
