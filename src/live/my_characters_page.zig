@@ -654,6 +654,9 @@ test "my characters page: each part says why it is missing, in order" {
     try testing.expectEqual(Status.not_ticked, status(&mine, .skills, false, true, now));
     testMine(&mine, 1, "Ann", now - 600);
     try testing.expectEqual(Status{ .age = 600 }, status(&mine, .ship, true, false, now));
+    // Refused after an earlier read: the refusal is told, not the old read's age.
+    mine.stored[@backingInt(Part.ship)].refused = true;
+    try testing.expectEqual(Status.refused, status(&mine, .ship, true, false, now));
     try testing.expect(anyDue(&mine, true, now));
     try testing.expect(!anyDue(&mine, false, now));
     testMine(&mine, 1, "Ann", now - 30);
