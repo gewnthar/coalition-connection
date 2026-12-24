@@ -46,6 +46,8 @@ pub const http_request = @import("http_request.zig");
 pub const http_response = @import("http_response.zig");
 pub const login = @import("login.zig");
 pub const leave_form = @import("leave_form.zig");
+/// The account page's form, for fuzz/account_form.zig.
+pub const account_page = @import("account_page.zig");
 pub const contact_page = @import("contact_page.zig");
 pub const group_list = @import("group_list.zig");
 pub const groups_page = @import("groups_page.zig");
