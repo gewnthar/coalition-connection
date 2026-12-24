@@ -1,0 +1,146 @@
+-- Fills an empty database, at the newest schema, to the size the app is meant for: 25,000
+-- people and 75,000 characters (twenty people with 50 each), skills, a queue and state for
+-- a third of the characters, and every other table in proportion. Every name, ID, token
+-- and address is made up: the IDs sit in ranges EVE uses, the sealed bytes are zeros and
+-- no key opens them. tools/speed_plans.zig prints a check after it that fails on any table
+-- left without rows, unless that table is on its list with a reason.
+--
+-- Usage: psql -v ON_ERROR_STOP=1 -f tools/speed_seed.sql (after the schema).
+
+BEGIN;
+
+-- People first, without mains: a main names one of the person's own characters.
+INSERT INTO users (id, created_at, timezone, availability, last_login_at, last_checkin_at, checkins_day, checkins)
+OVERRIDING SYSTEM VALUE
+SELECT u,
+    now() - (u % 900) * interval '1 day',
+    CASE WHEN u % 3 = 0 THEN 'Europe/London' WHEN u % 3 = 1 THEN 'America/New_York' END,
+    CASE WHEN u % 5 = 0 THEN 'd 1800-2200' END,
+    CASE WHEN u % 10 <> 0 THEN now() - (u % 120) * interval '1 day' END,
+    CASE WHEN u % 50 = 0 THEN now() - (u % 40) * interval '1 day' END,
+    CASE WHEN u % 50 = 0 THEN current_date END,
+    CASE WHEN u % 50 = 0 THEN 1 ELSE 0 END
+FROM generate_series(1, 25000) AS u;
+SELECT setval(pg_get_serial_sequence('users', 'id'), 25000);
+
+-- 1,000 on leave, each for two weeks.
+UPDATE users SET leave_start = now() - interval '3 days', leave_end = now() + interval '11 days',
+    leave_note = 'Away for a while'
+WHERE id % 25 = 0;
+
+-- Characters 1 to 1,000 belong to people 1 to 20, fifty each; the other 74,000 go round
+-- people 21 to 25,000, two or three each.
+INSERT INTO characters (character_id, user_id, owner_hash, name, label, corporation_id, alliance_id,
+    affiliation_changed_at, affiliation_due_at)
+SELECT 90000000 + c,
+    CASE WHEN c <= 1000 THEN 1 + (c - 1) / 50 ELSE 21 + (c - 1001) % 24980 END,
+    'owner-' || c,
+    'Pilot ' || c,
+    CASE WHEN c % 7 = 0 THEN 'alt ' || (c % 13) END,
+    98000000 + c % 500,
+    CASE WHEN c % 4 <> 0 THEN 99000000 + c % 50 END,
+    now() - (c % 300) * interval '1 day',
+    now() + (c % 86400) * interval '1 second'
+FROM generate_series(1, 75000) AS c;
+
+UPDATE users AS u SET main_character_id = first.character_id
+FROM (SELECT user_id, min(character_id) AS character_id FROM characters GROUP BY user_id) AS first
+WHERE first.user_id = u.id;
+
+-- Both features ticked by two people in three, the first by everyone else but one in ten.
+INSERT INTO user_features (user_id, feature)
+SELECT u, f FROM generate_series(1, 25000) AS u, generate_series(1, 2) AS f
+WHERE (u % 3 <> 0) OR (f = 1 AND u % 10 <> 0);
+
+-- A token for every character, under one made-up key.
+INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext, scopes)
+SELECT 90000000 + c, 1, 1, decode(repeat('00', 24), 'hex'), decode(repeat('00', 16), 'hex'),
+    decode(repeat('00', 300), 'hex'), 2047
+FROM generate_series(1, 75000) AS c;
+
+-- Skills (50 each), a queue (10 each) and state for every third character.
+INSERT INTO character_skills (character_id, skill_id, trained_level, active_level, skill_points)
+SELECT 90000000 + c, 3300 + s, s % 6, s % 6, s * 1000
+FROM generate_series(3, 75000, 3) AS c, generate_series(1, 50) AS s;
+
+INSERT INTO character_queue (character_id, position, skill_id, level, starts_at, finishes_at)
+SELECT 90000000 + c, p, 3400 + p, 1 + p % 5, now() + p * interval '1 day', now() + (p + 1) * interval '1 day'
+FROM generate_series(3, 75000, 3) AS c, generate_series(0, 9) AS p;
+
+INSERT INTO character_state (character_id, total_sp, unallocated_sp, system_id, station_id, ship_type_id,
+    ship_name, wallet_cents)
+SELECT 90000000 + c, 50000000 + c, c % 1000, 30000000 + c % 5000, 60000000 + c % 400, 580 + c % 100,
+    'Ship ' || c, c * 100
+FROM generate_series(3, 75000, 3) AS c;
+
+INSERT INTO character_online (character_id, seen_at, due_at)
+SELECT 90000000 + c, now() - (c % 60) * interval '1 day', now() + (c % 86400) * interval '1 second'
+FROM generate_series(3, 75000, 3) AS c
+ON CONFLICT (character_id) DO UPDATE SET seen_at = EXCLUDED.seen_at, due_at = EXCLUDED.due_at;
+
+-- What ESI last answered: every route but the journal, for every third character.
+INSERT INTO esi_reads (route, subject, page, etag, expires_at, last_modified, pages, read_at)
+SELECT r, 90000000 + c, 0, '"etag-' || c || '"', now() + (c % 3600) * interval '1 second', now(), 1, now()
+FROM generate_series(3, 75000, 3) AS c, generate_series(0, 5) AS r
+ON CONFLICT (route, subject, page) DO NOTHING;
+
+-- Names for every ID the characters hold, a few already due.
+INSERT INTO eve_names (id, category, name, read_at, due_at)
+SELECT id, category, category || ' ' || id, now(), now() + (id % 30) * interval '1 day' - interval '2 days'
+FROM (
+    SELECT 98000000 + n AS id, 'corporation' AS category FROM generate_series(0, 499) AS n
+    UNION ALL SELECT 99000000 + n, 'alliance' FROM generate_series(0, 49) AS n
+    UNION ALL SELECT 3300 + n, 'inventory_type' FROM generate_series(1, 50) AS n
+    UNION ALL SELECT 3400 + n, 'inventory_type' FROM generate_series(0, 9) AS n
+    UNION ALL SELECT 580 + n, 'inventory_type' FROM generate_series(0, 99) AS n
+    UNION ALL SELECT 30000000 + n, 'solar_system' FROM generate_series(0, 4999) AS n
+    UNION ALL SELECT 60000000 + n, 'station' FROM generate_series(0, 399) AS n
+) AS ids
+ON CONFLICT (id) DO NOTHING;
+
+-- 200 groups; everyone in three, and one person in five asking to join a fourth.
+INSERT INTO groups (id, name, description, kind) OVERRIDING SYSTEM VALUE
+SELECT g, 'Group ' || g, 'A made-up group',
+    CASE WHEN g % 3 = 0 THEN 'open' WHEN g % 3 = 1 THEN 'request' ELSE 'hidden' END
+FROM generate_series(1, 200) AS g;
+SELECT setval(pg_get_serial_sequence('groups', 'id'), 200);
+
+INSERT INTO group_members (group_id, user_id, leader)
+SELECT 1 + (u + o) % 200, u, u % 100 = o
+FROM generate_series(1, 25000) AS u, (VALUES (0), (7), (13)) AS offsets(o);
+
+INSERT INTO group_requests (group_id, user_id, note)
+SELECT 1 + (u + 100) % 200, u, 'Please'
+FROM generate_series(5, 25000, 5) AS u;
+
+-- A confirmed address for half the people, a pending one for one in twenty.
+INSERT INTO contact_addresses (user_id, confirmed_version, confirmed_key_id, confirmed_nonce, confirmed_tag,
+    confirmed_ciphertext, confirmations_day, confirmations, leadership, alerts)
+SELECT u, 1, 1, decode(repeat('00', 24), 'hex'), decode(repeat('00', 16), 'hex'), decode(repeat('00', 40), 'hex'),
+    current_date, 1, u % 4 = 0, u % 8 = 0
+FROM generate_series(2, 25000, 2) AS u;
+
+INSERT INTO contact_addresses (user_id, pending_version, pending_key_id, pending_nonce, pending_tag,
+    pending_ciphertext, pending_token_hash, pending_ends_at, confirmations_day, confirmations)
+SELECT u, 1, 1, decode(repeat('00', 24), 'hex'), decode(repeat('00', 16), 'hex'), decode(repeat('00', 40), 'hex'),
+    decode(repeat('00', 32), 'hex'), now() + interval '1 day', current_date, 1
+FROM generate_series(1, 25000, 20) AS u;
+
+-- Mail: a day's counts for one person in five, and a short queue.
+INSERT INTO mail_days (day, user_id, count)
+SELECT current_date - d, u, 1 FROM generate_series(10, 25000, 5) AS u, generate_series(0, 1) AS d;
+
+INSERT INTO mail_queue (user_id, kind, next_try_at, version, key_id, nonce, tag, ciphertext, topic)
+SELECT u, 1, now() + (u % 600) * interval '1 second', 1, 1, decode(repeat('00', 24), 'hex'),
+    decode(repeat('00', 16), 'hex'), decode(repeat('00', 400), 'hex'), u % 3
+FROM generate_series(4, 25000, 25) AS u;
+
+-- Ten audit entries a person.
+INSERT INTO audit_log (at, actor_user_id, action, subject_user_id, detail)
+SELECT now() - (u % 400) * interval '1 day' - e * interval '1 hour', 1 + (u + e) % 25000,
+    CASE WHEN e % 2 = 0 THEN 'login' ELSE 'admin.inactive_view' END, u, 'entry ' || e
+FROM generate_series(1, 25000) AS u, generate_series(1, 10) AS e;
+
+COMMIT;
+
+ANALYZE;

@@ -111,11 +111,13 @@ pub const schema_sql = std.fmt.comptimePrint(
 , .{ .route = route_number, .feature = feature_id, .stored = @backingInt(route.Route.wallet_journal) });
 
 /// Takes up to $1 due rows, longest due first, and moves each `due_s` on: each claimed
-/// character and its person. A row another claim holds is skipped.
+/// character and its person. A row another claim holds is skipped. The claimed IDs are
+/// gathered into an array first, so even the generic plan, which can't see $1, finds each
+/// row by its key rather than joining the whole table to them.
 pub const Claim = query.Statement(std.fmt.comptimePrint(
     "UPDATE character_online o SET due_at = now() + interval '{d} seconds' FROM characters c " ++
-        "WHERE c.character_id = o.character_id AND o.character_id IN (SELECT character_id FROM character_online " ++
-        "WHERE due_at <= now() ORDER BY due_at, character_id LIMIT $1 FOR UPDATE SKIP LOCKED) " ++
+        "WHERE c.character_id = o.character_id AND o.character_id = ANY (ARRAY(SELECT character_id FROM character_online " ++
+        "WHERE due_at <= now() ORDER BY due_at, character_id LIMIT $1 FOR UPDATE SKIP LOCKED)) " ++
         "RETURNING o.character_id, c.user_id",
     .{due_s},
 ), &.{.int8}, &.{ .int8, .int8 });

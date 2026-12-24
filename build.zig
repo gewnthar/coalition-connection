@@ -43,11 +43,13 @@ pub fn build(b: *std.Build) void {
     addRunners(b, root, target, optimize, seed);
     addStartupTrip(b, target, test_step);
     addRules(b, test_step);
+    addSpeedPlans(b, root, target, optimize, test_step);
     // The unit tests, the server's tests and its two starts (one per I/O type), one run per
     // refused server command line, the range generator's tests and its three runs, one per
-    // trip case and one per bad argument list, and the rules check's tests and its run.
+    // trip case and one per bad argument list, the rules check's tests and its run, and the
+    // speed plans' tests and their check that the statement list is complete.
     assert(test_step.dependencies.items.len ==
-        4 + server_refusals.len + 4 + trip.cases.len + trip.bad_arguments.len + 2);
+        4 + server_refusals.len + 4 + trip.cases.len + trip.bad_arguments.len + 2 + 2);
 }
 
 /// A command line the server must refuse, what it must log and the status it must exit with.
@@ -333,6 +335,45 @@ fn addStartupTrip(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *s
         test_step.dependOn(&run.step);
     }
     assert(test_step.dependencies.items.len == dependencies_before + trip.cases.len + trip.bad_arguments.len);
+}
+
+/// The speed test's query plans (tools/speed_plans.zig). `zig build speed-sql -- <mode>`
+/// prints the schema or the statements to explain, or checks what psql printed for them
+/// (tools/speed_plans.sh runs all of it on a real Postgres). `zig build test` runs its tests
+/// and checks its statement list against the tree, which must pass silently. Never installed.
+fn addSpeedPlans(
+    b: *std.Build,
+    root: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    test_step: *std.Build.Step,
+) void {
+    const dependencies_before = test_step.dependencies.items.len;
+    const steps_before = b.top_level_steps.count();
+    const module = b.createModule(.{
+        .root_source_file = b.path("tools/speed_plans.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "coalition_connection", .module = root }},
+    });
+    const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = module }));
+    test_step.dependOn(&run_tests.step);
+    const exe = b.addExecutable(.{ .name = "speed_plans", .root_module = module });
+    const complete = b.addRunArtifact(exe);
+    complete.setName("speed_plans lists every statement");
+    complete.addArg("complete");
+    complete.addDirectoryArg2(b.path("."), .{});
+    complete.has_side_effects = true;
+    complete.expectExitCode(0);
+    complete.expectStdErrEqual("");
+    test_step.dependOn(&complete.step);
+    const step = b.step("speed-sql", "Print the speed test's schema or plans, or check psql's output (-- schema | plans | check <file>)");
+    const shown = b.addRunArtifact(exe);
+    shown.addPassthruArgs();
+    shown.has_side_effects = true;
+    step.dependOn(&shown.step);
+    assert(test_step.dependencies.items.len == dependencies_before + 2);
+    assert(b.top_level_steps.count() == steps_before + 1);
 }
 
 /// The code rules check (tools/rules_check.zig), run on the repository by `zig build rules`.
