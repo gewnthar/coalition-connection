@@ -184,6 +184,9 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
             switch (self.phase) {
                 .latest, .release => self.onIndex(now),
                 .table => {
+                    // A whole body hands its last batch over before the stream ends.
+                    if (self.stream.head.status != 200) return self.fail("a table's status isn't 200", now);
+                    assert(self.last_sent or self.stream.batch() != null);
                     self.stream_ended = true;
                     self.tableEnded(now);
                 },
@@ -547,6 +550,19 @@ test "loader: a redirect outside /tranquility/ or a failed store fails the look"
     try testing.expectEqual(Phase.idle, h.loader.phase);
     try testing.expectEqual(@as(u64, 1), h.loader.counts.failures);
     try testing.expectEqual(@as(u64, 0), h.loader.counts.tables_loaded);
+}
+
+test "loader: a table whose status isn't 200 fails the look" {
+    const h = &harness;
+    h.* = .{};
+    h.loader.init(&h.out, &h.job, &h.stream, 1);
+    try lookToVersions(h, first_wait_ns + 1, "");
+    h.out.answer(reply("HTTP/1.1 404 Not Found", "gone"));
+    h.loader.tick(first_wait_ns + 1);
+    h.loader.checkInvariants();
+    try testing.expectEqual(Phase.idle, h.loader.phase);
+    try testing.expectEqual(@as(u64, 1), h.loader.counts.failures);
+    try testing.expectEqual(@as(u32, 0), h.job.rows);
 }
 
 test "loader: baseOf keeps a directory and cuts a file" {
