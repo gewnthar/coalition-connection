@@ -65,6 +65,7 @@ const http_response = @import("http_response.zig");
 const outgoing_type = @import("outgoing.zig");
 const esi_queue = @import("../esi/queue.zig");
 const authorize = @import("../sso/authorize.zig");
+const scopes = @import("../sso/scopes.zig");
 const keys = @import("../sso/keys.zig");
 const jwt = @import("../sso/jwt.zig");
 const token_endpoint = @import("../sso/token_endpoint.zig");
@@ -364,6 +365,8 @@ pub const Wait = struct {
     clear_session: bool = false,
     /// The characters page lists the rest Z to A.
     descending: bool = false,
+    /// A login: the features whose scopes it asks EVE for (users/features.zig).
+    features: u64 = 0,
     /// The characters page: the list slot it holds once its job ended, until released.
     listing: ?u8 = null,
     /// A choice of main, a removal or a label: the character it names. A groups form that
@@ -660,13 +663,15 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             return result;
         }
 
-        /// Checks that a redirect to EVE can be written: the scopes are the code's own, and
-        /// `response` writes every redirect with them.
+        /// Checks that a redirect to EVE can be written with every scope the code knows:
+        /// `response` writes every redirect with some of them.
         fn checkRedirect(settings: *const Settings, buffer: *[constants.sso_authorize_url_size_max]u8) void {
             assert(settings.callback_path.len > 1);
             const state: Token = @splat('A');
             const verifier: Token = @splat('B');
-            const checked = authorize.urlFor(&settings.sso, settings.scopes, &state, &verifier, buffer);
+            var names: [scopes.all.len][]const u8 = undefined;
+            const all = scopes.names(scopes.known, &names);
+            const checked = authorize.urlFor(&settings.sso, all, &state, &verifier, buffer);
             assert(if (checked) |_| true else |_| false);
         }
 
@@ -858,7 +863,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (!methodAllowed(route, request.method)) {
                 self.settle(wait, .not_allowed);
             } else switch (route) {
-                .login => login_callback.startLogin(self, index, now),
+                .login => login_callback.startLogin(self, index, request, now),
                 .callback => login_callback.startCallback(self, index, request, now),
                 .home => login_callback.startHome(self, index, request, now),
                 .logout => login_callback.startLogout(self, index, request, now),

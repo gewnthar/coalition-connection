@@ -12,6 +12,7 @@ const login_type = @import("login.zig");
 const world_type = @import("login_world.zig");
 const keys = @import("../sso/keys.zig");
 const authorize = @import("../sso/authorize.zig");
+const scopes = @import("../sso/scopes.zig");
 const vectors = @import("../sso/jwt_vectors.zig");
 const session = @import("../sessions/session.zig");
 const login_wait = @import("../sessions/login_wait.zig");
@@ -188,6 +189,31 @@ pub const Fixture = struct {
         return true;
     }
 };
+
+test "login: /login?features= asks EVE for the chosen features' scopes, and refuses an unknown set" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    try testing.expectEqual(http_response.Status.found, try f.ask(0, "GET /login?features=2 HTTP/1.1\r\nHost: a\r\n\r\n"));
+    const state = f.field("Set-Cookie: __Host-login=").?[0..login_wait.token_len].*;
+    const verifier = f.world.valueOf(&login_wait.keyFor(&state)).?[0..login_wait.token_len].*;
+    var names: [scopes.all.len][]const u8 = undefined;
+    var url: [constants.sso_authorize_url_size_max]u8 = undefined;
+    try testing.expectEqualStrings(
+        try authorize.urlFor(&f.login.settings.sso, scopes.names(scopes.known, &names), &state, &verifier, &url),
+        f.field("Location: ").?,
+    );
+    try testing.expect(std.mem.find(u8, f.field("Location: ").?, "esi-wallet.read_character_wallet.v1") != null);
+    // No feature asks for no scope, as a plain login does.
+    try testing.expectEqual(http_response.Status.found, try f.ask(1, "GET /login?features=0 HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expect(std.mem.find(u8, f.field("Location: ").?, "scope=") == null);
+    const refused = [_][]const u8{ "1", "4", "-2", "x", "", "99999999999999999999", "2&features=2" };
+    for (refused) |set| {
+        var buffer: [128]u8 = undefined;
+        const request = try std.fmt.bufPrint(&buffer, "GET /login?features={s} HTTP/1.1\r\nHost: a\r\n\r\n", .{set});
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(2, request));
+    }
+}
 
 test "login: /login redirects to EVE and the callback starts a session for the character" {
     var f: Fixture = undefined;
