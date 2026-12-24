@@ -6,18 +6,29 @@
 //! EVE client secret, the Valkey and Postgres passwords and the CA bundle and start the
 //! outgoing workers (`Outbound`), size memory through the startup allocator (the connection
 //! table, the local listener, the I/O type, the server loop's buffers, the Valkey driver,
-//! the login routes and the Postgres driver), end startup, bring the database's schema to
-//! the binary's version, check the listener, say it is ready, then serve until a stop
-//! signal, and stop in order.
+//! the login routes and the Postgres driver), end startup, check the database's schema and
+//! its own role, check the listener, say it is ready, then serve until a stop signal, and
+//! stop in order.
 //!
-//! Schema: before it serves, the server runs the migrator (src/pg/migrate.zig) as a job on
+//! Schema: before it serves, the server checks the schema (src/pg/roles.zig) as a job on
 //! the Postgres driver, signing in at 127.0.0.1 on the config's `postgres_port` as the
-//! `postgres_username` role with the password from `postgres_password_file`. A job the
-//! driver couldn't run (Postgres down, restarting, or slow) is tried again, until
-//! `postgres_migration_wait_ns` has passed; then it exits with `MigrationTimedOut`. A
-//! migration that fails (a newer schema, a step Postgres refused) exits at once with the
-//! migrator's error. A stop signal meanwhile stops it cleanly, without serving. The
-//! driver's connections then stay with the loop for the requests that query it.
+//! `postgres_username` role with the password from `postgres_password_file`. It waits for
+//! exactly its own version, checking again every `postgres_schema_retry_ns` while the
+//! schema is older or missing, and tries a job the driver couldn't run (Postgres down,
+//! restarting, or slow) again, until `postgres_migration_wait_ns` has passed; then it
+//! exits with `MigrationTimedOut`. A newer schema, or a role that owns `audit_log` or may
+//! update, delete or truncate it, exits at once with the error that names it. A stop
+//! signal meanwhile stops it cleanly, without serving. The driver's connections then stay
+//! with the loop for the requests that query it.
+//!
+//! Migrate: `coalition-connection migrate <config file> <owner password file>` reads the
+//! same config, then signs in as `postgres_owner_username` with the password in the file
+//! its command line names, runs the migrator (src/pg/migrate.zig) until the schema is the
+//! binary's, grants the app's role what it uses (src/pg/roles.zig), logs one line and
+//! exits 0. It runs on epoll, retries and gives up as the server's check does, and exits 1
+//! with the migrator's or the grants' error when Postgres refuses either, or on a stop
+//! signal. The migrate unit runs it before the server's unit starts; the server's
+//! container never gets the owner's password.
 //!
 //! Login: the loop serves `/login` and EVE's callback (src/live/login.zig) with the config's
 //! client ID and callback URL, the secret from its file, Valkey at the pod's 127.0.0.1:6379
@@ -26,8 +37,9 @@
 //! that can't be read, stops startup with a line naming the file.
 //!
 //! Inputs: the path of the config file, which src/config.zig reads and checks, after one
-//! optional option: `coalition-connection [--io=epoll] <config file>`. `--io=epoll` is the
-//! only option; a path starting with `-` is refused rather than read as one. SIGTERM (what a
+//! optional option: `coalition-connection [--io=epoll] <config file>`, or the migrate
+//! command above. `--io=epoll` is the only option and `migrate` the only command word; a
+//! path starting with `-` is refused rather than read as one. SIGTERM (what a
 //! supervisor such as systemd or Podman sends) or SIGINT (Ctrl-C) stops it.
 //!
 //! Outputs: one line on stdout, `coalition-connection <version>`, once the listener is open
@@ -238,25 +250,40 @@ pub const ServeError = cc.io.listener.OpenError || cc.io.real.InitError || cc.io
 
 pub const MigrationError = error{
     /// The schema didn't reach the binary's version within `postgres_migration_wait_ns`:
-    /// Postgres stayed unreachable, refused the login, or never answered in time.
+    /// Postgres stayed unreachable, refused the login, or never answered in time, or the
+    /// migrate command never ran.
     MigrationTimedOut,
     /// The token check didn't finish within `postgres_migration_wait_ns`, for the same
     /// reasons.
     TokenCheckTimedOut,
-} || cc.pg.migrate.Error || cc.tokens.check.Error || cc.tokens.seal.SealError;
+    /// A stop signal came before the migrate command had migrated and granted.
+    MigrationStopped,
+} || cc.pg.migrate.Error || cc.pg.roles.Error || cc.tokens.check.Error || cc.tokens.seal.SealError;
 
 /// Which I/O type the server runs on: `automatic` sets up the ring and falls back to epoll
 /// only when the kernel refuses it; `epoll` (`--io=epoll`) skips the ring.
 pub const IoChoice = enum { automatic, epoll };
 
-/// The command line, read by `command`.
+/// What the program does: serve, or bring the schema to the binary's version and grant
+/// the app's role what it uses (`migrate`).
+pub const Mode = enum { serve, migrate };
+
+/// The command line, read by `command`. `owner_password_path` is set for `migrate` alone.
 pub const Command = struct {
     config_path: [:0]const u8,
     io: IoChoice,
+    mode: Mode = .serve,
+    owner_password_path: ?[:0]const u8 = null,
 };
 
 /// The one option, before the config path.
 const option_epoll = "--io=epoll";
+
+/// The one command word, before the config path and the owner's password file.
+const word_migrate = "migrate";
+
+const usage_line = "usage: coalition-connection [" ++ option_epoll ++ "] <config file>, or coalition-connection " ++
+    word_migrate ++ " <config file> <owner password file>";
 
 pub const FileLimitError = error{
     /// close_range failed, so descriptors the process inherited may still take numbers
@@ -293,24 +320,30 @@ pub const FileLimitAction = union(enum) {
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     const parsed = command(init.args) catch |err| {
-        std.log.err("usage: coalition-connection [" ++ option_epoll ++ "] <config file> ({t})", .{err});
+        std.log.err(usage_line ++ " ({t})", .{err});
         return exit_usage;
     };
     assert(parsed.config_path.len > 0);
     assert(parsed.config_path.len <= config_path_max);
-    // run logs each error where it happens, with what it was doing.
-    run(parsed.config_path, cc.overflow_user.overflow_uid_path, parsed.io) catch return exit_failure;
+    // Each logs each error where it happens, with what it was doing.
+    switch (parsed.mode) {
+        .serve => run(parsed.config_path, cc.overflow_user.overflow_uid_path, parsed.io) catch return exit_failure,
+        .migrate => runMigrate(parsed.config_path, parsed.owner_password_path.?, cc.overflow_user.overflow_uid_path) catch
+            return exit_failure,
+    }
     return exit_success;
 }
 
 /// The command line: the config file's path, the last argument, after `--io=epoll` or
-/// nothing.
+/// nothing; or `migrate`, the config file's path and the owner's password file's.
 fn command(arguments: std.process.Args) UsageError!Command {
     const vector = arguments.vector;
-    if (vector.len != 2 and vector.len != 3) return error.ArgumentCount;
+    if (vector.len < 2 or vector.len > 4) return error.ArgumentCount;
+    if (isWord(vector[1], word_migrate)) return commandMigrate(vector);
+    if (vector.len == 4) return error.ArgumentCount;
     var io: IoChoice = .automatic;
     if (vector.len == 3) {
-        if (!isOptionEpoll(vector[1])) return error.OptionUnknown;
+        if (!isWord(vector[1], option_epoll)) return error.OptionUnknown;
         io = .epoll;
     }
     const path = try configPath(vector[vector.len - 1]);
@@ -320,16 +353,29 @@ fn command(arguments: std.process.Args) UsageError!Command {
     return .{ .config_path = path, .io = io };
 }
 
-/// Whether `argument` is exactly `--io=epoll`. The scan for its end reads at most
-/// `option_epoll.len + 1` bytes, all inside the argument, since it stops at the first NUL.
-fn isOptionEpoll(argument: [*:0]const u8) bool {
+/// `migrate <config file> <owner password file>`: both paths are checked as the config's
+/// is. The migrate command runs on epoll: it opens one connection, once, and epoll runs
+/// wherever the ring does.
+fn commandMigrate(vector: []const [*:0]const u8) UsageError!Command {
+    assert(vector.len >= 2 and isWord(vector[1], word_migrate));
+    if (vector.len != 4) return error.ArgumentCount;
+    const path = try configPath(vector[2]);
+    const owner = try configPath(vector[3]);
+    assert(path.ptr == vector[2] and owner.ptr == vector[3]);
+    return .{ .config_path = path, .io = .epoll, .mode = .migrate, .owner_password_path = owner };
+}
+
+/// Whether `argument` is exactly `word`. The scan for its end reads at most
+/// `word.len + 1` bytes, all inside the argument, since it stops at the first NUL.
+fn isWord(argument: [*:0]const u8, comptime word: []const u8) bool {
+    comptime assert(word.len > 0);
     var len: u32 = 0;
-    while (len <= option_epoll.len and argument[len] != 0) : (len += 1) {}
-    assert(len <= option_epoll.len + 1);
-    if (len != option_epoll.len) return false;
-    const word = argument[0..len];
-    assert(word.len == option_epoll.len);
-    return std.mem.eql(u8, word, option_epoll);
+    while (len <= word.len and argument[len] != 0) : (len += 1) {}
+    assert(len <= word.len + 1);
+    if (len != word.len) return false;
+    const taken = argument[0..len];
+    assert(taken.len == word.len);
+    return std.mem.eql(u8, taken, word);
 }
 
 /// The config file's path. The scan for the argument's end reads at most
@@ -418,6 +464,251 @@ fn serve(startup: *cc.StartupAllocator, config: *const cc.config.Config, io: IoC
         return err;
     };
     outbound.close();
+}
+
+/// The migrate command: startup in the same order as the server's (`prepare`), then the
+/// migrations and the grants (`Migrating`). `owner_password_path` names the owner role's
+/// password file, which only the migrate unit mounts.
+fn runMigrate(config_path: [:0]const u8, owner_password_path: [:0]const u8, overflow_uid_path: [:0]const u8) RunError!void {
+    assert(config_path.len > 0 and owner_password_path.len > 0);
+    assert(overflow_uid_path.len > 0);
+    // As the server: it holds a password, so no core dumps and no ptrace attach.
+    try cc.tokens.forbidCoreDumps();
+    var startup: cc.StartupAllocator = .init(std.heap.page_allocator, cc.constants.memory_budget_bytes);
+    assert(startup.allocationAllowed());
+    const config = try prepare(&startup, config_path, overflow_uid_path);
+    try Migrating.run(&startup, &config, owner_password_path);
+    assert(startup.bytes_live == 0);
+}
+
+/// The migrate command's one run, on epoll, in static memory: signs in as
+/// `postgres_owner_username` with the password from the file its command line names, runs
+/// the migrator until the schema is the binary's, then the grants (src/pg/roles.zig), and
+/// exits. A job the driver couldn't run is tried again until `postgres_migration_wait_ns`
+/// passes; one Postgres refused stops it at once. A stop signal stops it with
+/// `MigrationStopped`, so the server's unit, which requires this one, doesn't start.
+const Migrating = struct {
+    const Storage = cc.pg.driver.Driver(Epoll);
+    const Migrator = cc.pg.migrate.Migrator(&cc.pg.migrate.schema);
+    const Phase = enum { migrating, granting, done };
+
+    var instance: Migrating = undefined;
+
+    gpa: std.mem.Allocator,
+    table: Table,
+    io: Epoll,
+    storage: Storage,
+    migration: cc.pg.driver.MigrationExchange(Migrator),
+    grants: cc.pg.roles.GrantExchange,
+    phase: Phase,
+    password_bytes: [cc.secret_file.size_max]u8,
+
+    fn run(startup: *cc.StartupAllocator, config: *const cc.config.Config, owner_password_path: [:0]const u8) RunError!void {
+        assert(startup.allocationAllowed());
+        assert(owner_password_path.len > 0);
+        var stop: Stop = try .init();
+        defer stop.deinit();
+        const self = &instance;
+        try self.open(startup, config, owner_password_path);
+        startup.finishStartup();
+        assert(!startup.allocationAllowed());
+        const result = self.runJobs(&stop);
+        // The drain logs its own failure; the jobs' error, logged already, comes first.
+        const drained = self.drain(startup, &stop);
+        try result;
+        try drained;
+        std.log.info("Postgres: the schema is at version {d}, and " ++ cc.constants.postgres_username ++
+            " has its grants", .{Migrator.version_latest});
+    }
+
+    /// Reads the owner's password, then sets up a table of the pools' entries, epoll and a
+    /// driver of one connection, during startup. Logs the first failure, with everything
+    /// before it closed.
+    fn open(self: *Migrating, startup: *cc.StartupAllocator, config: *const cc.config.Config, path: [:0]const u8) ServeError!void {
+        assert(startup.allocationAllowed());
+        assert(path.len > 0);
+        self.gpa = startup.allocator();
+        self.phase = .migrating;
+        errdefer std.crypto.secureZero(u8, &self.password_bytes);
+        const password = cc.secret_file.read(path, &self.password_bytes) catch |err| {
+            std.log.err("Postgres owner password {s}: {t}", .{ path, err });
+            return err;
+        };
+        cc.pg.driver.checkPassword(password) catch |err| {
+            std.log.err("Postgres owner password {s}: {t}", .{ path, err });
+            return err;
+        };
+        const reserved = cc.constants.connection_table_reserved;
+        self.table = Table.initReserved(self.gpa, reserved + 1, reserved) catch |err| {
+            std.log.err("connection table of {d}: {t}", .{ reserved + 1, err });
+            return err;
+        };
+        errdefer self.table.deinit(self.gpa);
+        self.io.init(startup, &self.table, config.proxy_user) catch |err| {
+            std.log.err("epoll: {t}", .{err});
+            return err;
+        };
+        errdefer self.io.deinit();
+        self.storage = Storage.init(startup, &self.io, &self.table, .{
+            .address = cc.io.Address.ipv4(cc.constants.postgres_address_ipv4, config.postgres_port),
+            .user = cc.constants.postgres_owner_username,
+            .database = cc.constants.postgres_database,
+            .password = password,
+            .size = 1,
+        }) catch |err| {
+            std.log.err("Postgres driver: {t}", .{err});
+            return err;
+        };
+        assert(self.table.capacity() == reserved + 1);
+    }
+
+    /// Runs the migration, then the grants, each tried again while the driver can't run
+    /// it, until both are done, a stop signal comes, or the wait passes.
+    fn runJobs(self: *Migrating, signals: *Stop) MigrationError!void {
+        assert(self.phase == .migrating);
+        assert(self.io.inFlight() == 0);
+        const started = self.io.now();
+        var submitted = false;
+        var ticks: u64 = 0;
+        while (ticks < serve_ticks_max) : (ticks += 1) {
+            const now = self.io.now();
+            if (now - started > cc.constants.postgres_migration_wait_ns) return self.timedOut();
+            if (!submitted) {
+                self.submitPhase(now);
+                submitted = true;
+            }
+            const handled = self.pollStorage(now);
+            self.storage.tick(self.io.now());
+            if (self.storage.nextDone()) |done| {
+                submitted = false;
+                if (done.result) |_| {
+                    self.phase = if (self.phase == .migrating) .granting else .done;
+                    if (self.phase == .done) return;
+                } else |err| {
+                    // Postgres unreachable, slow or restarting: the next round tries again.
+                    if (err == error.ExchangeFailed) return self.failed();
+                }
+            }
+            switch (signals.requested(if (handled == 0) idle_wait_ns else 0)) {
+                .none => {},
+                .signal, .broken => {
+                    std.log.err("Postgres: stopped before the schema and grants were done: {t}", .{error.MigrationStopped});
+                    return error.MigrationStopped;
+                },
+            }
+        }
+        unreachable; // serve_ticks_max is never reached.
+    }
+
+    /// Submits the job for the phase afresh: the only job, so the line has room.
+    fn submitPhase(self: *Migrating, now: u64) void {
+        assert(self.phase != .done);
+        assert(self.storage.waitingCount() == 0);
+        if (self.phase == .migrating) {
+            self.migration = .{};
+            self.storage.submitTimed(0, self.migration.exchange(), now, cc.constants.postgres_migration_timeout_ns) catch unreachable;
+        } else {
+            self.grants = .{};
+            self.storage.submit(0, self.grants.exchange(), now) catch unreachable;
+        }
+    }
+
+    fn timedOut(self: *const Migrating) MigrationError {
+        assert(self.phase != .done);
+        assert(self.phase == .migrating or !self.grants.done);
+        const err = error.MigrationTimedOut;
+        const counts = self.storage.counts;
+        std.log.err("Postgres: the schema and grants weren't done within {d} s, at the {t} step (connect failures {d}, " ++
+            "login failures {d}, timeouts {d}, lost {d}): {t}", .{
+            cc.constants.postgres_migration_wait_ns / std.time.ns_per_s, self.phase,
+            counts.connect_failures,                                     counts.login_failures,
+            counts.timeouts,                                             counts.lost,
+            err,
+        });
+        return err;
+    }
+
+    fn failed(self: *const Migrating) MigrationError {
+        assert(self.phase != .done);
+        if (self.phase == .migrating) return migrationFailed(&self.migration);
+        const err = self.grants.failure.?;
+        assert(!self.grants.done);
+        if (self.grants.failed) |sqlstate| {
+            std.log.err("Postgres: grants refused with SQLSTATE {s}: {t}", .{ &sqlstate, err });
+        } else {
+            std.log.err("Postgres: grants: {t}", .{err});
+        }
+        return err;
+    }
+
+    /// Hands every completion epoll has to the driver, the only one with operations out.
+    fn pollStorage(self: *Migrating, now: u64) u32 {
+        assert(self.table.capacity() == cc.constants.connection_table_reserved + 1);
+        var completions: [cc.constants.server_completions_batch]cc.io.Completion = undefined;
+        var handled: u32 = 0;
+        var polls: u32 = 0;
+        while (polls < cc.live.server.polls_per_tick_max) : (polls += 1) {
+            const count = self.io.poll(&completions);
+            for (completions[0..count]) |completion| {
+                assert(Storage.owns(completion.id));
+                self.storage.onCompletion(completion, now);
+            }
+            handled += count;
+            if (count < completions.len) break;
+        }
+        assert(polls <= cc.live.server.polls_per_tick_max);
+        return handled;
+    }
+
+    /// Stops the driver, ticks it until its connection is back, then closes epoll and
+    /// frees everything, wiping the password. A drain that doesn't end in time leaves the
+    /// rest to the process's exit.
+    fn drain(self: *Migrating, startup: *cc.StartupAllocator, signals: *Stop) StopError!void {
+        assert(!startup.allocationAllowed());
+        assert(self.storage.waitingCount() <= 1);
+        self.storage.stop(self.io.now());
+        const started = self.io.now();
+        const bound = 2 * cc.constants.postgres_login_timeout_ns;
+        var ticks: u64 = 0;
+        while (!self.storage.finished() and ticks < serve_ticks_max) : (ticks += 1) {
+            if (self.io.now() - started > bound) {
+                const err = error.StopUnfinished;
+                std.log.err("Postgres: the connection still out {d} s after the migration: {t}", .{ bound / std.time.ns_per_s, err });
+                return err;
+            }
+            const handled = self.pollStorage(self.io.now());
+            self.storage.tick(self.io.now());
+            var taken: u32 = 0;
+            while (taken < cc.pg.driver.jobs_max) : (taken += 1) _ = self.storage.nextDone() orelse break;
+            // Signals only pace the wait here: the drain ends on its own.
+            if (signals.requested(if (handled == 0) idle_wait_ns else 0) == .broken) {
+                const pause: linux.timespec = .{ .sec = 0, .nsec = idle_wait_ns };
+                _ = linux.nanosleep(&pause, null);
+            }
+        }
+        assert(self.io.inFlight() == 0);
+        self.io.deinit();
+        startup.beginShutdown();
+        self.storage.deinit(self.gpa);
+        self.table.deinit(self.gpa);
+        std.crypto.secureZero(u8, &self.password_bytes);
+    }
+};
+
+/// Logs why a migration stopped, from what its job kept, and returns it.
+fn migrationFailed(job: anytype) MigrationError {
+    const err = job.failure.?;
+    assert(job.version == null);
+    // Only the migrator's read names a changed step, and then Postgres refused nothing.
+    assert(job.changed == null or job.sqlstate == null);
+    if (job.sqlstate) |sqlstate| {
+        std.log.err("Postgres: migration refused with SQLSTATE {s}: {t}", .{ &sqlstate, err });
+    } else if (job.changed) |version| {
+        std.log.err("Postgres: migration {d} differs from the one applied: {t}", .{ version, err });
+    } else {
+        std.log.err("Postgres: migration: {t}", .{err});
+    }
+    return err;
 }
 
 /// Serves on the I/O type `io` picks: on `automatic`, the ring, or epoll when the kernel
@@ -819,9 +1110,9 @@ fn Serving(comptime IO: type) type {
         /// The Valkey driver and the login routes, over `Outbound`'s pool.
         driver: Login.Driver,
         login: Login,
-        /// The Postgres driver, and the migration startup runs on it.
+        /// The Postgres driver, and the schema check startup runs on it.
         storage: Server.Storage,
-        migration: cc.pg.driver.MigrationExchange(Migrator),
+        schema_check: cc.pg.roles.CheckExchange(Migrator.version_latest),
         /// The token rows' check against the key file, run once the schema is migrated.
         token_check: cc.tokens.check.Job,
         /// The re-encrypt sweep, which submits jobs while serving beside the login's.
@@ -851,8 +1142,8 @@ fn Serving(comptime IO: type) type {
             // Only the Postgres driver has gone out yet, so on failure everything closes as
             // it is, once the Valkey driver, which has connected nothing, is stopped and
             // the Postgres driver has drained.
-            const stopped = self.migrate(stop) catch |err| {
-                // The migration's error is logged already; a drain that doesn't finish
+            const stopped = self.checkSchema(stop) catch |err| {
+                // The check's error is logged already; a drain that doesn't finish
                 // leaves the rest to the process's exit, as a stop that doesn't.
                 try self.closeUnserved(startup, stop);
                 return err;
@@ -1016,46 +1307,38 @@ fn Serving(comptime IO: type) type {
             }
         }
 
-        /// Runs the migrator on the Postgres driver until the schema is the binary's, trying
-        /// a job the driver couldn't run again until `postgres_migration_wait_ns` passes.
-        /// Returns whether a stop signal came first; logs a failure.
-        fn migrate(self: *Self, signals: *Stop) MigrationError!bool {
+        /// Checks the schema on the Postgres driver (src/pg/roles.zig) until it is exactly
+        /// the binary's, as the migrate unit leaves it, with the server's role kept apart
+        /// from the audit log. An older schema, or none yet, is checked again after
+        /// `postgres_schema_retry_ns`, and so is a job the driver couldn't run, until
+        /// `postgres_migration_wait_ns` passes. Returns whether a stop signal came first;
+        /// logs a failure.
+        fn checkSchema(self: *Self, signals: *Stop) MigrationError!bool {
             assert(self.server.ticks == 0);
             assert(self.io.inFlight() == 0);
             const started = self.io.now();
             var submitted = false;
+            var next_at = started;
             var ticks: u64 = 0;
             while (ticks < serve_ticks_max) : (ticks += 1) {
                 const now = self.io.now();
-                if (now - started > cc.constants.postgres_migration_wait_ns) {
-                    const err = error.MigrationTimedOut;
-                    // The driver's counts say why: no connect, no login, or no answer in time.
-                    const counts = self.storage.counts;
-                    std.log.err("Postgres: the schema didn't reach version {d} within {d} s (connect failures {d}, " ++
-                        "login failures {d}, timeouts {d}, lost {d}): {t}", .{
-                        Migrator.version_latest, cc.constants.postgres_migration_wait_ns / std.time.ns_per_s,
-                        counts.connect_failures, counts.login_failures,
-                        counts.timeouts,         counts.lost,
-                        err,
-                    });
-                    return err;
-                }
-                if (!submitted) {
-                    self.migration = .{};
+                if (now - started > cc.constants.postgres_migration_wait_ns) return self.schemaTimedOut();
+                if (!submitted and now >= next_at) {
+                    self.schema_check = .{};
                     // The only job, so the line has room.
-                    self.storage.submitTimed(0, self.migration.exchange(), now, cc.constants.postgres_migration_timeout_ns) catch unreachable;
+                    self.storage.submit(0, self.schema_check.exchange(), now) catch unreachable;
                     submitted = true;
                 }
                 const handled = self.pollStorage(now);
                 self.storage.tick(self.io.now());
                 if (self.storage.nextDone()) |done| {
                     submitted = false;
+                    next_at = self.io.now() + cc.constants.postgres_schema_retry_ns;
                     if (done.result) |_| {
-                        assert(self.migration.version == Migrator.version_latest);
-                        return false;
+                        if (self.schema_check.found.? == .ready) return false;
                     } else |err| {
                         // Postgres unreachable, slow or restarting: the next round tries again.
-                        if (err == error.ExchangeFailed) return self.migrationFailed();
+                        if (err == error.ExchangeFailed) return self.schemaCheckFailed();
                     }
                 }
                 switch (signals.requested(if (handled == 0) idle_wait_ns else 0)) {
@@ -1064,6 +1347,40 @@ fn Serving(comptime IO: type) type {
                 }
             }
             unreachable; // serve_ticks_max is never reached.
+        }
+
+        fn schemaTimedOut(self: *const Self) MigrationError {
+            const err = error.MigrationTimedOut;
+            // The driver's counts say why: no connect, no login, or no answer in time; the
+            // version seen says the migrate unit hasn't run.
+            const counts = self.storage.counts;
+            assert(self.schema_check.found != .ready);
+            // Only startup checks the schema: the loop hasn't ticked.
+            assert(self.server.ticks == 0);
+            std.log.err("Postgres: the schema didn't reach version {d} within {d} s, last seen at {d} (connect failures {d}, " ++
+                "login failures {d}, timeouts {d}, lost {d}): {t}", .{
+                Migrator.version_latest,   cc.constants.postgres_migration_wait_ns / std.time.ns_per_s,
+                self.schema_check.version, counts.connect_failures,
+                counts.login_failures,     counts.timeouts,
+                counts.lost,               err,
+            });
+            return err;
+        }
+
+        fn schemaCheckFailed(self: *const Self) MigrationError {
+            const err = self.schema_check.failure.?;
+            assert(self.schema_check.found == null);
+            // Only startup checks the schema: the loop hasn't ticked.
+            assert(self.server.ticks == 0);
+            if (self.schema_check.failed) |sqlstate| {
+                std.log.err("Postgres: schema check refused with SQLSTATE {s}: {t}", .{ &sqlstate, err });
+            } else if (err == error.AuditLogOwned or err == error.AuditLogWritable) {
+                std.log.err("Postgres: " ++ cc.constants.postgres_username ++ " could change audit_log; " ++
+                    "the tables belong to " ++ cc.constants.postgres_owner_username ++ " (deploy/README.md): {t}", .{err});
+            } else {
+                std.log.err("Postgres: schema check: {t}", .{err});
+            }
+            return err;
         }
 
         /// Runs the token check (tokens/check.zig) on the Postgres driver, trying a job the
@@ -1119,19 +1436,6 @@ fn Serving(comptime IO: type) type {
                 std.log.err("token check against the key file: {t}", .{err});
             }
             assert(self.token_check.phase != .done);
-            return err;
-        }
-
-        fn migrationFailed(self: *Self) MigrationError {
-            const err = self.migration.failure.?;
-            assert(self.migration.version == null);
-            if (self.migration.sqlstate) |sqlstate| {
-                std.log.err("Postgres: migration refused with SQLSTATE {s}: {t}", .{ &sqlstate, err });
-            } else if (self.migration.changed) |version| {
-                std.log.err("Postgres: migration {d} differs from the one applied: {t}", .{ version, err });
-            } else {
-                std.log.err("Postgres: migration: {t}", .{err});
-            }
             return err;
         }
 
@@ -1552,6 +1856,31 @@ test "main: --io=epoll before the path chooses epoll; anything else first is Opt
     try testing.expectError(error.PathIsOption, command(.{ .vector = &twice }));
     const empty = [_][*:0]const u8{ program, option_epoll, "" };
     try testing.expectError(error.PathEmpty, command(.{ .vector = &empty }));
+}
+
+test "main: migrate takes the config path and the owner's password file, and runs on epoll" {
+    const migrating = [_][*:0]const u8{ program, word_migrate, "/etc/c.zon", "/run/secrets/owner" };
+    const parsed = try command(.{ .vector = &migrating });
+    try testing.expectEqual(Mode.migrate, parsed.mode);
+    try testing.expectEqual(IoChoice.epoll, parsed.io);
+    try testing.expectEqualStrings("/etc/c.zon", parsed.config_path);
+    try testing.expectEqualStrings("/run/secrets/owner", parsed.owner_password_path.?);
+    // Without either path, or with one too many, it is ArgumentCount; each path is checked.
+    const short = [_][*:0]const u8{ program, word_migrate, "/etc/c.zon" };
+    try testing.expectError(error.ArgumentCount, command(.{ .vector = &short }));
+    const alone = [_][*:0]const u8{ program, word_migrate };
+    try testing.expectError(error.ArgumentCount, command(.{ .vector = &alone }));
+    const long = [_][*:0]const u8{ program, word_migrate, "/a", "/b", "/c" };
+    try testing.expectError(error.ArgumentCount, command(.{ .vector = &long }));
+    const dashed = [_][*:0]const u8{ program, word_migrate, "/a", "-b" };
+    try testing.expectError(error.PathIsOption, command(.{ .vector = &dashed }));
+    const empty = [_][*:0]const u8{ program, word_migrate, "", "/b" };
+    try testing.expectError(error.PathEmpty, command(.{ .vector = &empty }));
+    // Only the exact word is the command; serving never carries an owner's password.
+    const near = [_][*:0]const u8{ program, "migrat", "/a", "/b" };
+    try testing.expectError(error.ArgumentCount, command(.{ .vector = &near }));
+    const served = [_][*:0]const u8{ program, "/a" };
+    try testing.expectEqual(@as(?[:0]const u8, null), (try command(.{ .vector = &served })).owner_password_path);
 }
 
 test "main: an empty argument is PathEmpty, and one starting with - is PathIsOption" {
@@ -2123,8 +2452,26 @@ const ServedChild = struct {
     /// Starts the stand-in Postgres with its schema at `schema`, makes the directory, then
     /// forks a child that serves on `<dir>/s` until stopped.
     fn start(self: *ServedChild, io: IoChoice, ring_errno: linux.E, schema: u32) !void {
+        return self.startAs(.serve, io, ring_errno, schema, .kept_apart, null);
+    }
+
+    /// As `start`, for `mode`: `migrate` runs the migrate command instead, against a
+    /// stand-in that takes the owner's role alone, with the config's Postgres password file
+    /// as the owner's. The stand-in's role check finds the audit log as `audit`, and moves
+    /// the schema to `catch_up` once it has found it older.
+    fn startAs(self: *ServedChild, mode: Mode, io: IoChoice, ring_errno: linux.E, schema: u32, audit: cc.pg.stand_in.Audit, catch_up: ?u32) !void {
+        var options = served_postgres;
+        options.audit = audit;
+        options.catch_up = catch_up;
+        return self.startWith(mode, io, ring_errno, schema, options);
+    }
+
+    /// As `startAs`, with the stand-in's options whole.
+    fn startWith(self: *ServedChild, mode: Mode, io: IoChoice, ring_errno: linux.E, schema: u32, options_given: cc.pg.stand_in.Options) !void {
         self.schema = null;
-        self.postgres = try cc.pg.stand_in.Process.start(served_postgres, schema);
+        var options = options_given;
+        if (mode == .migrate) options.user = cc.constants.postgres_owner_username;
+        self.postgres = try cc.pg.stand_in.Process.start(options, schema);
         errdefer _ = self.postgres.stop();
         var random: [8]u8 = undefined;
         try testing.expectEqual(random.len, linux.getrandom(&random, random.len, 0));
@@ -2146,7 +2493,11 @@ const ServedChild = struct {
             // The test runner logs warnings and errors only; the I/O type's line is info.
             testing.log_level = .info;
             var startup: cc.StartupAllocator = .init(std.heap.page_allocator, cc.constants.memory_budget_bytes);
-            serve(&startup, &self.config, io) catch linux.exit_group(exit_failure);
+            switch (mode) {
+                .serve => serve(&startup, &self.config, io) catch linux.exit_group(exit_failure),
+                .migrate => Migrating.run(&startup, &self.config, self.config.postgres_password_file.path()) catch
+                    linux.exit_group(exit_failure),
+            }
             linux.exit_group(if (startup.bytes_live == 0) exit_success else child_wrong_result);
         }
         _ = linux.close(out[1]);
@@ -2450,7 +2801,7 @@ const served_get = "GET / HTTP/1.1\r\nHost: a\r\nX-Real-IP: 127.0.0.1\r\n\r\n";
 fn servesAndStops(io: IoChoice, ring_errno: linux.E, logged: []const u8) !void {
     assert(io == .automatic or ring_errno == .SUCCESS);
     var child: ServedChild = undefined;
-    try child.start(io, ring_errno, 0);
+    try child.start(io, ring_errno, schema_latest);
     errdefer child.abandon();
     try child.waitReady();
     const client = try child.connect();
@@ -2468,8 +2819,8 @@ fn servesAndStops(io: IoChoice, ring_errno: linux.E, logged: []const u8) !void {
     const result = try child.finish();
     if (result.status != exit_success) std.debug.print("{s}\n", .{result.stderr[0..result.stderr_len]});
     try testing.expectEqual(exit_success, result.status);
-    // It migrated the empty database before it said it was ready.
-    try testing.expectEqual(@as(?u32, cc.pg.migrate.Migrator(&cc.pg.migrate.schema).version_latest), child.schema);
+    // It only checked the schema, which it found at its own version.
+    try testing.expectEqual(@as(?u32, schema_latest), child.schema);
     const stderr = result.stderr[0..result.stderr_len];
     if (logged.len == 0) return testing.expectEqualStrings("", stderr);
     try testing.expect(std.mem.endsWith(u8, stderr, logged));
@@ -2492,17 +2843,86 @@ test "main: a ring the kernel refuses falls back to epoll, naming io_uring_setup
     try servesAndStops(.automatic, .NOSYS, "(info): io: io_uring refused (io_uring_setup errno 38), using epoll\n");
 }
 
-test "main: a database whose schema is newer than the binary's stops the start, naming why" {
+/// The schema's version this binary is built for.
+const schema_latest: u32 = cc.pg.migrate.Migrator(&cc.pg.migrate.schema).version_latest;
+
+/// Runs a child in `mode` against a stand-in at `schema`, its audit log as `audit`, and
+/// checks it exits with `status`, its stderr ending in `logged`, the schema left at `left`.
+fn expectChild(mode: Mode, schema: u32, audit: cc.pg.stand_in.Audit, status: u8, logged: []const u8, left: u32) !void {
     var child: ServedChild = undefined;
-    try child.start(.epoll, .SUCCESS, 99);
+    try child.startAs(mode, .epoll, .SUCCESS, schema, audit, null);
+    errdefer child.abandon();
+    const result = try child.finish();
+    const stderr = result.stderr[0..result.stderr_len];
+    if (result.status != status or !std.mem.endsWith(u8, stderr, logged)) std.debug.print("{s}\n", .{stderr});
+    try testing.expectEqual(status, result.status);
+    try testing.expect(std.mem.endsWith(u8, stderr, logged));
+    try testing.expectEqual(@as(?u32, left), child.schema);
+}
+
+test "main: a database whose schema is newer than the binary's stops the start, naming why" {
+    // The schema was only read, never changed.
+    try expectChild(.serve, 99, .kept_apart, exit_failure, "(err): Postgres: schema check: SchemaNewer\n", 99);
+    try expectChild(.migrate, 99, .kept_apart, exit_failure, "(err): Postgres: migration: SchemaNewer\n", 99);
+}
+
+test "main: migrate brings an empty database to the binary's version as the owner, grants, and exits 0" {
+    const logged = "(info): Postgres: the schema is at version " ++ std.fmt.comptimePrint("{d}", .{schema_latest}) ++
+        ", and coalition_app has its grants\n";
+    try expectChild(.migrate, 0, .kept_apart, exit_success, logged, schema_latest);
+    // On a migrated database it applies nothing, and grants again.
+    try expectChild(.migrate, schema_latest, .kept_apart, exit_success, logged, schema_latest);
+}
+
+test "main: the server waits for an older schema, then serves once the migrate unit has brought it up" {
+    // No schema yet, then one a step behind: each is checked again a second later.
+    const starts = [_]u32{ 0, schema_latest - 1 };
+    for (starts) |start| {
+        var child: ServedChild = undefined;
+        const before = monotonicNs();
+        try child.startAs(.serve, .epoll, .SUCCESS, start, .kept_apart, schema_latest);
+        errdefer child.abandon();
+        try child.waitReady();
+        // The first check found it older, so it was ready only after the check a retry later.
+        try testing.expect(monotonicNs() - before >= cc.constants.postgres_schema_retry_ns);
+        try child.signal(.TERM);
+        const result = try child.finish();
+        if (result.status != exit_success) std.debug.print("{s}\n", .{result.stderr[0..result.stderr_len]});
+        try testing.expectEqual(exit_success, result.status);
+        try testing.expectEqual(@as(?u32, schema_latest), child.schema);
+    }
+}
+
+/// The monotonic clock, in nanoseconds, for a test's lower bound on a wait.
+fn monotonicNs() u64 {
+    var now: linux.timespec = undefined;
+    assert(linux.errno(linux.clock_gettime(.MONOTONIC, &now)) == .SUCCESS);
+    assert(now.sec >= 0 and now.nsec >= 0);
+    return @as(u64, @intCast(now.sec)) * std.time.ns_per_s + @as(u64, @intCast(now.nsec));
+}
+
+test "main: migrate runs the grants after the migrations, and stops with Postgres's refusal of them" {
+    var child: ServedChild = undefined;
+    var options = served_postgres;
+    options.refuse_grants = true;
+    try child.startWith(.migrate, .epoll, .SUCCESS, 0, options);
     errdefer child.abandon();
     const result = try child.finish();
     const stderr = result.stderr[0..result.stderr_len];
     if (result.status != exit_failure) std.debug.print("{s}\n", .{stderr});
     try testing.expectEqual(exit_failure, result.status);
-    try testing.expect(std.mem.endsWith(u8, stderr, "(err): Postgres: migration: SchemaNewer\n"));
-    // The schema was only read, never changed.
-    try testing.expectEqual(@as(?u32, 99), child.schema);
+    try testing.expect(std.mem.endsWith(u8, stderr, "(err): Postgres: grants refused with SQLSTATE 42501: RoleQueryFailed\n"));
+    // The migrations committed before the grants were refused.
+    try testing.expectEqual(@as(?u32, schema_latest), child.schema);
+}
+
+test "main: the server refuses to start when its role owns the audit log or may change it" {
+    const owned = "(err): Postgres: coalition_app could change audit_log; the tables belong to coalition_owner " ++
+        "(deploy/README.md): AuditLogOwned\n";
+    try expectChild(.serve, schema_latest, .owned, exit_failure, owned, schema_latest);
+    const writable = "(err): Postgres: coalition_app could change audit_log; the tables belong to coalition_owner " ++
+        "(deploy/README.md): AuditLogWritable\n";
+    try expectChild(.serve, schema_latest, .writable, exit_failure, writable, schema_latest);
 }
 
 test "main: any other error setting up the ring stops the server, without trying epoll" {
@@ -2527,7 +2947,7 @@ test "main: a second stop signal with a request still arriving stops at once wit
 /// stops at once with `StopUnfinished`, logged.
 fn stopsAtSecondSignal(io: IoChoice) !void {
     var child: ServedChild = undefined;
-    try child.start(io, .SUCCESS, 0);
+    try child.start(io, .SUCCESS, schema_latest);
     errdefer child.abandon();
     try child.waitReady();
     const client = try child.connect();
@@ -2566,7 +2986,7 @@ test "main: a stop with a request still arriving answers it, closes the connecti
 fn answersDuringStop(io: IoChoice, logged: []const u8) !void {
     assert(logged.len == 0 or logged[logged.len - 1] == '\n');
     var child: ServedChild = undefined;
-    try child.start(io, .SUCCESS, 0);
+    try child.start(io, .SUCCESS, schema_latest);
     errdefer child.abandon();
     try child.waitReady();
     const client = try child.connect();

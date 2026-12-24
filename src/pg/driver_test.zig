@@ -11,6 +11,7 @@ const connections = @import("../live/connections.zig");
 const wire = @import("wire.zig");
 const query = @import("query.zig");
 const migrate = @import("migrate.zig");
+const roles = @import("roles.zig");
 const stand_in = @import("stand_in.zig");
 const driver_type = @import("driver.zig");
 const StartupAllocator = @import("../startup_allocator.zig").StartupAllocator;
@@ -254,6 +255,84 @@ test "postgres driver: the migrator runs as a job and brings the schema to the b
     try (f.driver.nextDone().?).result;
     try testing.expectEqual(@as(?u32, Migrator.version_latest), again.version);
     try testing.expectEqual(Migrator.version_latest, f.schema);
+}
+
+test "postgres driver: the grants run as a job after the migration, as the migrate command runs them" {
+    const Migrator = migrate.Migrator(&migrate.schema);
+    var f: Fixture = undefined;
+    try f.setUp(1);
+    defer f.tearDown();
+    try f.logIn(0);
+    f.schema = Migrator.version_latest;
+    var job: roles.GrantExchange = .{};
+    try f.driver.submit(1, job.exchange(), 0);
+    f.driver.tick(0);
+    _ = try f.serve(1);
+    try (f.driver.nextDone().?).result;
+    try testing.expect(job.done);
+    try testing.expectEqual(@as(?roles.Error, null), job.failure);
+    // The grants change no version.
+    try testing.expectEqual(Migrator.version_latest, f.schema);
+}
+
+test "postgres driver: the grants fail, naming the SQLSTATE, when the app's own role runs them" {
+    var f: Fixture = undefined;
+    try f.setUp(1);
+    defer f.tearDown();
+    try f.logIn(0);
+    // Signed in, the stand-in answers as the app's role would: the grants' first statement raises.
+    f.server.options.user = constants.postgres_username;
+    var job: roles.GrantExchange = .{};
+    try f.driver.submit(1, job.exchange(), 0);
+    f.driver.tick(0);
+    _ = try f.serve(1);
+    try testing.expectError(error.ExchangeFailed, (f.driver.nextDone().?).result);
+    try testing.expect(!job.done);
+    try testing.expectEqual(@as(?roles.Error, error.RoleQueryFailed), job.failure);
+    try testing.expectEqual(@as(?[5]u8, "P0001".*), job.failed);
+}
+
+/// Runs the server's role check once, on a fresh fixture's logged-in slot, at the
+/// stand-in's schema `schema` with the audit log as `audit`, and returns the job. Each
+/// check has its own fixture: a failed exchange closes its connection.
+fn roleCheck(schema: u32, audit: stand_in.Audit) !roles.CheckExchange(migrate.schema.len) {
+    var f: Fixture = undefined;
+    try f.setUp(1);
+    defer f.tearDown();
+    try f.logIn(0);
+    f.schema = schema;
+    f.server.options.audit = audit;
+    var job: roles.CheckExchange(migrate.schema.len) = .{};
+    try f.driver.submit(1, job.exchange(), 0);
+    f.driver.tick(0);
+    _ = try f.serve(1);
+    const done = f.driver.nextDone().?;
+    try testing.expectEqual(@as(u64, 1), done.tag);
+    done.result catch |err| {
+        try testing.expectEqual(error.ExchangeFailed, err);
+        try testing.expect(job.failure != null and job.found == null);
+        return job;
+    };
+    try testing.expect(job.found != null and job.failure == null);
+    // The check reads; it never changes the version.
+    try testing.expectEqual(schema, f.schema);
+    return job;
+}
+
+test "postgres driver: the server's role check waits for its version and refuses a role that could change the audit log" {
+    const latest: u32 = migrate.schema.len;
+    // No schema_migrations table yet, then an older schema: wait for the migrate unit.
+    try testing.expectEqual(@as(?roles.Found, .older), (try roleCheck(0, .kept_apart)).found);
+    try testing.expectEqual(@as(?roles.Found, .older), (try roleCheck(latest - 1, .kept_apart)).found);
+    try testing.expectEqual(@as(?roles.Found, .ready), (try roleCheck(latest, .kept_apart)).found);
+    try testing.expectEqual(@as(?roles.Error, error.SchemaNewer), (try roleCheck(latest + 1, .kept_apart)).failure);
+    try testing.expectEqual(@as(?roles.Error, error.AuditLogOwned), (try roleCheck(latest, .owned)).failure);
+    try testing.expectEqual(@as(?roles.Error, error.AuditLogWritable), (try roleCheck(latest, .writable)).failure);
+    // An older schema is waited for even when the role could change the log: the check
+    // that matters runs on the binary's own version.
+    try testing.expectEqual(@as(?roles.Found, .older), (try roleCheck(latest - 1, .owned)).found);
+    // A newer schema is refused before the role is looked at.
+    try testing.expectEqual(@as(?roles.Error, error.SchemaNewer), (try roleCheck(latest + 1, .owned)).failure);
 }
 
 test "postgres driver: a schema one step behind, as the email choices left it, runs only the groups' exclusive step" {

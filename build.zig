@@ -65,19 +65,19 @@ const server_refusals = [_]ServerRefusal{
     .{
         .name = "no config path",
         .arguments = &.{},
-        .stderr = "error: usage: coalition-connection [--io=epoll] <config file> (ArgumentCount)\n",
+        .stderr = "error: usage: coalition-connection [--io=epoll] <config file>, or coalition-connection migrate <config file> <owner password file> (ArgumentCount)\n",
         .exit_code = 2,
     },
     .{
         .name = "an option",
         .arguments = &.{"--help"},
-        .stderr = "error: usage: coalition-connection [--io=epoll] <config file> (PathIsOption)\n",
+        .stderr = "error: usage: coalition-connection [--io=epoll] <config file>, or coalition-connection migrate <config file> <owner password file> (PathIsOption)\n",
         .exit_code = 2,
     },
     .{
         .name = "an option other than --io=epoll",
         .arguments = &.{ "--io=uring", config_missing },
-        .stderr = "error: usage: coalition-connection [--io=epoll] <config file> (OptionUnknown)\n",
+        .stderr = "error: usage: coalition-connection [--io=epoll] <config file>, or coalition-connection migrate <config file> <owner password file> (OptionUnknown)\n",
         .exit_code = 2,
     },
     .{
