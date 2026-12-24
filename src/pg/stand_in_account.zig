@@ -35,6 +35,65 @@ pub fn readAccount(self: anytype, store: *Users, out: *Output) Error!?*const [5]
     return null;
 }
 
+/// `ReadSetup`: user $1's three flags and features on every row, then each character's
+/// name and token scopes, by name byte for byte and then by ID; one row with a NULL name
+/// for a user with no character, and none for a user it doesn't hold.
+pub fn readSetup(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const id = try self.boundId(0);
+    if (store.refuse_setup) {
+        store.refuse_setup = false;
+        return "57014";
+    }
+    const user = store.userRowConst(id) orelse return null;
+    const contact = store.contactRow(id);
+    const confirmed = if (contact) |row| row.confirmed != null else false;
+    var picked: [Users.characters_max]*const Users.Character = undefined;
+    var count: u32 = 0;
+    for (&store.characters) |*row| {
+        if (row.id == 0 or row.user != id) continue;
+        // Insertion by name, then ID: the stand-in holds a few dozen rows.
+        var at = count;
+        while (at > 0 and setupBefore(row, picked[at - 1])) : (at -= 1) picked[at] = picked[at - 1];
+        picked[at] = row;
+        count += 1;
+    }
+    assert(count <= Users.characters_max);
+    if (count == 0) try setupRow(out, user, confirmed, null, 0);
+    for (picked[0..count]) |row| {
+        const scopes: i64 = if (store.tokenRowConst(row.id)) |held| held.scopes else 0;
+        try setupRow(out, user, confirmed, row, scopes);
+    }
+    return null;
+}
+
+fn setupBefore(a: *const Users.Character, b: *const Users.Character) bool {
+    assert(a.id > 0 and b.id > 0);
+    const order = std.mem.order(u8, a.nameSlice(), b.nameSlice());
+    return order == .lt or (order == .eq and a.id < b.id);
+}
+
+fn setupRow(out: *Output, user: *const Users.User, confirmed: bool, character: ?*const Users.Character, scopes: i64) Error!void {
+    assert(user.id > 0);
+    assert(character == null or character.?.user == user.id);
+    assert(character != null or scopes == 0);
+    try out.begin('D');
+    try out.int(i16, 6);
+    for ([_]bool{ user.timezone_len != null, user.availability_len != null, confirmed }) |flag| {
+        try out.int(i32, 1);
+        try out.bytes(&.{@intFromBool(flag)});
+    }
+    try out.int(i32, 8);
+    try out.int(i64, user.features);
+    if (character) |row| {
+        try out.int(i32, row.name_len);
+        try out.bytes(row.nameSlice());
+    } else try out.int(i32, -1);
+    try out.int(i32, 8);
+    try out.int(i64, scopes);
+    out.finish();
+}
+
 /// `SaveAccount`: the user's timezone and availability become the bound ones (NULL
 /// clears either) and the user's ID comes back, or no row for a user it doesn't hold.
 /// Migration 6's checks, repeated below, refuse a value the app couldn't read back.
