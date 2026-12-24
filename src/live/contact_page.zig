@@ -459,8 +459,16 @@ const privacy_page = html.markup(
     \\<li>The features you tick on your characters page. Each names what it would read from EVE: My characters reads
     \\each character's skills and skill queue, where it is and what ship it flies, and its wallet balance (the scopes
     \\esi-skills.read_skills.v1, esi-skills.read_skillqueue.v1, esi-location.read_location.v1,
-    \\esi-location.read_ship_type.v1 and esi-wallet.read_character_wallet.v1). Nothing on this site reads with a token
-    \\yet.</li>
+    \\esi-location.read_ship_type.v1 and esi-wallet.read_character_wallet.v1). A part is read only while you have
+    \\the feature ticked and the character's token holds that part's scope, and no sooner than a minute (where it
+    \\is, what ship) or five minutes (the rest) after it was last read. No page asks for a read yet.</li>
+    \\<li>For each character read for My characters: its total and unallocated skill points; each skill with its
+    \\trained and active level and skill points; its skill queue, each entry's skill, level and start and finish
+    \\times; the solar system it is in, and the station or structure if it is docked; its ship's type and name; and
+    \\its wallet balance. With each part: when it was last read, when EVE says it may be read again, EVE's version
+    \\tag for it, and when EVE last refused it. A read trades the kept refresh token at EVE for a new one, which
+    \\replaces it; the short-lived access token EVE gives with it stays in the server's memory only while the read
+    \\runs, and is wiped when it ends.</li>
     \\<li>For a character you grant features to: the refresh token EVE gives at that login, encrypted with a key only
     \\the server holds, and which of the scopes above EVE says it granted. A token is kept only when it holds at
     \\least one of those scopes and every scope the character's kept token held, so a plain login, which asks EVE for
@@ -513,6 +521,8 @@ const privacy_page = html.markup(
     \\alliance and faction, and clear a label.</li>
     \\<li>On your characters page you can untick a feature, which stops its reads for every character at once
     \\though a kept token still holds its scopes, and remove a character's access, which deletes its token here.
+    \\Unticking My characters, removing a character's access or removing the character deletes everything read for
+    \\it at once, and so does EVE refusing its token, as it does once you revoke this app there.
     \\To take access back at EVE too, revoke this app under third-party applications in your EVE Online account
     \\management.</li>
     \\<li>On your account page you can clear your timezone, when you play and your leave of absence, turn your email
@@ -689,5 +699,9 @@ test "contact page: the privacy page is whole and fits a response" {
     try testing.expect(std.mem.find(u8, page, "7 days") != null);
     // The affiliation sweep's rows (src/esi/affiliation.zig): kept with the character.
     try testing.expect(std.mem.find(u8, page, "corporation, alliance and faction, and when they were first known or\nlast changed, checked about once an hour") != null);
+    // The character reads (src/esi/character_store.zig): what is kept, and when it goes.
+    try testing.expect(std.mem.find(u8, page, "its ship's type and name") != null);
+    try testing.expect(std.mem.find(u8, page, "deletes everything read for\nit at once") != null);
+    try testing.expect(std.mem.find(u8, page, "reads with a token") == null);
     try testing.expect(privacy_page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
 }
