@@ -740,7 +740,9 @@ pub fn Driver(comptime IO: type) type {
             while (index < self.settings.size and self.waiting_count > 0) : (index += 1) {
                 const slot = &self.slots[index];
                 if (slot.phase != .ready or slot.held or slot.inbound == null or slot.outbound != null) continue;
-                self.pool.acquireSlot(index, now) catch unreachable; // Ready means idle.
+                // Ready means idle, so the pool can't refuse the slot.
+                assert(self.pool.states[index] == .idle);
+                self.pool.acquireSlot(index, now) catch unreachable;
                 const waiting = self.waiting[self.waiting_head];
                 self.waiting_head = (self.waiting_head + 1) % commands_max;
                 self.waiting_count -= 1;

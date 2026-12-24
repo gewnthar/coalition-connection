@@ -470,30 +470,36 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
         }
 
         /// Asks for the slot's part, or the next due one; ends the job when none is left.
+        /// A part the queue refuses for good is counted as failed and the next due one is
+        /// tried, each part at most once.
         fn ask(self: *Self, index: u8, now: u64, wall: i64) void {
             const slot = &self.slots[index];
             assert(slot.phase == .ask and slot.access_len > 0);
+            assert(!slot.submitted);
             var at: u8 = @backingInt(slot.part);
-            while (at < parts.all.len and slot.due & (@as(u8, 1) << @intCast(at)) == 0) at += 1;
-            if (at == parts.all.len) return self.end(index, .done);
-            const part: Part = @fromBackingInt(@intCast(at));
-            slot.part = part;
-            const row = &slot.planned.parts[at];
-            const esi_request: queue.Request = .{
-                .tag = esiTag(index),
-                .lane = if (slot.sweep) .background else .live,
-                .params = .{ .route = part.routeOf(), .subject = slot.character_id, .token = slot.access[0..slot.access_len], .etag = row.etagSlice() },
-                .stored = .{ .expires = if (row.stored.read_at == null) 0 else row.stored.expires_at, .wall = wall },
-            };
-            slot.ticket = self.esi.enqueue(esi_request, now) catch |err| switch (err) {
-                error.QueueFull => return,
-                else => {
-                    self.counts.failed[at] += 1;
-                    return self.nextPart(index, now, wall);
-                },
-            };
-            slot.submitted = true;
-            self.counts.asked[at] += 1;
+            while (at < parts.all.len) : (at += 1) {
+                if (slot.due & (@as(u8, 1) << @intCast(at)) == 0) continue;
+                const part: Part = @fromBackingInt(@intCast(at));
+                slot.part = part;
+                const row = &slot.planned.parts[at];
+                const esi_request: queue.Request = .{
+                    .tag = esiTag(index),
+                    .lane = if (slot.sweep) .background else .live,
+                    .params = .{ .route = part.routeOf(), .subject = slot.character_id, .token = slot.access[0..slot.access_len], .etag = row.etagSlice() },
+                    .stored = .{ .expires = if (row.stored.read_at == null) 0 else row.stored.expires_at, .wall = wall },
+                };
+                slot.ticket = self.esi.enqueue(esi_request, now) catch |err| switch (err) {
+                    error.QueueFull => return,
+                    else => {
+                        self.counts.failed[at] += 1;
+                        continue;
+                    },
+                };
+                slot.submitted = true;
+                self.counts.asked[at] += 1;
+                return;
+            }
+            self.end(index, .done);
         }
 
         fn nextPart(self: *Self, index: u8, now: u64, wall: i64) void {

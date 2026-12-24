@@ -120,7 +120,8 @@ pub fn startAdmin(self: anytype, index: u32, request: *const http_request.Reques
     assert(wait.route == .admin and wait.step == .free);
     assert(request.method == .get or request.method == .head);
     const end = std.mem.findScalar(u8, request.target, '?') orelse request.target.len;
-    wait.admin_target = admin.find(admin.pages, request.target[0..end]) catch unreachable; // `match` found it.
+    // `match` found it, so a miss here is only answered as one.
+    wait.admin_target = admin.find(admin.pages, request.target[0..end]) catch return self.settle(wait, .missing);
     if (wait.admin_target == admin.availability_page) {
         const query = if (end < request.target.len) request.target[end + 1 ..] else "";
         // Answered only once the session and the permission are checked.
@@ -158,7 +159,9 @@ pub fn startAdminForm(self: anytype, index: u32, request: *const http_request.Re
     assert(request.method == .post);
     if (!self.sameOrigin(request)) return self.settle(wait, .forbidden);
     const end = std.mem.findScalar(u8, request.target, '?') orelse request.target.len;
-    const at = (admin.find(admin.pages, request.target[0..end]) catch unreachable).?; // `match` found it.
+    // `match` found a form page, so a miss here is only answered as one.
+    const found = admin.find(admin.pages, request.target[0..end]) catch return self.settle(wait, .missing);
+    const at = found orelse return self.settle(wait, .missing);
     wait.admin_target = at;
     const kind = admin.pages[at].form.?;
     if (kind == .checkin) {

@@ -358,6 +358,7 @@ fn writeTimes(writer: *html.Writer, job: *const Job, zoned: bool) html.render.Er
 }
 
 fn writeList(buffer: []u8, job: *const Job, view: *const View, zone: ?*const tz.Zone) html.render.Error![]const u8 {
+    assert(job.count <= job.rows.len);
     var writer: html.Writer = .init(buffer);
     try writeHead(&writer, view.busy, list_title);
     try writeTimes(&writer, job, zone != null);
@@ -400,6 +401,9 @@ fn writeHeadings(writer: *html.Writer, view: *const View) html.render.Error!void
 }
 
 fn writeTotals(writer: *html.Writer, count: u32, sp_total: u128, isk_total: i128) html.render.Error!void {
+    assert(writer.context == .text);
+    // Only a list with rows has totals.
+    assert(count > 0);
     var number: [40]u8 = undefined;
     var money: [64]u8 = undefined;
     try writer.raw(totals_start);
@@ -420,6 +424,7 @@ fn writeEveName(writer: *html.Writer, name: *const mine_type.EveName, id: u32) h
 
 /// A part's cell: its value and age, or why it is missing.
 fn writePartCell(writer: *html.Writer, value: Status, comptime writeValue: anytype, args: anytype) html.render.Error!void {
+    assert(writer.context == .text);
     try writer.raw(cell_start);
     switch (value) {
         .age => |seconds| {
@@ -478,6 +483,7 @@ fn writeEnds(writer: *html.Writer, time: ?i64, paused_when_missing: bool, zone: 
 }
 
 fn writePlace(writer: *html.Writer, mine: *const Mine) html.render.Error!void {
+    assert(writer.context == .text);
     if (mine.system_id == 0) return;
     if (mine.station_id != 0) {
         try writeEveName(writer, &mine.station, mine.station_id);
@@ -519,6 +525,7 @@ const detail_end = html.markup("</tbody>\n</table>\n</body>\n</html>\n");
 const line_start = html.markup("<tr>");
 
 fn skillLess(job: *const Job, a: u16, b: u16) bool {
+    assert(a < job.skills_len and b < job.skills_len);
     const left = &job.skills[a];
     const right = &job.skills[b];
     // Named skills by name, then those not named yet by ID.
@@ -543,6 +550,7 @@ pub fn renderDetail(buffer: []u8, job: *const Job, now: i64, busy: bool, held: b
 }
 
 fn writeStatusLine(writer: *html.Writer, value: Status) html.render.Error!void {
+    assert(writer.context == .text);
     var age: [32]u8 = undefined;
     switch (value) {
         .age => |seconds| {
@@ -554,6 +562,7 @@ fn writeStatusLine(writer: *html.Writer, value: Status) html.render.Error!void {
 }
 
 fn writeDetail(buffer: []u8, job: *const Job, now: i64, busy: bool, held: bool, zone: ?*const tz.Zone) html.render.Error![]const u8 {
+    assert(job.count == 1 and job.character == job.rows[0].id);
     var writer: html.Writer = .init(buffer);
     const mine = &job.rows[0];
     try writeHead(&writer, busy, detail_title);
@@ -578,6 +587,7 @@ fn writeDetail(buffer: []u8, job: *const Job, now: i64, busy: bool, held: bool, 
 }
 
 fn writeSkill(writer: *html.Writer, skill: *const mine_type.Skill) html.render.Error!void {
+    assert(writer.context == .text);
     var number: [40]u8 = undefined;
     var level: [4]u8 = undefined;
     try writer.raw(line_start);
@@ -597,6 +607,7 @@ fn writeSkill(writer: *html.Writer, skill: *const mine_type.Skill) html.render.E
 }
 
 fn writeQueued(writer: *html.Writer, entry: *const mine_type.Queued, zone: ?*const tz.Zone) html.render.Error!void {
+    assert(writer.context == .text);
     var level: [4]u8 = undefined;
     try writer.raw(line_start);
     try writer.raw(cell_start);

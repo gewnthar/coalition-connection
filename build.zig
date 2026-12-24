@@ -42,11 +42,12 @@ pub fn build(b: *std.Build) void {
     addRanges(b, root, target, optimize, test_step);
     addRunners(b, root, target, optimize, seed);
     addStartupTrip(b, target, test_step);
+    addRules(b, test_step);
     // The unit tests, the server's tests and its two starts (one per I/O type), one run per
     // refused server command line, the range generator's tests and its three runs, one per
-    // trip case and one per bad argument list.
+    // trip case and one per bad argument list, and the rules check's tests and its run.
     assert(test_step.dependencies.items.len ==
-        4 + server_refusals.len + 4 + trip.cases.len + trip.bad_arguments.len);
+        4 + server_refusals.len + 4 + trip.cases.len + trip.bad_arguments.len + 2);
 }
 
 /// A command line the server must refuse, what it must log and the status it must exit with.
@@ -332,6 +333,39 @@ fn addStartupTrip(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *s
         test_step.dependOn(&run.step);
     }
     assert(test_step.dependencies.items.len == dependencies_before + trip.cases.len + trip.bad_arguments.len);
+}
+
+/// The code rules check (tools/rules_check.zig), run on the repository by `zig build rules`.
+/// `zig build test` runs its tests and then the check itself, which must pass silently.
+/// Always safe, on the host, and run every time: it reads the whole tree, which the build's
+/// cache doesn't track. Never installed.
+fn addRules(b: *std.Build, test_step: *std.Build.Step) void {
+    const dependencies_before = test_step.dependencies.items.len;
+    const steps_before = b.top_level_steps.count();
+    const module = b.createModule(.{
+        .root_source_file = b.path("tools/rules_check.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+    });
+    const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = module }));
+    test_step.dependOn(&run_tests.step);
+    const exe = b.addExecutable(.{ .name = "rules_check", .root_module = module });
+    const run = b.addRunArtifact(exe);
+    run.setName("rules_check passes the tree");
+    run.addDirectoryArg2(b.path("."), .{});
+    run.has_side_effects = true;
+    run.expectExitCode(0);
+    // Checking stderr also captures it: a passing check prints nothing.
+    run.expectStdErrEqual("");
+    run.step.dependOn(&run_tests.step);
+    test_step.dependOn(&run.step);
+    const step = b.step("rules", "Check the code rules on src, fuzz, sim and tools");
+    const shown = b.addRunArtifact(exe);
+    shown.addDirectoryArg2(b.path("."), .{});
+    shown.has_side_effects = true;
+    step.dependOn(&shown.step);
+    assert(test_step.dependencies.items.len == dependencies_before + 2);
+    assert(b.top_level_steps.count() == steps_before + 1);
 }
 
 const trip = @import("sim/startup_trip_cases.zig");

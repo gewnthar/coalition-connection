@@ -104,7 +104,10 @@ fn waitWritable(fd: linux.fd_t, timeout_ms: u32) ConnectError!void {
     for (0..interrupts_max) |_| {
         const now = nowNs();
         if (now >= deadline) return error.Timeout;
-        const left_ms: i32 = @intCast(std.math.divCeil(u64, deadline - now, std.time.ns_per_ms) catch unreachable);
+        // At most timeout_ms whole milliseconds, rounded up, so it fits an i32.
+        const left: u64 = (deadline - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+        assert(left > 0 and left <= timeout_ms);
+        const left_ms: i32 = @intCast(left);
         var poll_fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.OUT, .revents = 0 }};
         const rc = linux.poll(&poll_fds, 1, left_ms);
         switch (linux.errno(rc)) {

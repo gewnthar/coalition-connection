@@ -402,6 +402,19 @@ fn stepLine(random: std.Random, counts: *Counts) Error!void {
 
 const MessageShape = enum(u8) { lone_bulk, chunks_then_line, chunks_then_bulk };
 
+/// The array header and the full bulk-string chunks a message's last value follows.
+fn putChunks(fill: u8) u32 {
+    var length = putHeader(0, '*', chunks + 1);
+    assert(length == array_header_size);
+    for (0..chunks) |_| {
+        length = putHeader(length, '$', chunk_len);
+        @memset(limit_text[length..][0..chunk_len], fill);
+        length = put(length + chunk_len, "\r\n");
+    }
+    assert(length > array_header_size + chunks * chunk_len);
+    return length;
+}
+
 /// A reply one byte under, at or one byte over valkey_message_size_max: a lone bulk
 /// string, or an array of bulk strings ending in a simple string or a bulk string.
 fn stepMessage(random: std.Random, counts: *Counts) Error!void {
@@ -412,13 +425,7 @@ fn stepMessage(random: std.Random, counts: *Counts) Error!void {
     var length: u32 = 0;
     var count: u32 = 1;
     if (shape != .lone_bulk) {
-        length = putHeader(length, '*', chunks + 1);
-        assert(length == array_header_size);
-        for (0..chunks) |_| {
-            length = putHeader(length, '$', chunk_len);
-            @memset(limit_text[length..][0..chunk_len], fill);
-            length = put(length + chunk_len, "\r\n");
-        }
+        length = putChunks(fill);
         count = chunks + 2;
     }
     const rest = total - length;
