@@ -722,7 +722,6 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(count > 0);
             const items = try gpa.alloc(T, count);
             for (items) |*item| item.* = .{};
-            assert(items.len == count);
             return items;
         }
 

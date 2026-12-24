@@ -325,12 +325,32 @@ pub const Checker = struct {
             var changed = false;
             for (functions, by_app, by_test) |*function, app, tested| {
                 if (!function.app or function.public or function.test_only or app or !tested) continue;
+                // A call the checker can't follow, such as `slot.f()`, still names it.
+                if (checker.namedByApp(function)) continue;
                 function.test_only = true;
                 changed = true;
             }
             if (!changed) break;
         } else unreachable;
         assert(by_app.len == functions.len);
+    }
+
+    /// Whether any app-side function of the same file, other than `function` itself,
+    /// names it anywhere in its body, resolved or not.
+    fn namedByApp(checker: *const Checker, function: *const Function) bool {
+        const tree = &checker.files.items[function.file].tree;
+        assert(function.app and !function.test_block);
+        for (checker.functions.items) |*other| {
+            if (other.file != function.file or other == function) continue;
+            if (!other.app or other.test_only or other.test_block) continue;
+            var token = other.body_first;
+            while (token < other.body_last) : (token += 1) {
+                if (tree.tokenTag(token) != .identifier) continue;
+                if (std.mem.eql(u8, tree.tokenSlice(token), function.name)) return true;
+            }
+        }
+        assert(function.name.len > 0);
+        return false;
     }
 
     /// The smallest container of `file` around `token`.
@@ -1075,4 +1095,18 @@ test "assertions: a helper whose name starts with assert counts" {
     const checked = try checkSources(a, &.{.{ .path = "src/x.zig", .source = source }}, &.{}, 1);
     try std.testing.expectEqual(@as(u32, 0), checked.result.breaches);
     try std.testing.expectEqual(@as(u32, 1), checked.result.one_assertion);
+}
+
+test "assertions: a function inside a test-only one is test code, one app code names isn't" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const eight = try functionOf(a, 8, 0);
+    const inner = eight["const assert = @import(\"std\").debug.assert;\n".len..];
+    const nested = try std.mem.concat(a, u8, &.{ "fn outer() type {\n    return struct {\n", inner, "    };\n}\ntest \"t\" {\n    _ = outer();\n}\n" });
+    const passed = try checkSources(a, &.{.{ .path = "src/x.zig", .source = nested }}, &.{}, 0);
+    try std.testing.expectEqualStrings("", passed.output);
+    // App code calls f through a receiver the checker can't follow, a test calls it plainly.
+    const unresolved = try std.mem.concat(a, u8, &.{ inner, "test \"t\" {\n    f(1);\n}\npub fn g(s: anytype) void {\n    s.f(1);\n}\n" });
+    try expectOne(try checkSources(a, &.{.{ .path = "src/x.zig", .source = unresolved }}, &.{}, 0), "assertions: f has 8 lines");
 }
