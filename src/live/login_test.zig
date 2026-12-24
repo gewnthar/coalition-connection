@@ -52,7 +52,7 @@ pub const Fixture = struct {
     text_len: u32,
 
     pub fn setUp(self: *Fixture) !void {
-        const bytes: u64 = 8 * 1024 * 1024;
+        const bytes: u64 = 12 * 1024 * 1024;
         self.startup = .init(testing.allocator, bytes);
         self.gpa = self.startup.allocator();
         self.table = try connections.Table.initReserved(self.gpa, capacity + slots + pg_slots, slots + pg_slots);
@@ -1035,6 +1035,9 @@ test {
     _ = @import("login_account_test.zig");
     _ = @import("login_admin_test.zig");
     _ = @import("login_groups_test.zig");
+    _ = @import("login_my_characters_test.zig");
+    _ = @import("login_my_characters.zig");
+    _ = @import("my_characters_page.zig");
     _ = @import("login_contact_test.zig");
     _ = @import("login_choices_test.zig");
 }

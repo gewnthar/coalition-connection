@@ -69,6 +69,7 @@ pub const label = @import("label.zig");
 /// The pilot's timezone and availability: their stored form and the job that reads or
 /// saves them.
 pub const account = @import("account.zig");
+pub const my_characters = @import("my_characters.zig");
 /// The pilot's leave of absence: its stored form and the job that reads or saves it.
 pub const leave = @import("leave.zig");
 /// The pilot's contact email: migration 10, its statements and the job that runs them.
@@ -578,6 +579,7 @@ pub fn decodeName(field: ?[]const u8) Error![]const u8 {
 test {
     _ = link;
     _ = list;
+    _ = my_characters;
     _ = choose;
     _ = label;
     _ = account;

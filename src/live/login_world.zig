@@ -43,7 +43,7 @@ const pending_max: u32 = 64;
 const conns_max: u32 = 16;
 const store_max: u32 = 64;
 const text_max: u32 = 96;
-const output_max: u32 = 2048;
+const output_max: u32 = 8192;
 const arrivals_max: u32 = 8;
 const hello_accepted = "%2\r\n$6\r\nserver\r\n$6\r\nvalkey\r\n$5\r\nproto\r\n:3\r\n";
 

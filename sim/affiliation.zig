@@ -156,8 +156,8 @@ const Store = struct {
             .read => |batch| store.job = .{ .read = batch },
             .postpone => |ids| store.job = .{ .postpone = ids },
             .store => |answer| {
-                store.job = .{ .store = .{ .list = undefined, .len = @intCast(answer.affiliations.len), .expires = answer.expires } };
-                @memcpy(store.job.store.list[0..answer.affiliations.len], answer.affiliations);
+                store.job = .{ .store = .{ .list = undefined, .len = @intCast(answer.items.len), .expires = answer.expires } };
+                @memcpy(store.job.store.list[0..answer.items.len], answer.items);
             },
         }
     }

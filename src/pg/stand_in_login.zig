@@ -134,6 +134,8 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .list_leaves => "\x00\x06name" ++ column ++ text ++ "count" ++ column ++ int8 ++ "leave_start" ++ column ++ int8 ++
             "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text ++ "total" ++ column ++ int8,
         .list_availability => "\x00\x03timezone" ++ column ++ text ++ "availability" ++ column ++ text ++ "name" ++ column ++ text,
+        .my_characters => comptime describe(my_list_types),
+        .my_detail => comptime describe(my_detail_types),
         else => "\x00\x01user_id" ++ column ++ int8,
     });
     const refused: ?*const [5]u8 = switch (kind) {
@@ -143,6 +145,9 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .unlink => try unlinkCharacter(self, store, out),
         .name_main => try nameMain(self, store, out),
         .list_characters => try listCharacters(self, store, out),
+        .my_characters => try listMine(self, store, out),
+        // The stand-in keeps no skills or queue: the detail page lists none.
+        .my_detail => null,
         .choose_main => try chooseMain(self, store, out),
         .remove_character => try removeCharacter(self, store, out),
         .set_label => try setLabel(self, store, out),
@@ -395,6 +400,85 @@ fn featuresAudit(store: *Users, user: i64, action: []const u8, count: u32) void 
     store.audit_subject = user;
     @memcpy(store.audit_action[0..action.len], action);
     store.audit_action_len = @intCast(action.len);
+}
+
+/// The column types of the My characters statements (src/users/my_characters.zig, whose
+/// tests check these against them), one letter each: b bool, 2 int2, 8 int8, t text. The
+/// stand-in is built on its own, so it can't import them.
+pub const my_list_types = "8tt8t8t88t2888t8tb8tt88bt" ++ "88b" ++ "88b" ++ "88b" ++ "88b" ++ "88b";
+pub const my_detail_types = "28t22888";
+/// The feature whose tick lets every part be read (src/esi/character_store.zig).
+pub const my_feature_id: u6 = 1;
+
+/// A RowDescription for `types`, each column named "c", in binary format.
+fn describe(comptime types: []const u8) []const u8 {
+    var bytes: []const u8 = &.{ 0, @intCast(types.len) };
+    for (types) |letter| {
+        const oid: i32, const size: i16 = switch (letter) {
+            'b' => .{ 16, 1 },
+            '2' => .{ 21, 2 },
+            '8' => .{ 20, 8 },
+            't' => .{ 25, -1 },
+            else => unreachable,
+        };
+        var field: [20]u8 = undefined;
+        field[0] = 'c';
+        @memset(field[1..8], 0);
+        std.mem.writeInt(i32, field[8..12], oid, .big);
+        std.mem.writeInt(i16, field[12..14], size, .big);
+        std.mem.writeInt(i32, field[14..18], -1, .big);
+        std.mem.writeInt(i16, field[18..20], 1, .big);
+        bytes = bytes ++ field[0..20] ++ "";
+    }
+    return bytes;
+}
+
+/// The My characters list: person $1's characters, or only character $2 when it isn't 0,
+/// each with its name, label, token's scopes and the person's tick, and nothing read.
+pub fn listMine(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const owner_of = try self.boundId(0);
+    const only_bytes = try self.boundText(1);
+    if (only_bytes.len != 8) return error.Malformed;
+    const only = std.mem.readInt(i64, only_bytes[0..8], .big);
+    const user = store.userRowConst(owner_of) orelse return null;
+    const ticked = (user.features & (@as(i64, 1) << my_feature_id)) != 0;
+    for (&store.characters) |*row| {
+        if (row.id == 0 or row.user != owner_of or (only != 0 and row.id != only)) continue;
+        try out.begin('D');
+        try out.int(i16, @intCast(my_list_types.len));
+        try out.int(i32, 8);
+        try out.int(i64, row.id);
+        try out.int(i32, row.name_len);
+        try out.bytes(row.nameSlice());
+        if (row.labelSlice()) |label| {
+            try out.int(i32, @intCast(label.len));
+            try out.bytes(label);
+        } else try out.int(i32, -1);
+        // Affiliation, state, queue and names: none.
+        for (0..14) |_| try out.int(i32, -1);
+        try out.int(i32, 1);
+        try out.bytes(&.{0});
+        for (0..4) |_| try out.int(i32, -1);
+        if (store.tokenRowConst(row.id)) |held| {
+            try out.int(i32, 8);
+            try out.int(i64, held.scopes);
+        } else try out.int(i32, -1);
+        try out.int(i32, 1);
+        try out.bytes(&.{@intFromBool(ticked)});
+        if (user.timezoneSlice()) |zone| {
+            try out.int(i32, @intCast(zone.len));
+            try out.bytes(zone);
+        } else try out.int(i32, -1);
+        for (0..5) |_| {
+            try out.int(i32, -1);
+            try out.int(i32, -1);
+            try out.int(i32, 1);
+            try out.bytes(&.{0});
+        }
+        out.finish();
+    }
+    return null;
 }
 
 /// The user's characters, as `ListCharacters` sorts them: the main first, then grouped

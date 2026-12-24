@@ -119,7 +119,7 @@ pub fn Store(comptime Storage: type) type {
             switch (self.job.?) {
                 .read => return query.startExtended(writer, affiliation.DueBatch, &.{}),
                 .store => |answer| {
-                    const list = answer.affiliations;
+                    const list = answer.items;
                     assert(list.len >= 1 and list.len <= ids_max);
                     var parameters: affiliation.Store.Parameters = undefined;
                     inline for (.{ "character_id", "corporation_id", "alliance_id", "faction_id" }, 0..) |name, column| {
@@ -280,7 +280,7 @@ test "affiliation store: an answer goes as four lists and its Expires" {
         .{ .character_id = 5, .corporation_id = 6, .faction_id = 9 },
         .{ .character_id = 7, .corporation_id = 8, .alliance_id = 3 },
     };
-    try run.begin(.{ .store = .{ .affiliations = &list, .expires = 1_800_000_000 } });
+    try run.begin(.{ .store = .{ .items = &list, .expires = 1_800_000_000 } });
     try testing.expect(written(&run, "IS DISTINCT FROM"));
     try testing.expect(written(&run, "5,7"));
     try testing.expect(written(&run, "6,8"));

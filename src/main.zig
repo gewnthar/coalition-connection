@@ -1102,6 +1102,8 @@ fn Serving(comptime IO: type) type {
         const Mail = cc.mail.Sender(IO, Outgoing);
         const AffiliationStore = cc.esi.affiliation_store.Store(Server.Storage);
         const Affiliations = cc.esi.affiliation_sweep.Sweep(AffiliationStore, Esi);
+        const NamesStore = cc.esi.names_store.Store(Server.Storage);
+        const Names = cc.esi.names_sweep.Sweep(NamesStore, Esi);
         const Refresher = cc.tokens.refresh.Refresher(IO, Outgoing);
         const ReadsStore = cc.esi.character_reads_store.Store(Server.Storage);
         const Reads = cc.esi.character_reads.Reads(ReadsStore, Refresher, Esi);
@@ -1132,12 +1134,15 @@ fn Serving(comptime IO: type) type {
         mail_on: bool,
         /// The ESI queue `Outbound` holds, which the login ticks.
         esi: *Esi,
-        /// Each character's corporation and alliance, kept by the affiliation sweep: the
-        /// ESI queue's one caller, beside the other jobs.
+        /// Each character's corporation and alliance, kept by the affiliation sweep, beside
+        /// the other jobs.
         affiliation_store: AffiliationStore,
         affiliations: Affiliations,
-        /// Read jobs for pilots' own characters, their refreshes and their store. Nothing
-        /// asks for a read yet.
+        /// EVE's names for the IDs the stored rows use, kept by the name sweep.
+        names_store: NamesStore,
+        names: Names,
+        /// Read jobs for pilots' own characters, their refreshes and their store, asked for
+        /// by the My characters pages.
         refresher: Refresher,
         reads_store: ReadsStore,
         reads: Reads,
@@ -1182,9 +1187,12 @@ fn Serving(comptime IO: type) type {
             self.login.attachEsi(outbound.esi);
             self.affiliation_store.init(&self.storage);
             self.affiliations.init(&self.affiliation_store, outbound.esi, self.io.now());
+            self.names_store.init(&self.storage);
+            self.names.init(&self.names_store, outbound.esi, self.io.now());
             self.refresher = .{ .io = &self.io, .out = &outbound.outgoing, .keys = &outbound.token_keys, .cache = &outbound.cache, .settings = &outbound.refresh_settings };
             self.reads_store.init(&self.storage);
             self.reads.init(&self.reads_store, &self.refresher, outbound.esi);
+            self.login.attachReads(.{ .context = self, .request = readsRequest, .holds = readsHolds, .busy = readsBusy });
             self.server.attachStorageJobs(self.storageJobs());
             announceReady(self.listener.socket, self.listener.path()) catch |err| {
                 try self.closeUnserved(startup, stop);
@@ -1203,7 +1211,33 @@ fn Serving(comptime IO: type) type {
             assert(self.sweep.state != .running);
             assert(!self.mail_on or !self.mail.running);
             assert(self.affiliations.phase == .idle);
+            assert(self.names.phase == .idle);
             return .{ .context = self, .tick = tickJobs, .done = doneJobs };
+        }
+
+        /// The My characters pages ask for read jobs through these.
+        fn readsRequest(context: *anyopaque, character_id: u32, user_id: u64) bool {
+            const self: *Self = @ptrCast(@alignCast(context));
+            assert(character_id > 0 and user_id > 0);
+            _ = self.reads.request(character_id, user_id) catch |err| switch (err) {
+                error.QueueFull => return false,
+                // The rows the page read hold only checked IDs, and a session's user.
+                error.CharacterIdInvalid, error.UserIdInvalid => unreachable,
+            };
+            assert(self.reads.holds(character_id));
+            return true;
+        }
+
+        fn readsHolds(context: *anyopaque, character_id: u32) bool {
+            const self: *Self = @ptrCast(@alignCast(context));
+            assert(character_id > 0);
+            return self.reads.holds(character_id);
+        }
+
+        fn readsBusy(context: *anyopaque, user_id: u64) bool {
+            const self: *Self = @ptrCast(@alignCast(context));
+            assert(user_id > 0);
+            return self.reads.busy(user_id);
         }
 
         fn tickJobs(context: *anyopaque, storage: *Server.Storage, now: u64) void {
@@ -1217,12 +1251,15 @@ fn Serving(comptime IO: type) type {
                 const answer = self.esi.nextAnswer() orelse break;
                 if (cc.esi.character_reads.isEsiTag(answer.tag)) {
                     self.reads.onAnswer(answer, now, self.login.unixNow(now));
+                } else if (answer.tag == cc.esi.names_sweep.esi_tag) {
+                    self.names.onAnswer(answer, now);
                 } else {
                     assert(answer.tag == cc.esi.affiliation_sweep.esi_tag);
                     self.affiliations.onAnswer(answer, now);
                 }
             }
             self.affiliations.tick(now);
+            self.names.tick(now);
             // The read jobs' refreshes come back through the login's pool loop.
             taken = 0;
             while (taken < cc.tokens.refresh.refreshes_max) : (taken += 1) {
@@ -1236,7 +1273,8 @@ fn Serving(comptime IO: type) type {
         fn doneJobs(context: *anyopaque, done: cc.pg.driver.Done, now: u64) void {
             const self: *Self = @ptrCast(@alignCast(context));
             assert(done.tag == cc.tokens.sweep.job_tag or done.tag == cc.mail.sender.job_tag or
-                done.tag == cc.esi.affiliation_store.job_tag or cc.esi.character_reads_store.isJobTag(done.tag));
+                done.tag == cc.esi.affiliation_store.job_tag or done.tag == cc.esi.names_store.job_tag or
+                cc.esi.character_reads_store.isJobTag(done.tag));
             if (cc.esi.character_reads_store.isJobTag(done.tag)) {
                 const ended = self.reads_store.onDone(done);
                 self.reads.onStored(ended.slot, ended.result, now, self.login.unixNow(now));
@@ -1244,6 +1282,8 @@ fn Serving(comptime IO: type) type {
                 self.sweep.onDone(done, now);
             } else if (done.tag == cc.esi.affiliation_store.job_tag) {
                 self.affiliations.onStored(self.affiliation_store.onDone(done), now);
+            } else if (done.tag == cc.esi.names_store.job_tag) {
+                self.names.onStored(self.names_store.onDone(done), now);
             } else {
                 assert(self.mail_on);
                 self.mail.onDone(done, now);

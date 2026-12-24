@@ -3,8 +3,8 @@
 //! A path is built only from the table and checked numbers, so no input can name another
 //! path or add a header: a subject ID is 1 to 2^31 - 1 (ESI's IDs are 32-bit signed), a
 //! page is 1 to `esi_pages_max`, an access token holds only base64url characters and
-//! dots. ESI dropped most static-data /universe routes at compatibility date 2026-11-19,
-//! so none are here. Paths are written as ESI's current published spec writes them, with
+//! dots. ESI dropped most static-data /universe routes at compatibility date 2026-11-19;
+//! POST /universe/names, which turns up to 1,000 IDs into names, is the one kept here. Paths are written as ESI's current published spec writes them, with
 //! no slash at the end.
 //!
 //! Limits (src/constants.zig):
@@ -52,6 +52,7 @@ pub const Route = enum(u8) {
     ship,
     wallet,
     wallet_journal,
+    names,
 
     pub fn info(route: Route) Info {
         return switch (route) {
@@ -62,6 +63,7 @@ pub const Route = enum(u8) {
             .ship => character("/ship", false),
             .wallet => character("/wallet", false),
             .wallet_journal => character("/wallet/journal", true),
+            .names => .{ .method = .post, .before = "/universe/names", .after = "", .subject = .none, .token = false, .paged = false, .body = true },
         };
     }
 };
@@ -292,6 +294,16 @@ test "route: a character route builds its path, token and headers" {
         fixed_headers ++ "Authorization: Bearer a.b-c_9\r\n" ++ closing);
     try expectWrite(.{ .route = .wallet_journal, .subject = 7, .page = 512, .token = "t" }, "GET /characters/7/wallet/journal?page=512 HTTP/1.1\r\n" ++
         fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+}
+
+test "route: names posts its IDs with no token" {
+    const ids = [_]u32{ 30000142, 60003760 };
+    var buffer: [request_size_max]u8 = undefined;
+    const length = write(&buffer, .{ .route = .names, .ids = &ids });
+    try testing.expect(std.mem.startsWith(u8, buffer[0..length], "POST /universe/names HTTP/1.1\r\n"));
+    try testing.expect(std.mem.endsWith(u8, buffer[0..length], "\r\n\r\n[30000142,60003760]"));
+    try testing.expectError(error.IdsInvalid, check(.{ .route = .names }));
+    try testing.expectError(error.TokenUnexpected, check(.{ .route = .names, .ids = &ids, .token = "t" }));
 }
 
 test "route: affiliation posts its IDs with no token" {

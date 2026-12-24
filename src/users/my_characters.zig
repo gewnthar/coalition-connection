@@ -1,0 +1,642 @@
+//! What the My characters pages show (roadmap core 59, second part): one Postgres job
+//! that reads a person's characters as their read jobs stored them, with EVE's names, and
+//! for one character its skills and queue.
+//!
+//! Job:
+//!   `List` reads one row per character of the person, or only the character the detail
+//!   page names when it is theirs: name, label, corporation and alliance, skill points, the
+//!   skill in training and when it ends, when the queue ends, place, ship and wallet, each
+//!   with its name from eve_names when there is one; the token's scopes, whether the person
+//!   ticked the feature, their timezone; and each part's esi_reads row. The detail page
+//!   then runs `Detail`: the character's skills and queue, with names. The person is the
+//!   session's user, a parameter of every statement: another person's character reads as
+//!   no row at all, as one that doesn't exist.
+//!
+//!   Rows read back are untrusted: each value is checked against what the tables allow,
+//!   with a named error; a row past a limit fails the job.
+//!
+//! Inputs:
+//!   The session's user, and the character the detail page names; the backend's answers.
+//!
+//! Outputs:
+//!   `rows[0..count]`, and for the detail page `skills` and `queue`, once the job ends
+//!   well; otherwise `failure` (and `sqlstate` for a refused statement).
+//!
+//! Limits (src/constants.zig):
+//!   characters_per_user_max, character_skills_max, character_queue_max,
+//!   character_ship_name_size_max, eve_name_size_max.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const users = @import("root.zig");
+const label = @import("label.zig");
+const account = @import("account.zig");
+const scopes = @import("../sso/scopes.zig");
+const wire = @import("../pg/wire.zig");
+const query = @import("../pg/query.zig");
+const driver = @import("../pg/driver.zig");
+const parts = @import("../esi/character_parts.zig");
+const store = @import("../esi/character_store.zig");
+const names = @import("../esi/names.zig");
+
+pub const rows_max = users.characters_per_user_max;
+pub const skills_max = parts.skills_max;
+pub const queue_max = parts.queue_max;
+pub const id_max = parts.id_max;
+const Part = parts.Part;
+
+comptime {
+    assert(rows_max <= std.math.maxInt(u16));
+    assert(skills_max <= std.math.maxInt(u16) and queue_max <= std.math.maxInt(u16));
+}
+
+pub const Error = users.Error || account.Error || query.Error || error{
+    /// More rows than a person may have characters, skills or queue entries.
+    RowsTooMany,
+    /// An ID outside 1 to 2^31 - 1, a level outside 0 to 5, a negative number, or a value
+    /// of the wrong type.
+    ValueInvalid,
+    /// A name or ship name that is empty, too long or not UTF-8.
+    TextInvalid,
+    /// A detail row of a kind the statement doesn't write.
+    KindInvalid,
+    /// Postgres refused the statement (its SQLSTATE in `sqlstate`).
+    QueryRefused,
+};
+
+/// A name from eve_names; empty while it hasn't been read.
+pub const EveName = struct {
+    len: u8 = 0,
+    bytes: [names.name_size_max]u8 = undefined,
+
+    pub fn slice(name: *const EveName) []const u8 {
+        assert(name.len <= names.name_size_max);
+        return name.bytes[0..name.len];
+    }
+};
+
+/// One character's row of `List`.
+pub const Mine = struct {
+    id: u32,
+    name: [users.name_size_max]u8,
+    name_len: u8,
+    label: label.Label,
+    corporation_id: u32,
+    corporation: EveName,
+    alliance_id: u32,
+    alliance: EveName,
+    total_sp: ?i64,
+    /// The first queue entry not yet finished, or a paused queue's first; 0 for none.
+    training_id: u32,
+    training: EveName,
+    training_level: u8,
+    training_ends: ?i64,
+    queue_ends: ?i64,
+    system_id: u32,
+    system: EveName,
+    station_id: u32,
+    station: EveName,
+    in_structure: bool,
+    ship_type_id: u32,
+    ship_type: EveName,
+    ship_name_len: u16,
+    ship_name: [parts.ship_name_size_max]u8,
+    wallet_cents: ?i64,
+    /// The token's known scopes, or null with no token.
+    scopes: ?u64,
+    stored: [parts.all.len]parts.Stored,
+
+    pub fn nameSlice(mine: *const Mine) []const u8 {
+        assert(mine.name_len > 0 and mine.name_len <= users.name_size_max);
+        assert(mine.id > 0);
+        return mine.name[0..mine.name_len];
+    }
+
+    pub fn shipNameSlice(mine: *const Mine) []const u8 {
+        assert(mine.ship_name_len <= parts.ship_name_size_max);
+        return mine.ship_name[0..mine.ship_name_len];
+    }
+};
+
+pub const Skill = struct { id: u32, name: EveName, trained: u8, active: u8, points: i64 };
+pub const Queued = struct { id: u32, name: EveName, level: u8, position: u16, starts: ?i64, finishes: ?i64 };
+
+const head_columns: u16 = 25;
+const part_columns: u16 = 3;
+
+fn partColumns(comptime part: Part) []const u8 {
+    const r = std.fmt.comptimePrint("r{d}", .{@backingInt(part)});
+    return ", extract(epoch FROM " ++ r ++ ".read_at)::int8, extract(epoch FROM " ++ r ++ ".expires_at)::int8, " ++
+        "coalesce(" ++ r ++ ".refused_at IS NOT NULL, false)";
+}
+
+fn partJoin(comptime part: Part) []const u8 {
+    const r = std.fmt.comptimePrint("r{d}", .{@backingInt(part)});
+    return std.fmt.comptimePrint(" LEFT JOIN esi_reads {s} ON {s}.route = {d} AND {s}.subject = c.character_id AND {s}.page = 0", .{
+        r, r, @backingInt(part.routeOf()), r, r,
+    });
+}
+
+/// Person $1's characters, or only character $2 when it is not 0, ordered by label (none
+/// last) and name.
+pub const List = query.Statement(
+    blk: {
+        var columns: []const u8 = "SELECT c.character_id, c.name, c.label, c.corporation_id, nc.name, c.alliance_id, na.name, " ++
+            "s.total_sp, t.skill_id, nt.name, t.level, extract(epoch FROM t.finishes_at)::int8, " ++
+            "(SELECT extract(epoch FROM max(q.finishes_at))::int8 FROM character_queue q " ++
+            "WHERE q.character_id = c.character_id AND q.finishes_at > now()), " ++
+            "s.system_id, nsy.name, s.station_id, nst.name, coalesce(s.structure_id IS NOT NULL, false), " ++
+            "s.ship_type_id, nsh.name, s.ship_name, s.wallet_cents, tok.scopes, " ++
+            std.fmt.comptimePrint("EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = c.user_id AND f.feature = {d}), ", .{store.feature_id}) ++
+            "u.timezone";
+        var joins: []const u8 = " FROM characters c JOIN users u ON u.id = c.user_id " ++
+            "LEFT JOIN character_state s ON s.character_id = c.character_id " ++
+            "LEFT JOIN LATERAL (SELECT q.skill_id, q.level, q.finishes_at FROM character_queue q " ++
+            "WHERE q.character_id = c.character_id AND (q.finishes_at IS NULL OR q.finishes_at > now()) " ++
+            "ORDER BY q.position LIMIT 1) t ON true " ++
+            "LEFT JOIN esi_tokens tok ON tok.character_id = c.character_id " ++
+            "LEFT JOIN eve_names nc ON nc.id = c.corporation_id LEFT JOIN eve_names na ON na.id = c.alliance_id " ++
+            "LEFT JOIN eve_names nt ON nt.id = t.skill_id LEFT JOIN eve_names nsy ON nsy.id = s.system_id " ++
+            "LEFT JOIN eve_names nst ON nst.id = s.station_id LEFT JOIN eve_names nsh ON nsh.id = s.ship_type_id";
+        for (parts.all) |part| {
+            columns = columns ++ partColumns(part);
+            joins = joins ++ partJoin(part);
+        }
+        break :blk columns ++ joins ++ std.fmt.comptimePrint(" WHERE c.user_id = $1 AND ($2 = 0 OR c.character_id = $2) " ++
+            "ORDER BY c.label NULLS LAST, c.name, c.character_id LIMIT {d}", .{rows_max + 1});
+    },
+    &.{ .int8, .int8 },
+    &listTypes(),
+);
+
+fn listTypes() [head_columns + part_columns * parts.all.len]query.Type {
+    var types: [head_columns + part_columns * parts.all.len]query.Type = undefined;
+    types[0..head_columns].* = .{
+        .int8, .text, .text, .int8, .text, .int8, .text, .int8, .int8, .text, .int2, .int8, .int8,
+        .int8, .text, .int8, .text, .bool, .int8, .text, .text, .int8, .int8, .bool, .text,
+    };
+    for (0..parts.all.len) |index| types[head_columns + index * part_columns ..][0..part_columns].* = .{ .int8, .int8, .bool };
+    return types;
+}
+
+/// Character $2's skills (kind 1) and queue (kind 2) when it is person $1's, with names.
+/// A skill's two levels are trained and active; a queue entry's are its level and its
+/// position.
+pub const Detail = query.Statement(
+    std.fmt.comptimePrint(
+        "SELECT 1::int2, k.skill_id, n.name, k.trained_level, k.active_level, k.skill_points, NULL::int8, NULL::int8 " ++
+            "FROM character_skills k JOIN characters c ON c.character_id = k.character_id " ++
+            "LEFT JOIN eve_names n ON n.id = k.skill_id WHERE c.user_id = $1 AND c.character_id = $2 " ++
+            "UNION ALL SELECT 2::int2, q.skill_id, n.name, q.level, q.position, NULL::int8, " ++
+            "extract(epoch FROM q.starts_at)::int8, extract(epoch FROM q.finishes_at)::int8 " ++
+            "FROM character_queue q JOIN characters c ON c.character_id = q.character_id " ++
+            "LEFT JOIN eve_names n ON n.id = q.skill_id WHERE c.user_id = $1 AND c.character_id = $2 " ++
+            "ORDER BY 1, 5 LIMIT {d}",
+        .{skills_max + queue_max + 1},
+    ),
+    &.{ .int8, .int8 },
+    &.{ .int2, .int8, .text, .int2, .int2, .int8, .int8, .int8 },
+);
+
+comptime {
+    assert(List.column_types.len == head_columns + part_columns * parts.all.len);
+}
+
+pub const Phase = enum(u8) { listing, detailing };
+
+pub const Job = struct {
+    user: users.UserId,
+    /// The detail page's character, or 0 for the list.
+    character: u32,
+    phase: Phase = .listing,
+    query: query.Query = undefined,
+    rows: [rows_max]Mine = undefined,
+    count: u32 = 0,
+    skills: [skills_max]Skill = undefined,
+    skills_len: u32 = 0,
+    queue: [queue_max]Queued = undefined,
+    queue_len: u32 = 0,
+    ticked: bool = false,
+    timezone: account.Timezone = .{},
+    done: bool = false,
+    sqlstate: ?[5]u8 = null,
+    failure: ?Error = null,
+
+    /// Sets up the job in place: it is too large to copy.
+    pub fn init(job: *Job, user: users.UserId, character: u32) void {
+        assert(user > 0 and user <= std.math.maxInt(i64));
+        assert(character <= id_max);
+        job.* = .{ .user = user, .character = character };
+        assert(job.phase == .listing and job.failure == null);
+    }
+
+    /// The job to submit. `job` must stay put until the driver ends it.
+    pub fn exchange(job: *Job) driver.Exchange {
+        assert(!job.done and job.count == 0);
+        assert(job.failure == null);
+        return .{ .context = job, .start = start, .receive = receive };
+    }
+
+    pub fn listed(job: *const Job) []const Mine {
+        assert(job.done and job.failure == null);
+        assert(job.count <= rows_max);
+        return job.rows[0..job.count];
+    }
+
+    fn parameters(job: *const Job) List.Parameters {
+        assert(job.user > 0);
+        assert(job.character <= id_max);
+        return .{ .{ .int8 = @intCast(job.user) }, .{ .int8 = job.character } };
+    }
+
+    fn start(context: *anyopaque, writer: *wire.Writer) error{ExchangeFailed}!void {
+        const job: *Job = @ptrCast(@alignCast(context));
+        assert(!job.done and job.count == 0 and job.phase == .listing);
+        job.query = query.startExtended(writer, List, &job.parameters()) catch |err| return job.fail(err);
+        assert(writer.written().len > 0);
+    }
+
+    fn receive(context: *anyopaque, frame: wire.Frame, writer: *wire.Writer) error{ExchangeFailed}!driver.Exchange.Step {
+        const job: *Job = @ptrCast(@alignCast(context));
+        assert(!job.done and job.failure == null);
+        assert(job.query.state != .done);
+        const step = job.query.receive(frame) catch |err| return job.fail(err);
+        switch (step) {
+            .pending => return .pending,
+            .row => |row| {
+                var fields = row;
+                const taken = if (job.phase == .listing) job.takeRow(&fields) else job.takeDetail(&fields);
+                taken catch |err| return job.fail(err);
+                return .pending;
+            },
+            .done => |outcome| {
+                if (outcome.sqlstate) |sqlstate| {
+                    job.done = true;
+                    job.sqlstate = sqlstate;
+                    job.failure = error.QueryRefused;
+                    return .{ .done = outcome.status };
+                }
+                // The detail page's character is the person's: its skills and queue next.
+                if (job.phase == .listing and job.character != 0 and job.count == 1) {
+                    job.phase = .detailing;
+                    job.query = query.startExtended(writer, Detail, &job.parameters()) catch |err| return job.fail(err);
+                    return .pending;
+                }
+                job.done = true;
+                return .{ .done = outcome.status };
+            },
+        }
+    }
+
+    pub fn takeRow(job: *Job, row: *query.Row) Error!void {
+        assert(job.phase == .listing);
+        assert(job.count <= rows_max);
+        if (job.count == rows_max) return error.RowsTooMany;
+        const mine = &job.rows[job.count];
+        try decodeHead(mine, row);
+        const ticked = try boolOf(try row.field());
+        const timezone = try account.decodeTimezone(try row.field());
+        for (&mine.stored) |*stored| stored.* = try decodeStored(row);
+        // The statement reads the tick and the timezone once for every row.
+        if (job.count > 0 and (ticked != job.ticked or !std.mem.eql(u8, timezone.slice(), job.timezone.slice())))
+            return error.ValueInvalid;
+        job.ticked = ticked;
+        job.timezone = timezone;
+        if (job.character != 0 and mine.id != job.character) return error.ValueInvalid;
+        job.count += 1;
+        assert(job.count <= rows_max);
+    }
+
+    pub fn takeDetail(job: *Job, row: *query.Row) Error!void {
+        assert(job.phase == .detailing);
+        assert(job.skills_len <= skills_max and job.queue_len <= queue_max);
+        const kind = try intOf(i16, try row.field());
+        const id = try idOf(try row.field());
+        var name: EveName = .{};
+        try decodeEveName(&name, try row.field());
+        const first = try levelOf(try row.field());
+        const second = try intOf(i16, try row.field());
+        const points = try optionalInt(try row.field());
+        const starts = try optionalInt(try row.field());
+        const finishes = try optionalInt(try row.field());
+        switch (kind) {
+            1 => {
+                if (job.skills_len == skills_max) return error.RowsTooMany;
+                if (second < 0 or second > parts.level_max) return error.ValueInvalid;
+                const sp = points orelse return error.ValueInvalid;
+                if (sp < 0) return error.ValueInvalid;
+                job.skills[job.skills_len] = .{ .id = id, .name = name, .trained = first, .active = @intCast(second), .points = sp };
+                job.skills_len += 1;
+            },
+            2 => {
+                if (job.queue_len == queue_max) return error.RowsTooMany;
+                if (second < 0 or second >= queue_max) return error.ValueInvalid;
+                job.queue[job.queue_len] = .{ .id = id, .name = name, .level = first, .position = @intCast(second), .starts = starts, .finishes = finishes };
+                job.queue_len += 1;
+            },
+            else => return error.KindInvalid,
+        }
+    }
+
+    fn fail(job: *Job, err: Error) error{ExchangeFailed} {
+        assert(job.failure == null);
+        assert(!job.done);
+        job.failure = err;
+        return error.ExchangeFailed;
+    }
+};
+
+/// The row's first columns, up to the tick.
+fn decodeHead(mine: *Mine, row: *query.Row) Error!void {
+    assert(row.taken == 0);
+    mine.id = try idOf(try row.field());
+    const name = try users.decodeName(try row.field());
+    @memcpy(mine.name[0..name.len], name);
+    mine.name_len = @intCast(name.len);
+    mine.label = (try label.decodeStored(try row.field())) orelse .{};
+    mine.corporation_id = try optionalId(try row.field());
+    try decodeEveName(&mine.corporation, try row.field());
+    mine.alliance_id = try optionalId(try row.field());
+    try decodeEveName(&mine.alliance, try row.field());
+    mine.total_sp = try optionalCount(try row.field());
+    mine.training_id = try optionalId(try row.field());
+    try decodeEveName(&mine.training, try row.field());
+    const level = try row.field();
+    mine.training_level = if (level) |bytes| try levelOf(bytes) else 0;
+    mine.training_ends = try optionalInt(try row.field());
+    mine.queue_ends = try optionalInt(try row.field());
+    mine.system_id = try optionalId(try row.field());
+    try decodeEveName(&mine.system, try row.field());
+    mine.station_id = try optionalId(try row.field());
+    try decodeEveName(&mine.station, try row.field());
+    mine.in_structure = try boolOf(try row.field());
+    mine.ship_type_id = try optionalId(try row.field());
+    try decodeEveName(&mine.ship_type, try row.field());
+    const ship_name = (try row.field()) orelse "";
+    if (ship_name.len > parts.ship_name_size_max or !std.unicode.utf8ValidateSlice(ship_name)) return error.TextInvalid;
+    @memcpy(mine.ship_name[0..ship_name.len], ship_name);
+    mine.ship_name_len = @intCast(ship_name.len);
+    mine.wallet_cents = try optionalInt(try row.field());
+    const held = try row.field();
+    mine.scopes = if (held) |bytes| try users.decodeScopes(bytes) else null;
+    assert(row.taken == head_columns - 2);
+}
+
+fn decodeStored(row: *query.Row) Error!parts.Stored {
+    assert(row.taken >= head_columns);
+    assert(row.taken + part_columns <= row.columns);
+    const read_at = try optionalInt(try row.field());
+    const expires = try optionalInt(try row.field());
+    const refused = try boolOf(try row.field());
+    // A part read has its Expires; one never read has neither.
+    if ((read_at == null) != (expires == null)) return error.ValueInvalid;
+    return .{ .read_at = read_at, .expires_at = expires orelse 0, .refused = refused };
+}
+
+fn decodeEveName(name: *EveName, field: ?[]const u8) Error!void {
+    const bytes = field orelse {
+        name.len = 0;
+        return;
+    };
+    if (bytes.len == 0 or bytes.len > names.name_size_max) return error.TextInvalid;
+    if (!std.unicode.utf8ValidateSlice(bytes)) return error.TextInvalid;
+    @memcpy(name.bytes[0..bytes.len], bytes);
+    name.len = @intCast(bytes.len);
+    assert(name.slice().ptr == &name.bytes);
+}
+
+fn intOf(comptime T: type, field: ?[]const u8) Error!T {
+    const bytes = field orelse return error.ValueInvalid;
+    return query.decodeInt(T, bytes) catch return error.ValueInvalid;
+}
+
+fn optionalInt(field: ?[]const u8) Error!?i64 {
+    const bytes = field orelse return null;
+    return query.decodeInt(i64, bytes) catch return error.ValueInvalid;
+}
+
+fn optionalCount(field: ?[]const u8) Error!?i64 {
+    const value = (try optionalInt(field)) orelse return null;
+    if (value < 0) return error.ValueInvalid;
+    return value;
+}
+
+fn idOf(field: ?[]const u8) Error!u32 {
+    const value = try intOf(i64, field);
+    if (value < 1 or value > id_max) return error.ValueInvalid;
+    assert(field.?.len == 8);
+    return @intCast(value);
+}
+
+/// An ID, or 0 for null.
+fn optionalId(field: ?[]const u8) Error!u32 {
+    if (field == null) return 0;
+    return idOf(field);
+}
+
+fn levelOf(field: ?[]const u8) Error!u8 {
+    const value = try intOf(i16, field);
+    if (value < 0 or value > parts.level_max) return error.ValueInvalid;
+    return @intCast(value);
+}
+
+fn boolOf(field: ?[]const u8) Error!bool {
+    const bytes = field orelse return error.ValueInvalid;
+    return query.decodeBool(bytes) catch return error.ValueInvalid;
+}
+
+// ---- Tests -------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// Writes a DataRow's body field by field, as `query.Row` reads it.
+pub const TestRow = struct {
+    buffer: [4096]u8 = undefined,
+    at: u32 = 2,
+    columns: u16 = 0,
+
+    pub fn int(self: *TestRow, comptime T: type, value: T) void {
+        self.lengthOf(@sizeOf(T));
+        std.mem.writeInt(T, self.buffer[self.at..][0..@sizeOf(T)], value, .big);
+        self.at += @sizeOf(T);
+    }
+
+    pub fn boolean(self: *TestRow, value: bool) void {
+        self.lengthOf(1);
+        self.buffer[self.at] = @intFromBool(value);
+        self.at += 1;
+    }
+
+    pub fn text(self: *TestRow, value: []const u8) void {
+        self.lengthOf(@intCast(value.len));
+        @memcpy(self.buffer[self.at..][0..value.len], value);
+        self.at += @intCast(value.len);
+    }
+
+    pub fn null_(self: *TestRow) void {
+        self.lengthOf(-1);
+    }
+
+    fn lengthOf(self: *TestRow, length: i32) void {
+        std.mem.writeInt(i32, self.buffer[self.at..][0..4], length, .big);
+        self.at += 4;
+        self.columns += 1;
+    }
+
+    pub fn row(self: *TestRow) query.Row {
+        std.mem.writeInt(i16, self.buffer[0..2], @intCast(self.columns), .big);
+        return .{ .reader = .{ .body = self.buffer[0..self.at], .position = 2 }, .columns = self.columns };
+    }
+};
+
+pub fn testListRow(out: *TestRow, id: i64, name: []const u8, wallet: ?i64, read_at: ?i64) void {
+    out.* = .{};
+    out.int(i64, id);
+    out.text(name);
+    out.null_(); // label
+    out.int(i64, 98000001);
+    out.text("A Corp");
+    out.null_();
+    out.null_();
+    out.int(i64, 5_000_000);
+    out.int(i64, 3300);
+    out.null_(); // no name yet
+    out.int(i16, 4);
+    out.int(i64, 1_800_000_000);
+    out.int(i64, 1_800_086_400);
+    out.int(i64, 30000142);
+    out.text("Jita");
+    out.null_();
+    out.null_();
+    out.boolean(true);
+    out.null_();
+    out.null_();
+    out.null_();
+    if (wallet) |cents| out.int(i64, cents) else out.null_();
+    out.int(i64, 0b111);
+    out.boolean(true);
+    out.text("Europe/Berlin");
+    for (parts.all) |_| {
+        if (read_at) |at| {
+            out.int(i64, at);
+            out.int(i64, at + 120);
+        } else {
+            out.null_();
+            out.null_();
+        }
+        out.boolean(false);
+    }
+}
+
+test "my characters: a list row decodes every column it carries" {
+    var job: Job = undefined;
+    job.init(7, 0);
+    var built: TestRow = .{};
+    testListRow(&built, 90000001, "Ann Bee", 12345, 1_700_000_000);
+    var row = built.row();
+    try job.takeRow(&row);
+    const mine = &job.rows[0];
+    try testing.expectEqualStrings("Ann Bee", mine.nameSlice());
+    try testing.expectEqualStrings("A Corp", mine.corporation.slice());
+    try testing.expectEqual(@as(u32, 0), mine.alliance_id);
+    try testing.expectEqual(@as(?i64, 5_000_000), mine.total_sp);
+    try testing.expectEqual(@as(u32, 3300), mine.training_id);
+    try testing.expectEqual(@as(u8, 0), mine.training.len);
+    try testing.expectEqual(@as(u8, 4), mine.training_level);
+    try testing.expectEqualStrings("Jita", mine.system.slice());
+    try testing.expect(mine.in_structure);
+    try testing.expectEqual(@as(?i64, 12345), mine.wallet_cents);
+    try testing.expectEqual(@as(?u64, 0b111), mine.scopes);
+    try testing.expectEqual(@as(?i64, 1_700_000_000), mine.stored[4].read_at);
+    try testing.expect(job.ticked);
+    try testing.expectEqualStrings("Europe/Berlin", job.timezone.slice());
+    try testing.expectEqual(@as(u32, 1), job.count);
+}
+
+test "my characters: bad values are named, and the detail page takes only its character" {
+    var job: Job = undefined;
+    job.init(7, 0);
+    var built: TestRow = .{};
+    testListRow(&built, 0, "Ann Bee", null, null);
+    var row = built.row();
+    try testing.expectError(error.ValueInvalid, job.takeRow(&row));
+    testListRow(&built, 90000001, "Ann Bee", null, null);
+    job.init(7, 90000002);
+    var row3 = built.row();
+    try testing.expectError(error.ValueInvalid, job.takeRow(&row3));
+    job.init(7, 90000001);
+    var row4 = built.row();
+    try job.takeRow(&row4);
+    try testing.expectEqual(@as(u32, 1), job.count);
+}
+
+test "my characters: detail rows fill skills and queue, and an unknown kind is refused" {
+    var job: Job = undefined;
+    job.init(7, 90000001);
+    job.phase = .detailing;
+    var built: TestRow = .{};
+    built.int(i16, 1);
+    built.int(i64, 3300);
+    built.text("Gunnery");
+    built.int(i16, 5);
+    built.int(i16, 4);
+    built.int(i64, 256_000);
+    built.null_();
+    built.null_();
+    var row = built.row();
+    try job.takeDetail(&row);
+    try testing.expectEqualStrings("Gunnery", job.skills[0].name.slice());
+    try testing.expectEqual(@as(u8, 4), job.skills[0].active);
+    built = .{};
+    built.int(i16, 2);
+    built.int(i64, 3301);
+    built.null_();
+    built.int(i16, 3);
+    built.int(i16, 0);
+    built.null_();
+    built.null_();
+    built.null_();
+    var queued = built.row();
+    try job.takeDetail(&queued);
+    try testing.expectEqual(@as(u32, 1), job.queue_len);
+    try testing.expectEqual(@as(?i64, null), job.queue[0].finishes);
+    for ([_]i16{ 3, 1 }) |kind| {
+        built = .{};
+        built.int(i16, kind);
+        built.int(i64, 3300);
+        built.null_();
+        built.int(i16, 5);
+        built.int(i16, 9); // a skill's active level of 9
+        built.int(i64, 1);
+        built.null_();
+        built.null_();
+        var bad = built.row();
+        const expected: Error = if (kind == 3) error.KindInvalid else error.ValueInvalid;
+        try testing.expectError(expected, job.takeDetail(&bad));
+    }
+}
+
+test "my characters: the stand-in Postgres describes the statements' columns as they are" {
+    const stand_in_login = @import("../pg/stand_in_login.zig");
+    inline for (.{ .{ List.column_types, stand_in_login.my_list_types }, .{ Detail.column_types, stand_in_login.my_detail_types } }) |pair| {
+        try testing.expectEqual(pair[0].len, pair[1].len);
+        for (pair[0], pair[1]) |kind, letter| {
+            const expected: u8 = switch (kind) {
+                .bool => 'b',
+                .int2 => '2',
+                .int8 => '8',
+                .text => 't',
+                else => unreachable,
+            };
+            try testing.expectEqual(expected, letter);
+        }
+    }
+    try testing.expectEqual(@as(u64, store.feature_id), stand_in_login.my_feature_id);
+}
+
+test "my characters: the statements filter on the person and name each ID" {
+    try testing.expect(std.mem.find(u8, List.text, "WHERE c.user_id = $1 AND ($2 = 0 OR c.character_id = $2)") != null);
+    try testing.expect(std.mem.find(u8, Detail.text, "c.user_id = $1 AND c.character_id = $2") != null);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, Detail.text, "c.user_id = $1"));
+    try testing.expect(std.mem.find(u8, List.text, "eve_names nsh ON nsh.id = s.ship_type_id") != null);
+}
