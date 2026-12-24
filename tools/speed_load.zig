@@ -54,7 +54,7 @@ pub const Plan = struct {
     duration_ns: u64,
 };
 
-/// Reads the server's memory and open files, once a second during a run.
+/// Reads the server's memory, once a second during a run.
 pub const Sampler = struct {
     context: *anyopaque,
     sample: *const fn (context: *anyopaque) void,
