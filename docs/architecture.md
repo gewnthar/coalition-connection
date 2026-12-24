@@ -332,6 +332,55 @@ How each component is tested:
 | Audits | per-route storage, alerts | ESI body parsers | partial and failed fetches | - |
 | SRP | each check and outcome | killmail and fit parsers | late killmails, missing skill history | past decisions replayed |
 
+### Speed
+
+The speed test measures the app at the size it is meant for, so one release's numbers can
+be compared with the next. Its own workflow, `speed.yml`, runs it on every pull request and
+once a week; it is not required for merging, since a shared runner's timing is noisy.
+
+- **The data.** `tools/speed_seed.sql` fills the newest schema with 25,000 people, 75,000
+  characters (twenty people with 50 each), skills, queues and state for a third of them, and
+  every other table in proportion. Every name, ID and token is made up. A table left without
+  rows fails, unless it is listed with its reason.
+- **Query plans.** `tools/speed_plans.sh` prepares every statement the app sends (one
+  compile-time list that `zig build test` keeps complete) with `plan_cache_mode` set to
+  `force_generic_plan`, explains it after `ANALYZE`, and fails on one that reads a whole
+  table growing with people or characters, unless that pair is listed with its reason.
+- **Load.** `tools/speed.sh` gives Postgres the app's roles and the server's own migrations,
+  then the rows, and Valkey the app's user and a session for each character the load signs
+  in as, made by the app's session code. `zig build speed` (`tools/speed.zig`) then starts
+  the real server on its local socket and loads it as nginx would: the front page, the
+  account page, My characters, the people list and its search, and the account form's save.
+  Each page gets two runs: flat out on kept-alive connections gives requests a second, then
+  half that rate on a fixed clock gives p50, p99 and the slowest, each counted from when the
+  request was due, so a stall can't hide. A page's runs use at most 64 connections, and no
+  more than its route's own job limit, past which the server answers 503 by design. One more
+  run holds 4,000 connections open at 200 requests a second.
+- **What fails.** Any failed request; the server's memory grown by more than 2% in a run's
+  second half; a connection the load closed that the server still holds five seconds later;
+  or a page three times worse than `tools/speed_baseline.zon`. The numbers go into the job's
+  summary as a table, with the JSON beside it.
+- **The long run.** Once a week, or by hand: the pages' mix at half its flat-out rate for an
+  hour, with Postgres and Valkey each restarted once. Requests may fail during a restart,
+  but never for more than 30 seconds in a row.
+
+The first numbers, 10 seconds a run on a 2-core machine with Postgres 16 and a local Valkey:
+
+| Page | Requests/s | p50 ms | p99 ms |
+| --- | --: | --: | --: |
+| Front page | 1,694 | 4.6 | 10.2 |
+| Account | 1,739 | 5.6 | 10.2 |
+| My characters | 129 | 14.8 | 23.6 |
+| People list | 59 | 34.8 | 53.2 |
+| People search | 26 | 69.6 | 99.9 |
+| Account save | 3,909 | 2.8 | 6.9 |
+| 4,000 held connections | 200 (fixed) | 4.0 | 6.1 |
+
+The server's memory stayed at 285 MiB throughout: it takes what it needs at startup. The
+people list and its search are the slowest: both read every person to sort them by their
+main's name, and the search matches the start of any character's name, which no index
+serves yet. Both are listed in the plans check with that reason.
+
 ## Deployment
 
 1.0 runs on AlmaLinux 10 with SELinux enforcing, as rootless Podman Quadlets, behind
