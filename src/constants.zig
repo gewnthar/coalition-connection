@@ -443,9 +443,10 @@ pub const sde_schematic_types_max: u32 = 8;
 /// longest records (types with every language's description) are some tens of KiB.
 pub const sde_line_size_max: u32 = 256 * 1024;
 
-/// Rows a batch of static data holds when the loop stores it. Reason: one statement of
-/// 500 short rows stays well under a Postgres message, and 50,000 types take 100 of them.
-pub const sde_batch_rows_max: u32 = 500;
+/// Rows a batch of static data holds when the loop stores it. Reason: a batch is one
+/// statement, which must fit `postgres_send_size_max` with every row at its longest (a
+/// schematic with all its types, some 700 bytes); src/sde/store.zig checks it.
+pub const sde_batch_rows_max: u32 = 160;
 
 /// Longest release name, table version or ETag kept from the static data's index, in
 /// bytes. Reason: CCP's are a number or a short hash; a longer one is refused.

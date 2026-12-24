@@ -33,6 +33,7 @@ const constants = @import("../constants.zig");
 const tables = @import("tables.zig");
 const records = @import("records.zig");
 const index = @import("index.zig");
+const tls = @import("../net/tls.zig");
 
 pub const line_size_max = constants.sde_line_size_max;
 pub const batch_rows_max = constants.sde_batch_rows_max;
@@ -91,6 +92,8 @@ pub const Stream = struct {
     index_len: u32 = 0,
     rows: [batch_rows_max]records.Row = undefined,
     rows_len: u32 = 0,
+    /// The rows of the batch handed over, set before `handoff` and kept until the next.
+    handed: u32 = 0,
     /// The batch handed over is the table's last: the body ended cleanly after it.
     last: bool = false,
     records: u32 = 0,
@@ -112,6 +115,7 @@ pub const Stream = struct {
         stream.head = .{};
         stream.index_len = 0;
         stream.rows_len = 0;
+        stream.handed = 0;
         stream.last = false;
         stream.records = 0;
         stream.seen = .empty;
@@ -191,10 +195,18 @@ pub const Stream = struct {
     fn hand(stream: *Stream, last: bool) Error!void {
         assert(stream.rows_len <= batch_rows_max);
         assert(stream.rows_len == batch_rows_max or last);
+        assert(stream.records >= stream.rows_len);
         stream.last = last;
+        stream.handed = stream.rows_len;
         try stream.handoff(stream);
         stream.rows_len = 0;
-        assert(stream.state.load(.acquire) == .filling);
+    }
+
+    /// The worker's side as the outgoing pool calls it (`tls.Sink`).
+    pub fn sink(stream: *Stream) tls.Sink {
+        assert(stream.deadline_ns > 0);
+        assert(stream.failure == null);
+        return .{ .context = stream, .consume = consumeSink, .deadline_ns = stream.deadline_ns };
     }
 
     /// The loop's side: the batch waiting to be taken, if one is.
@@ -202,7 +214,8 @@ pub const Stream = struct {
         assert(stream.rows_len <= batch_rows_max);
         if (stream.state.load(.acquire) != .full) return null;
         assert(stream.mode == .table);
-        return stream.rows[0..stream.rows_len];
+        assert(stream.handed <= batch_rows_max);
+        return stream.rows[0..stream.handed];
     }
 
     /// The loop's side: gives a batch it has copied back to the worker.
@@ -219,6 +232,17 @@ pub const Stream = struct {
         assert(stream.state.load(.acquire) == .cancelled);
     }
 };
+
+fn consumeSink(context: *anyopaque, reader: *std.Io.Reader) tls.FetchError!u32 {
+    const stream: *Stream = @ptrCast(@alignCast(context));
+    assert(stream.deadline_ns > 0);
+    return stream.consume(reader) catch |err| switch (err) {
+        error.Timeout => error.Timeout,
+        error.ConnectionFailed => error.ConnectionFailed,
+        error.Cancelled => error.Stopped,
+        else => error.StreamFailed,
+    };
+}
 
 /// The worker waits for the loop to take its batch, until the stream's deadline.
 fn waitTaken(stream: *Stream) Error!void {

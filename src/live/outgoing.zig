@@ -64,6 +64,7 @@ const Owner = union(enum) {
     keys,
     request: u64,
     mail: u64,
+    stream: u64,
 };
 
 pub fn Outgoing(comptime Pool: type) type {
@@ -84,6 +85,10 @@ pub fn Outgoing(comptime Pool: type) type {
         mail_open: u32 = 0,
         mail_ready: [mail_requests_max]Done = undefined,
         mail_ready_count: u32 = 0,
+        /// The one stream (src/sde/stream.zig) submitted and not yet taken by
+        /// `nextStreamDone`, and its result once it ends.
+        stream_open: bool = false,
+        stream_done: ?Done = null,
         /// `stopKeys` ran: no key fetch starts again, so a stopping server isn't kept up by
         /// fetches that each start as the last one ends.
         keys_stopped: bool = false,
@@ -96,9 +101,9 @@ pub fn Outgoing(comptime Pool: type) type {
         /// Hands a request to the pool; its result comes back from `nextDone` under `tag`.
         /// `request.bytes` and `request.response` must stay valid until then.
         pub fn submit(self: *Self, tag: u64, request: tls.Request) SubmitError!void {
-            assert(self.open + self.mail_open < requests_max);
+            assert(self.used() < requests_max);
             assert(self.ready_count <= self.open);
-            if (self.open + self.mail_open == requests_max - 1) return error.PoolFull;
+            if (self.used() == requests_max - 1) return error.PoolFull;
             const slot = try self.pool.submit(request);
             assert(slot < requests_max);
             assert(self.owners[slot] == .free);
@@ -112,12 +117,44 @@ pub fn Outgoing(comptime Pool: type) type {
             assert(self.mail_open <= mail_requests_max);
             assert(self.mail_ready_count <= self.mail_open);
             if (self.mail_open == mail_requests_max) return error.PoolFull;
-            if (self.open + self.mail_open == requests_max - 1) return error.PoolFull;
+            if (self.used() == requests_max - 1) return error.PoolFull;
             const slot = try self.pool.submit(request);
             assert(slot < requests_max);
             assert(self.owners[slot] == .free);
             self.owners[slot] = .{ .mail = tag };
             self.mail_open += 1;
+        }
+
+        /// Hands a request read by a sink (`tls.Sink`) to the pool; its result comes back from
+        /// `nextStreamDone` under `tag`. Refused with `error.PoolFull` while one is open, so
+        /// a stream holds at most one worker.
+        pub fn submitStream(self: *Self, tag: u64, request: tls.Request) SubmitError!void {
+            assert(request.sink != null);
+            assert(self.stream_done == null or self.stream_open);
+            if (self.stream_open) return error.PoolFull;
+            if (self.used() == requests_max - 1) return error.PoolFull;
+            const slot = try self.pool.submit(request);
+            assert(slot < requests_max);
+            assert(self.owners[slot] == .free);
+            self.owners[slot] = .{ .stream = tag };
+            self.stream_open = true;
+        }
+
+        /// Takes the stream's result once it has ended, or null.
+        pub fn nextStreamDone(self: *Self) ?Done {
+            assert(self.stream_open or self.stream_done == null);
+            const done = self.stream_done orelse return null;
+            self.stream_done = null;
+            self.stream_open = false;
+            assert(!self.stream_open);
+            return done;
+        }
+
+        /// Pool slots held: requests, mail and the stream, open or ended and not yet taken.
+        fn used(self: *const Self) u32 {
+            assert(self.ready_count <= self.open);
+            assert(self.mail_ready_count <= self.mail_open);
+            return self.open + self.mail_open + @intFromBool(self.stream_open);
         }
 
         /// Takes the oldest mail result waiting, or null when none is.
@@ -191,6 +228,10 @@ pub fn Outgoing(comptime Pool: type) type {
                     self.mail_ready[self.mail_ready_count] = .{ .tag = tag, .result = completion.result };
                     self.mail_ready_count += 1;
                 },
+                .stream => |tag| {
+                    assert(self.stream_open and self.stream_done == null);
+                    self.stream_done = .{ .tag = tag, .result = completion.result };
+                },
             }
         }
 
@@ -216,17 +257,20 @@ pub fn Outgoing(comptime Pool: type) type {
             var requests: u32 = 0;
             var mails: u32 = 0;
             var fetches: u32 = 0;
+            var streams: u32 = 0;
             for (self.owners) |owner| switch (owner) {
                 .free => {},
                 .keys => fetches += 1,
                 .request => requests += 1,
                 .mail => mails += 1,
+                .stream => streams += 1,
             };
+            assert(streams + @intFromBool(self.stream_done != null) == @intFromBool(self.stream_open));
             assert(fetches == @intFromBool(self.cache.fetching));
             assert(requests + self.ready_count == self.open);
             assert(mails + self.mail_ready_count == self.mail_open);
             assert(self.mail_open <= mail_requests_max);
-            assert(self.open + self.mail_open < requests_max);
+            assert(self.used() < requests_max);
         }
     };
 }
@@ -417,4 +461,40 @@ test "outgoing: mail has its own results and at most its share of the pool" {
     outgoing.checkInvariants();
     try testing.expectError(error.PoolFull, outgoing.submit(97, .{ .host = .login, .bytes = "x", .response = &response }));
     try testing.expectError(error.PoolFull, outgoing.submitMail(103, .{ .host = .brevo, .bytes = "m", .response = &response }));
+}
+
+fn noSink(context: *anyopaque, reader: *std.Io.Reader) tls.FetchError!u32 {
+    _ = context;
+    _ = reader;
+    return 0;
+}
+
+test "outgoing: one stream at a time, with its own result, and never the key fetch's slot" {
+    var pool: HeldPool = .{};
+    var cache: keys.Cache = .{};
+    var outgoing: Outgoing(HeldPool) = .{ .pool = &pool, .cache = &cache };
+    var response: [1]u8 = undefined;
+    var context: u8 = 0;
+    const stream: tls.Request = .{ .host = .sde, .bytes = "s", .response = &.{}, .sink = .{ .context = &context, .consume = noSink, .deadline_ns = 1 } };
+    try outgoing.submitStream(500, stream);
+    try testing.expectError(error.PoolFull, outgoing.submitStream(501, stream));
+    // The stream takes a slot: logins get every other one but the key fetch's.
+    for (0..requests_max - 2) |tag| try outgoing.submit(tag, .{ .host = .login, .bytes = "x", .response = &response });
+    try testing.expectError(error.PoolFull, outgoing.submit(99, .{ .host = .login, .bytes = "x", .response = &response }));
+    outgoing.tick(0);
+    outgoing.checkInvariants();
+    try testing.expect(cache.fetching);
+    // The stream ends first: its result is its own, and nobody else's.
+    pool.released = 1;
+    outgoing.tick(1);
+    outgoing.checkInvariants();
+    try testing.expectEqual(@as(?Done, null), outgoing.nextDone());
+    const done = outgoing.nextStreamDone().?;
+    try testing.expectEqual(@as(u64, 500), done.tag);
+    try testing.expectEqual(@as(?Done, null), outgoing.nextStreamDone());
+    outgoing.checkInvariants();
+    // Its slot is free again, for a login or the next stream, but the kept one stays kept.
+    try outgoing.submitStream(502, stream);
+    try testing.expectError(error.PoolFull, outgoing.submit(98, .{ .host = .login, .bytes = "x", .response = &response }));
+    outgoing.checkInvariants();
 }
