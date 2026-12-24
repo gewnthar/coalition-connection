@@ -25,6 +25,9 @@
 //! is understood. The claims are checked in a fixed order: the JSON first, then issuer,
 //! audience, expiry, subject, name, owner hash, not-before and authorized party; when two
 //! are wrong the first one named. `nbf` and `azp` may be left out; the others may not.
+//! `scp`, the scopes the token was granted, may be left out (a login that asked for none)
+//! and may be one string or an array of strings; the scopes src/sso/scopes.zig knows are
+//! kept as bits, and any other is ignored.
 //!
 //! Limits (src/constants.zig):
 //!   sso_jwt_size_max, sso_jwt_keys_max, sso_jwt_key_id_size_max, sso_client_id_size_max,
@@ -35,6 +38,7 @@ const assert = std.debug.assert;
 const testing = std.testing;
 const constants = @import("../constants.zig");
 const json = @import("json.zig");
+const scopes = @import("scopes.zig");
 
 const rsa = std.crypto.Certificate.rsa;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -163,6 +167,9 @@ pub const Character = struct {
     name_len: u8,
     owner_hash: [owner_hash_size_max]u8,
     owner_hash_len: u8,
+    /// The known scopes the token's `scp` claim granted: what was granted, never what was
+    /// asked for.
+    scopes: scopes.Mask = 0,
 
     pub fn nameSlice(character: *const Character) []const u8 {
         assert(character.name_len > 0);
@@ -353,6 +360,7 @@ const Claims = struct {
     subject_seen: bool = false,
     name_valid: ?bool = null,
     owner_valid: ?bool = null,
+    scopes_seen: bool = false,
     not_before: ?i64 = null,
     /// Null when the token has no `azp`; otherwise whether it is the client ID.
     party_client: ?bool = null,
@@ -386,6 +394,7 @@ fn parseClaimsWith(
     const result = &scratch.result;
     result.name_len = 0;
     result.owner_hash_len = 0;
+    result.scopes = 0;
     reader.objectBegin() catch return error.ClaimsInvalid;
     var members: u32 = 0;
     while (members < text.len) : (members += 1) {
@@ -454,9 +463,34 @@ fn claim(
         const len = try reader.string(&result.owner_hash);
         claims.owner_valid = len > 0 and len <= owner_hash_size_max and ownerValid(result.owner_hash[0..len]);
         result.owner_hash_len = if (claims.owner_valid.?) @intCast(len) else 0;
+    } else if (std.mem.eql(u8, name, "scp")) {
+        if (claims.scopes_seen) return error.Duplicate;
+        claims.scopes_seen = true;
+        result.scopes = try grantedScopes(reader, &scratch.value);
     } else {
         try reader.skip();
     }
+}
+
+/// Reads `scp`: one string or an array of strings, keeping the bit of each scope the app
+/// knows. A name too long for `value` is no scope the app knows.
+fn grantedScopes(reader: *json.Reader, value: []u8) json.Error!scopes.Mask {
+    assert(value.len >= constants.sso_scope_size_max);
+    assert(reader.at > 0);
+    const array = reader.atArray();
+    if (array) try reader.arrayBegin();
+    var mask: scopes.Mask = 0;
+    var count: u32 = 0;
+    while (count < reader.text.len) : (count += 1) {
+        if (array and !try reader.element(count == 0)) break;
+        if (!array and count == 1) break;
+        const len = try reader.string(value);
+        if (len > value.len) continue;
+        mask |= scopes.bitOf(value[0..len]) orelse 0;
+    } else unreachable;
+    assert(mask & ~scopes.known == 0);
+    assert(reader.at >= 2 * count);
+    return mask;
 }
 
 /// Reads `aud`: one string or an array of strings, noting whether it holds this app's
@@ -711,6 +745,47 @@ fn expectClaims(expected: Error, fields: Fields) !void {
     var character = untouched();
     try testing.expectError(expected, parseClaims(claimsText(&buffer, fields), vectors.client_id, vectors.now, &character));
     try testing.expectEqualSlices(u8, std.mem.asBytes(&untouched()), std.mem.asBytes(&character));
+}
+
+/// Claims that pass every check, with `scp` as given (or left out when null).
+fn claimsWithScopes(buffer: []u8, scp: ?[]const u8) []const u8 {
+    const text = claimsText(buffer, .{});
+    const prefix = "{\"scp\":[\"publicData\"],";
+    assert(std.mem.startsWith(u8, text, prefix));
+    var rest: [1024]u8 = undefined;
+    const tail = rest[0 .. text.len - prefix.len];
+    @memcpy(tail, text[prefix.len..]);
+    var writer: std.Io.Writer = .fixed(buffer);
+    writer.writeAll("{") catch unreachable;
+    if (scp) |value| writer.print("\"scp\":{s},", .{value}) catch unreachable;
+    writer.writeAll(tail) catch unreachable;
+    return writer.buffered();
+}
+
+test "jwt: the granted scopes are read from scp, one string or a list, unknown ones ignored" {
+    var buffer: [1024]u8 = undefined;
+    var character: Character = undefined;
+    const cases = [_]struct { scp: ?[]const u8, mask: scopes.Mask }{
+        .{ .scp = null, .mask = 0 },
+        .{ .scp = "\"publicData\"", .mask = 0 },
+        .{ .scp = "\"esi-skills.read_skills.v1\"", .mask = 0b1 },
+        .{ .scp = "[]", .mask = 0 },
+        .{ .scp = "[\"esi-wallet.read_character_wallet.v1\",\"publicData\",\"esi-skills.read_skillqueue.v1\"]", .mask = 0b10010 },
+        .{ .scp = "[\"esi-skills.read_skills.v1\",\"esi-skills.read_skills.v1\"]", .mask = 0b1 },
+        .{ .scp = "[\"" ++ repeat("x", 200) ++ "\",\"esi-location.read_location.v1\"]", .mask = 0b100 },
+    };
+    for (cases) |case| {
+        character.scopes = 0xff;
+        try parseClaims(claimsWithScopes(&buffer, case.scp), vectors.client_id, vectors.now, &character);
+        try testing.expectEqual(case.mask, character.scopes);
+    }
+    const refused = [_][]const u8{ "7", "[7]", "{}", "[\"a\",]" };
+    for (refused) |scp| {
+        var kept = untouched();
+        try testing.expectError(error.ClaimsInvalid, parseClaims(claimsWithScopes(&buffer, scp), vectors.client_id, vectors.now, &kept));
+    }
+    // A second scp refuses the token, as any checked claim named twice does.
+    try expectClaims(error.ClaimsInvalid, .{ .extra = ",\"scp\":\"esi-skills.read_skills.v1\"" });
 }
 
 test "jwt: claims pass with every check met" {

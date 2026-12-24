@@ -245,7 +245,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "WITH linked AS (INSERT INTO characters", .kind = .link_alt },
         .{ .start = "WITH gone AS (DELETE FROM characters WHERE character_id = $1 AND owner_hash = $2 AND user_id = $3", .kind = .unlink },
         .{ .start = "WITH named AS (UPDATE users SET main_character_id = $2", .kind = .name_main },
-        .{ .start = "INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext)", .kind = .store_token },
+        .{ .start = "WITH stored AS (INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext, scopes)", .kind = .store_token },
         .{ .start = "SELECT c.character_id, c.name, coalesce(c.character_id = u.main_character_id, false), c.label", .kind = .list_characters },
         .{ .start = "UPDATE characters SET label = $3 WHERE user_id = $1 AND character_id = $2", .kind = .set_label },
         .{ .start = "UPDATE users u SET main_character_id = c.character_id FROM characters c", .kind = .choose_main },
@@ -327,7 +327,7 @@ pub const leave_list_days_ahead: i64 = 14;
 pub const leave_list_rows_max: u32 = 128;
 /// The token store's parameters, and the longest ciphertext it keeps: the token module's
 /// `token_size_max`, which this file can't import (a test in src/users/link.zig checks they match).
-pub const store_parameters: u32 = 6;
+pub const store_parameters: u32 = 9;
 pub const token_bytes_max: u32 = 512;
 /// Characters one user may have, as constants.zig sets it. A copy, since the stand-in builds
 /// as a module of its own; the users tests check the two agree.
@@ -472,6 +472,10 @@ pub const Users = struct {
         tag: [16]u8 = undefined,
         ciphertext: [token_bytes_max]u8 = undefined,
         len: u16 = 0,
+        /// The scopes the token holds, as the `scopes` column keeps them.
+        scopes: i64 = 0,
+        /// The user a store was for, kept only in the bound values.
+        user: i64 = 0,
         /// Stores into this row so far, replacements included.
         stores: u32 = 0,
 

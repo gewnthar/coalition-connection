@@ -1,0 +1,202 @@
+//! What the app may read, feature by feature: a compile-time table, and each person's
+//! choices of it, kept in `user_features`.
+//!
+//! Job:
+//!   Name every feature that reads a pilot's data from ESI with a stable number, a name,
+//!   one plain sentence on what it reads, and the scopes (src/sso/scopes.zig) it needs.
+//!   Turn a person's choices into the scopes a grant asks EVE for, and say which chosen
+//!   features a token's scopes cover. Own migration 15: tokens record the scopes they
+//!   hold, the rows from before (which held none) go, and `user_features` keeps the
+//!   choices. Nothing asks EVE for a scope before some row here uses it, so each slice
+//!   that reads ESI adds its own row.
+//!
+//! Inputs:
+//!   Feature numbers from a posted form or read back from Postgres (untrusted: checked
+//!   against the table, with a named error).
+//!
+//! Outputs:
+//!   A `Set` of features (bit `n` is feature `n`), the scopes a set needs, and the
+//!   features' names for the audit log.
+//!
+//! Limits: feature numbers 1 to 62, so a set is a positive int8.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const scopes = @import("../sso/scopes.zig");
+
+/// A set of features: bit `n` is the feature numbered `n`. Bit 0 is never used.
+pub const Set = u64;
+
+pub const Feature = struct {
+    /// Stable: a released number never moves or names another feature.
+    id: u6,
+    name: []const u8,
+    /// One plain sentence on what the feature reads, shown beside its checkbox.
+    reads: []const u8,
+    /// Every scope the feature reads with.
+    scopes: scopes.Mask,
+};
+
+fn scopeBits(comptime list: []const []const u8) scopes.Mask {
+    var bits: scopes.Mask = 0;
+    for (list) |name| bits |= scopes.bitOf(name).?;
+    return bits;
+}
+
+/// Every feature, by number. Add one at the end with the next number.
+pub const all = [_]Feature{
+    .{
+        .id = 1,
+        .name = "My characters",
+        .reads = "Each character's skills and skill queue, where it is and what ship it flies, and its wallet balance.",
+        .scopes = scopeBits(&.{
+            "esi-skills.read_skills.v1",
+            "esi-skills.read_skillqueue.v1",
+            "esi-location.read_location.v1",
+            "esi-location.read_ship_type.v1",
+            "esi-wallet.read_character_wallet.v1",
+        }),
+    },
+};
+
+/// Every feature's bit.
+pub const known: Set = set: {
+    var bits: Set = 0;
+    for (all) |feature| bits |= @as(Set, 1) << feature.id;
+    break :set bits;
+};
+
+/// The longest feature name.
+pub const name_size_max: u32 = longest: {
+    var longest: u32 = 0;
+    for (all) |feature| longest = @max(longest, feature.name.len);
+    break :longest longest;
+};
+
+comptime {
+    assert(all.len > 0 and all.len <= 62);
+    for (all, 0..) |feature, index| {
+        // Numbered from 1 with no gaps, never 63: every set is a positive int8.
+        assert(feature.id == index + 1 and feature.id <= 62);
+        assert(feature.scopes != 0 and feature.scopes & ~scopes.known == 0);
+        assert(feature.name.len > 0 and feature.reads.len > 0);
+        // Names go into the audit log's detail and a form's markup as they are.
+        for (feature.name) |byte| assert(byte >= 0x20 and byte < 0x7f and byte != ',' and byte != '<' and byte != '&');
+    }
+    assert(known & 1 == 0 and known < (@as(Set, 1) << 63));
+}
+
+pub const Error = error{
+    /// A feature number outside the table, or a set read back with a bit outside it.
+    FeatureUnknown,
+};
+
+/// The feature numbered `id`, or `FeatureUnknown`.
+pub fn byId(id: u64) Error!*const Feature {
+    assert(all.len <= 62);
+    if (id == 0 or id > all.len) return error.FeatureUnknown;
+    const feature = &all[@intCast(id - 1)];
+    assert(feature.id == id);
+    return feature;
+}
+
+/// A set read back from storage: refused if it names a feature the table doesn't.
+pub fn setOf(bits: i64) Error!Set {
+    if (bits < 0) return error.FeatureUnknown;
+    const set: Set = @intCast(bits);
+    if (set & ~known != 0) return error.FeatureUnknown;
+    assert(set & 1 == 0);
+    return set;
+}
+
+/// Every scope the features in `set` read with.
+pub fn scopesFor(set: Set) scopes.Mask {
+    assert(set & ~known == 0);
+    var mask: scopes.Mask = 0;
+    for (all) |feature| {
+        if (set & (@as(Set, 1) << feature.id) != 0) mask |= feature.scopes;
+    }
+    assert(mask & ~scopes.known == 0);
+    assert((set == 0) == (mask == 0));
+    return mask;
+}
+
+/// The features in `set` whose every scope `held` holds.
+pub fn covered(set: Set, held: scopes.Mask) Set {
+    assert(set & ~known == 0);
+    assert(held & ~scopes.known == 0);
+    var result: Set = 0;
+    for (all) |feature| {
+        const bit = @as(Set, 1) << feature.id;
+        if (set & bit != 0 and scopes.covers(held, feature.scopes)) result |= bit;
+    }
+    assert(result & ~set == 0);
+    return result;
+}
+
+/// The names of the features in `set`, in number order and separated by ", ", written to
+/// `buffer`: an audit entry's detail.
+pub fn namesText(set: Set, buffer: []u8) error{NoSpaceLeft}![]const u8 {
+    assert(set & ~known == 0);
+    var writer: std.Io.Writer = .fixed(buffer);
+    var count: u32 = 0;
+    for (all) |feature| {
+        if (set & (@as(Set, 1) << feature.id) == 0) continue;
+        if (count > 0) writer.writeAll(", ") catch return error.NoSpaceLeft;
+        writer.writeAll(feature.name) catch return error.NoSpaceLeft;
+        count += 1;
+    }
+    assert(count == @popCount(set));
+    return writer.buffered();
+}
+
+/// The longest `namesText` of any set.
+pub const names_text_size_max: u32 = size: {
+    var size: u32 = 0;
+    for (all) |feature| size += feature.name.len + 2;
+    break :size size;
+};
+
+/// Migration 15: a token records the scopes it holds (never none, as a login stores a
+/// token only when it holds some), the tokens stored before (which held no scope) go, and
+/// each person's chosen features are kept, one row each, gone with the person.
+pub const schema_sql = std.fmt.comptimePrint(
+    \\DELETE FROM esi_tokens;
+    \\ALTER TABLE esi_tokens ADD COLUMN scopes int8 NOT NULL CHECK (scopes > 0);
+    \\CREATE TABLE user_features (
+    \\    user_id int8 NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    \\    feature int2 NOT NULL CHECK (feature BETWEEN 1 AND {d}),
+    \\    chosen_at timestamptz NOT NULL DEFAULT now(),
+    \\    PRIMARY KEY (user_id, feature)
+    \\)
+, .{62});
+
+// ---- Tests -------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "features: the table maps numbers to scopes, and unknown numbers are refused" {
+    const mine = try byId(1);
+    try testing.expectEqualStrings("My characters", mine.name);
+    try testing.expectEqual(scopes.known, mine.scopes);
+    try testing.expectError(error.FeatureUnknown, byId(0));
+    try testing.expectError(error.FeatureUnknown, byId(all.len + 1));
+    try testing.expectEqual(@as(Set, 0b10), try setOf(2));
+    try testing.expectEqual(@as(Set, 0), try setOf(0));
+    try testing.expectError(error.FeatureUnknown, setOf(1));
+    try testing.expectError(error.FeatureUnknown, setOf(4));
+    try testing.expectError(error.FeatureUnknown, setOf(-2));
+}
+
+test "features: a set's scopes, what a token covers, and the names logged" {
+    try testing.expectEqual(@as(scopes.Mask, 0), scopesFor(0));
+    try testing.expectEqual(scopes.known, scopesFor(known));
+    try testing.expectEqual(known, covered(known, scopes.known));
+    // One scope short covers nothing.
+    try testing.expectEqual(@as(Set, 0), covered(known, scopes.known & ~@as(scopes.Mask, 1)));
+    try testing.expectEqual(@as(Set, 0), covered(0, scopes.known));
+    var buffer: [names_text_size_max]u8 = undefined;
+    try testing.expectEqualStrings("My characters", try namesText(known, &buffer));
+    try testing.expectEqualStrings("", try namesText(0, &buffer));
+    try testing.expectError(error.NoSpaceLeft, namesText(known, buffer[0..3]));
+}

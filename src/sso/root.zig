@@ -37,6 +37,7 @@ pub const jwt = @import("jwt.zig");
 pub const json = @import("json.zig");
 pub const keys = @import("keys.zig");
 pub const token_endpoint = @import("token_endpoint.zig");
+pub const scopes = @import("scopes.zig");
 /// Fixed keys and tokens, for the JWT tests and its fuzz target.
 pub const jwt_vectors = @import("jwt_vectors.zig");
 
@@ -51,6 +52,7 @@ test {
     _ = json;
     _ = keys;
     _ = token_endpoint;
+    _ = scopes;
 }
 
 test "sso: stub compiles and its limits are set" {

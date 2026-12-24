@@ -29,14 +29,22 @@ pub fn bindToken(self: anytype, body: []const u8) Error!void {
     if (lengths[0] != 8 or lengths[1] != 2 or lengths[2] != 2) return error.Malformed;
     if (lengths[3] != 24 or lengths[4] != 16) return error.Malformed;
     if (lengths[5] == 0 or lengths[5] > token_bytes_max) return error.Malformed;
+    if (lengths[6] != 8 or lengths[7] != 8) return error.Malformed;
+    if (!stand_in_account.auditDetailAllowed(values[8].?)) return error.Malformed;
     const character = std.mem.readInt(i64, values[0].?[0..8], .big);
     if (character <= 0) return error.Malformed;
+    const scopes = std.mem.readInt(i64, values[6].?[0..8], .big);
+    const user = std.mem.readInt(i64, values[7].?[0..8], .big);
+    // The column's check: a token holds some scope.
+    if (scopes <= 0 or user <= 0) return error.Malformed;
     const token = &self.bound_token;
     token.* = .{
         .character = character,
         .version = std.mem.readInt(i16, values[1].?[0..2], .big),
         .key_id = std.mem.readInt(i16, values[2].?[0..2], .big),
         .len = @intCast(lengths[5]),
+        .scopes = scopes,
+        .user = user,
     };
     @memcpy(&token.nonce, values[3].?);
     @memcpy(&token.tag, values[4].?);
@@ -44,8 +52,10 @@ pub fn bindToken(self: anytype, body: []const u8) Error!void {
     assert(std.mem.eql(u8, token.ciphertextSlice(), values[5].?));
 }
 
-/// A token store, against the store: the character's row replaced, or a new one. A
-/// character Postgres doesn't hold breaks the foreign key (23503).
+/// A token store, against the store: a new row, or the character's row replaced when the
+/// new token holds every scope the stored one does, with its audit entry; the character's
+/// ID comes back when it was stored. A character Postgres doesn't hold breaks the foreign
+/// key (23503).
 pub fn storeToken(self: anytype, out: *Output) Error!void {
     assert(self.state == .ready);
     assert(self.extended == .store_token);
@@ -56,22 +66,34 @@ pub fn storeToken(self: anytype, out: *Output) Error!void {
     };
     try out.message('1', "");
     try out.message('2', "");
-    try out.message('n', "");
+    try out.message('T', "\x00\x01character_id\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01");
     const bound = self.bound_token;
     self.bound_token = .{};
     // A Sync with no Bind of its own: Postgres would refuse the unbound portal.
     if (bound.character == 0) return error.Malformed;
+    var stored = false;
     const refused: ?*const [5]u8 = refused: {
         if (store.token_refusal) |code| break :refused code;
         if (store.characterRow(bound.character) == null) break :refused "23503";
         const row = store.tokenRow(bound.character) orelse for (&store.tokens) |*free| {
             if (free.character == 0) break free;
         } else break :refused "53100";
+        // The conflict's WHERE: a fuller stored token stays.
+        if (row.character != 0 and row.scopes & bound.scopes != row.scopes) break :refused null;
         const stores = row.stores;
         row.* = bound;
+        row.user = 0;
         row.stores = stores + 1;
+        stored = true;
+        store.audits += 1;
+        store.audit_actor = bound.user;
+        store.audit_subject = bound.user;
+        const action = "access.granted";
+        @memcpy(store.audit_action[0..action.len], action);
+        store.audit_action_len = action.len;
         break :refused null;
     };
+    if (stored) try idRow(out, bound.character);
     if (refused) |code| {
         try out.begin('E');
         try out.string("SERROR");
@@ -79,7 +101,7 @@ pub fn storeToken(self: anytype, out: *Output) Error!void {
         try out.string(code);
         try out.bytes("Mrefused\x00\x00");
         out.finish();
-    } else try out.message('C', "INSERT 0 1\x00");
+    } else try out.message('C', if (stored) "SELECT 1\x00" else "SELECT 0\x00");
     try out.ready();
     assert(self.extended == .unknown and self.bound_token.character == 0);
 }
