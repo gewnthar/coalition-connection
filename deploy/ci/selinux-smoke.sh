@@ -131,7 +131,7 @@ check_app_role() {
     [ "$reply" = 'f|f|f|f|f' ] || fail "the app's role holds a right it shouldn't: $reply"
     # The $$ quotes are SQL's own, for Postgres to read, not the shell's.
     # shellcheck disable=SC2016
-    reply=$(app_role_query coalition 'select (select max(version) from schema_migrations), (select pg_get_userbyid(relowner) from pg_class where oid = (select tableoid from schema_migrations limit 1)), (select pg_get_userbyid(relowner) from pg_class where relname = $$audit_log$$)') ||
+    reply=$(app_role_query coalition "select (select max(version) from schema_migrations), (select pg_get_userbyid(relowner) from pg_class where oid = (select tableoid from schema_migrations limit 1)), (select pg_get_userbyid(relowner) from pg_class where relname = 'audit_log')") ||
         true
     [ "$reply" = "$schema_version|coalition_owner|coalition_owner" ] ||
         fail "the migrate unit didn't bring the schema to version $schema_version as the owner's role: $reply"
