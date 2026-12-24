@@ -75,6 +75,13 @@ version. In short:
     the simulator can replace it.
 12. **ReleaseSafe builds, zero warnings,** and tests for everything you add.
 
+`zig build rules` checks rules 1, 4 and 5 on every file ([`tools/rules_check.zig`](tools/rules_check.zig)):
+a function over 70 lines, functions that call themselves or each other in a circle, and an
+app function of 8 lines or more with no assertion fail it. Tests, stand-ins, fuzz, sim and
+tools are left out of the assertion rule only. A function with nothing honest to assert
+goes on the tool's short list with its reason, and the number of app functions with just
+one assertion may only go down. `zig build test` runs the check too.
+
 Code targets the latest stable Zig release, pinned as `ZIG_VERSION` in
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Code written for older Zig versions
 is not accepted.
@@ -88,6 +95,7 @@ zig fmt --check build.zig src fuzz sim tools   # formatting (zig fmt ... without
 zig build --release=safe                 # ReleaseSafe build, zero warnings
 zig build test                           # unit tests in Debug
 zig build test --release=safe            # unit tests in ReleaseSafe
+zig build rules                          # the code rules (zig build test runs them too)
 zig build fuzz --release=safe -Dseed=1   # seeded fuzzer
 zig build sim --release=safe -Dseed=1    # seeded deterministic simulation
 ```

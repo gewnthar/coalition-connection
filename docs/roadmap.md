@@ -12,7 +12,7 @@ SRP 8, so a slice label can't be mistaken for a version.
 | Release | What it adds | Slices |
 | --- | --- | --- |
 | 0.1 | A page served through Cloudflare and nginx under SELinux | core 1 to 6, core 8, core 47 to 54 |
-| 0.2 | EVE login and characters, and each pilot's own account: a contact email, timezone and availability, leave of absence, special-interest groups, a setup checklist, inventory, planetary industry with its planners, alerts (contracts, corporation projects, mercenary dens, planetary industry, skills and industry jobs) by email or Discord webhook, and leadership's first pages | core 7, core 9 to 14, core 16 to 26, core 28, core 31, core 36, core 38, core 56 to 59, core 62 to 78 |
+| 0.2 | EVE login and characters, and each pilot's own account: a contact email, timezone and availability, leave of absence, special-interest groups, a setup checklist, inventory, planetary industry with its planners, alerts (contracts, corporation projects, mercenary dens, planetary industry, skills and industry jobs) by email or Discord webhook, and leadership's first pages | core 7, core 9 to 14, core 16 to 26, core 28, core 31, core 36, core 38, core 56 to 59, core 62 to 78, core 81, core 82 |
 | 0.3 | States and permissions with their admin pages, automatic groups, in-game corporation roles, revocation on leaving, and the upgrade test | core 27, core 29, core 30, core 60, core 79, core 80; roles and revocation have no slices yet |
 | 0.4 | Live pages, leave alerts, account recovery, signing out everywhere, downloading or deleting your own data, and the record kept after a member leaves | core 15, core 32 to 35, core 37; recovery, signing out everywhere, your data and that record have no slices yet |
 | 0.5 | Mumble on its own voice server, XMPP and Discord | core 43 to 46, core 61; the voice server's setup and Discord have no slices yet |
@@ -57,6 +57,9 @@ whose choice is written down, with the date it was made.
   service, such as email in 0.4 or Discord in 0.5, adds its host in a slice of its own,
   with any secret it needs kept as a Podman secret, a fuzzed parser for its replies and a
   simulation with the service down.
+- **Each 0.x release is checked first.** Before each 0.x release come the rules check
+  (core 81), the speed test with its one-hour run (core 82), fresh fuzz and simulation
+  seeds, an install on a clean machine and a restore from a backup.
 
 ## Framework (done)
 
@@ -163,7 +166,7 @@ wherever it is shown, and every Discord webhook post turns mentions off.
 | core 66 | Contact email on the account page: one out-of-game address, sealed at rest like tokens (core 38) and confirmed by a one-time link before anything else is sent to it; the pilot can change or remove it at any time. The pilot opts in per topic: messages from leadership, and alerts. Every email has a one-click unsubscribe link, and leadership never sees the address. A privacy page says what the app keeps about a pilot and who can see it (needs core 65) | unit; simulation with a confirmation link used twice, used late and used by another user |
 | core 67 | Scope grants: the pilot picks once which features they use, and from then on adding a character, or a character's grant button, asks EVE for those features' scopes, so each character needs one login. Tokens are sealed (core 38) and refreshed before use (needs core 18) | unit; simulation with a refused grant, a revoked token and a failed refresh |
 | core 68 | Setup checklist on the account page: for each character, each feature (my characters, inventory, planetary industry, contracts, mercenary dens, skills and industry) and whether its scopes are granted, with a button to grant them, and whether the contact email and timezone are set; later releases add the voice and chat registrations (needs core 62, core 66, core 67) | unit |
-| core 69 | Inactivity list for leadership: each person's last login here and, where a character grants it, last time in game, with members on leave marked. Leadership can send a check-in email from a template to members who opted in to messages from leadership, without seeing their address. Sends are capped, and each view and send goes to the audit log (needs core 22 to 26, core 56, core 63, core 66, core 67) | unit; simulation with ESI down |
+| core 69 | Inactivity list for leadership: each person's last login here and, where a character grants it, last time in game, with members on leave marked. Leadership can send a check-in email from a template to members who opted in to messages from leadership, without seeing their address. Sends are capped, and each view and send goes to the audit log (needs core 22 to 26, core 56, core 63, core 66, core 67). Later slices add their own last dates to the list: forum views and posts, ratting, mining and voice time, each in the slice that first stores it | unit; simulation with ESI down |
 | core 70 | Static data loader: CCP's static data export from its own host, added to the outgoing list on purpose, read one record at a time into Postgres: item names, groups and categories, and the planetary industry schematics, planet resources and storage sizes; read again when CCP publishes a new build. SRP 3 later adds ships, modules and skills to the same loader. Station and structure names come through ESI's names and structures routes (needs core 22 to 26) | unit; fuzz the loader; simulation with the export's host down |
 | core 71 | Inventory: the assets and blueprints of all of the user's characters in one table, with item and location names, containers opened, blueprint originals and copies marked with their runs and efficiencies, a search box, and a plain page the browser's find works on (needs core 67, core 70) | unit; simulation with ESI paging and errors |
 | core 72 | Alerts: per-user subscriptions by kind and channel, found by scheduled reads through the ESI client and each sent once, to an in-app notifications page and, for pilots who opted in, to the confirmed email; alerts from one check go out together, under a daily cap. Discord direct messages come with 0.5's Discord (needs core 22 to 26, core 66, core 67) | unit; simulation |
@@ -212,6 +215,13 @@ built before core 36, the first pages, even though it is listed here. The requir
 | core 53 | **Decided (2026-12-04):** the SELinux test runs in CI, replacing the planned test server: a job on GitHub's hosted Ubuntu runner boots AlmaLinux 10's cloud image, pinned by SHA-256, as a throwaway VM under KVM, and runs core 54's checks inside it as root. The VM holds no secrets and is gone with the runner, so a pull request's code runs there as it already runs in every other CI job ([architecture.md](architecture.md#how-deployment-is-tested)) | the CI job itself; a changed pin or a VM that doesn't power off fails it |
 | core 54 | SELinux enforcing smoke test: start the units on AlmaLinux 10, send a smoke request through Cloudflare's ranges and one from outside them, fail on any AVC denial, if nginx sees a peer other than the real one, or if the request from outside the ranges isn't refused. It runs in core 53's throwaway VM, with self-signed certificates, generated secrets and test addresses inside and outside the ranges (needs core 48, core 49, core 52, core 53) | the script itself (`deploy/ci/selinux-smoke.sh`); it also proves its denial check can fail, with a container reading an unlabeled file |
 | core 60 | Upgrade test: in core 53's VM, install the release before this one from its tag, seed its database, upgrade to the new build, and check that the migrations ran, the seeded rows are intact and the page still answers. From 0.3 on, a release isn't tagged until it passes (needs core 12, core 54) | the CI job itself; it also proves it can fail, with a migration that drops a seeded column |
+
+### Checks in CI
+
+| # | Slice | Tests |
+| --- | --- | --- |
+| core 81 | Code rules checked in CI: `tools/rules_check.zig`, run by `zig build rules` and by `zig build test`, fails on a function over 70 lines, on functions that call themselves or each other in a circle, and on an app function of 8 lines or more with no assertion, and holds the number with just one to a limit that later changes only lower | unit: a source that just passes and one that just fails for each rule |
+| core 82 | Speed test in CI, moved from cutover 2: query plans for every statement the app sends, then requests per second, p50 and p99 latency, memory and open files at 25,000 people; a short run on every pull request and an hour-long run each week | speed test |
 
 ### After the core works
 
@@ -286,7 +296,7 @@ Release 0.11.
 | # | Slice | Tests |
 | --- | --- | --- |
 | cutover 1 | Nightly shadow run: re-import and compare without acting | parity run |
-| cutover 2 | Benchmark in CI: requests per second, p99 latency, memory | benchmark |
+| cutover 2 | Moved to core 82, in 0.2 | - |
 | cutover 3 | Cutover runbook on the same EVE application, and the way back | dry run |
 
 The coalition moves over at 0.11: once the shadow run shows matching access and a full
