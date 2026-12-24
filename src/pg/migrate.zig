@@ -62,7 +62,7 @@ pub const schema = [_]Migration{
     .{ .version = 16, .sql = @import("../esi/character_store.zig").schema_sql },
     .{ .version = 17, .sql = @import("../esi/names.zig").schema_sql },
     .{ .version = 18, .sql = @import("../esi/names.zig").due_index_sql },
-    .{ .version = 19, .sql = @import("../esi/online.zig").schema_sql },
+    .{ .version = 19, .sql = @import("../esi/online.zig").schema_sql ++ "\n" ++ @import("../admin/checkin.zig").schema_sql },
 };
 
 /// Most bytes one migration's SQL may hold: far more than a schema change needs, and well
@@ -807,7 +807,8 @@ test "rows outside the read are refused" {
 
 test "the shipped schema migrates an empty database, one step per migration" {
     const Shipped = Migrator(&schema);
-    var buffer: [4096]u8 = undefined;
+    // Room for the longest step, migration 19's.
+    var buffer: [16 * 1024]u8 = undefined;
     var writer: wire.Writer = .init(&buffer);
     var m = try created(Shipped, &writer);
     writer = .init(&buffer);

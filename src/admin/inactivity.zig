@@ -46,6 +46,11 @@ pub const days_default: u16 = 30;
 /// The last page any filter can have.
 pub const page_max: u32 = constants.users_max / rows_max;
 const seconds_per_day = tz.civil.seconds_per_day;
+/// Days between two check-ins to the same person.
+pub const checkin_days: u32 = constants.admin_checkin_days;
+/// The list's own address, and where its check-in buttons post (checkin.zig).
+pub const list_path = "/admin/inactive";
+pub const checkin_path = "/admin/inactive/checkin";
 
 comptime {
     assert(rows_max > 0 and rows_max <= std.math.maxInt(u16));
@@ -80,27 +85,42 @@ pub fn parseView(text: []const u8) ViewError!View {
     return view;
 }
 
-/// One page of the people unseen since before `$1 - $2` (UTC seconds), from row `$3`:
-/// main, corporation, last login, whether they share their time in game, its latest, a
-/// leave not ended at `$1`, last check-in, how many match in all, and the person. The
-/// window function counts before the LIMIT cuts the rows.
-pub const ListInactive = query.Statement(std.fmt.comptimePrint(
-    "WITH people AS (SELECT u.id, m.name AS main, n.name AS corporation, u.last_login_at, u.last_checkin_at, " ++
+/// The people with a main, as of `$1` (UTC seconds), and when each was last seen: the
+/// common table expressions both this list and the check-ins (checkin.zig) read. `seen`
+/// has each person's ID, main, corporation, last login, last check-in, a leave not ended
+/// at `$1`, whether they share their time in game and its latest, whether they can be
+/// emailed by leadership (a confirmed address and messages from leadership ticked), and
+/// `last`, the later of the two times shown.
+pub const seen_sql = std.fmt.comptimePrint(
+    "people AS (SELECT u.id, m.name AS main, n.name AS corporation, u.last_login_at, u.last_checkin_at, " ++
         "CASE WHEN u.leave_end > to_timestamp($1) THEN u.leave_start END AS leave_start, " ++
         "CASE WHEN u.leave_end > to_timestamp($1) THEN u.leave_end END AS leave_end, " ++
         "EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = u.id AND f.feature = {[feature]d}) AS shared, " ++
+        "EXISTS (SELECT 1 FROM contact_addresses c WHERE c.user_id = u.id AND c.leadership " ++
+        "AND c.confirmed_version IS NOT NULL) AS emailable, " ++
         "(SELECT max(o.seen_at) FROM character_online o JOIN characters a ON a.character_id = o.character_id " ++
         "WHERE a.user_id = u.id) AS game FROM users u " ++
         "JOIN characters m ON m.user_id = u.id AND m.character_id = u.main_character_id " ++
         "LEFT JOIN eve_names n ON n.id = m.corporation_id), " ++
         "seen AS (SELECT *, CASE WHEN shared THEN game END AS shown, " ++
-        "greatest(last_login_at, CASE WHEN shared THEN game END) AS last FROM people) " ++
+        "greatest(last_login_at, CASE WHEN shared THEN game END) AS last FROM people)",
+    .{ .feature = online.feature_id },
+);
+/// Who of `seen` is unseen since before `$1 - $2`, and the list's order.
+pub const unseen_sql = "WHERE last IS NULL OR last <= to_timestamp($1 - $2)";
+pub const order_sql = "ORDER BY last NULLS FIRST, main COLLATE \"C\", id";
+
+/// One page of the people unseen since before `$1 - $2` (UTC seconds), from row `$3`:
+/// main, corporation, last login, whether they share their time in game, its latest, a
+/// leave not ended at `$1`, last check-in, how many match in all, the person, and whether
+/// leadership can email them. The window function counts before the LIMIT cuts the rows.
+pub const ListInactive = query.Statement(std.fmt.comptimePrint(
+    "WITH {[seen]s} " ++
         "SELECT main, corporation, extract(epoch FROM last_login_at)::int8, shared, extract(epoch FROM shown)::int8, " ++
         "extract(epoch FROM leave_start)::int8, extract(epoch FROM leave_end)::int8, extract(epoch FROM last_checkin_at)::int8, " ++
-        "count(*) OVER (), id FROM seen WHERE last IS NULL OR last <= to_timestamp($1 - $2) " ++
-        "ORDER BY last NULLS FIRST, main COLLATE \"C\", id LIMIT {[rows]d} OFFSET $3",
-    .{ .feature = online.feature_id, .rows = rows_max },
-), &.{ .int8, .int8, .int8 }, &.{ .text, .text, .int8, .bool, .int8, .int8, .int8, .int8, .int8, .int8 });
+        "count(*) OVER (), id, emailable FROM seen {[unseen]s} {[order]s} LIMIT {[rows]d} OFFSET $3",
+    .{ .seen = seen_sql, .unseen = unseen_sql, .order = order_sql, .rows = rows_max },
+), &.{ .int8, .int8, .int8 }, &.{ .text, .text, .int8, .bool, .int8, .int8, .int8, .int8, .int8, .int8, .bool });
 
 pub const Error = users.Error || query.Error || error{
     /// A corporation's name read back that is empty or too long.
@@ -117,6 +137,8 @@ pub const Error = users.Error || query.Error || error{
     TotalInvalid,
     /// A person that isn't a positive int8.
     UserInvalid,
+    /// Whether they can be emailed, read back as anything but a bool.
+    EmailableInvalid,
     /// More rows than the statement's LIMIT.
     RowsTooMany,
     /// Postgres refused the statement (its SQLSTATE in `sqlstate`).
@@ -136,6 +158,8 @@ pub const Row = struct {
     leave_start: ?i64,
     leave_end: ?i64,
     checkin: ?i64,
+    /// Whether leadership can email them: a confirmed address and messages from leadership.
+    emailable: bool,
 
     pub fn nameSlice(row: *const Row) []const u8 {
         assert(row.name_len > 0 and row.name_len <= users.name_size_max);
@@ -156,6 +180,17 @@ pub const Row = struct {
         const game = row.in_game orelse -1;
         const later = @max(login, game);
         return if (later < 0) null else later;
+    }
+
+    /// Whether a check-in can go to them at `now`, as `checkin_admit` judges it (checkin.zig):
+    /// they can be emailed, have no leave that hasn't ended, and had no check-in in the
+    /// last `checkin_days` days.
+    pub fn canCheckIn(row: *const Row, now: i64) bool {
+        assert(now > 0);
+        assert((row.leave_start == null) == (row.leave_end == null));
+        if (!row.emailable or row.leave_end != null) return false;
+        const last = row.checkin orelse return true;
+        return last <= now - @as(i64, checkin_days) * seconds_per_day;
     }
 };
 
@@ -249,6 +284,7 @@ pub const Job = struct {
         row.checkin = try decodeTime(try fields.field());
         const total = try decodeTotal(try fields.field());
         row.user = try decodeUser(try fields.field());
+        row.emailable = query.decodeBool((try fields.field()) orelse return error.EmailableInvalid) catch return error.EmailableInvalid;
         // The statement's own condition, checked again: a row seen since isn't ours.
         if (row.seen()) |time| if (time > self.now - @as(i64, self.view.days) * seconds_per_day) return error.SeenInvalid;
         const before = self.view.page * rows_max + self.count;
@@ -332,9 +368,16 @@ const filter_close = html.markup("</p>\n");
 const page_empty = html.markup("<p>Nobody on this page.</p>\n");
 const table_start = html.markup(
     \\<table>
-    \\<tr><th>Main</th><th>Corporation</th><th>Last login here</th><th>Last time in game</th><th>Leave</th><th>Last check-in</th></tr>
-    \\
+    \\<tr><th>Main</th><th>Corporation</th><th>Last login here</th><th>Last time in game</th><th>Leave</th><th>Last check-in</th>
 );
+const header_checkin = html.markup("<th>Check-in</th>");
+const header_end = html.markup("</tr>\n");
+/// A check-in button: a POST form with the filter, the page and, for one person, the person.
+const checkin_start = html.markup(" <form method=\"post\" action=\"" ++ checkin_path ++ "\"><input type=\"hidden\" name=\"days\"");
+const checkin_user = html.markup("><input type=\"hidden\" name=\"user\"");
+const checkin_one = "Send a check-in";
+const checkin_all = "Send a check-in to everyone on this page who can get one";
+pub const never_email = "can't be emailed";
 const row_start = html.markup("<tr><td>");
 const cell_next = html.markup("</td><td>");
 const row_end = html.markup("</td></tr>\n");
@@ -361,7 +404,12 @@ const moment_size = leave_list.moment_size;
 const more_size_max: u32 = 64;
 const digits_max: u32 = 10;
 
-const row_size_max: u32 = row_start.trusted_bytes.len + 5 * cell_next.trusted_bytes.len + row_end.trusted_bytes.len +
+/// One check-in button's form, with all three values at their longest, and its words.
+const checkin_size_max: u32 = checkin_start.trusted_bytes.len + go_page.trusted_bytes.len + checkin_user.trusted_bytes.len +
+    3 * (" value=\"\"".len + 19) + go_button.trusted_bytes.len + checkin_all.len + go_end.trusted_bytes.len;
+
+const row_size_max: u32 = row_start.trusted_bytes.len + 6 * cell_next.trusted_bytes.len + row_end.trusted_bytes.len +
+    @max(checkin_size_max, never_email.len) +
     (users.name_size_max + names.name_size_max) * html.render.escape_expansion_max +
     @max(moment_size, never_login.len) + @max(moment_size, never_game.len) + 2 * moment_size + leave_until.len +
     @max(moment_size, never_checkin.len);
@@ -369,7 +417,9 @@ const row_size_max: u32 = row_start.trusted_bytes.len + 5 * cell_next.trusted_by
 /// The longest page: its fixed parts and every row at its longest, escaped.
 pub const page_size_max: u32 = page_start.trusted_bytes.len +
     days_choices.len * (go_size_max + digits_max + filter_end.trusted_bytes.len) +
-    filter_close.trusted_bytes.len + page_empty.trusted_bytes.len + table_start.trusted_bytes.len + rows_max * row_size_max +
+    filter_close.trusted_bytes.len + page_empty.trusted_bytes.len + table_start.trusted_bytes.len +
+    header_checkin.trusted_bytes.len + header_end.trusted_bytes.len + rows_max * row_size_max +
+    text_start.trusted_bytes.len + checkin_size_max + text_end.trusted_bytes.len +
     table_end.trusted_bytes.len + text_start.trusted_bytes.len + more_size_max + text_end.trusted_bytes.len +
     2 * go_size_max + link_newer.len + link_older.len + text_end.trusted_bytes.len + page_end.trusted_bytes.len;
 /// One button's form, with both values at their longest, but not its words.
@@ -381,8 +431,9 @@ comptime {
     assert(std.fmt.count("{d}", .{page_max}) <= digits_max);
 }
 
-/// Writes the page into `buffer` from the job's rows.
-pub fn render(buffer: []u8, job: *const Job) html.render.Error![]const u8 {
+/// Writes the page into `buffer` from the job's rows, with the check-in buttons when the
+/// site sends email (`mail_on`).
+pub fn render(buffer: []u8, job: *const Job, mail_on: bool) html.render.Error![]const u8 {
     assert(buffer.len > 0);
     assert(job.done and job.failure == null);
     var writer: html.Writer = .init(buffer);
@@ -400,9 +451,22 @@ pub fn render(buffer: []u8, job: *const Job) html.render.Error![]const u8 {
     }
     try writer.raw(filter_close);
     const rows = job.listed();
-    if (rows.len == 0) try writer.raw(page_empty) else try writer.raw(table_start);
-    for (rows) |*row| try renderRow(&writer, row);
+    if (rows.len == 0) try writer.raw(page_empty) else {
+        try writer.raw(table_start);
+        if (mail_on) try writer.raw(header_checkin);
+        try writer.raw(header_end);
+    }
+    var can: u32 = 0;
+    for (rows) |*row| {
+        try renderRow(&writer, row, if (mail_on) job else null);
+        can += @intFromBool(mail_on and row.canCheckIn(job.now));
+    }
     if (rows.len > 0) try writer.raw(table_end);
+    if (can > 0) {
+        try writer.raw(text_start);
+        try renderCheckin(&writer, job.view, null);
+        try writer.raw(text_end);
+    }
     try renderPager(&writer, job);
     try writer.raw(page_end);
     const written = writer.written();
@@ -411,7 +475,9 @@ pub fn render(buffer: []u8, job: *const Job) html.render.Error![]const u8 {
     return written;
 }
 
-fn renderRow(writer: *html.Writer, row: *const Row) html.render.Error!void {
+/// One person's row; with `job` (the site sends email), their check-in button, or why
+/// there is none when they can't be emailed.
+fn renderRow(writer: *html.Writer, row: *const Row, job: ?*const Job) html.render.Error!void {
     assert(writer.context == .text);
     assert(row.user > 0);
     var text: [moment_size]u8 = undefined;
@@ -431,7 +497,31 @@ fn renderRow(writer: *html.Writer, row: *const Row) html.render.Error!void {
     }
     try writer.raw(cell_next);
     try writer.text(if (row.checkin) |time| leave_list.formatMoment(&text, time) else never_checkin);
+    if (job) |listing| {
+        try writer.raw(cell_next);
+        if (row.canCheckIn(listing.now)) {
+            try renderCheckin(writer, listing.view, row.user);
+        } else if (!row.emailable) try writer.text(never_email);
+    }
     try writer.raw(row_end);
+}
+
+/// A check-in button for `user`, or for everyone on the page `view` shows.
+fn renderCheckin(writer: *html.Writer, view: View, user: ?u64) html.render.Error!void {
+    assert(view.page <= page_max);
+    assert(user == null or user.? > 0);
+    var text: [20]u8 = undefined;
+    try writer.raw(checkin_start);
+    try writer.attribute("value", std.fmt.bufPrint(&text, "{d}", .{view.days}) catch unreachable);
+    try writer.raw(go_page);
+    try writer.attribute("value", std.fmt.bufPrint(&text, "{d}", .{view.page}) catch unreachable);
+    if (user) |id| {
+        try writer.raw(checkin_user);
+        try writer.attribute("value", std.fmt.bufPrint(&text, "{d}", .{id}) catch unreachable);
+    }
+    try writer.raw(go_button);
+    try writer.text(if (user == null) checkin_all else checkin_one);
+    try writer.raw(go_end);
 }
 
 /// Which rows of how many, and links to the pages either side.
@@ -492,6 +582,7 @@ fn testRow(name: []const u8, corporation: []const u8, last_login: ?i64, in_game:
         .leave_start = null,
         .leave_end = null,
         .checkin = null,
+        .emailable = false,
     };
     @memcpy(row.name[0..name.len], name);
     @memcpy(row.corporation[0..corporation.len], corporation);
@@ -541,7 +632,7 @@ test "inactivity: the page shows each row, escaped, with words for what isn't th
     job.total = 3;
     job.done = true;
     var buffer: [page_size_max]u8 = undefined;
-    const page = try render(&buffer, &job);
+    const page = try render(&buffer, &job, false);
     try testing.expect(std.mem.find(u8, page, "<tr><td>Ann &lt;Bee&gt;</td><td>Corp &amp; Co</td><td>not since this was recorded</td><td>not shared</td><td></td><td>none</td></tr>\n") != null);
     try testing.expect(std.mem.find(u8, page, "<tr><td>Cee</td><td></td><td>Thu 2026-11-12 12:00</td><td>Tue 2026-11-17 12:00</td><td>Mon 2026-12-21 12:00 to Wed 2026-12-23 12:00</td><td>Sun 2026-12-20 12:00</td></tr>\n") != null);
     // Shared, but no time read yet.
@@ -551,7 +642,50 @@ test "inactivity: the page shows each row, escaped, with words for what isn't th
     try testing.expect(std.mem.find(u8, page, "Next page") == null and std.mem.find(u8, page, "Earlier page") == null);
     job.count = 0;
     job.total = 0;
-    try testing.expect(std.mem.find(u8, try render(&buffer, &job), "<p>Nobody on this page.</p>\n") != null);
+    try testing.expect(std.mem.find(u8, try render(&buffer, &job, false), "<p>Nobody on this page.</p>\n") != null);
+}
+
+test "inactivity: a check-in button for whoever can get one, and none with email off" {
+    var job: Job = .init(test_now, .{ .days = 60, .page = 1 });
+    job.rows[0] = testRow("Ann", "A", null, null);
+    job.rows[0].emailable = true;
+    job.rows[0].user = 41;
+    // Can't be emailed: says so, without saying why.
+    job.rows[1] = testRow("Bee", "B", null, null);
+    // On leave, and checked in 13 days ago: no button, and nothing said.
+    job.rows[2] = testRow("Cee", "C", null, null);
+    job.rows[2].emailable = true;
+    job.rows[2].leave_start = test_now - day;
+    job.rows[2].leave_end = test_now + day;
+    job.rows[3] = testRow("Dee", "D", null, null);
+    job.rows[3].emailable = true;
+    job.rows[3].checkin = test_now - 13 * day;
+    // Checked in exactly 14 days ago: can get another.
+    job.rows[4] = testRow("Eve", "E", null, null);
+    job.rows[4].emailable = true;
+    job.rows[4].checkin = test_now - 14 * day;
+    job.rows[4].user = 45;
+    job.count = 5;
+    job.total = 105;
+    job.done = true;
+    var buffer: [page_size_max]u8 = undefined;
+    const page = try render(&buffer, &job, true);
+    const form_start = "<form method=\"post\" action=\"/admin/inactive/checkin\"><input type=\"hidden\" name=\"days\" value=\"60\"><input type=\"hidden\" name=\"page\" value=\"1\">";
+    try testing.expect(std.mem.find(u8, page, "<th>Last check-in</th><th>Check-in</th></tr>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "<td>none</td><td> " ++ form_start ++ "<input type=\"hidden\" name=\"user\" value=\"41\"><button type=\"submit\">Send a check-in</button></form></td></tr>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "<td>Bee</td><td>B</td><td>not since this was recorded</td><td>not shared</td><td></td><td>none</td><td>can&#39;t be emailed</td></tr>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "Wed 2026-12-23 12:00</td><td>none</td><td></td></tr>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "<td>Wed 2026-12-09 12:00</td><td></td></tr>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "name=\"user\" value=\"45\"") != null);
+    try testing.expect(std.mem.find(u8, page, "<p> " ++ form_start ++ "<button type=\"submit\">Send a check-in to everyone on this page who can get one</button></form></p>\n") != null);
+    const off = try render(&buffer, &job, false);
+    try testing.expect(std.mem.find(u8, off, "checkin") == null and std.mem.find(u8, off, "Check-in<") == null);
+    try testing.expect(std.mem.find(u8, off, "emailed") == null);
+    // Nobody who can get one: no button for the page.
+    job.count = 4;
+    job.rows[0].checkin = test_now;
+    const none = try render(&buffer, &job, true);
+    try testing.expect(std.mem.find(u8, none, "everyone on this page") == null);
 }
 
 test "inactivity: pages link either side, and the longest page fits its bound" {
@@ -567,23 +701,40 @@ test "inactivity: pages link either side, and the longest page fits its bound" {
     job.total = 250;
     job.done = true;
     var buffer: [page_size_max]u8 = undefined;
-    const page = try render(&buffer, &job);
+    // The longest: every row with a button at its longest, and the page's button.
+    for (&job.rows, 0..) |*row, at| {
+        row.leave_start = null;
+        row.leave_end = null;
+        row.emailable = true;
+        row.user = std.math.maxInt(i64) - at;
+    }
+    try testing.expect((try render(&buffer, &job, true)).len <= page_size_max);
+    for (&job.rows) |*row| {
+        row.leave_start = test_now;
+        row.leave_end = test_now + day;
+    }
+    const page = try render(&buffer, &job, false);
     try testing.expect(std.mem.find(u8, page, "<p>Showing 101 to 200 of 250.</p>\n") != null);
     try testing.expect(std.mem.find(u8, page, "name=\"days\" value=\"14\"><input type=\"hidden\" name=\"page\" value=\"0\"><button type=\"submit\">Earlier page</button></form>") != null);
     try testing.expect(std.mem.find(u8, page, "name=\"days\" value=\"14\"><input type=\"hidden\" name=\"page\" value=\"2\"><button type=\"submit\">Next page</button></form>") != null);
     try testing.expect(page.len <= page_size_max);
     // The last page links back only.
     job.total = 200;
-    const last = try render(&buffer, &job);
+    const last = try render(&buffer, &job, false);
     try testing.expect(std.mem.find(u8, last, "Next page") == null);
     try testing.expect(std.mem.find(u8, last, "Earlier page") != null);
 }
 
 /// Feeds one row to `job` as Postgres would send it: int8 fields as 8 bytes.
 fn feed(job: *Job, name: []const u8, corporation: ?[]const u8, times: [6]?i64, shared: bool, user: ?i64) Error!void {
+    return feedEmailable(job, name, corporation, times, shared, user, 1);
+}
+
+/// `feed`, with the emailable column's byte (a bool is 0 or 1; anything else is refused).
+fn feedEmailable(job: *Job, name: []const u8, corporation: ?[]const u8, times: [6]?i64, shared: bool, user: ?i64, emailable: u8) Error!void {
     var bytes: [1024]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&bytes);
-    writer.writeInt(i16, 10, .big) catch unreachable;
+    writer.writeInt(i16, 11, .big) catch unreachable;
     for ([_]?[]const u8{ name, corporation }) |field| {
         if (field) |text| {
             writer.writeInt(i32, @intCast(text.len), .big) catch unreachable;
@@ -600,7 +751,9 @@ fn feed(job: *Job, name: []const u8, corporation: ?[]const u8, times: [6]?i64, s
             writer.writeInt(i64, value, .big) catch unreachable;
         } else writer.writeInt(i32, -1, .big) catch unreachable;
     }
-    var row: query.Row = .{ .reader = .init(writer.buffered()), .columns = 10 };
+    writer.writeInt(i32, 1, .big) catch unreachable;
+    writer.writeByte(emailable) catch unreachable;
+    var row: query.Row = .{ .reader = .init(writer.buffered()), .columns = 11 };
     _ = try row.reader.int16();
     return job.takeRow(&row);
 }
@@ -629,7 +782,9 @@ test "inactivity: each row read back is checked, with a named error" {
     try testing.expectError(error.TotalInvalid, feed(&bad, "Ann", null, .{ null, null, null, null, null, 0 }, false, 5));
     try testing.expectError(error.TotalInvalid, feed(&bad, "Ann", null, .{ null, null, null, null, null, null }, false, 5));
     try testing.expectError(error.UserInvalid, feed(&bad, "Ann", null, .{ null, null, null, null, null, 1 }, false, 0));
+    try testing.expectError(error.EmailableInvalid, feedEmailable(&bad, "Ann", null, .{ null, null, null, null, null, 1 }, false, 5, 2));
     try testing.expectEqual(@as(u32, 0), bad.count);
+    try testing.expect(job.rows[0].emailable);
     // A total below the rows before this page's.
     var later: Job = .init(test_now, .{ .page = 1 });
     try testing.expectError(error.TotalInvalid, feed(&later, "Ann", null, .{ null, null, null, null, null, rows_max }, false, 5));

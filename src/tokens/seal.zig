@@ -60,6 +60,8 @@ pub const Kind = enum(u8) {
     /// place of a character ID, so a queued message never opens as a token or as another
     /// kind of message, and no token opens as a message.
     mail_contact_confirm = 16,
+    /// A queued check-in email from leadership (src/admin/checkin.zig).
+    mail_checkin = 17,
 };
 
 /// A token sealed under one key: what a row stores.

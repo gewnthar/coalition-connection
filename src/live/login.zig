@@ -427,6 +427,8 @@ pub const Wait = struct {
     group_view: group_forms.View = .{},
     /// Who hasn't been seen: the filter and page asked for.
     inactive_view: admin.inactivity.View = .{},
+    /// A check-in form: the page of who hasn't been seen it was sent from, and whom.
+    checkin_form: admin.checkin.Form = .{ .view = .{} },
     /// A groups form: what it asks for, once read.
     group_form: group_forms.Form = .{ .delete = .{ .group = 1 } },
     /// A groups form whose change changed nothing: why, and the page it links back to; or

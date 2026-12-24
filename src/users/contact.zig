@@ -338,7 +338,7 @@ pub const SealedAddress = struct {
     }
 
     /// Copies a blob read back, checking each length.
-    fn fromStored(row: seal.Stored) RowError!SealedAddress {
+    pub fn fromStored(row: seal.Stored) RowError!SealedAddress {
         if (row.nonce.len != seal.nonce_length or row.tag.len != seal.tag_length) return error.ContactRowInvalid;
         const len = row.ciphertext.len;
         if (len < address_size_min or len > address_size_max) return error.ContactRowInvalid;

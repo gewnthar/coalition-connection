@@ -280,7 +280,7 @@ pub fn listInactive(self: anytype, store: *Users, out: *Output) Error!?*const [5
         const name = store.characterRowConst(row.main).?.nameSlice();
         const on_leave = row.leave_end != null and row.leave_end.? > now;
         try out.begin('D');
-        try out.int(i16, 10);
+        try out.int(i16, 11);
         try out.int(i32, @intCast(name.len));
         try out.bytes(name);
         try out.int(i32, -1);
@@ -293,6 +293,9 @@ pub fn listInactive(self: anytype, store: *Users, out: *Output) Error!?*const [5
         try optionalInt(out, row.last_checkin);
         try optionalInt(out, count);
         try optionalInt(out, row.id);
+        const contact = store.contactRow(row.id);
+        try out.int(i32, 1);
+        try out.bytes(&.{@intFromBool(if (contact) |found| found.leadership and found.confirmed != null else false)});
         out.finish();
     }
     return null;

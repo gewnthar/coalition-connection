@@ -1004,6 +1004,14 @@ pub const admin_leave_rows_max: u32 = 128;
 /// page's buffer.
 pub const admin_inactive_rows_max: u32 = 100;
 
+/// Days after a check-in email before the same person can be sent another
+/// (src/admin/checkin.zig). Reason: leadership's decision of 2026-12-24, two weeks.
+pub const admin_checkin_days: u32 = 14;
+
+/// Check-in emails one leader may send in a UTC day (src/admin/checkin.zig). Reason:
+/// leadership's decision of 2026-12-24; a page of the inactivity list is 100 people.
+pub const admin_checkins_daily_max: u32 = 100;
+
 /// Names the availability overview lists for one hour at most (src/admin/availability.zig);
 /// past them the page says how many more play then. Reason: 256 names escaped at their
 /// longest come to under 100 KiB, and a longer list is no help to someone reading it.

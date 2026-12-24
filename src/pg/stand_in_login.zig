@@ -416,7 +416,7 @@ pub const my_detail_types = "28t22888";
 pub const setup_types = "tbb8t8";
 /// The column types of who hasn't been seen (src/admin/inactivity.zig, whose stand-in test
 /// checks these against it).
-pub const inactive_types = "tt8b888888";
+pub const inactive_types = "tt8b888888b";
 /// The feature whose tick lets every part be read (src/esi/character_store.zig).
 pub const my_feature_id: u6 = 1;
 

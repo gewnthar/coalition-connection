@@ -58,6 +58,7 @@ const stand_in_login = @import("stand_in_login.zig");
 const stand_in_account = @import("stand_in_account.zig");
 const stand_in_contact = @import("stand_in_contact.zig");
 const stand_in_groups = @import("stand_in_groups.zig");
+const stand_in_checkin = @import("stand_in_checkin.zig");
 const ContactBound = stand_in_contact.ContactBound;
 pub const GroupAction = stand_in_groups.GroupAction;
 pub const GroupRead = stand_in_groups.GroupRead;
@@ -214,6 +215,9 @@ const Extended = enum(u8) {
     append_audit,
     list_leaves,
     list_inactive,
+    /// The check-in statements (src/admin/checkin.zig, stand_in_checkin.zig).
+    checkin_candidates,
+    checkin_queue,
     list_availability,
     /// A group statement (src/storage/groups.zig); `group_action` says which.
     group_change,
@@ -273,6 +277,8 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "INSERT INTO audit_log (actor_user_id, action, subject_user_id, detail) VALUES ($1, $2, $3, $4) RETURNING id", .kind = .append_audit },
         .{ .start = "SELECT c.name, (SELECT count(*) FROM characters a WHERE a.user_id = u.id), extract(epoch FROM u.leave_start)::int8", .kind = .list_leaves },
         .{ .start = "WITH people AS (SELECT u.id, m.name AS main, n.name AS corporation, u.last_login_at", .kind = .list_inactive },
+        .{ .start = "WITH asked AS (SELECT $4::int8 AS who), people AS (SELECT u.id", .kind = .checkin_candidates },
+        .{ .start = "WITH admitted AS (SELECT checkin_admit($9, $1) AS who), mail_queued AS (INSERT INTO mail_queue", .kind = .checkin_queue },
         .{ .start = "SELECT u.timezone, u.availability, c.name FROM users u JOIN characters c ON c.user_id = u.id AND c.character_id = u.main_character_id ORDER BY u.timezone NULLS LAST, u.id", .kind = .list_availability },
         .{ .start = "SELECT confirmed_version, confirmed_key_id, confirmed_nonce, confirmed_tag, confirmed_ciphertext, pending_version", .kind = .read_contact },
         .{ .start = "WITH contact_admitted AS (SELECT contact_admit($1) AS who), mail_queued AS (INSERT INTO mail_queue", .kind = .set_contact },
@@ -433,6 +439,9 @@ pub const Users = struct {
         /// The last login here and the last check-in (migration 19), in UTC seconds.
         last_login: ?i64 = null,
         last_checkin: ?i64 = null,
+        /// The check-ins this person sent on day `checkins_day` (days since 1970, UTC).
+        checkins_day: i64 = -1,
+        checkins: u8 = 0,
 
         /// The stored timezone, or null for NULL.
         pub fn timezoneSlice(user: *const User) ?[]const u8 {
@@ -549,6 +558,8 @@ pub const Users = struct {
     characters: [characters_max]Character = @splat(.{}),
     /// The contact email rows (migration 10), one per user who asked; `user` 0 is free.
     contacts: [users_max]Contact = @splat(.{}),
+    /// What `now()` is for the statements that read it (the check-ins), UTC seconds.
+    clock: i64 = 1_797_940_800,
     /// Confirmation emails queued, as `mail_admit` let them in.
     contact_mails: u32 = 0,
     /// The next contact statement is refused with this SQLSTATE, once.
@@ -793,6 +804,7 @@ pub const StandIn = struct {
     /// The last contact statement's Bind: its user, and the address and hash a set binds
     /// or the nonce a confirmation does.
     bound_contact: ContactBound = .{},
+    bound_checkin: stand_in_checkin.CheckinBound = .{},
 
     pub fn init(options: Options, schema: *u32) StandIn {
         assert(options.password.len > 0 and options.user.len > 0);
@@ -967,6 +979,7 @@ pub const StandIn = struct {
                     .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
                     .store_token => try stand_in_login.bindToken(self, whole[5..]),
                     .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => try stand_in_contact.bindContact(self, whole[5..]),
+                    .checkin_candidates, .checkin_queue => try stand_in_checkin.bindCheckin(self, whole[5..]),
                     .set_choices, .turn_off_leadership, .turn_off_alerts => try stand_in_contact.bindContact(self, whole[5..]),
                     else => {},
                 }
@@ -983,6 +996,7 @@ pub const StandIn = struct {
                     .group_change => stand_in_groups.groupChange(self, out),
                     .group_read => stand_in_groups.groupRead(self, out),
                     .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => stand_in_contact.contact(self, out),
+                    .checkin_candidates, .checkin_queue => stand_in_checkin.checkin(self, out),
                     .set_choices, .turn_off_leadership, .turn_off_alerts => stand_in_contact.contact(self, out),
                     .unknown => {
                         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");
