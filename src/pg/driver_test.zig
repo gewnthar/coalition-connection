@@ -275,6 +275,23 @@ test "postgres driver: the grants run as a job after the migration, as the migra
     try testing.expectEqual(Migrator.version_latest, f.schema);
 }
 
+test "postgres driver: the grants fail, naming the SQLSTATE, when the app's own role runs them" {
+    var f: Fixture = undefined;
+    try f.setUp(1);
+    defer f.tearDown();
+    try f.logIn(0);
+    // Signed in, the stand-in answers as the app's role would: the grants' first statement raises.
+    f.server.options.user = constants.postgres_username;
+    var job: roles.GrantExchange = .{};
+    try f.driver.submit(1, job.exchange(), 0);
+    f.driver.tick(0);
+    _ = try f.serve(1);
+    try testing.expectError(error.ExchangeFailed, (f.driver.nextDone().?).result);
+    try testing.expect(!job.done);
+    try testing.expectEqual(@as(?roles.Error, error.RoleQueryFailed), job.failure);
+    try testing.expectEqual(@as(?[5]u8, "P0001".*), job.failed);
+}
+
 /// Runs the server's role check once, on a fresh fixture's logged-in slot, at the
 /// stand-in's schema `schema` with the audit log as `audit`, and returns the job. Each
 /// check has its own fixture: a failed exchange closes its connection.

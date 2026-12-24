@@ -81,8 +81,8 @@ databases or roles, replicate or bypass row security; only a superuser may conne
 `postgres` and `template1` databases. Postgres asks for the password on every connection,
 its local socket's too.
 
-Each time the pod starts, the migrate unit runs `coalition-connection migrate` from the
-app's image as `coalition_owner`: it brings the schema to the image's version, then grants
+Each time the server's unit starts, the migrate unit runs first: `coalition-connection migrate` from the
+app's image as `coalition_owner`, which brings the schema to the image's version, then grants
 `coalition_app` what the app uses. That is SELECT, INSERT, UPDATE and DELETE on every
 table, but only SELECT and INSERT on `audit_log` and only SELECT on `schema_migrations`,
 with the sequences and functions the tables use. `coalition_app` owns nothing and can
@@ -98,15 +98,20 @@ The script runs only while the data volume is empty.
 
 A database the 0.1.0 release made has `coalition_app` owning the database and every table,
 and the server migrated it itself. Stop the app, make the owner's secret as above, put the
-new `postgres/app-role.sh` and both units in place, and restart Postgres. Then, as the
-superuser, make the owner's role with its password, and hand it the database and
-everything `coalition_app` owns:
+new `postgres/app-role.sh` and both units in place, including the new
+`postgres.container`, which mounts the owner's secret. Reload systemd and restart Postgres,
+then, as the superuser, make the owner's role with its password, and hand it the database
+and everything `coalition_app` owns:
 
 ```sh
 systemctl --user stop coalition-connection.service
+systemctl --user daemon-reload
+systemctl --user restart postgres.service
 podman exec -i coalition-connection-postgres sh -c \
     'PGPASSWORD=$(cat /run/secrets/postgres-password) exec psql -v ON_ERROR_STOP=1 -X -h 127.0.0.1 \
     -U coalition -d coalition --set=owner_password_file=/run/secrets/postgres-owner-password' <<'SQL'
+SET log_min_error_statement = panic;
+SET log_statement = 'none';
 \set owner_password `cat :'owner_password_file'`
 CREATE ROLE coalition_owner LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
     PASSWORD :'owner_password';
@@ -116,7 +121,6 @@ REASSIGN OWNED BY coalition_app TO coalition_owner;
 REVOKE CREATE, TEMPORARY ON DATABASE coalition FROM PUBLIC;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 SQL
-systemctl --user daemon-reload
 systemctl --user start coalition-connection.service
 ```
 
@@ -124,7 +128,8 @@ Starting the app starts the migrate unit first, which migrates and grants. A vol
 before `app-role.sh` existed has no `coalition_app` either: make it first, as the
 superuser, with `CREATE ROLE coalition_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
 NOREPLICATION NOBYPASSRLS PASSWORD :'app_password'`, reading the password from its secret
-the same way, and hand any table the superuser made to `coalition_owner` with
+the same way, in a session with the same two `SET` lines first so a failure never logs
+the password, and hand any table the superuser made to `coalition_owner` with
 `ALTER TABLE ... OWNER TO coalition_owner`.
 
 Valkey's default user is off; the

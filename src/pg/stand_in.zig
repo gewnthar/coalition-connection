@@ -95,6 +95,9 @@ pub const Options = struct {
     /// to `audit_log`: kept apart from it, as the migrate command's grants leave the
     /// app's role, or owning it or allowed to change its rows, as an owner's would be.
     audit: Audit = .kept_apart,
+    /// The version the schema moves to once a role check has found it older, as when the
+    /// migrate unit commits while the server waits; null leaves it where it is.
+    catch_up: ?u32 = null,
     /// The password salted with `salt` over `iterations` (PBKDF2), when the caller worked
     /// it out once for every connection; otherwise each login works it out again.
     salted: ?*const [key_size]u8 = null,
@@ -940,6 +943,11 @@ pub const StandIn = struct {
         } else if (std.mem.find(u8, text, "INSERT INTO schema_migrations") != null) {
             self.schema.* += 1;
             try out.message('C', "INSERT 0 1\x00");
+        } else if (std.mem.startsWith(u8, text, "DO $grant$ BEGIN IF current_user = ") and
+            std.mem.eql(u8, self.options.user, "coalition_app"))
+        {
+            // The grants' first statement raises when the app's own role runs them.
+            try out.message('E', "SERROR\x00CP0001\x00Mmigrate signs in as the owner, never as coalition_app\x00\x00");
         } else if (std.mem.startsWith(u8, text, "DO $grant$ BEGIN IF current_user = ")) {
             // The grants, which change no version.
             for (grant_tags) |tag| {
@@ -994,6 +1002,9 @@ pub const StandIn = struct {
         assert(self.state == .ready);
         assert(self.extended == .role_check);
         const version = self.schema.*;
+        defer if (self.options.catch_up) |to| {
+            if (to > version) self.schema.* = to;
+        };
         if (version == 0) {
             try out.message('E', "SERROR\x00C42P01\x00Mrelation \"schema_migrations\" does not exist\x00\x00");
             return out.ready();

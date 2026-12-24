@@ -615,6 +615,7 @@ const Migrating = struct {
 
     fn timedOut(self: *const Migrating) MigrationError {
         assert(self.phase != .done);
+        assert(self.phase == .migrating or !self.grants.done);
         const err = error.MigrationTimedOut;
         const counts = self.storage.counts;
         std.log.err("Postgres: the schema and grants weren't done within {d} s, at the {t} step (connect failures {d}, " ++
@@ -698,6 +699,8 @@ const Migrating = struct {
 fn migrationFailed(job: anytype) MigrationError {
     const err = job.failure.?;
     assert(job.version == null);
+    // Only the migrator's read names a changed step, and then Postgres refused nothing.
+    assert(job.changed == null or job.sqlstate == null);
     if (job.sqlstate) |sqlstate| {
         std.log.err("Postgres: migration refused with SQLSTATE {s}: {t}", .{ &sqlstate, err });
     } else if (job.changed) |version| {
@@ -1352,6 +1355,8 @@ fn Serving(comptime IO: type) type {
             // version seen says the migrate unit hasn't run.
             const counts = self.storage.counts;
             assert(self.schema_check.found != .ready);
+            // Only startup checks the schema: the loop hasn't ticked.
+            assert(self.server.ticks == 0);
             std.log.err("Postgres: the schema didn't reach version {d} within {d} s, last seen at {d} (connect failures {d}, " ++
                 "login failures {d}, timeouts {d}, lost {d}): {t}", .{
                 Migrator.version_latest,   cc.constants.postgres_migration_wait_ns / std.time.ns_per_s,
@@ -1365,6 +1370,8 @@ fn Serving(comptime IO: type) type {
         fn schemaCheckFailed(self: *const Self) MigrationError {
             const err = self.schema_check.failure.?;
             assert(self.schema_check.found == null);
+            // Only startup checks the schema: the loop hasn't ticked.
+            assert(self.server.ticks == 0);
             if (self.schema_check.failed) |sqlstate| {
                 std.log.err("Postgres: schema check refused with SQLSTATE {s}: {t}", .{ &sqlstate, err });
             } else if (err == error.AuditLogOwned or err == error.AuditLogWritable) {
@@ -2445,16 +2452,18 @@ const ServedChild = struct {
     /// Starts the stand-in Postgres with its schema at `schema`, makes the directory, then
     /// forks a child that serves on `<dir>/s` until stopped.
     fn start(self: *ServedChild, io: IoChoice, ring_errno: linux.E, schema: u32) !void {
-        return self.startAs(.serve, io, ring_errno, schema, .kept_apart);
+        return self.startAs(.serve, io, ring_errno, schema, .kept_apart, null);
     }
 
     /// As `start`, for `mode`: `migrate` runs the migrate command instead, against a
     /// stand-in that takes the owner's role alone, with the config's Postgres password file
-    /// as the owner's. The stand-in's role check finds the audit log as `audit`.
-    fn startAs(self: *ServedChild, mode: Mode, io: IoChoice, ring_errno: linux.E, schema: u32, audit: cc.pg.stand_in.Audit) !void {
+    /// as the owner's. The stand-in's role check finds the audit log as `audit`, and moves
+    /// the schema to `catch_up` once it has found it older.
+    fn startAs(self: *ServedChild, mode: Mode, io: IoChoice, ring_errno: linux.E, schema: u32, audit: cc.pg.stand_in.Audit, catch_up: ?u32) !void {
         self.schema = null;
         var options = served_postgres;
         options.audit = audit;
+        options.catch_up = catch_up;
         if (mode == .migrate) options.user = cc.constants.postgres_owner_username;
         self.postgres = try cc.pg.stand_in.Process.start(options, schema);
         errdefer _ = self.postgres.stop();
@@ -2804,7 +2813,7 @@ fn servesAndStops(io: IoChoice, ring_errno: linux.E, logged: []const u8) !void {
     const result = try child.finish();
     if (result.status != exit_success) std.debug.print("{s}\n", .{result.stderr[0..result.stderr_len]});
     try testing.expectEqual(exit_success, result.status);
-    // It migrated the empty database before it said it was ready.
+    // It only checked the schema, which it found at its own version.
     try testing.expectEqual(@as(?u32, schema_latest), child.schema);
     const stderr = result.stderr[0..result.stderr_len];
     if (logged.len == 0) return testing.expectEqualStrings("", stderr);
@@ -2835,7 +2844,7 @@ const schema_latest: u32 = cc.pg.migrate.Migrator(&cc.pg.migrate.schema).version
 /// checks it exits with `status`, its stderr ending in `logged`, the schema left at `left`.
 fn expectChild(mode: Mode, schema: u32, audit: cc.pg.stand_in.Audit, status: u8, logged: []const u8, left: u32) !void {
     var child: ServedChild = undefined;
-    try child.startAs(mode, .epoll, .SUCCESS, schema, audit);
+    try child.startAs(mode, .epoll, .SUCCESS, schema, audit, null);
     errdefer child.abandon();
     const result = try child.finish();
     const stderr = result.stderr[0..result.stderr_len];
@@ -2857,6 +2866,22 @@ test "main: migrate brings an empty database to the binary's version as the owne
     try expectChild(.migrate, 0, .kept_apart, exit_success, logged, schema_latest);
     // On a migrated database it applies nothing, and grants again.
     try expectChild(.migrate, schema_latest, .kept_apart, exit_success, logged, schema_latest);
+}
+
+test "main: the server waits for an older schema, then serves once the migrate unit has brought it up" {
+    // No schema yet, then one a step behind: each is checked again a second later.
+    const starts = [_]u32{ 0, schema_latest - 1 };
+    for (starts) |start| {
+        var child: ServedChild = undefined;
+        try child.startAs(.serve, .epoll, .SUCCESS, start, .kept_apart, schema_latest);
+        errdefer child.abandon();
+        try child.waitReady();
+        try child.signal(.TERM);
+        const result = try child.finish();
+        if (result.status != exit_success) std.debug.print("{s}\n", .{result.stderr[0..result.stderr_len]});
+        try testing.expectEqual(exit_success, result.status);
+        try testing.expectEqual(@as(?u32, schema_latest), child.schema);
+    }
 }
 
 test "main: the server refuses to start when its role owns the audit log or may change it" {

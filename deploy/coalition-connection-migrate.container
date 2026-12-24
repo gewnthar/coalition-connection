@@ -37,10 +37,9 @@ Volume=%h/.config/coalition-connection/app:/etc/coalition-connection/app:ro,Z
 Secret=coalition-connection-postgres-owner-password,type=mount,target=/run/secrets/postgres-owner-password,uid=10001,gid=10001,mode=0400
 
 [Service]
-# Done once it exits 0, and counted active until the pod stops, so the server's unit,
-# which requires it, starts after it each time the pod starts.
+# Done once it exits 0, then inactive again, so each start of the server's unit, which
+# requires it, runs it first: a new image migrates before its server starts.
 Type=oneshot
-RemainAfterExit=yes
 LimitCORE=0
 # The migrate command gives up after 60 s without Postgres; this covers it and the image's
 # start.

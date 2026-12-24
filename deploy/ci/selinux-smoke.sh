@@ -134,7 +134,8 @@ check_app_role() {
     [ "$reply" = "$schema_version|coalition_owner|coalition_owner" ] ||
         fail "the migrate unit didn't bring the schema to version $schema_version as the owner's role: $reply"
     for statement in 'alter table audit_log disable trigger all' 'update audit_log set detail = detail' \
-        'delete from audit_log' 'truncate audit_log' 'drop table audit_log' 'create table smoke (id int)'; do
+        'delete from audit_log' 'truncate audit_log' 'drop table audit_log' 'create table smoke (id int)' \
+        'update schema_migrations set applied_at = now()'; do
         reply=$(app_role_query coalition "$statement") && fail "the app's role may run: $statement"
         echo "$reply" | grep -Eq 'permission denied|must be owner' ||
             fail "$statement failed, but not as refused: $reply"

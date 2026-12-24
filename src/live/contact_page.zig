@@ -496,7 +496,8 @@ const privacy_page = html.markup(
     \\<li>Sessions, daily email counts and emails waiting to go end by themselves, as above. Everything else is kept
     \\until it is removed. Audit log entries are never changed or removed: the site's server may only add entries
     \\and read them, and the database refuses it any change, removal or switching off of that rule. The people who
-    \\run the server could still change the log through the database's own administrator account.</li>
+    \\run the server could still change the log through the database's administrator account or the account that
+    \\owns its tables, whose passwords the server never gets.</li>
     \\<li>On your characters page you can remove any character but your main, with its token, its corporation,
     \\alliance and faction, and clear a label.</li>
     \\<li>On your account page you can clear your timezone, when you play and your leave of absence, turn your email

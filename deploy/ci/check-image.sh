@@ -128,7 +128,7 @@ fi
 app_query() {
     docker exec "$postgres_name" sh -c "export PGPASSWORD=\$(cat /run/secrets/postgres-app-password); exec psql -w -X -tA -v ON_ERROR_STOP=1 -h 127.0.0.1 -U coalition_app -d coalition -c '$1'" 2>&1
 }
-# The app's role signs in and reads and appends to the audit log, so each refusal below is
+# The app's role signs in and reads the audit log, so each refusal below is
 # Postgres refusing the statement, not the login.
 reply=$(app_query 'select count(*) from audit_log') || true
 [ "$reply" = 0 ] || {
