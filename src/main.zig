@@ -605,6 +605,8 @@ const Migrating = struct {
     fn submitPhase(self: *Migrating, now: u64) void {
         assert(self.phase != .done);
         assert(self.storage.waitingCount() == 0);
+        // QueueFull is the only refusal, and it needs every job open.
+        assert(self.storage.open < cc.constants.postgres_jobs_max);
         if (self.phase == .migrating) {
             self.migration = .{};
             self.storage.submitTimed(0, self.migration.exchange(), now, cc.constants.postgres_migration_timeout_ns) catch unreachable;
@@ -1407,7 +1409,8 @@ fn Serving(comptime IO: type) type {
                 if (now - started > cc.constants.postgres_migration_wait_ns) return self.schemaTimedOut();
                 if (!submitted and now >= next_at) {
                     self.schema_check = .{};
-                    // The only job, so the line has room.
+                    // The only job, so the line has room: QueueFull needs every job open.
+                    assert(self.storage.open < cc.constants.postgres_jobs_max);
                     self.storage.submit(0, self.schema_check.exchange(), now) catch unreachable;
                     submitted = true;
                 }
@@ -1488,7 +1491,8 @@ fn Serving(comptime IO: type) type {
                         std.log.err("token check: sealing a check value: {t}", .{err});
                         return err;
                     };
-                    // The only job, so the line has room.
+                    // The only job, so the line has room: QueueFull needs every job open.
+                    assert(self.storage.open < cc.constants.postgres_jobs_max);
                     self.storage.submit(0, self.token_check.exchange(), now) catch unreachable;
                     submitted = true;
                 }
