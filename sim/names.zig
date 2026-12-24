@@ -159,6 +159,12 @@ const Store = struct {
     pub fn submit(store: *Store, job: sweep_type.Job, now: u64) error{Busy}!void {
         assert(now == store.world.now());
         if (store.job != .none) return error.Busy;
+        // The real store's bounds: a store or a postpone of 1 to `ids_max`, each ID in range.
+        switch (job) {
+            .read => {},
+            .postpone => |ids| store.world.checkIds(ids),
+            .store => |answer| if (answer.items.len == 0 or answer.items.len > names.ids_max) store.world.fail("store of {d} names", .{answer.items.len}),
+        }
         store.ready = store.world.tick + 1 + store.world.draw(store_ticks_max);
         switch (job) {
             .read => |batch| store.job = .{ .read = batch },
@@ -218,6 +224,12 @@ const World = struct {
     fn fail(w: *World, comptime what: []const u8, args: anytype) void {
         if (!w.broken) std.debug.print("sim: names: " ++ what ++ "\n", args);
         w.broken = true;
+    }
+
+    /// The checks the real store's `writeIds` makes.
+    fn checkIds(w: *World, ids: []const u32) void {
+        if (ids.len == 0 or ids.len > names.ids_max) return w.fail("postpone of {d} IDs", .{ids.len});
+        for (ids) |id| if (id == 0 or id > names.id_max) return w.fail("postpone of ID {d}", .{id});
     }
 
     fn slotOf(id: u32) ?u32 {
@@ -458,6 +470,8 @@ fn readDue(w: *World, batch: *[names.ids_max]u32) u32 {
     std.sort.heap(u16, w.order[0..len], w, lessDue);
     const taken = @min(len, names.ids_max);
     for (w.order[0..taken], batch[0..taken]) |slot, *id| id.* = id_base + slot;
+    // The real store's `takeRow` refuses an ID outside ESI's: the model never reads one.
+    for (batch[0..taken]) |id| if (id == 0 or id > names.id_max) w.fail("read ID {d}", .{id});
     w.last_read_at = w.now();
     return taken;
 }

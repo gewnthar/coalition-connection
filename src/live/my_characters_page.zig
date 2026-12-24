@@ -32,6 +32,8 @@ const Job = mine_type.Job;
 const Mine = mine_type.Mine;
 const Part = parts.Part;
 const rows_max = mine_type.rows_max;
+const label_bytes_max = @import("../users/label.zig").size_max;
+const page_buffer_size = @import("../constants.zig").login_characters_page_size_max;
 
 pub const path = "/my-characters";
 /// Seconds between reloads while a read job of the pilot's waits or runs.
@@ -185,6 +187,8 @@ fn reasonText(value: Status) []const u8 {
 
 /// `value` in decimal with a comma between each group of three digits.
 pub fn grouped(out: *[40]u8, value: u128) []const u8 {
+    // 30 digits and their 9 commas fit; more than any count or sum here comes to.
+    assert(value < std.math.pow(u128, 10, 30));
     var digits: [40]u8 = undefined;
     const plain = std.fmt.bufPrint(&digits, "{d}", .{value}) catch unreachable;
     var at: u32 = 0;
@@ -250,6 +254,8 @@ const Order = struct {
 
 /// Labels in byte order, the empty one last.
 fn labelOrder(a: *const Mine, b: *const Mine) std.math.Order {
+    assert(a.label.len <= label_bytes_max and b.label.len <= label_bytes_max);
+    assert(a.id > 0 and b.id > 0);
     const left = a.label.slice();
     const right = b.label.slice();
     if (left.len == 0 or right.len == 0) return std.math.order(@intFromBool(left.len == 0), @intFromBool(right.len == 0));
@@ -282,6 +288,8 @@ fn numberKey(mine: *const Mine, sort: Sort) ?i64 {
 
 /// The column's order of two rows, missing values last whatever the direction.
 fn columnOrder(order: *const Order, a: *const Mine, b: *const Mine) std.math.Order {
+    assert(order.job.count <= rows_max);
+    assert(a.id != b.id or a == b);
     const numeric = order.sort == .sp or order.sort == .ends or order.sort == .queue or order.sort == .wallet;
     if (numeric) {
         const left = numberKey(a, order.sort);
@@ -298,6 +306,8 @@ fn columnOrder(order: *const Order, a: *const Mine, b: *const Mine) std.math.Ord
 }
 
 fn lessThan(order: *const Order, a: u16, b: u16) bool {
+    assert(a < order.job.count and b < order.job.count);
+    assert(order.job.done);
     const left = &order.job.rows[a];
     const right = &order.job.rows[b];
     const by_label = labelOrder(left, right);
@@ -333,6 +343,8 @@ pub fn renderList(buffer: []u8, job: *const Job, view: *const View) []const u8 {
 }
 
 fn writeHead(writer: *html.Writer, busy: bool, comptime title: html.Markup) html.render.Error!void {
+    assert(writer.context == .text);
+    assert(writer.written().len == 0);
     try writer.raw(page_start);
     if (busy) try writer.raw(reload);
     try writer.raw(title);
@@ -423,6 +435,8 @@ fn writePartCell(writer: *html.Writer, value: Status, comptime writeValue: anyty
 }
 
 fn writeRow(writer: *html.Writer, job: *const Job, mine: *const Mine, view: *const View, held: bool, zone: ?*const tz.Zone) html.render.Error!void {
+    assert(writer.context == .text);
+    assert(job.count > 0 and mine.id > 0);
     try writer.raw(row_start);
     try writer.numberedLink(path ++ "/", mine.id);
     try writer.text(mine.nameSlice());
@@ -437,7 +451,7 @@ fn writeRow(writer: *html.Writer, job: *const Job, mine: *const Mine, view: *con
     const queue = status(mine, .skillqueue, job.ticked, held, view.now);
     try writePartCell(writer, queue, writeTraining, .{mine});
     try writePartCell(writer, queue, writeEnds, .{ mine.training_ends, mine.training_id != 0, zone });
-    try writePartCell(writer, queue, writeEnds, .{ mine.queue_ends, false, zone });
+    try writePartCell(writer, queue, writeEnds, .{ mine.queue_ends, mine.training_id != 0, zone });
     try writePartCell(writer, status(mine, .location, job.ticked, held, view.now), writePlace, .{mine});
     try writePartCell(writer, status(mine, .ship, job.ticked, held, view.now), writeShip, .{mine});
     try writePartCell(writer, status(mine, .wallet, job.ticked, held, view.now), writeWallet, .{mine});
@@ -689,6 +703,15 @@ test "my characters page: every column sorts both ways inside each label, missin
     try testing.expectEqual(.{ Sort.ship, false }, parseQuery("sort=ship"));
 }
 
+/// A name as long as EVE's longest corporation and alliance names, with quotes to escape.
+fn testName(name: *mine_type.EveName, id: *u32, value: u32) void {
+    const text = "O'Neil's & Sons <Mining> Corporation, Ltd. Fifty!!";
+    comptime assert(text.len == 50);
+    @memcpy(name.bytes[0..text.len], text);
+    name.len = text.len;
+    id.* = value;
+}
+
 test "my characters page: 256 characters fit the page, with their totals" {
     const job = &static.job;
     job.init(7, 0);
@@ -696,24 +719,30 @@ test "my characters page: 256 characters fit the page, with their totals" {
     job.ticked = true;
     job.count = rows_max;
     for (job.rows[0..rows_max], 0..) |*mine, index| {
-        var name: [24]u8 = undefined;
-        testMine(mine, @intCast(90_000_000 + index), std.fmt.bufPrint(&name, "Pilot Number {d}", .{index}) catch unreachable, 1_800_000_000 - 60);
+        var name: [37]u8 = undefined;
+        testMine(mine, @intCast(90_000_000 + index), std.fmt.bufPrint(&name, "Pilot With A Long Name Number {d:0>3}", .{index}) catch unreachable, 1_800_000_000 - 60);
+        mine.label = try @import("../users/label.zig").parse("Account <one> & 'two' ...");
         mine.total_sp = 100_000_000;
         mine.wallet_cents = 1_000_000_000_00;
-        mine.corporation_id = 98_000_001;
-        @memcpy(mine.corporation.bytes[0..30], "The Longest Corporation Name X");
-        mine.corporation.len = 30;
-        mine.system_id = 30_000_142;
-        mine.ship_type_id = 587;
+        testName(&mine.corporation, &mine.corporation_id, 98_000_001);
+        testName(&mine.alliance, &mine.alliance_id, 99_000_001);
+        testName(&mine.training, &mine.training_id, 3300);
+        testName(&mine.system, &mine.system_id, 30_000_142);
+        testName(&mine.station, &mine.station_id, 60_003_760);
+        testName(&mine.ship_type, &mine.ship_type_id, 587);
+        mine.training_ends = 1_800_000_000;
+        mine.queue_ends = 1_800_000_000;
         @memcpy(mine.ship_name[0..20], "A ship with a name!!");
         mine.ship_name_len = 20;
     }
     const view: View = .{ .now = 1_800_000_000, .busy = true, .held = &static.held };
-    const page = renderList(&static.buffer, job, &view);
+    // The buffer the login writes the page into.
+    const page = renderList(static.buffer[0..page_buffer_size], job, &view);
     try testing.expect(std.mem.endsWith(u8, page, "Characters: 256. Skill points: 25,600,000,000. Wallets: 256,000,000,000.00 ISK.</p>\n</body>\n</html>\n"));
     try testing.expect(std.mem.find(u8, page, "http-equiv=\"refresh\" content=\"5\"") != null);
     try testing.expectEqual(@as(usize, rows_max), std.mem.count(u8, page, "<a href=\"/my-characters/9"));
-    try testing.expect(page.len < 512 * 1024);
+    // Five per row: docked at a station, the place names the station alone.
+    try testing.expectEqual(@as(usize, rows_max * 5), std.mem.count(u8, page, "O&#39;Neil&#39;s &amp; Sons &lt;Mining&gt;"));
     // A buffer too small for it gets the short page, never a cut one.
     const short = renderList(static.buffer[0..4096], job, &view);
     try testing.expect(std.mem.find(u8, short, "more to show than it can hold") != null);

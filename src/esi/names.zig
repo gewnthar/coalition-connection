@@ -67,6 +67,10 @@ const category_text_max: u32 = len: {
 };
 
 comptime {
+    // Migration 17's SQL may never change once applied: these are what it spells.
+    assert(id_max == 2_147_483_647 and name_size_max == 200);
+    assert(std.mem.eql(u8, category_list, "'alliance', 'character', 'constellation', 'corporation', " ++
+        "'inventory_type', 'region', 'solar_system', 'station', 'faction'"));
     assert(std.fmt.count("{d}", .{id_max}) + 1 == id_text_max);
     assert(retry_s < due_s);
     assert(ids_max <= route.ids_max);
@@ -200,8 +204,8 @@ fn readId(reader: *json.Reader) ParseError!u32 {
 fn readCategory(reader: *json.Reader) ParseError!?Category {
     var text: [category_text_max]u8 = undefined;
     const len = reader.string(&text) catch return error.AnswerSyntax;
-    assert(text.len == category_text_max);
     if (len > text.len) return null;
+    assert(len <= category_text_max);
     return std.meta.stringToEnum(Category, text[0..len]);
 }
 

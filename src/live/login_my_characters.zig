@@ -70,7 +70,7 @@ pub fn characterOf(target: []const u8) ?u32 {
     for (digits) |byte| if (!std.ascii.isDigit(byte)) return null;
     const id = std.fmt.parseUnsigned(u32, digits, 10) catch return null;
     if (id == 0 or id > mine_type.id_max) return null;
-    assert(id >= 1);
+    assert(digits.len <= 10 and target.len > prefix.len);
     return id;
 }
 
@@ -168,7 +168,10 @@ fn askReads(self: anytype, held: *MineHeld, user: u64) void {
             holds.* = true;
         } else holds.* = hook.holds(hook.context, mine.id);
     }
-    held.busy = full or hook.busy(hook.context, user);
+    // A full queue is not one of the person's jobs: the page reloads only while one waits
+    // or runs, and a character not queued is asked for again the next time it opens.
+    held.busy = hook.busy(hook.context, user);
+    assert(!full or held.job.count > 0);
 }
 
 /// Frees the job in `slot`, leaving none of its rows behind.

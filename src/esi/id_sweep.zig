@@ -110,7 +110,7 @@ pub fn Sweep(comptime Kind: type, comptime Store: type, comptime Esi: type) type
         answers: [ids_max]Kind.Item,
         answers_len: u32,
         seen: [ids_max]bool,
-        /// Characters to postpone once the answer is stored.
+        /// IDs to postpone once the answer is stored.
         missing: [ids_max]u32,
         missing_len: u32,
         counts: Counts,

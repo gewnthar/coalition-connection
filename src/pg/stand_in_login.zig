@@ -402,9 +402,6 @@ fn featuresAudit(store: *Users, user: i64, action: []const u8, count: u32) void 
     store.audit_action_len = @intCast(action.len);
 }
 
-/// The user's characters, as `ListCharacters` sorts them: the main first, then grouped
-/// by label byte for byte with those with none last, then by name byte for byte, then
-/// by ID.
 /// The column types of the My characters statements (src/users/my_characters.zig, whose
 /// tests check these against them), one letter each: b bool, 2 int2, 8 int8, t text. The
 /// stand-in is built on its own, so it can't import them.
@@ -445,7 +442,7 @@ pub fn listMine(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 
     if (only_bytes.len != 8) return error.Malformed;
     const only = std.mem.readInt(i64, only_bytes[0..8], .big);
     const user = store.userRowConst(owner_of) orelse return null;
-    const ticked = user.features & (@as(i64, 1) << my_feature_id) != 0;
+    const ticked = (user.features & (@as(i64, 1) << my_feature_id)) != 0;
     for (&store.characters) |*row| {
         if (row.id == 0 or row.user != owner_of or (only != 0 and row.id != only)) continue;
         try out.begin('D');
@@ -484,6 +481,9 @@ pub fn listMine(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 
     return null;
 }
 
+/// The user's characters, as `ListCharacters` sorts them: the main first, then grouped
+/// by label byte for byte with those with none last, then by name byte for byte, then
+/// by ID.
 pub fn listCharacters(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
     assert(self.state == .ready);
     const owner_of = try self.boundId(0);

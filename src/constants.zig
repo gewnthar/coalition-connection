@@ -192,9 +192,10 @@ pub const login_group_size_max: u32 = 68 * 1024;
 
 /// My characters page jobs the login routes hold at once (src/live/login.zig): one per page
 /// being read from Postgres or written out. Reason: a page holds one only for its two
-/// statements and the writing of its answer, milliseconds, and each is large; one past them
-/// is answered 503 at once, and the page's own reloads try again.
-pub const login_mines_max: u32 = 2;
+/// statements and the writing of its answer, milliseconds, and each is large; 4 covers the
+/// pilots who open or reload the page in the same instant, and one past them is answered
+/// 503 at once, which ends that page's reloading until the pilot opens it again.
+pub const login_mines_max: u32 = 4;
 
 /// The login routes' copy of one My characters page job: 256 characters with every name at
 /// its longest, and one character's 1,024 skills and 256 queue entries. Reason: they come to

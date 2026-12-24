@@ -143,7 +143,8 @@ pub const List = query.Statement(
     blk: {
         var columns: []const u8 = "SELECT c.character_id, c.name, c.label, c.corporation_id, nc.name, c.alliance_id, na.name, " ++
             "s.total_sp, t.skill_id, nt.name, t.level, extract(epoch FROM t.finishes_at)::int8, " ++
-            "(SELECT extract(epoch FROM max(q.finishes_at))::int8 FROM character_queue q WHERE q.character_id = c.character_id), " ++
+            "(SELECT extract(epoch FROM max(q.finishes_at))::int8 FROM character_queue q " ++
+            "WHERE q.character_id = c.character_id AND q.finishes_at > now()), " ++
             "s.system_id, nsy.name, s.station_id, nst.name, coalesce(s.structure_id IS NOT NULL, false), " ++
             "s.ship_type_id, nsh.name, s.ship_name, s.wallet_cents, tok.scopes, " ++
             std.fmt.comptimePrint("EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = c.user_id AND f.feature = {d}), ", .{store.feature_id}) ++
@@ -226,7 +227,7 @@ pub const Job = struct {
         assert(user > 0 and user <= std.math.maxInt(i64));
         assert(character <= id_max);
         job.* = .{ .user = user, .character = character };
-        assert(job.count == 0 and !job.done);
+        assert(job.phase == .listing and job.failure == null);
     }
 
     /// The job to submit. `job` must stay put until the driver ends it.
@@ -287,7 +288,7 @@ pub const Job = struct {
         }
     }
 
-    fn takeRow(job: *Job, row: *query.Row) Error!void {
+    pub fn takeRow(job: *Job, row: *query.Row) Error!void {
         assert(job.phase == .listing);
         assert(job.count <= rows_max);
         if (job.count == rows_max) return error.RowsTooMany;
@@ -306,7 +307,7 @@ pub const Job = struct {
         assert(job.count <= rows_max);
     }
 
-    fn takeDetail(job: *Job, row: *query.Row) Error!void {
+    pub fn takeDetail(job: *Job, row: *query.Row) Error!void {
         assert(job.phase == .detailing);
         assert(job.skills_len <= skills_max and job.queue_len <= queue_max);
         const kind = try intOf(i16, try row.field());
@@ -382,6 +383,8 @@ fn decodeHead(mine: *Mine, row: *query.Row) Error!void {
 }
 
 fn decodeStored(row: *query.Row) Error!parts.Stored {
+    assert(row.taken >= head_columns);
+    assert(row.taken + part_columns <= row.columns);
     const read_at = try optionalInt(try row.field());
     const expires = try optionalInt(try row.field());
     const refused = try boolOf(try row.field());
@@ -399,7 +402,7 @@ fn decodeEveName(name: *EveName, field: ?[]const u8) Error!void {
     if (!std.unicode.utf8ValidateSlice(bytes)) return error.TextInvalid;
     @memcpy(name.bytes[0..bytes.len], bytes);
     name.len = @intCast(bytes.len);
-    assert(name.len == bytes.len);
+    assert(name.slice().ptr == &name.bytes);
 }
 
 fn intOf(comptime T: type, field: ?[]const u8) Error!T {
@@ -421,6 +424,7 @@ fn optionalCount(field: ?[]const u8) Error!?i64 {
 fn idOf(field: ?[]const u8) Error!u32 {
     const value = try intOf(i64, field);
     if (value < 1 or value > id_max) return error.ValueInvalid;
+    assert(field.?.len == 8);
     return @intCast(value);
 }
 
@@ -485,7 +489,7 @@ pub const TestRow = struct {
     }
 };
 
-fn listRow(out: *TestRow, id: i64, name: []const u8, wallet: ?i64, read_at: ?i64) void {
+pub fn testListRow(out: *TestRow, id: i64, name: []const u8, wallet: ?i64, read_at: ?i64) void {
     out.* = .{};
     out.int(i64, id);
     out.text(name);
@@ -528,7 +532,7 @@ test "my characters: a list row decodes every column it carries" {
     var job: Job = undefined;
     job.init(7, 0);
     var built: TestRow = .{};
-    listRow(&built, 90000001, "Ann Bee", 12345, 1_700_000_000);
+    testListRow(&built, 90000001, "Ann Bee", 12345, 1_700_000_000);
     var row = built.row();
     try job.takeRow(&row);
     const mine = &job.rows[0];
@@ -553,10 +557,10 @@ test "my characters: bad values are named, and the detail page takes only its ch
     var job: Job = undefined;
     job.init(7, 0);
     var built: TestRow = .{};
-    listRow(&built, 0, "Ann Bee", null, null);
+    testListRow(&built, 0, "Ann Bee", null, null);
     var row = built.row();
     try testing.expectError(error.ValueInvalid, job.takeRow(&row));
-    listRow(&built, 90000001, "Ann Bee", null, null);
+    testListRow(&built, 90000001, "Ann Bee", null, null);
     job.init(7, 90000002);
     var row3 = built.row();
     try testing.expectError(error.ValueInvalid, job.takeRow(&row3));
