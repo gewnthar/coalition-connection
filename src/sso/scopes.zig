@@ -60,7 +60,7 @@ comptime {
 
 /// The bit of the scope named `name`, or null for a name the app doesn't know.
 pub fn bitOf(name: []const u8) ?Mask {
-    assert(all.len <= 63);
+    assert(known != 0);
     if (name.len == 0 or name.len > constants.sso_scope_size_max) return null;
     for (all) |scope| {
         if (std.mem.eql(u8, scope.name, name)) {
@@ -82,7 +82,7 @@ pub fn names(mask: Mask, out: *[all.len][]const u8) []const []const u8 {
         count += 1;
     }
     assert(count == @popCount(mask));
-    assert(count <= all.len);
+    assert(count == 0 or std.mem.eql(u8, out[count - 1], all[63 - @clz(mask)].name));
     return out[0..count];
 }
 

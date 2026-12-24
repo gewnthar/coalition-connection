@@ -157,14 +157,15 @@ pub fn featuresOfForm(body: []const u8) ?features.Set {
         if (!std.mem.startsWith(u8, field, prefix)) return null;
         const digits = field[prefix.len..];
         if (digits.len == 0 or digits.len > 2) return null;
+        for (digits) |byte| if (!std.ascii.isDigit(byte)) return null;
         const id = std.fmt.parseUnsigned(u8, digits, 10) catch return null;
         const feature = features.byId(id) catch return null;
         const bit = @as(features.Set, 1) << feature.id;
-        if (set & bit != 0) return null;
+        if ((set & bit) != 0) return null;
         set |= bit;
     }
     assert(set & ~features.known == 0);
-    assert(count > 0);
+    assert(@popCount(set) == count);
     return set;
 }
 
@@ -347,6 +348,7 @@ const access_granted_end = html.markup(": granted</span>");
 const access_needed_end = html.markup(": needs a grant</span>");
 const access_start = html.markup(" <span>");
 const access_grant_start = html.markup(" <form method=\"get\" action=\"/login\"><input type=\"hidden\" name=\"features\"");
+const access_grant_scopes = html.markup("><input type=\"hidden\" name=\"scopes\"");
 const access_grant_end = html.markup("> <button type=\"submit\">Grant</button> (log in with this character on EVE's page)</form>");
 const access_remove_start = html.markup(" <form method=\"post\" action=\"/characters/access\"><button type=\"submit\" name=\"character\"");
 const access_remove_end = html.markup(">Remove access</button></form>");
@@ -354,7 +356,8 @@ const access_remove_end = html.markup(">Remove access</button></form>");
 /// the longest set, and the removal form with the longest ID.
 const access_size_max: u32 = size: {
     var size: u32 = access_grant_start.trusted_bytes.len + access_grant_end.trusted_bytes.len +
-        access_remove_start.trusted_bytes.len + access_remove_end.trusted_bytes.len + 2 * (" value=\"\"".len + character_digits_max);
+        access_remove_start.trusted_bytes.len + access_remove_end.trusted_bytes.len + 3 * (" value=\"\"".len + character_digits_max) +
+        access_grant_scopes.trusted_bytes.len;
     for (features.all) |feature| size += access_start.trusted_bytes.len + feature.name.len + access_needed_end.trusted_bytes.len;
     break :size size;
 };
@@ -505,15 +508,21 @@ fn renderAccess(writer: *html.Writer, row: *const users.Listed, chosen: features
     const has = features.covered(chosen, row.scopes);
     for (features.all) |feature| {
         const bit = @as(features.Set, 1) << feature.id;
-        if (chosen & bit == 0) continue;
+        if ((chosen & bit) == 0) continue;
         try writer.raw(access_start);
         try writer.text(feature.name);
-        if (has & bit != 0) try writer.raw(access_granted_end) else try writer.raw(access_needed_end);
+        if ((has & bit) != 0) try writer.raw(access_granted_end) else try writer.raw(access_needed_end);
     }
     if (has != chosen) {
         var digits: [character_digits_max]u8 = undefined;
         try writer.raw(access_grant_start);
         try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{chosen}) catch unreachable);
+        // The scopes the token holds already, asked for too, so the new token holds every
+        // one of them and replaces it, whatever features were dropped since.
+        if (row.scopes != 0) {
+            try writer.raw(access_grant_scopes);
+            try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{row.scopes}) catch unreachable);
+        }
         try writer.raw(access_grant_end);
     }
     if (row.scopes != 0) {

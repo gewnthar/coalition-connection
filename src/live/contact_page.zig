@@ -482,7 +482,8 @@ const privacy_page = html.markup(
     \\removed; each time you turn one of your email choices on or off, on your account page or by its link,
     \\naming which (removing your address turns both off under its own entry); each time you tick or untick a
     \\feature, naming it; and each time a token is kept for one of your characters, naming the character and the
-    \\features it covers, or you remove a character's access, naming the character. Entries name no address and
+    \\features it covers, or you remove a character's access, naming the character and the features its token
+    \\covered. Entries name no address and
     \\hold no token.</li>
     \\<li>If this site sends email: how many emails it sent you today, and how many confirmation links you asked
     \\for today, kept even after you remove your address. Daily email counts are dropped after two days.</li>

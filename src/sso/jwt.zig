@@ -476,10 +476,12 @@ fn claim(
 /// knows. A name too long for `value` is no scope the app knows.
 fn grantedScopes(reader: *json.Reader, value: []u8) json.Error!scopes.Mask {
     assert(value.len >= constants.sso_scope_size_max);
-    assert(reader.at > 0);
+    // A value follows the member's colon, so text is left to read.
+    assert(reader.at < reader.text.len);
     const array = reader.atArray();
     if (array) try reader.arrayBegin();
     var mask: scopes.Mask = 0;
+    assert(reader.at <= reader.text.len);
     var count: u32 = 0;
     while (count < reader.text.len) : (count += 1) {
         if (array and !try reader.element(count == 0)) break;

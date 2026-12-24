@@ -371,6 +371,8 @@ pub const Wait = struct {
     descending: bool = false,
     /// A login: the features whose scopes it asks EVE for (users/features.zig).
     features: u64 = 0,
+    /// A login: every scope it asks EVE for, the features' and those a Grant keeps.
+    asked: u64 = 0,
     /// The characters page: the list slot it holds once its job ended, until released.
     listing: ?u8 = null,
     /// A choice of main, a removal or a label: the character it names. A groups form that

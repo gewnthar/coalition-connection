@@ -217,8 +217,10 @@ pub const Held = struct {
 
 /// `/login`, and `/login?features=<set>` from the characters page's Add and Grant
 /// buttons: the set (bit n for feature n, in decimal) names the features whose scopes the
-/// login asks EVE for; none asks for no scope. A set naming a feature the table doesn't
-/// is refused (400).
+/// login asks EVE for; none asks for no scope. A Grant also sends `scopes=<mask>`, the
+/// known scopes the character's token holds already, asked for too, so the new token
+/// holds every scope the stored one does and replaces it. A set naming a feature the table
+/// doesn't, or a mask naming a scope the code doesn't know, is refused (400).
 pub fn startLogin(self: anytype, index: u32, request: *const http_request.Request, now: u64) void {
     const wait = &self.waits[index];
     assert(wait.route == .login and wait.step == .free);
@@ -227,6 +229,10 @@ pub fn startLogin(self: anytype, index: u32, request: *const http_request.Reques
     const query = request.target[@min(end + 1, request.target.len)..];
     const text = queryValue(query, "features") catch return self.settle(wait, .refused);
     if (text) |digits| wait.features = featuresOf(digits) orelse return self.settle(wait, .refused);
+    const kept = queryValue(query, "scopes") catch return self.settle(wait, .refused);
+    const extra: u64 = if (kept) |digits| scopesOf(digits) orelse return self.settle(wait, .refused) else 0;
+    wait.asked = features.scopesFor(wait.features) | extra;
+    assert(wait.asked & ~scopes.known == 0);
     authorize.drawToken(@TypeOf(self.*).Io, self.io, &wait.state) catch return self.settle(wait, .unavailable);
     authorize.drawToken(@TypeOf(self.*).Io, self.io, &wait.verifier) catch return self.settle(wait, .unavailable);
     const key = login_wait.keyFor(&wait.state);
@@ -240,11 +246,22 @@ pub fn startLogin(self: anytype, index: u32, request: *const http_request.Reques
 /// the table has.
 pub fn featuresOf(text: []const u8) ?features.Set {
     if (text.len == 0 or text.len > 19) return null;
+    for (text) |byte| if (!std.ascii.isDigit(byte)) return null;
     const value = std.fmt.parseUnsigned(i64, text, 10) catch return null;
     const set = features.setOf(value) catch return null;
     assert(set & ~features.known == 0);
-    assert(text.len > 0);
+    assert((set & 1) == 0);
     return set;
+}
+
+/// A mask of known scopes in decimal, as a Grant button writes it.
+pub fn scopesOf(text: []const u8) ?u64 {
+    if (text.len == 0 or text.len > 19) return null;
+    for (text) |byte| if (!std.ascii.isDigit(byte)) return null;
+    const value = std.fmt.parseUnsigned(u64, text, 10) catch return null;
+    if ((value & ~scopes.known) != 0) return null;
+    assert(value <= scopes.known);
+    return value;
 }
 
 pub fn startCallback(self: anytype, index: u32, request: *const http_request.Request, now: u64) void {
@@ -568,7 +585,8 @@ pub fn redirectEve(self: anytype, wait: *const Wait, count: *u32) http_response.
     // The scopes the chosen features read with: names from the code's own list, every one
     // of which was checked when the server started (`checkRedirect`).
     var names: [scopes.all.len][]const u8 = undefined;
-    const asked = scopes.names(features.scopesFor(wait.features), &names);
+    assert(wait.asked & ~scopes.known == 0);
+    const asked = scopes.names(wait.asked, &names);
     const url = authorize.urlFor(&settings.sso, asked, &wait.state, &wait.verifier, &self.url_buffer) catch unreachable;
     const cookie = login_wait.setCookie(&wait.state, self.cookie_buffer[0..login_wait.set_cookie_len]);
     self.headers[1] = .{ .name = "Location", .value = url };

@@ -79,7 +79,7 @@ pub fn storeToken(self: anytype, out: *Output) Error!void {
             if (free.character == 0) break free;
         } else break :refused "53100";
         // The conflict's WHERE: a fuller stored token stays.
-        if (row.character != 0 and row.scopes & bound.scopes != row.scopes) break :refused null;
+        if (row.character != 0 and (row.scopes & bound.scopes) != row.scopes) break :refused null;
         const stores = row.stores;
         row.* = bound;
         row.user = 0;
@@ -334,7 +334,7 @@ pub fn setFeatures(self: anytype, store: *Users, out: *Output) Error!?*const [5]
     if (bytes.len != 8) return error.Malformed;
     const set = std.mem.readInt(i64, bytes[0..8], .big);
     // Bits 1 to 62 only, as generate_series(1, 62) reads them.
-    if (set < 0 or set & 1 != 0) return error.Malformed;
+    if (set < 0 or (set & 1) != 0) return error.Malformed;
     if (store.refuse_features) {
         store.refuse_features = false;
         return "57014";
@@ -343,12 +343,21 @@ pub fn setFeatures(self: anytype, store: *Users, out: *Output) Error!?*const [5]
     const user = store.userRow(owner_of) orelse return if (set == 0) null else "23503";
     const changed: u64 = @intCast(user.features ^ set);
     user.features = set;
-    if (changed != 0) featuresAudit(store, owner_of, if (set & @as(i64, @intCast(changed)) != 0) "feature.chosen" else "feature.dropped", @popCount(changed));
-    const main = store.characterRow(user.main) orelse return null;
+    // One entry per feature chosen and per feature dropped, as the CTE writes them.
+    const added = changed & @as(u64, @intCast(set));
+    if (added != 0) featuresAudit(store, owner_of, "feature.chosen", @popCount(added));
+    if ((changed & ~added) != 0) featuresAudit(store, owner_of, "feature.dropped", @popCount(changed & ~added));
+    // The user's character with the lowest ID.
+    var lowest: ?*const Users.Character = null;
+    for (&store.characters) |*row| {
+        if (row.id == 0 or row.user != owner_of) continue;
+        if (lowest == null or row.id < lowest.?.id) lowest = row;
+    }
+    const first = lowest orelse return null;
     try out.begin('D');
     try out.int(i16, 1);
-    try out.int(i32, main.name_len);
-    try out.bytes(main.nameSlice());
+    try out.int(i32, first.name_len);
+    try out.bytes(first.nameSlice());
     out.finish();
     return null;
 }

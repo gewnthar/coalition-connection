@@ -243,7 +243,8 @@ fn plainLogin(w: *Workload, index: u32) Error!void {
 /// picked, grants some of the scopes, or grants them whole.
 fn grant(w: *Workload, index: u32) Error!void {
     const person = personOf(index);
-    const asked = features.scopesFor(w.chosen[person - 1]);
+    // As the Grant button asks: the features' scopes and those the token holds already.
+    const asked = features.scopesFor(w.chosen[person - 1]) | w.held[index];
     w.counts.grants += 1;
     const roll = w.random().uintLessThan(u32, 5);
     var target = index;

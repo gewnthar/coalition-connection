@@ -678,6 +678,11 @@ test "login: chosen features show on every character, a grant asks for them, and
     try testing.expect(std.mem.find(u8, body(&f), ann) != null);
     try testing.expect(std.mem.find(u8, body(&f), "<span>My characters: granted</span> <form method=\"post\" action=\"/characters/access\">") != null);
     try testing.expect(std.mem.find(u8, body(&f), "name=\"features\" value=\"2\"> <button type=\"submit\">Add a character") != null);
+    // A token short of a chosen feature: its Grant asks for the scopes it holds too.
+    f.world.users.tokenRow(90000002).?.scopes = 0b1;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, page));
+    try testing.expect(std.mem.find(u8, body(&f), "value=\"2\"><input type=\"hidden\" name=\"scopes\" value=\"1\"> <button type=\"submit\">Grant") != null);
+    f.world.users.tokenRow(90000002).?.scopes = 0b11111;
 
     // Remove access takes the token, logged; another's character or none is refused.
     try testing.expectEqual(http_response.Status.see_other, try f.ask(3, try featuresText(&buffer, "/characters/access", site_origin, "character=90000002")));

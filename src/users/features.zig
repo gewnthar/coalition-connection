@@ -83,7 +83,7 @@ comptime {
         assert(feature.name.len > 0 and feature.reads.len > 0);
         // Names go into the audit log's detail and a form's markup as they are.
         // Names go into SQL as literals too (`name_case`).
-        for (feature.name) |byte| assert(byte >= 0x20 and byte < 0x7f and byte != ',' and byte != '<' and byte != '&' and byte != '\'');
+        for (feature.name) |byte| assert(byte >= 0x20 and byte < 0x7f and byte != ',' and byte != '<' and byte != '&' and byte != '\'' and byte != '"' and byte != '>');
     }
     assert(known & 1 == 0 and known < (@as(Set, 1) << 63));
 }
@@ -95,7 +95,7 @@ pub const Error = error{
 
 /// The feature numbered `id`, or `FeatureUnknown`.
 pub fn byId(id: u64) Error!*const Feature {
-    assert(all.len <= 62);
+    assert(known != 0);
     if (id == 0 or id > all.len) return error.FeatureUnknown;
     const feature = &all[@intCast(id - 1)];
     assert(feature.id == id);
@@ -130,7 +130,7 @@ pub fn covered(set: Set, held: scopes.Mask) Set {
     var result: Set = 0;
     for (all) |feature| {
         const bit = @as(Set, 1) << feature.id;
-        if (set & bit != 0 and scopes.covers(held, feature.scopes)) result |= bit;
+        if ((set & bit) != 0 and scopes.covers(held, feature.scopes)) result |= bit;
     }
     assert(result & ~set == 0);
     return result;
@@ -169,13 +169,24 @@ pub const removed_action = "access.removed";
 const name_case: []const u8 = text: {
     var text: []const u8 = "CASE feature";
     for (all) |feature| text = text ++ std.fmt.comptimePrint(" WHEN {d} THEN '{s}'", .{ feature.id, feature.name });
-    break :text text ++ " END";
+    // Never NULL, which the detail column refuses: a number the table lacks is named as one.
+    break :text text ++ " ELSE 'feature ' || feature END";
 };
 
+/// SQL for an audit detail naming character `id` and the features whose every scope the
+/// int8 `held` holds, as `grantDetail` (link.zig) writes it: "character <id>: <names>", or
+/// "no whole feature".
+fn coveredDetail(comptime id: []const u8, comptime held: []const u8) []const u8 {
+    var names: []const u8 = "";
+    for (all) |feature| names = names ++ std.fmt.comptimePrint(", CASE WHEN {s} & {d} = {d} THEN '{s}' END", .{ held, feature.scopes, feature.scopes, feature.name });
+    return "'character ' || " ++ id ++ " || ': ' || coalesce(nullif(concat_ws(', '" ++ names ++ "), ''), 'no whole feature')";
+}
+
 /// Makes user $1's chosen features the set $2 (bit n for feature n, checked against the
-/// table), writing an audit entry for each feature chosen or dropped, and returns the
-/// user's main's name. No row means the user has no main. Choosing a feature already
-/// chosen changes nothing and logs nothing.
+/// table), writing an audit entry for each feature chosen or dropped, and returns the name
+/// of one of the user's characters, the lowest ID: a row whenever the user has any. A user
+/// with none (and so no page) gets no row, though the choice is kept. Choosing a feature
+/// already chosen changes nothing and logs nothing.
 pub const SetFeatures = query.Statement(
     "WITH dropped AS (DELETE FROM user_features WHERE user_id = $1 AND ($2::int8 >> feature) & 1 = 0 RETURNING feature), " ++
         "added AS (INSERT INTO user_features (user_id, feature) SELECT $1, g FROM generate_series(1, 62) g " ++
@@ -183,19 +194,19 @@ pub const SetFeatures = query.Statement(
         "logged AS (INSERT INTO audit_log (actor_user_id, action, subject_user_id, detail) " ++
         "SELECT $1, '" ++ chosen_action ++ "', $1, " ++ name_case ++ " FROM added UNION ALL " ++
         "SELECT $1, '" ++ dropped_action ++ "', $1, " ++ name_case ++ " FROM dropped RETURNING id) " ++
-        "SELECT c.name FROM users u JOIN characters c ON c.character_id = u.main_character_id WHERE u.id = $1",
+        "SELECT name FROM characters WHERE user_id = $1 ORDER BY character_id LIMIT 1",
     &.{ .int8, .int8 },
     &.{.text},
 );
 
-/// Deletes the stored token of character $2 when it is user $1's, with its audit entry,
-/// and returns the character's name whether it had a token or not. No row means the
+/// Deletes the stored token of character $2 when it is user $1's, with its audit entry
+/// naming the character and the features the token covered, and returns the character's name whether it had a token or not. No row means the
 /// character isn't theirs: nothing changed.
 pub const RemoveAccess = query.Statement(
     "WITH gone AS (DELETE FROM esi_tokens t USING characters c WHERE t.character_id = $2 " ++
-        "AND c.character_id = t.character_id AND c.user_id = $1 RETURNING t.character_id), " ++
+        "AND c.character_id = t.character_id AND c.user_id = $1 RETURNING t.character_id, t.scopes), " ++
         "logged AS (INSERT INTO audit_log (actor_user_id, action, subject_user_id, detail) " ++
-        "SELECT $1, '" ++ removed_action ++ "', $1, 'character ' || character_id FROM gone RETURNING id) " ++
+        "SELECT $1, '" ++ removed_action ++ "', $1, " ++ coveredDetail("character_id", "scopes") ++ " FROM gone RETURNING id) " ++
         "SELECT name FROM characters WHERE character_id = $2 AND user_id = $1",
     &.{ .int8, .int8 },
     &.{.text},
@@ -206,7 +217,7 @@ pub fn setParameters(user: u64, set: Set) error{UserIdInvalid}!SetFeatures.Param
     assert(set & ~known == 0);
     if (user == 0 or user > std.math.maxInt(i64)) return error.UserIdInvalid;
     const parameters: SetFeatures.Parameters = .{ .{ .int8 = @intCast(user) }, .{ .int8 = @intCast(set) } };
-    assert(parameters[1].?.int8 >= 0);
+    assert(parameters[0].?.int8 > 0);
     return parameters;
 }
 
@@ -242,10 +253,12 @@ test "features: the table maps numbers to scopes, and unknown numbers are refuse
 }
 
 test "features: the statements log each change, and a set's parameters are checked" {
-    try testing.expect(std.mem.find(u8, SetFeatures.text, "CASE feature WHEN 1 THEN 'My characters' END") != null);
+    try testing.expect(std.mem.find(u8, SetFeatures.text, "CASE feature WHEN 1 THEN 'My characters' ELSE") != null);
     try testing.expect(std.mem.find(u8, SetFeatures.text, "'feature.chosen'") != null);
     try testing.expect(std.mem.find(u8, SetFeatures.text, "'feature.dropped'") != null);
     try testing.expect(std.mem.find(u8, RemoveAccess.text, "'access.removed'") != null);
+    try testing.expect(std.mem.find(u8, RemoveAccess.text, "CASE WHEN scopes & 31 = 31 THEN 'My characters' END") != null);
+    try testing.expect(std.mem.find(u8, SetFeatures.text, "ELSE 'feature ' || feature END") != null);
     const parameters = try setParameters(4, known);
     try testing.expectEqual(@as(i64, 4), parameters[0].?.int8);
     try testing.expectEqual(@as(i64, @intCast(known)), parameters[1].?.int8);

@@ -139,7 +139,7 @@ const pinned = struct {
     /// The key-rotation workload (sim/contact_keys.zig).
     const contact_keys: Pin = .{ .trace = 0x2f1aec51a81e5aea, .counts = 0xddc80424db85ee40 };
     /// The scope-grant workload (sim/grants.zig).
-    const grants: Pin = .{ .trace = 0x9369a9846ed3c717, .counts = 0x07d8e0bc4c0ef9a7 };
+    const grants: Pin = .{ .trace = 0x2033390562de193a, .counts = 0x37fab2bff994f1f2 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;

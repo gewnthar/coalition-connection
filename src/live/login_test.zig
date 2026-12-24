@@ -207,7 +207,15 @@ test "login: /login?features= asks EVE for the chosen features' scopes, and refu
     // No feature asks for no scope, as a plain login does.
     try testing.expectEqual(http_response.Status.found, try f.ask(1, "GET /login?features=0 HTTP/1.1\r\nHost: a\r\n\r\n"));
     try testing.expect(std.mem.find(u8, f.field("Location: ").?, "scope=") == null);
-    const refused = [_][]const u8{ "1", "4", "-2", "x", "", "99999999999999999999", "2&features=2" };
+    // A Grant's kept scopes are asked for too, even with no feature chosen.
+    try testing.expectEqual(http_response.Status.found, try f.ask(1, "GET /login?features=0&scopes=1 HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expect(std.mem.find(u8, f.field("Location: ").?, "&scope=esi-skills.read_skills.v1&") != null);
+    for ([_][]const u8{ "2&scopes=32", "2&scopes=x", "2&scopes=", "2&scopes=1&scopes=1", "2&scopes=0_1" }) |set| {
+        var buffer: [128]u8 = undefined;
+        const request = try std.fmt.bufPrint(&buffer, "GET /login?features={s} HTTP/1.1\r\nHost: a\r\n\r\n", .{set});
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(2, request));
+    }
+    const refused = [_][]const u8{ "1", "4", "-2", "x", "", "99999999999999999999", "2&features=2", "0_2", "+2" };
     for (refused) |set| {
         var buffer: [128]u8 = undefined;
         const request = try std.fmt.bufPrint(&buffer, "GET /login?features={s} HTTP/1.1\r\nHost: a\r\n\r\n", .{set});
