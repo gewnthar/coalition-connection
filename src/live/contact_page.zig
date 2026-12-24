@@ -456,8 +456,15 @@ const privacy_page = html.markup(
     \\<li>For each of those characters: its corporation, alliance and faction, and when they were first known or
     \\last changed, checked about once an hour from EVE's public data (once a day for a character EVE won't answer
     \\about), for as long as the character is linked here.</li>
-    \\<li>A refresh token EVE gives at each login, encrypted with a key only the server holds. Logins ask EVE
-    \\for no scopes, so the token reaches nothing of yours.</li>
+    \\<li>The features you tick on your characters page. Each names what it would read from EVE: My characters reads
+    \\each character's skills and skill queue, where it is and what ship it flies, and its wallet balance (the scopes
+    \\esi-skills.read_skills.v1, esi-skills.read_skillqueue.v1, esi-location.read_location.v1,
+    \\esi-location.read_ship_type.v1 and esi-wallet.read_character_wallet.v1). Nothing on this site reads with a token
+    \\yet.</li>
+    \\<li>For a character you grant features to: the refresh token EVE gives at that login, encrypted with a key only
+    \\the server holds, and which of the scopes above EVE says it granted. A token is kept only when it holds at
+    \\least one of those scopes and every scope the character's kept token held, so a plain login, which asks EVE for
+    \\no scope, keeps no token and never replaces one.</li>
     \\<li>Your account: when it was made, your timezone, when you usually play, and a leave of absence with its note,
     \\each only if you set it.</li>
     \\<li>Your groups: the ones you are in or lead, and your requests to join, with their notes.</li>
@@ -472,8 +479,11 @@ const privacy_page = html.markup(
     \\<li>An audit log: an entry each time an admin opens your page, the do-not-kick list or the availability
     \\overview; each time you join or leave a group, a request of yours is approved or refused, or an admin adds
     \\you, removes you or changes whether you lead; each time your contact address is confirmed, changed or
-    \\removed; and each time you turn one of your email choices on or off, on your account page or by its link,
-    \\naming which (removing your address turns both off under its own entry). Entries name no address.</li>
+    \\removed; each time you turn one of your email choices on or off, on your account page or by its link,
+    \\naming which (removing your address turns both off under its own entry); each time you tick or untick a
+    \\feature, naming it; and each time a token is kept for one of your characters, naming the character and the
+    \\features it covers, or you remove a character's access, naming the character. Entries name no address and
+    \\hold no token.</li>
     \\<li>If this site sends email: how many emails it sent you today, and how many confirmation links you asked
     \\for today, kept even after you remove your address. Daily email counts are dropped after two days.</li>
     \\<li>The web server's access log: your IP address, the time, and the page asked for, without anything after
@@ -500,6 +510,10 @@ const privacy_page = html.markup(
     \\owns its tables, whose passwords the server never gets.</li>
     \\<li>On your characters page you can remove any character but your main, with its token, its corporation,
     \\alliance and faction, and clear a label.</li>
+    \\<li>On your characters page you can untick a feature, which stops its reads for every character at once
+    \\though a kept token still holds its scopes, and remove a character's access, which deletes its token here.
+    \\To take access back at EVE too, revoke this app under third-party applications in your EVE Online account
+    \\management.</li>
     \\<li>On your account page you can clear your timezone, when you play and your leave of absence, turn your email
     \\choices off, and remove your contact address.</li>
     \\<li>Every email about leadership's messages or alerts ends with a link that turns that one off, without
