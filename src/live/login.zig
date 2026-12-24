@@ -64,6 +64,8 @@ const http_request = @import("http_request.zig");
 const http_response = @import("http_response.zig");
 const outgoing_type = @import("outgoing.zig");
 const esi_queue = @import("../esi/queue.zig");
+const character_reads = @import("../esi/character_reads.zig");
+const token_refresh = @import("../tokens/refresh.zig");
 const authorize = @import("../sso/authorize.zig");
 const scopes = @import("../sso/scopes.zig");
 const keys = @import("../sso/keys.zig");
@@ -573,6 +575,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         /// The ESI queue, once `attachEsi` ran: its pool results come back through the
         /// login's drain of the outgoing side, and it is ticked on every pass.
         esi: ?*Esi = null,
+        /// Results of the character reads' token refreshes, which share the pool, waiting
+        /// for the loop's jobs to take them with `nextRefreshDone`. At most one per
+        /// refresher slot is ever out.
+        refreshes_done: [token_refresh.refreshes_max]outgoing_type.Done = undefined,
+        refreshes_done_count: u32 = 0,
         /// The keys a refresh token is sealed under, once `attachStorage` ran; the caller's.
         token_keys: ?*const tokens.Keys = null,
         /// One per command the driver holds at most.
@@ -1033,7 +1040,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             taken = 0;
             while (self.outgoing.nextDone()) |done| : (taken += 1) {
                 assert(taken < outgoing_type.requests_max);
-                if ((done.tag & esi_queue.tag_marker) == 0) {
+                if (character_reads.isRefreshTag(done.tag)) {
+                    assert(self.refreshes_done_count < self.refreshes_done.len);
+                    self.refreshes_done[self.refreshes_done_count] = done;
+                    self.refreshes_done_count += 1;
+                } else if ((done.tag & esi_queue.tag_marker) == 0) {
                     login_callback.onExchange(self, done, now);
                 } else {
                     // Only the ESI queue submits under a marked tag.
@@ -1044,6 +1055,17 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             self.expire(now);
             self.driver.tick(now);
             assert(self.answered_count <= self.active);
+        }
+
+        /// Takes a character read's refresh result, oldest first, or null when none waits.
+        pub fn nextRefreshDone(self: *Self) ?outgoing_type.Done {
+            assert(self.refreshes_done_count <= self.refreshes_done.len);
+            if (self.refreshes_done_count == 0) return null;
+            const done = self.refreshes_done[0];
+            self.refreshes_done_count -= 1;
+            @memmove(self.refreshes_done[0..self.refreshes_done_count], self.refreshes_done[1 .. self.refreshes_done_count + 1]);
+            assert(character_reads.isRefreshTag(done.tag));
+            return done;
         }
 
         /// The next wait answered during the last `tick`, by index.

@@ -76,6 +76,13 @@ pub fn refreshTag(slot: u8) u64 {
     return refresh_tag_base + slot;
 }
 
+/// Whether `tag` is one of the jobs' ESI requests.
+pub fn isEsiTag(tag: u64) bool {
+    const result = tag >= esi_tag_base and tag < esi_tag_base + running_max;
+    assert(!result or tag & queue.tag_marker == 0);
+    return result;
+}
+
 /// Whether `tag` is one of the jobs' refreshes.
 pub fn isRefreshTag(tag: u64) bool {
     const result = tag >= refresh_tag_base and tag < refresh_tag_base + running_max;
