@@ -461,7 +461,8 @@ const privacy_page = html.markup(
     \\esi-skills.read_skills.v1, esi-skills.read_skillqueue.v1, esi-location.read_location.v1,
     \\esi-location.read_ship_type.v1 and esi-wallet.read_character_wallet.v1). A part is read only while you have
     \\the feature ticked and the character's token holds that part's scope, and no sooner than a minute (where it
-    \\is, what ship) or five minutes (the rest) after it was last read. No page asks for a read yet.</li>
+    \\is, what ship) or five minutes (the rest) after it was last read. A read starts when you open My characters
+    \\or one of its characters' pages and a part is due.</li>
     \\<li>For each character read for My characters: its total and unallocated skill points; each skill with its
     \\trained and active level and skill points; its skill queue, each entry's skill, level and start and finish
     \\times; the solar system it is in, and the station or structure if it is docked; its ship's type and name; and
@@ -469,6 +470,10 @@ const privacy_page = html.markup(
     \\tag for it, and when EVE last refused it. A read trades the kept refresh token at EVE for a new one, which
     \\replaces it; the short-lived access token EVE gives with it stays in the server's memory only while the read
     \\runs, and is wiped when it ends.</li>
+    \\<li>The names EVE gives the skills, ship types, solar systems and stations those reads store, and the
+    \\corporations and alliances of linked characters, looked up at EVE's public list of names with no token, and
+    \\when each was looked up; each is looked up again after 30 days. They name no pilot of this site, and are kept
+    \\when the characters that used them go.</li>
     \\<li>For a character you grant features to: the refresh token EVE gives at that login, encrypted with a key only
     \\the server holds, and which of the scopes above EVE says it granted. A token is kept only when it holds at
     \\least one of those scopes and every scope the character's kept token held, so a plain login, which asks EVE for
@@ -704,5 +709,8 @@ test "contact page: the privacy page is whole and fits a response" {
     try testing.expect(std.mem.find(u8, page, "its ship's type and name") != null);
     try testing.expect(std.mem.find(u8, page, "deletes everything read for\nit at once") != null);
     try testing.expect(std.mem.find(u8, page, "reads with a token") == null);
+    // The names (src/esi/names.zig): looked up with no token, and kept.
+    try testing.expect(std.mem.find(u8, page, "public list of names with no token") != null);
+    try testing.expect(std.mem.find(u8, page, "No page asks for a read yet") == null);
     try testing.expect(privacy_page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
 }

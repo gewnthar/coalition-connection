@@ -628,6 +628,7 @@ const page_name_end = html.markup(
     \\</strong>.</p>
     \\<form method="post" action="/logout"><button type="submit">Log out</button></form>
     \\<p><a href="/characters">Your characters</a></p>
+    \\<p><a href="/my-characters">My characters: skills, places, ships and wallets</a></p>
     \\<p><a href="/account">Your account: timezone and when you play</a></p>
     \\<p><a href="/groups">Your groups</a></p>
     \\

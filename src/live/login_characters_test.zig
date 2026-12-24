@@ -82,6 +82,7 @@ test "login: the home page links the characters page, which lists a new user's o
     var buffer: [256]u8 = undefined;
     try testing.expectEqual(http_response.Status.ok, try f.ask(1, try std.fmt.bufPrint(&buffer, "GET / HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{line})));
     try testing.expect(std.mem.find(u8, body(&f), logout_form ++ "<p><a href=\"/characters\">Your characters</a></p>\n" ++
+        "<p><a href=\"/my-characters\">My characters: skills, places, ships and wallets</a></p>\n" ++
         "<p><a href=\"/account\">Your account: timezone and when you play</a></p>\n") != null);
     const page = try std.fmt.bufPrint(&buffer, "GET /characters HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{line});
     try testing.expectEqual(http_response.Status.ok, try f.ask(2, page));

@@ -1141,8 +1141,8 @@ fn Serving(comptime IO: type) type {
         /// EVE's names for the IDs the stored rows use, kept by the name sweep.
         names_store: NamesStore,
         names: Names,
-        /// Read jobs for pilots' own characters, their refreshes and their store. Nothing
-        /// asks for a read yet.
+        /// Read jobs for pilots' own characters, their refreshes and their store, asked for
+        /// by the My characters pages.
         refresher: Refresher,
         reads_store: ReadsStore,
         reads: Reads,
@@ -1192,6 +1192,7 @@ fn Serving(comptime IO: type) type {
             self.refresher = .{ .io = &self.io, .out = &outbound.outgoing, .keys = &outbound.token_keys, .cache = &outbound.cache, .settings = &outbound.refresh_settings };
             self.reads_store.init(&self.storage);
             self.reads.init(&self.reads_store, &self.refresher, outbound.esi);
+            self.login.attachReads(.{ .context = self, .request = readsRequest, .holds = readsHolds, .busy = readsBusy });
             self.server.attachStorageJobs(self.storageJobs());
             announceReady(self.listener.socket, self.listener.path()) catch |err| {
                 try self.closeUnserved(startup, stop);
@@ -1212,6 +1213,31 @@ fn Serving(comptime IO: type) type {
             assert(self.affiliations.phase == .idle);
             assert(self.names.phase == .idle);
             return .{ .context = self, .tick = tickJobs, .done = doneJobs };
+        }
+
+        /// The My characters pages ask for read jobs through these.
+        fn readsRequest(context: *anyopaque, character_id: u32, user_id: u64) bool {
+            const self: *Self = @ptrCast(@alignCast(context));
+            assert(character_id > 0 and user_id > 0);
+            _ = self.reads.request(character_id, user_id) catch |err| switch (err) {
+                error.QueueFull => return false,
+                // The rows the page read hold only checked IDs, and a session's user.
+                error.CharacterIdInvalid, error.UserIdInvalid => unreachable,
+            };
+            assert(self.reads.holds(character_id));
+            return true;
+        }
+
+        fn readsHolds(context: *anyopaque, character_id: u32) bool {
+            const self: *Self = @ptrCast(@alignCast(context));
+            assert(character_id > 0);
+            return self.reads.holds(character_id);
+        }
+
+        fn readsBusy(context: *anyopaque, user_id: u64) bool {
+            const self: *Self = @ptrCast(@alignCast(context));
+            assert(user_id > 0);
+            return self.reads.busy(user_id);
         }
 
         fn tickJobs(context: *anyopaque, storage: *Server.Storage, now: u64) void {

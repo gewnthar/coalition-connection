@@ -1035,6 +1035,9 @@ test {
     _ = @import("login_account_test.zig");
     _ = @import("login_admin_test.zig");
     _ = @import("login_groups_test.zig");
+    _ = @import("login_my_characters_test.zig");
+    _ = @import("login_my_characters.zig");
+    _ = @import("my_characters_page.zig");
     _ = @import("login_contact_test.zig");
     _ = @import("login_choices_test.zig");
 }

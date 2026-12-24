@@ -292,6 +292,28 @@ pub const Writer = struct {
         assert(self.len <= self.buffer.len);
     }
 
+    /// Opens a link to one of the site's own paths with a number after it,
+    /// `<a href="/path/123">`, from text. The path is the code's own, checked when it
+    /// compiles, and digits mean the same in a value as anywhere, so nothing needs escaping.
+    pub fn numberedLink(self: *Writer, comptime prefix: []const u8, number: u64) Error!void {
+        comptime {
+            assert(prefix.len >= 2 and prefix[0] == '/' and prefix[prefix.len - 1] == '/');
+            for (prefix) |byte| assert(std.ascii.isLower(byte) or std.ascii.isDigit(byte) or byte == '/' or byte == '-');
+        }
+        assert(self.context == .text);
+        var digits: [20]u8 = undefined;
+        const number_text = std.fmt.bufPrint(&digits, "{d}", .{number}) catch unreachable;
+        const head = "<a href=\"" ++ prefix;
+        const length = head.len + number_text.len + 2;
+        const start = self.len;
+        try self.reserve(length);
+        @memcpy(self.buffer[start..][0..head.len], head);
+        @memcpy(self.buffer[start + head.len ..][0..number_text.len], number_text);
+        @memcpy(self.buffer[start + head.len + number_text.len ..][0..2], "\">");
+        self.len = start + @as(u32, @intCast(length));
+        assert(self.context == .text and self.len <= self.buffer.len);
+    }
+
     /// Checks that `length` more bytes fit; writes nothing.
     fn reserve(self: *const Writer, length: u64) Error!void {
         assert(self.len <= self.buffer.len);
@@ -386,6 +408,19 @@ test "html: text and values that aren't UTF-8 are refused, nothing written" {
     }
     try testing.expectEqualStrings("ok", writer.written());
     try testing.expectEqualStrings("<p", tag.written());
+}
+
+test "html: a numbered link opens in text and leaves the page in text" {
+    var buffer: [64]u8 = undefined;
+    var writer: Writer = .init(&buffer);
+    try writer.numberedLink("/my-characters/", 90000001);
+    try writer.text("Ann");
+    try writer.raw(markup("</a>"));
+    try std.testing.expectEqualStrings("<a href=\"/my-characters/90000001\">Ann</a>", writer.written());
+    var small: [20]u8 = undefined;
+    var full: Writer = .init(&small);
+    try std.testing.expectError(error.BufferFull, full.numberedLink("/my-characters/", 1));
+    try std.testing.expectEqual(@as(usize, 0), full.written().len);
 }
 
 test "html: only listed attribute names are taken" {

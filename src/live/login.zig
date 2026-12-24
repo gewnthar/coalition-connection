@@ -92,6 +92,7 @@ const unsubscribe = @import("../mail/unsubscribe.zig");
 const mail_message = @import("../mail/message.zig");
 const group_list = @import("group_list.zig");
 const groups_page = @import("groups_page.zig");
+const my_characters_page = @import("my_characters_page.zig");
 const form = @import("form.zig");
 const users = @import("../users/root.zig");
 const admin = @import("../admin/root.zig");
@@ -112,6 +113,7 @@ const login_characters = @import("login_characters.zig");
 const login_account = @import("login_account.zig");
 const login_contact = @import("login_contact.zig");
 const login_groups = @import("login_groups.zig");
+const login_my_characters = @import("login_my_characters.zig");
 const login_admin = @import("login_admin.zig");
 const AccountHeld = login_account.AccountHeld;
 const ViewHeld = login_admin.ViewHeld;
@@ -124,6 +126,8 @@ const Choice = login_characters.Choice;
 const characters_page_size_max = login_characters.characters_page_size_max;
 const ContactHeld = login_contact.ContactHeld;
 const GroupHeld = login_groups.GroupHeld;
+const MineHeld = login_my_characters.MineHeld;
+pub const ReadsHook = login_my_characters.ReadsHook;
 
 const Header = http_response.Header;
 const Token = login_wait.Token;
@@ -138,6 +142,7 @@ pub const choices_max = constants.login_choices_max;
 pub const accounts_max = constants.login_accounts_max;
 pub const views_max = constants.admin_views_max;
 pub const groupings_max = constants.login_groups_max;
+pub const mines_max = constants.login_mines_max;
 pub const contacts_max = constants.login_contacts_max;
 /// How long a link job may run on its connection: every statement it may send, each
 /// within the query timeout, capped at the longest deadline the driver takes for one job.
@@ -175,6 +180,9 @@ pub const admin_path = admin.path;
 /// The pilot's groups page (groups_page.zig), and where its forms post.
 pub const groups_path = groups_page.path;
 pub const change_groups_path = groups_page.change_path;
+/// The pilot's own characters as their read jobs stored them, and one of them
+/// (my_characters_page.zig).
+pub const my_characters_path = login_my_characters.path;
 /// The contact email's forms (contact_page.zig), the page its link opens and where that
 /// page's button posts, and the privacy page.
 pub const set_contact_path = contact_page.set_path;
@@ -251,6 +259,8 @@ pub const Route = enum(u8) {
     set_choices,
     /// GET or HEAD opens the page; POST turns the topic off, with no login.
     unsubscribe,
+    /// `/my-characters` and `/my-characters/<id>`.
+    my_characters,
 };
 
 pub const Step = enum(u8) {
@@ -295,6 +305,8 @@ pub const Step = enum(u8) {
     /// `/account`: the contact email read; `/account/contact` and its removal: the change;
     /// `/contact/confirm`: the pending token read, then the confirmation.
     contacting,
+    /// `/my-characters`: its read in Postgres.
+    mining,
     /// The answer is set; the server writes it, then releases the wait.
     answered,
 };
@@ -355,6 +367,8 @@ pub const Answer = enum(u8) {
     privacy_page,
     /// 200: the page an unsubscribe link opens, with its button.
     unsubscribe_page,
+    /// 200: a My characters page, from the read the wait holds.
+    mine_page,
 };
 
 pub const Wait = struct {
@@ -417,6 +431,12 @@ pub const Wait = struct {
     /// A groups page form: what it asks for, once read; and why it changed nothing.
     group_change: groups_page.Form = .{ .action = .join, .group = 1 },
     group_notice: groups_page.Notice = .group_missing,
+    /// A My characters page: the slot it holds once its read ended, until released; the
+    /// character a detail page names (0 for the list); the list's sort.
+    mine: ?u8 = null,
+    mine_character: u32 = 0,
+    mine_sort: my_characters_page.Sort = .name,
+    mine_descending: bool = false,
     /// The groups page: the slot it holds once its read ended, until released.
     grouping: ?u8 = null,
     /// The account page: the contact slot it holds once its read ended, until released.
@@ -528,6 +548,7 @@ pub const Counts = struct {
     admins: u64 = 0,
     groups: u64 = 0,
     group_changes: u64 = 0,
+    mines: u64 = 0,
     /// Contact email forms, confirmation pages and confirmations; privacy pages.
     contacts: u64 = 0,
     privacies: u64 = 0,
@@ -567,11 +588,14 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         accounts: []AccountHeld,
         views: []ViewHeld,
         groupings: []GroupHeld,
+        mines: []MineHeld,
         contacts: []ContactHeld,
         /// The characters page, and the account page, written by `response`: valid until its next call.
         characters_buffer: []u8,
         /// The Postgres driver, once `attachStorage` ran.
         storage: ?*Storage = null,
+        /// The read jobs, once `attachReads` ran.
+        reads: ?ReadsHook = null,
         /// The ESI queue, once `attachEsi` ran: its pool results come back through the
         /// login's drain of the outgoing side, and it is ticked on every pass.
         esi: ?*Esi = null,
@@ -634,6 +658,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             errdefer gpa.free(views);
             const groupings = try gpa.alloc(GroupHeld, groupings_max);
             errdefer gpa.free(groupings);
+            const mines = try gpa.alloc(MineHeld, mines_max);
+            errdefer gpa.free(mines);
             const contacts = try gpa.alloc(ContactHeld, contacts_max);
             errdefer gpa.free(contacts);
             const characters_buffer = try gpa.alloc(u8, pages_buffer_size);
@@ -649,6 +675,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             @memset(accounts, .{});
             @memset(views, .{});
             @memset(groupings, .{});
+            @memset(mines, .{});
             @memset(contacts, .{});
             // Zeroed, so a buffer never used holds nothing either.
             for (exchanges) |*exchange| exchange.* = .{};
@@ -668,6 +695,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .accounts = accounts,
                 .views = views,
                 .groupings = groupings,
+                .mines = mines,
                 .contacts = contacts,
                 .characters_buffer = characters_buffer,
                 .sent = sent,
@@ -701,12 +729,14 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.accounts) |held| assert(held.tag == null);
             for (self.views) |*held| assert(held.free());
             for (self.groupings) |*held| assert(held.free());
+            for (self.mines) |*held| assert(held.free());
             for (self.contacts) |*held| assert(held.free());
             gpa.free(self.answered);
             gpa.free(self.sent);
             gpa.free(self.characters_buffer);
             gpa.free(self.contacts);
             gpa.free(self.groupings);
+            gpa.free(self.mines);
             gpa.free(self.views);
             gpa.free(self.accounts);
             gpa.free(self.choices);
@@ -735,6 +765,14 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             self.esi = esi;
         }
 
+        /// Hands the login the read jobs the My characters pages ask for, which live
+        /// beside it. Without them the pages show what is stored and ask for nothing.
+        pub fn attachReads(self: *Self, hook: ReadsHook) void {
+            assert(self.reads == null and self.active == 0);
+            assert(@intFromPtr(hook.request) != 0);
+            self.reads = hook;
+        }
+
         /// Whether the job the driver ended under `tag` is this login's.
         pub fn holdsJob(self: *const Self, tag: u64) bool {
             assert(tag != 0);
@@ -758,6 +796,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 if (held.tag == tag) return held.ended == null;
             }
             for (self.groupings) |held| {
+                if (held.tag == tag) return held.ended == null;
+            }
+            for (self.mines) |*held| {
                 if (held.tag == tag) return held.ended == null;
             }
             for (self.contacts) |held| {
@@ -794,6 +835,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 return;
             }
             for (self.groupings) |*held| {
+                if (held.tag != done.tag) continue;
+                assert(held.ended == null);
+                held.ended = done.result;
+                return;
+            }
+            for (self.mines) |*held| {
                 if (held.tag != done.tag) continue;
                 assert(held.ended == null);
                 held.ended = done.result;
@@ -839,6 +886,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (std.mem.eql(u8, path, privacy_path)) return .privacy;
             if (std.mem.eql(u8, path, choices_path)) return .set_choices;
             if (std.mem.eql(u8, path, unsubscribe_path)) return .unsubscribe;
+            if (login_my_characters.matches(path)) return .my_characters;
             if (admin.find(admin.pages, path)) |found| {
                 const at = found orelse return .admin;
                 return if (admin.isForm(at)) .admin_form else .admin;
@@ -876,6 +924,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .group_change => self.counts.group_changes += 1,
                 .set_contact, .remove_contact, .confirm_page, .confirm_contact, .set_choices, .unsubscribe => self.counts.contacts += 1,
                 .privacy => self.counts.privacies += 1,
+                .my_characters => self.counts.mines += 1,
             }
             wait.head = request.method == .head;
             if (!methodAllowed(route, request.method)) {
@@ -898,6 +947,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .confirm_page => login_contact.startConfirmPage(self, index, request),
                 .unsubscribe => login_contact.startUnsubscribe(self, index, request, now),
                 .privacy => self.settle(wait, .privacy_page),
+                .my_characters => login_my_characters.startMine(self, index, request, now),
             }
             assert(wait.step != .free);
             return wait.step == .answered;
@@ -934,7 +984,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const wait = &self.waits[index];
             assert(step != .free and step != .exchanging and step != .linking and step != .listing);
             assert(step != .choosing and step != .accounting and step != .answered and step != .grouping);
-            assert(step != .contacting);
+            assert(step != .contacting and step != .mining);
             assert(wait.step != .answered and wait.tag == 0);
             // Stopped: anything that needs Valkey is answered at once.
             if (self.driver_stopped) return self.settle(wait, .unavailable);
@@ -989,7 +1039,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .redirect_eve, .page, .redirect_out, .characters_page, .see_home, .see_characters => {},
                 .account_page, .see_account, .admin_page, .see_login, .see_admin, .admin_notice => {},
                 .groups_page, .see_groups, .groups_notice => {},
-                .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page => {},
+                .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page, .mine_page => {},
                 .redirect_home => self.counts.sessions += 1,
             }
         }
@@ -1026,6 +1076,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             }
             for (self.groupings, 0..) |*held, slot| {
                 if (held.ended != null) login_groups.onGrouped(self, slot);
+            }
+            for (self.mines, 0..) |*held, slot| {
+                if (held.ended != null) login_my_characters.onMined(self, slot, now);
             }
             for (self.contacts, 0..) |*held, slot| {
                 if (held.ended != null) login_contact.onContacted(self, slot, now);
@@ -1109,7 +1162,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.step != .exchanging and wait.step != .linking and wait.step != .listing);
             assert(wait.step != .choosing and wait.step != .accounting and wait.exchange == null);
             assert(wait.step != .auditing and wait.step != .viewing and wait.step != .grouping);
-            assert(wait.step != .contacting);
+            assert(wait.step != .contacting and wait.step != .mining);
             wait.tag = 0;
             // Valkey down, slow or refusing: any step may work on a retry.
             const result = done.result catch return self.finish(index, .unavailable);
@@ -1158,7 +1211,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     _ = session.loggedOut(result) catch return self.finish(index, .unavailable);
                     self.finish(index, .redirect_out);
                 },
-                .free, .exchanging, .linking, .listing, .choosing, .accounting, .auditing, .viewing, .grouping, .contacting, .answered => unreachable, // `waitOf` and the asserts above.
+                .free, .exchanging, .linking, .listing, .choosing, .accounting, .auditing, .viewing, .grouping, .contacting, .mining, .answered => unreachable, // `waitOf` and the asserts above.
             }
         }
 
@@ -1173,7 +1226,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 wait.route == .account or wait.route == .save_account or wait.route == .save_leave or
                 wait.route == .admin or wait.route == .admin_form or wait.route == .groups or wait.route == .group_change or
                 wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact or
-                wait.route == .set_choices);
+                wait.route == .set_choices or wait.route == .my_characters);
             assert(wait.step == .looking_up);
             assert(wait.tag == 0 and wait.listing == null);
             const found = session.holderOf(result) catch |err| switch (err) {
@@ -1191,6 +1244,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 // The form's fields are judged only now, once the session is found.
                 return login_contact.startContactChange(self, index, now);
             }
+            if (wait.route == .my_characters) return login_my_characters.startMining(self, index, now);
             if (wait.route == .groups or wait.route == .group_change) {
                 // The query or the form is judged only now, once the session is found.
                 if (wait.query_invalid) return self.finish(index, .refused);
@@ -1320,7 +1374,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .unavailable => .service_unavailable,
                 .forbidden => .forbidden,
                 .missing => .not_found,
-                .page, .characters_page, .account_page, .admin_page, .admin_notice, .groups_page, .groups_notice, .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page => page: {
+                .page, .characters_page, .account_page, .admin_page, .admin_notice, .groups_page, .groups_notice, .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page, .mine_page => page: {
                     body = self.pageBody(wait, &count);
                     break :page .ok;
                 },
@@ -1369,6 +1423,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .admin_notice => login_admin.noticePage(self, wait, count),
                 .groups_page => login_groups.groupsPage(self, wait, count),
                 .groups_notice => login_groups.groupsNoticePage(self, wait, count),
+                .mine_page => login_my_characters.minePage(self, wait, count),
                 .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page => login_contact.contactPage(self, wait, count),
                 else => unreachable, // `response` asks only for these.
             };
@@ -1412,6 +1467,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.listing == null or wait.answer == .characters_page);
             assert(wait.view == null or wait.answer == .admin_page);
             assert(wait.grouping == null or wait.answer == .groups_page);
+            assert(wait.mine == null or wait.answer == .mine_page);
             assert(wait.contact_slot == null or wait.answer == .account_page);
             // The page just written held an address or a token: it goes with its wait.
             if (self.secret_len > 0) {
@@ -1437,6 +1493,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 assert(self.groupings[slot].owned);
                 self.groupings[slot].owned = false;
                 login_groups.freeGrouping(self, slot);
+            }
+            if (wait.mine) |slot| {
+                assert(self.mines[slot].owned);
+                self.mines[slot].owned = false;
+                login_my_characters.freeMine(self, slot);
             }
             std.crypto.secureZero(u8, std.mem.asBytes(wait));
             wait.* = .{};
@@ -1473,6 +1534,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.accounts) |held| if (held.tag != null) return false;
             for (self.views) |held| if (held.tag != null) return false;
             for (self.groupings) |held| if (held.tag != null) return false;
+            for (self.mines) |*held| if (held.tag != null) return false;
             for (self.contacts) |held| if (held.tag != null) return false;
             // A signing key fetch still out writes into the cache's buffer.
             if (self.cache.fetching) return false;
@@ -1505,7 +1567,7 @@ fn listFailure(route: Route, user: session.UserId) Answer {
 fn methodAllowed(route: Route, method: http_request.Method) bool {
     const allowed = switch (route) {
         .login, .callback => method == .get,
-        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy => method == .get or method == .head,
+        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters => method == .get or method == .head,
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => method == .post,
         .choose_features, .remove_access => method == .post,
         .set_contact, .remove_contact, .confirm_contact, .set_choices => method == .post,
@@ -1516,7 +1578,7 @@ fn methodAllowed(route: Route, method: http_request.Method) bool {
     // Only the pages answer a HEAD: the others' answers have no body to leave out.
     assert(!allowed or method != .head or route == .home or route == .characters or
         route == .account or route == .admin or route == .groups or route == .confirm_page or route == .privacy or
-        route == .unsubscribe);
+        route == .unsubscribe or route == .my_characters);
     return allowed;
 }
 
@@ -1540,7 +1602,7 @@ fn listsMethod(list: []const u8, method: http_request.Method) bool {
 fn allowedMethods(route: Route) []const u8 {
     const methods: []const u8 = switch (route) {
         .login, .callback => "GET",
-        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy => "GET, HEAD",
+        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters => "GET, HEAD",
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => "POST",
         .choose_features, .remove_access => "POST",
         .set_contact, .remove_contact, .confirm_contact, .set_choices => "POST",
