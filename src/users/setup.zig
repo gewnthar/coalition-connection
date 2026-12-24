@@ -443,6 +443,8 @@ test "setup job: all done, and a confirmed email counts only with email on" {
     try testing.expect(job.checklist.email_confirmed);
     try testing.expectEqual(@as(u8, 5), job.checklist.done(true));
     try testing.expectEqual(job.checklist.total(true), job.checklist.done(true));
+    // With email off, a confirmed address is no item at all.
+    try testing.expectEqual(job.checklist.total(false), job.checklist.done(false));
     // Another person's confirmed address isn't theirs.
     store.contacts[0].user = user + 1;
     try readJob(&store, user, &job);
