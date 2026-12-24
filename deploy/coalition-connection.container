@@ -8,9 +8,11 @@
 [Unit]
 Description=Coalition Connection server, on its local socket behind nginx
 # Postgres and Valkey report healthy before the app starts, and since it starts after them,
-# systemd stops it first, while both are still up for its drain.
-Requires=postgres.service valkey.service
-After=postgres.service valkey.service
+# systemd stops it first, while both are still up for its drain. The migrate unit has
+# brought the schema to the image's version and granted the app's role what it uses; the
+# server only checks that, and refuses to start when its role could change the audit log.
+Requires=postgres.service valkey.service coalition-connection-migrate.service
+After=postgres.service valkey.service coalition-connection-migrate.service
 
 [Container]
 # Not the pod's name: Podman's pods and containers share one set of names.
@@ -45,7 +47,8 @@ Ulimit=core=0
 Volume=%h/.config/coalition-connection/app:/etc/coalition-connection/app:ro,Z
 # The directory it makes its socket in, the one volume it may write.
 Volume=coalition-connection-run.volume:/run/coalition-connection:Z
-# The app role's Postgres password (never the superuser's), the Valkey password and the
+# The app role's Postgres password (never the superuser's, nor the owner's, which only
+# coalition-connection-migrate.container mounts), the Valkey password and the
 # EVE client secret, readable by the app's user alone and never in its config, image or
 # unit.
 Secret=coalition-connection-postgres-app-password,type=mount,target=/run/secrets/postgres-app-password,uid=10001,gid=10001,mode=0400

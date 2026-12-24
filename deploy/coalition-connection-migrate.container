@@ -1,0 +1,50 @@
+# The schema's migrations and the app role's grants, as a one-shot rootless Podman Quadlet
+# unit in the app's pod, beside the server's. systemd makes it
+# coalition-connection-migrate.service, which the server's unit requires and starts after.
+# Needs Podman 5.1 or later.
+#
+# It runs `coalition-connection migrate` from the server's image as the owner's Postgres
+# role, coalition_owner, which owns every table, then grants the app's role,
+# coalition_app, what it uses; then it exits. Only this unit mounts the owner's password:
+# the server's container never gets it, so the server can't switch off the triggers that
+# keep the audit log append-only. deploy/README.md says what goes where.
+
+[Unit]
+Description=Coalition Connection schema migrations, as the database's owner
+Requires=postgres.service
+After=postgres.service
+
+[Container]
+ContainerName=coalition-connection-migrate
+Image=localhost/coalition-connection:latest
+Pod=coalition-connection.pod
+
+# The app's user and group, as the server runs: the config is checked as theirs.
+User=10001
+Group=10001
+Exec=migrate /etc/coalition-connection/app/config.zon /run/secrets/postgres-owner-password
+
+ReadOnly=true
+ReadOnlyTmpfs=false
+Tmpfs=/run/secrets:rw,nosuid,nodev,noexec,mode=0755,size=64k
+DropCapability=all
+NoNewPrivileges=true
+Ulimit=core=0
+
+# The server's config, read-only: the migrate command reads its Postgres port.
+Volume=%h/.config/coalition-connection/app:/etc/coalition-connection/app:ro,Z
+# The owner role's password alone: no other secret, and never the superuser's.
+Secret=coalition-connection-postgres-owner-password,type=mount,target=/run/secrets/postgres-owner-password,uid=10001,gid=10001,mode=0400
+
+[Service]
+# Done once it exits 0, and counted active until the pod stops, so the server's unit,
+# which requires it, starts after it each time the pod starts.
+Type=oneshot
+RemainAfterExit=yes
+LimitCORE=0
+# The migrate command gives up after 60 s without Postgres; this covers it and the image's
+# start.
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target

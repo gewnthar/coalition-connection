@@ -423,8 +423,8 @@ jobs:
           set -euo pipefail
           units="$RUNNER_TEMP/units"
           mkdir -p "$units"
-          cp deploy/coalition-connection.container deploy/nginx.container \
-            deploy/postgres.container deploy/valkey.container \
+          cp deploy/coalition-connection.container deploy/coalition-connection-migrate.container \
+            deploy/nginx.container deploy/postgres.container deploy/valkey.container \
             deploy/coalition-connection-run.volume deploy/coalition-connection-postgres.volume \
             deploy/coalition-connection-valkey.volume deploy/coalition-connection.pod "$units/"
           # Podman's own image, pinned by digest like the actions: what its v5 tag named on
@@ -493,9 +493,22 @@ jobs:
           app_has 'coalition-connection-eve-client-secret,type=mount,target=/run/secrets/eve-client-secret,uid=10001,gid=10001,mode=0400' "the EVE client secret as the app's secret"
           app_has 'coalition-connection-postgres-app-password,type=mount,target=/run/secrets/postgres-app-password,uid=10001,gid=10001,mode=0400' "the app role's Postgres password as the app's secret"
           app_has 'coalition-connection-token-key,type=mount,target=/run/secrets/token-key,uid=10001,gid=10001,mode=0400' "the token key file as the app's secret"
-          # The superuser's password stays with Postgres and the admin.
-          if grep -q 'coalition-connection-postgres-password' "$RUNNER_TEMP/app.service"; then
-            echo "coalition-connection.service mounts the Postgres superuser's password" >&2
+          # The superuser's password stays with Postgres and the admin, and the owner's with
+          # the migrate unit.
+          if grep -Eq 'coalition-connection-postgres-(owner-)?password' "$RUNNER_TEMP/app.service"; then
+            echo "coalition-connection.service mounts the Postgres superuser's or owner's password" >&2
+            exit 1
+          fi
+          # The schema migrated and granted first, by the migrate unit.
+          app_has '^Requires=.*coalition-connection-migrate\.service' "a start that requires the migrate unit"
+          app_has '^After=.*coalition-connection-migrate\.service' "a start after the migrate unit"
+          awk '/^---coalition-connection-migrate\.service---$/ { on = 1; next } /^---.*---$/ { on = 0 } on' \
+            "$RUNNER_TEMP/quadlet.out" > "$RUNNER_TEMP/migrate.service"
+          grep -q '^Type=oneshot$' "$RUNNER_TEMP/migrate.service"
+          grep -q 'coalition-connection-postgres-owner-password,type=mount,target=/run/secrets/postgres-owner-password,uid=10001,gid=10001,mode=0400' "$RUNNER_TEMP/migrate.service"
+          grep -q ' migrate /etc/coalition-connection/app/config\.zon /run/secrets/postgres-owner-password$' "$RUNNER_TEMP/migrate.service"
+          if grep -Eq 'postgres-app-password|valkey-password|eve-client-secret|token-key|coalition-connection-postgres-password' "$RUNNER_TEMP/migrate.service"; then
+            echo "coalition-connection-migrate.service mounts a secret besides the owner's password" >&2
             exit 1
           fi
           # Postgres and Valkey healthy first, and still up while it drains.
@@ -687,8 +700,8 @@ jobs:
             deploy/coalition-connection-ranges@.service deploy/coalition-connection-ranges@.timer \
             deploy/ci/ips-v4 deploy/ci/ips-v6 deploy/ci/real-ip.conf deploy/ci/ranges.geo \
             deploy/ci/cloudflare-ipv4.xml deploy/ci/cloudflare-ipv6.xml "$smoke/ranges/"
-          cp deploy/coalition-connection.container deploy/nginx.container \
-            deploy/postgres.container deploy/valkey.container \
+          cp deploy/coalition-connection.container deploy/coalition-connection-migrate.container \
+            deploy/nginx.container deploy/postgres.container deploy/valkey.container \
             deploy/coalition-connection-run.volume deploy/coalition-connection-postgres.volume \
             deploy/coalition-connection-valkey.volume deploy/coalition-connection.pod "$smoke/units/"
           mkdir -p "$smoke/valkey"
