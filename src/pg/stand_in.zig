@@ -98,6 +98,8 @@ pub const Options = struct {
     /// The version the schema moves to once a role check has found it older, as when the
     /// migrate unit commits while the server waits; null leaves it where it is.
     catch_up: ?u32 = null,
+    /// Refuse the migrate command's grants, as Postgres would a role without the right.
+    refuse_grants: bool = false,
     /// The password salted with `salt` over `iterations` (PBKDF2), when the caller worked
     /// it out once for every connection; otherwise each login works it out again.
     salted: ?*const [key_size]u8 = null,
@@ -948,6 +950,8 @@ pub const StandIn = struct {
         {
             // The grants' first statement raises when the app's own role runs them.
             try out.message('E', "SERROR\x00CP0001\x00Mmigrate signs in as the owner, never as coalition_app\x00\x00");
+        } else if (std.mem.startsWith(u8, text, "DO $grant$ BEGIN IF current_user = ") and self.options.refuse_grants) {
+            try out.message('E', "SERROR\x00C42501\x00Mpermission denied\x00\x00");
         } else if (std.mem.startsWith(u8, text, "DO $grant$ BEGIN IF current_user = ")) {
             // The grants, which change no version.
             for (grant_tags) |tag| {

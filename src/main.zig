@@ -2460,10 +2460,16 @@ const ServedChild = struct {
     /// as the owner's. The stand-in's role check finds the audit log as `audit`, and moves
     /// the schema to `catch_up` once it has found it older.
     fn startAs(self: *ServedChild, mode: Mode, io: IoChoice, ring_errno: linux.E, schema: u32, audit: cc.pg.stand_in.Audit, catch_up: ?u32) !void {
-        self.schema = null;
         var options = served_postgres;
         options.audit = audit;
         options.catch_up = catch_up;
+        return self.startWith(mode, io, ring_errno, schema, options);
+    }
+
+    /// As `startAs`, with the stand-in's options whole.
+    fn startWith(self: *ServedChild, mode: Mode, io: IoChoice, ring_errno: linux.E, schema: u32, options_given: cc.pg.stand_in.Options) !void {
+        self.schema = null;
+        var options = options_given;
         if (mode == .migrate) options.user = cc.constants.postgres_owner_username;
         self.postgres = try cc.pg.stand_in.Process.start(options, schema);
         errdefer _ = self.postgres.stop();
@@ -2873,15 +2879,41 @@ test "main: the server waits for an older schema, then serves once the migrate u
     const starts = [_]u32{ 0, schema_latest - 1 };
     for (starts) |start| {
         var child: ServedChild = undefined;
+        const before = monotonicNs();
         try child.startAs(.serve, .epoll, .SUCCESS, start, .kept_apart, schema_latest);
         errdefer child.abandon();
         try child.waitReady();
+        // The first check found it older, so it was ready only after the check a retry later.
+        try testing.expect(monotonicNs() - before >= cc.constants.postgres_schema_retry_ns);
         try child.signal(.TERM);
         const result = try child.finish();
         if (result.status != exit_success) std.debug.print("{s}\n", .{result.stderr[0..result.stderr_len]});
         try testing.expectEqual(exit_success, result.status);
         try testing.expectEqual(@as(?u32, schema_latest), child.schema);
     }
+}
+
+/// The monotonic clock, in nanoseconds, for a test's lower bound on a wait.
+fn monotonicNs() u64 {
+    var now: linux.timespec = undefined;
+    assert(linux.errno(linux.clock_gettime(.MONOTONIC, &now)) == .SUCCESS);
+    assert(now.sec >= 0 and now.nsec >= 0);
+    return @as(u64, @intCast(now.sec)) * std.time.ns_per_s + @as(u64, @intCast(now.nsec));
+}
+
+test "main: migrate runs the grants after the migrations, and stops with Postgres's refusal of them" {
+    var child: ServedChild = undefined;
+    var options = served_postgres;
+    options.refuse_grants = true;
+    try child.startWith(.migrate, .epoll, .SUCCESS, 0, options);
+    errdefer child.abandon();
+    const result = try child.finish();
+    const stderr = result.stderr[0..result.stderr_len];
+    if (result.status != exit_failure) std.debug.print("{s}\n", .{stderr});
+    try testing.expectEqual(exit_failure, result.status);
+    try testing.expect(std.mem.endsWith(u8, stderr, "(err): Postgres: grants refused with SQLSTATE 42501: RoleQueryFailed\n"));
+    // The migrations committed before the grants were refused.
+    try testing.expectEqual(@as(?u32, schema_latest), child.schema);
 }
 
 test "main: the server refuses to start when its role owns the audit log or may change it" {
