@@ -6,8 +6,10 @@
 //!   `List` reads one row per character of the person, or only the character the detail
 //!   page names when it is theirs: name, label, corporation and alliance, skill points, the
 //!   skill in training and when it ends, when the queue ends, place, ship and wallet, each
-//!   with its name from eve_names when there is one; the token's scopes, whether the person
-//!   ticked the feature, their timezone; and each part's esi_reads row. The detail page
+//!   with its name when there is one (skills, ship types and systems from the static
+//!   data, src/sde/; corporations, alliances and stations from eve_names); the token's
+//!   scopes, whether the person ticked the feature, their timezone; and each part's
+//!   esi_reads row. The detail page
 //!   then runs `Detail`: the character's skills and queue, with names. The person is the
 //!   session's user, a parameter of every statement: another person's character reads as
 //!   no row at all, as one that doesn't exist.
@@ -64,7 +66,7 @@ pub const Error = users.Error || account.Error || query.Error || error{
     QueryRefused,
 };
 
-/// A name from eve_names; empty while it hasn't been read.
+/// A name from eve_names or the static data; empty while it hasn't been read.
 pub const EveName = struct {
     len: u8 = 0,
     bytes: [names.name_size_max]u8 = undefined,
@@ -156,8 +158,8 @@ pub const List = query.Statement(
             "ORDER BY q.position LIMIT 1) t ON true " ++
             "LEFT JOIN esi_tokens tok ON tok.character_id = c.character_id " ++
             "LEFT JOIN eve_names nc ON nc.id = c.corporation_id LEFT JOIN eve_names na ON na.id = c.alliance_id " ++
-            "LEFT JOIN eve_names nt ON nt.id = t.skill_id LEFT JOIN eve_names nsy ON nsy.id = s.system_id " ++
-            "LEFT JOIN eve_names nst ON nst.id = s.station_id LEFT JOIN eve_names nsh ON nsh.id = s.ship_type_id";
+            "LEFT JOIN sde_types nt ON nt.id = t.skill_id LEFT JOIN sde_systems nsy ON nsy.id = s.system_id " ++
+            "LEFT JOIN eve_names nst ON nst.id = s.station_id LEFT JOIN sde_types nsh ON nsh.id = s.ship_type_id";
         for (parts.mine) |part| {
             columns = columns ++ partColumns(part);
             joins = joins ++ partJoin(part);
@@ -186,11 +188,11 @@ pub const Detail = query.Statement(
     std.fmt.comptimePrint(
         "SELECT 1::int2, k.skill_id, n.name, k.trained_level, k.active_level, k.skill_points, NULL::int8, NULL::int8 " ++
             "FROM character_skills k JOIN characters c ON c.character_id = k.character_id " ++
-            "LEFT JOIN eve_names n ON n.id = k.skill_id WHERE c.user_id = $1 AND c.character_id = $2 " ++
+            "LEFT JOIN sde_types n ON n.id = k.skill_id WHERE c.user_id = $1 AND c.character_id = $2 " ++
             "UNION ALL SELECT 2::int2, q.skill_id, n.name, q.level, q.position, NULL::int8, " ++
             "extract(epoch FROM q.starts_at)::int8, extract(epoch FROM q.finishes_at)::int8 " ++
             "FROM character_queue q JOIN characters c ON c.character_id = q.character_id " ++
-            "LEFT JOIN eve_names n ON n.id = q.skill_id WHERE c.user_id = $1 AND c.character_id = $2 " ++
+            "LEFT JOIN sde_types n ON n.id = q.skill_id WHERE c.user_id = $1 AND c.character_id = $2 " ++
             "ORDER BY 1, 5 LIMIT {d}",
         .{skills_max + queue_max + 1},
     ),
@@ -638,5 +640,7 @@ test "my characters: the statements filter on the person and name each ID" {
     try testing.expect(std.mem.find(u8, List.text, "WHERE c.user_id = $1 AND ($2 = 0 OR c.character_id = $2)") != null);
     try testing.expect(std.mem.find(u8, Detail.text, "c.user_id = $1 AND c.character_id = $2") != null);
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, Detail.text, "c.user_id = $1"));
-    try testing.expect(std.mem.find(u8, List.text, "eve_names nsh ON nsh.id = s.ship_type_id") != null);
+    try testing.expect(std.mem.find(u8, List.text, "sde_types nsh ON nsh.id = s.ship_type_id") != null);
+    try testing.expect(std.mem.find(u8, List.text, "sde_systems nsy ON nsy.id = s.system_id") != null);
+    try testing.expect(std.mem.find(u8, Detail.text, "sde_types n ON n.id = k.skill_id") != null);
 }

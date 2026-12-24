@@ -230,7 +230,8 @@ fn stateUpsert(comptime columns: []const u8, comptime values: []const u8, compti
 const vouched_count = " SELECT subject FROM vouched";
 
 /// Each ID `ids` selects for the guarded character goes into eve_names, due at once, when
-/// it isn't there; nothing when the guard found no character.
+/// it isn't there; nothing when the guard found no character. Only stations go there from
+/// here: skills, ship types and systems are named by EVE's static data (src/sde/).
 fn named(comptime ids: []const u8) []const u8 {
     comptime assert(std.mem.endsWith(u8, ids, " FROM ok"));
     return "named AS (" ++ names.addDue(ids) ++ "), ";
@@ -247,7 +248,7 @@ pub const StoreSkills = query.Statement(
         "trained_level = EXCLUDED.trained_level, active_level = EXCLUDED.active_level, skill_points = EXCLUDED.skill_points), " ++
         "dropped AS (DELETE FROM character_skills WHERE character_id IN (SELECT character_id FROM ok) " ++
         "AND skill_id <> ALL (string_to_array($6, ',')::int8[])), " ++
-        named("SELECT unnest(string_to_array($6, ',')::int8[]) FROM ok") ++ vouch(@backingInt(Part.skills.routeOf())) ++ vouched_count,
+        vouch(@backingInt(Part.skills.routeOf())) ++ vouched_count,
     &.{ .int8, .text, .int8, .int8, .int8, .text, .text, .text, .text, .int8 },
     &.{.int8},
 );
@@ -263,7 +264,7 @@ pub const StoreQueue = query.Statement(
         "starts_at = EXCLUDED.starts_at, finishes_at = EXCLUDED.finishes_at), " ++
         "dropped AS (DELETE FROM character_queue WHERE character_id IN (SELECT character_id FROM ok) " ++
         "AND position <> ALL (string_to_array($4, ',')::int2[])), " ++
-        named("SELECT unnest(string_to_array($5, ',')::int8[]) FROM ok") ++ vouch(@backingInt(Part.skillqueue.routeOf())) ++ vouched_count,
+        vouch(@backingInt(Part.skillqueue.routeOf())) ++ vouched_count,
     &.{ .int8, .text, .int8, .text, .text, .text, .text, .text, .int8 },
     &.{.int8},
 );
@@ -272,7 +273,7 @@ pub const StoreQueue = query.Statement(
 pub const StoreLocation = query.Statement(
     guard(7, scopeOf(.location), featureOf(.location)) ++ stateUpsert("system_id, station_id, structure_id", "$4, $5, $6", "system_id = EXCLUDED.system_id, " ++
         "station_id = EXCLUDED.station_id, structure_id = EXCLUDED.structure_id") ++
-        named("SELECT unnest(ARRAY[$4::int8, $5::int8]) FROM ok") ++ vouch(@backingInt(Part.location.routeOf())) ++ vouched_count,
+        named("SELECT $5::int8 FROM ok") ++ vouch(@backingInt(Part.location.routeOf())) ++ vouched_count,
     &.{ .int8, .text, .int8, .int8, .int8, .int8, .int8 },
     &.{.int8},
 );
@@ -280,7 +281,7 @@ pub const StoreLocation = query.Statement(
 /// Ship: type $4, name $5.
 pub const StoreShip = query.Statement(
     guard(6, scopeOf(.ship), featureOf(.ship)) ++ stateUpsert("ship_type_id, ship_name", "$4, $5", "ship_type_id = EXCLUDED.ship_type_id, ship_name = EXCLUDED.ship_name") ++
-        named("SELECT $4::int8 FROM ok") ++ vouch(@backingInt(Part.ship.routeOf())) ++ vouched_count,
+        vouch(@backingInt(Part.ship.routeOf())) ++ vouched_count,
     &.{ .int8, .text, .int8, .int8, .text, .int8 },
     &.{.int8},
 );
@@ -606,17 +607,15 @@ test "character store: each store locks its guard and vouches in the same statem
     try testing.expect(contains(Unchanged.text, "refused_at IS NULL"));
 }
 
-test "character store: each stored ID goes into eve_names, and only the guarded character's" {
-    inline for (.{ StoreSkills, StoreQueue, StoreLocation, StoreShip }) |Statement| {
-        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, Statement.text, "INSERT INTO eve_names (id, due_at)"));
-        try testing.expect(contains(Statement.text, "FROM ok) AS d(id)"));
+test "character store: only a stored station goes into eve_names, and only the guarded character's" {
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, StoreLocation.text, "INSERT INTO eve_names (id, due_at)"));
+    try testing.expect(contains(StoreLocation.text, "SELECT $5::int8 FROM ok) AS d(id)"));
+    try testing.expect(!contains(StoreLocation.text, "$4::int8 FROM ok"));
+    try testing.expect(!contains(StoreLocation.text, "$6::int8 FROM ok"));
+    // Skills, ship types and systems are named by the static data.
+    inline for (.{ StoreSkills, StoreQueue, StoreShip, StoreWallet, StoreOnline, Refused, Unchanged }) |Statement| {
+        try testing.expect(!contains(Statement.text, "eve_names"));
     }
-    try testing.expect(contains(StoreSkills.text, "SELECT unnest(string_to_array($6, ',')::int8[]) FROM ok"));
-    try testing.expect(contains(StoreQueue.text, "SELECT unnest(string_to_array($5, ',')::int8[]) FROM ok"));
-    try testing.expect(contains(StoreLocation.text, "ARRAY[$4::int8, $5::int8]"));
-    try testing.expect(!contains(StoreLocation.text, "$6::int8"));
-    try testing.expect(contains(StoreShip.text, "SELECT $4::int8 FROM ok"));
-    inline for (.{ StoreWallet, StoreOnline, Refused, Unchanged }) |Statement| try testing.expect(!contains(Statement.text, "eve_names"));
 }
 
 test "character store: last time in game stores its time, or null when ESI knows none" {

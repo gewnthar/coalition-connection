@@ -27,47 +27,38 @@ pub const Table = enum(u8) {
 
     /// The table's name in the export's index and file names.
     pub fn file(table: Table) []const u8 {
-        return switch (table) {
-            .types => "types",
-            .groups => "groups",
-            .categories => "categories",
-            .planet_schematics => "planetSchematics",
-            .solar_systems => "mapSolarSystems",
-        };
+        return table_files[@backingInt(table)];
     }
 
     /// The table that stores it.
     pub fn sql(table: Table) []const u8 {
-        return switch (table) {
-            .types => "sde_types",
-            .groups => "sde_groups",
-            .categories => "sde_categories",
-            .planet_schematics => "sde_schematics",
-            .solar_systems => "sde_systems",
-        };
+        return table_sql[@backingInt(table)];
     }
 
     /// The names of the field each record starts with, its key.
     pub fn key(table: Table) Names {
-        return switch (table) {
-            .types => &.{ "_key", "typeID" },
-            .groups => &.{ "_key", "groupID" },
-            .categories => &.{ "_key", "categoryID" },
-            .planet_schematics => &.{ "_key", "schematicID" },
-            .solar_systems => &.{ "_key", "solarSystemID" },
-        };
+        return table_keys[@backingInt(table)];
     }
 
     /// The fields read besides the key; any other is skipped.
     pub fn fields(table: Table) []const Field {
-        return switch (table) {
-            .types => &.{ .name, .group, .published, .volume, .capacity },
-            .groups => &.{ .name, .category },
-            .categories => &.{.name},
-            .planet_schematics => &.{ .name, .cycle_time, .schematic_types },
-            .solar_systems => &.{ .name, .security },
-        };
+        return table_fields[@backingInt(table)];
     }
+};
+
+/// By `Table`, in its order.
+const table_files = [_][]const u8{ "types", "groups", "categories", "planetSchematics", "mapSolarSystems" };
+const table_sql = [_][]const u8{ "sde_types", "sde_groups", "sde_categories", "sde_schematics", "sde_systems" };
+const table_keys = [_]Names{
+    &.{ "_key", "typeID" },      &.{ "_key", "groupID" },       &.{ "_key", "categoryID" },
+    &.{ "_key", "schematicID" }, &.{ "_key", "solarSystemID" },
+};
+const table_fields = [_][]const Field{
+    &.{ .name, .group, .published, .volume, .capacity },
+    &.{ .name, .category },
+    &.{.name},
+    &.{ .name, .cycle_time, .schematic_types },
+    &.{ .name, .security },
 };
 
 pub const Field = enum(u8) {
@@ -82,18 +73,15 @@ pub const Field = enum(u8) {
     security,
 
     pub fn names(field: Field) Names {
-        return switch (field) {
-            .name => &.{ "name", "nameID", "solarSystemName" },
-            .group => &.{"groupID"},
-            .category => &.{"categoryID"},
-            .published => &.{"published"},
-            .volume => &.{"volume"},
-            .capacity => &.{"capacity"},
-            .cycle_time => &.{"cycleTime"},
-            .schematic_types => &.{"types"},
-            .security => &.{ "securityStatus", "security" },
-        };
+        return field_names[@backingInt(field)];
     }
+};
+
+/// By `Field`, in its order.
+const field_names = [_]Names{
+    &.{ "name", "nameID", "solarSystemName" }, &.{"groupID"}, &.{"categoryID"},
+    &.{"published"},                           &.{"volume"},  &.{"capacity"},
+    &.{"cycleTime"},                           &.{"types"},   &.{ "securityStatus", "security" },
 };
 
 /// Inside a schematic's `types`: each type's key, whether it is an input, and how many.
@@ -129,6 +117,9 @@ pub const member_name_size_max: u32 = 32;
 
 comptime {
     @setEvalBranchQuota(10_000);
+    assert(table_files.len == std.enums.values(Table).len);
+    assert(table_sql.len == table_files.len and table_keys.len == table_files.len and table_fields.len == table_files.len);
+    assert(field_names.len == std.enums.values(Field).len);
     for (std.enums.values(Table)) |table| {
         for (table.key()) |text| assert(text.len <= member_name_size_max);
         for (table.fields()) |field| {

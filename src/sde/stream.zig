@@ -236,6 +236,7 @@ pub const Stream = struct {
 fn consumeSink(context: *anyopaque, reader: *std.Io.Reader) tls.FetchError!u32 {
     const stream: *Stream = @ptrCast(@alignCast(context));
     assert(stream.deadline_ns > 0);
+    assert(stream.failure == null);
     return stream.consume(reader) catch |err| switch (err) {
         error.Timeout => error.Timeout,
         error.ConnectionFailed => error.ConnectionFailed,
@@ -383,6 +384,7 @@ const Taker = struct {
 
     fn take(stream: *Stream) Error!void {
         assert(stream.rows_len <= batch_rows_max);
+        assert(stream.handed == stream.rows_len);
         for (stream.rows[0..stream.rows_len]) |row| {
             if (count < ids.len) ids[count] = row.id;
             count += 1;

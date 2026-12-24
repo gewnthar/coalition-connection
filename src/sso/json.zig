@@ -256,6 +256,7 @@ pub const Reader = struct {
         const start = reader.at;
         try reader.number();
         assert(reader.at > start);
+        assert(reader.at <= reader.text.len);
         const value = std.fmt.parseFloat(f64, reader.text[start..reader.at]) catch return error.Syntax;
         // A number past f64's range parses as an infinity: refused, so callers get a value.
         if (!std.math.isFinite(value)) return error.Syntax;

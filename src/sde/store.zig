@@ -36,6 +36,8 @@ const Table = tables.Table;
 const Row = records.Row;
 pub const batch_rows_max = constants.sde_batch_rows_max;
 pub const separator: u8 = 0x1f;
+/// The most columns a table's batch writes.
+const columns_max: u32 = 8;
 
 /// The tag the store's jobs carry: below 16 bits, so never one of the login's, and none
 /// of the other stores'.
@@ -95,6 +97,20 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\)
 , .{ .token = index.token_size_max, .name = records.name_size_max });
 
+/// Run with the schema (migration 21): skills, ship types and systems are named by the
+/// static data from here on, so the name sweep stops reading them. Their rows in eve_names
+/// go: those read as a type or a system, and those not yet read whose ID only a skill, a
+/// ship or a system uses.
+pub const names_cleanup_sql =
+    \\DELETE FROM eve_names WHERE category IN ('inventory_type', 'solar_system')
+    \\    OR (category IS NULL AND id IN (SELECT skill_id FROM character_skills
+    \\        UNION SELECT skill_id FROM character_queue UNION SELECT ship_type_id FROM character_state
+    \\        UNION SELECT system_id FROM character_state)
+    \\    AND id NOT IN (SELECT station_id FROM character_state WHERE station_id IS NOT NULL
+    \\        UNION SELECT corporation_id FROM characters WHERE corporation_id IS NOT NULL
+    \\        UNION SELECT alliance_id FROM characters WHERE alliance_id IS NOT NULL))
+;
+
 /// One column of a table's batch: its name, its SQL type, and how a row writes it.
 const Column = struct {
     name: []const u8,
@@ -137,6 +153,8 @@ fn writeSecurity(row: *const Row, w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.print("{e}", .{row.security});
 }
 fn writeTypes(row: *const Row, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    assert(row.id > 0);
+    assert(row.types_len <= records.schematic_types_max);
     try w.writeByte('[');
     for (row.types[0..row.types_len], 0..) |item, at| {
         if (at > 0) try w.writeByte(',');
@@ -148,27 +166,39 @@ fn writeTypes(row: *const Row, w: *std.Io.Writer) std.Io.Writer.Error!void {
 const id_column: Column = .{ .name = "id", .sql_type = "int4", .size_max = 10, .write = writeId };
 const name_column: Column = .{ .name = "name", .sql_type = "text", .size_max = records.name_size_max, .write = writeName };
 
+/// By `Table`, in its order: each table's columns, the key first.
+const table_columns = [_][]const Column{
+    &.{
+        id_column,
+        name_column,
+        .{ .name = "group_id", .sql_type = "int4", .size_max = 10, .write = writeGroup },
+        .{ .name = "published", .sql_type = "bool", .size_max = 1, .write = writePublished },
+        .{ .name = "volume", .sql_type = "float8", .size_max = float_size_max, .write = writeVolume },
+        .{ .name = "capacity", .sql_type = "float8", .size_max = float_size_max, .write = writeCapacity },
+    },
+    &.{ id_column, name_column, .{ .name = "category_id", .sql_type = "int4", .size_max = 10, .write = writeCategory } },
+    &.{ id_column, name_column },
+    &.{
+        id_column,
+        name_column,
+        .{ .name = "cycle_time", .sql_type = "int4", .size_max = 10, .write = writeCycle },
+        .{ .name = "types", .sql_type = "jsonb", .size_max = 2 + schematic_type_size_max * records.schematic_types_max, .write = writeTypes },
+    },
+    &.{ id_column, name_column, .{ .name = "security", .sql_type = "float8", .size_max = float_size_max, .write = writeSecurity } },
+};
+
 fn columns(comptime table: Table) []const Column {
-    return switch (table) {
-        .types => &.{
-            id_column,                                                                                     name_column,
-            .{ .name = "group_id", .sql_type = "int4", .size_max = 10, .write = writeGroup },              .{ .name = "published", .sql_type = "bool", .size_max = 1, .write = writePublished },
-            .{ .name = "volume", .sql_type = "float8", .size_max = float_size_max, .write = writeVolume }, .{ .name = "capacity", .sql_type = "float8", .size_max = float_size_max, .write = writeCapacity },
-        },
-        .groups => &.{ id_column, name_column, .{ .name = "category_id", .sql_type = "int4", .size_max = 10, .write = writeCategory } },
-        .categories => &.{ id_column, name_column },
-        .planet_schematics => &.{
-            id_column,                                                                          name_column,
-            .{ .name = "cycle_time", .sql_type = "int4", .size_max = 10, .write = writeCycle }, .{ .name = "types", .sql_type = "jsonb", .size_max = 2 + schematic_type_size_max * records.schematic_types_max, .write = writeTypes },
-        },
-        .solar_systems => &.{ id_column, name_column, .{ .name = "security", .sql_type = "float8", .size_max = float_size_max, .write = writeSecurity } },
-    };
+    return table_columns[@backingInt(table)];
 }
 
 /// A table's batch statement: its columns as $1 to $n, then the release, the version and
 /// whether this is the last batch.
 fn upsertSql(comptime table: Table) []const u8 {
     const list = columns(table);
+    // The key first: the conflict target and the delete's match.
+    assert(std.mem.eql(u8, list[0].name, "id"));
+    // Each column's end fits `Store.ends`.
+    assert(list.len <= columns_max);
     var arrays: []const u8 = "";
     var names: []const u8 = "";
     var picks: []const u8 = "";
@@ -207,22 +237,22 @@ fn upsertSql(comptime table: Table) []const u8 {
     );
 }
 
-fn UpsertOf(comptime table: Table) type {
-    @setEvalBranchQuota(100_000);
+/// A batch statement's parameters: each column as text, the release and the version as
+/// text, and whether the batch is the last.
+fn upsertTypes(comptime table: Table) [columns(table).len + 3]query.Type {
     const count = columns(table).len;
-    const types = comptime blk: {
-        var list: [count + 3]query.Type = @splat(.text);
-        list[count + 2] = .bool;
-        break :blk list;
-    };
-    return query.Statement(upsertSql(table), &types, &.{ .int8, .int8, .int8 });
+    var list: [count + 3]query.Type = @splat(.text);
+    list[count + 2] = .bool;
+    return list;
 }
 
-pub const UpsertTypes = UpsertOf(.types);
-pub const UpsertGroups = UpsertOf(.groups);
-pub const UpsertCategories = UpsertOf(.categories);
-pub const UpsertSchematics = UpsertOf(.planet_schematics);
-pub const UpsertSystems = UpsertOf(.solar_systems);
+const counts_types: []const query.Type = &.{ .int8, .int8, .int8 };
+
+pub const UpsertTypes = query.Statement(upsertSql(.types), &upsertTypes(.types), counts_types);
+pub const UpsertGroups = query.Statement(upsertSql(.groups), &upsertTypes(.groups), counts_types);
+pub const UpsertCategories = query.Statement(upsertSql(.categories), &upsertTypes(.categories), counts_types);
+pub const UpsertSchematics = query.Statement(upsertSql(.planet_schematics), &upsertTypes(.planet_schematics), counts_types);
+pub const UpsertSystems = query.Statement(upsertSql(.solar_systems), &upsertTypes(.solar_systems), counts_types);
 
 /// Each table's name and the version it was last loaded at.
 pub const Versions = query.Statement("SELECT name, version FROM sde_tables", &.{}, &.{ .text, .text });
@@ -287,7 +317,7 @@ pub fn Store(comptime Storage: type) type {
         sqlstate: ?[5]u8,
         /// Each column's text, one after another; `ends` marks where each stops.
         text: [text_size_max]u8,
-        ends: [8]u32,
+        ends: [columns_max]u32,
         release: index.Token,
         version: index.Token,
 
@@ -371,6 +401,7 @@ pub fn Store(comptime Storage: type) type {
 
         fn startQuery(self: *Self, writer: *wire.Writer) Error!query.Query {
             assert(self.job != null);
+            assert(self.rows == 0);
             switch (self.job.?) {
                 .versions => return query.startExtended(writer, Versions, &.{}),
                 .batch => |batch| switch (batch.table) {
@@ -402,6 +433,7 @@ pub fn Store(comptime Storage: type) type {
         fn receive(context: *anyopaque, frame: wire.Frame, writer: *wire.Writer) error{ExchangeFailed}!driver.Exchange.Step {
             const self: *Self = @ptrCast(@alignCast(context));
             assert(self.job != null);
+            assert(self.failure == null);
             // Each job is one statement: nothing more is written after `start`.
             _ = writer;
             const step = self.query.receive(frame) catch |err| return self.fail(err);

@@ -411,6 +411,7 @@ const TestStore = struct {
 
     pub fn submit(self: *TestStore, job: store.Job, now: u64) error{Busy}!void {
         assert(now > 0);
+        assert(job != .batch or job.batch.rows.len <= stream_type.batch_rows_max);
         if (self.job != null) return error.Busy;
         self.job = job;
         self.jobs += 1;
