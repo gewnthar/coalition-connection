@@ -364,19 +364,19 @@ once a week; it is not required for merging, since a shared runner's timing is n
   hour, with Postgres and Valkey each restarted once. Requests may fail during a restart,
   but never for more than 30 seconds in a row.
 
-The first numbers, 10 seconds a run on a 2-core machine with Postgres 16 and a local Valkey:
+The first numbers, 10 seconds a run on GitHub's runner with the images the units pin:
 
 | Page | Requests/s | p50 ms | p99 ms |
 | --- | --: | --: | --: |
-| Front page | 1,694 | 4.6 | 10.2 |
-| Account | 1,739 | 5.6 | 10.2 |
-| My characters | 129 | 14.8 | 23.6 |
-| People list | 59 | 34.8 | 53.2 |
-| People search | 26 | 69.6 | 99.9 |
-| Account save | 3,909 | 2.8 | 6.9 |
-| 4,000 held connections | 200 (fixed) | 4.0 | 6.1 |
+| Front page | 2,349 | 3.7 | 5.4 |
+| Account | 2,232 | 5.4 | 6.7 |
+| My characters | 163 | 15.4 | 17.4 |
+| People list | 113 | 23.6 | 28.7 |
+| People search | 54 | 49.2 | 57.3 |
+| Account save | 6,228 | 2.3 | 3.6 |
+| 4,000 held connections | 200 | 3.7 | 5.0 |
 
-The server's memory stayed at 285 MiB throughout: it takes what it needs at startup. The
+The server's memory stayed at 286 MiB throughout: it takes what it needs at startup. The
 people list and its search are the slowest: both read every person to sort them by their
 main's name, and the search matches the start of any character's name, which no index
 serves yet. Both are listed in the plans check with that reason.
