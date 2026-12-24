@@ -1107,6 +1107,8 @@ fn Serving(comptime IO: type) type {
         const Refresher = cc.tokens.refresh.Refresher(IO, Outgoing);
         const ReadsStore = cc.esi.character_reads_store.Store(Server.Storage);
         const Reads = cc.esi.character_reads.Reads(ReadsStore, Refresher, Esi);
+        const OnlineStore = cc.esi.online_sweep.Store(Server.Storage);
+        const OnlineSweep = cc.esi.online_sweep.Sweep(OnlineStore, Reads);
         const name = if (IO == Real) "io_uring ring" else "epoll";
 
         /// The one instance. Each server process serves once, on one of the two types.
@@ -1146,6 +1148,9 @@ fn Serving(comptime IO: type) type {
         refresher: Refresher,
         reads_store: ReadsStore,
         reads: Reads,
+        /// The daily sweep of last times in game, which starts read jobs of its own.
+        online_store: OnlineStore,
+        online: OnlineSweep,
 
         /// Sets up the components (`open`), ends startup, checks the listener and says the
         /// server is ready, then serves until a stop and stops in order. A failed setup
@@ -1192,6 +1197,8 @@ fn Serving(comptime IO: type) type {
             self.refresher = .{ .io = &self.io, .out = &outbound.outgoing, .keys = &outbound.token_keys, .cache = &outbound.cache, .settings = &outbound.refresh_settings };
             self.reads_store.init(&self.storage);
             self.reads.init(&self.reads_store, &self.refresher, outbound.esi);
+            self.online_store.init(&self.storage);
+            self.online.init(&self.online_store, &self.reads, self.io.now());
             self.login.attachReads(.{ .context = self, .request = readsRequest, .holds = readsHolds, .busy = readsBusy });
             self.server.attachStorageJobs(self.storageJobs());
             announceReady(self.listener.socket, self.listener.path()) catch |err| {
@@ -1268,13 +1275,14 @@ fn Serving(comptime IO: type) type {
                 assert(ours);
             }
             self.reads.tick(now, self.login.unixNow(now));
+            self.online.tick(now);
         }
 
         fn doneJobs(context: *anyopaque, done: cc.pg.driver.Done, now: u64) void {
             const self: *Self = @ptrCast(@alignCast(context));
             assert(done.tag == cc.tokens.sweep.job_tag or done.tag == cc.mail.sender.job_tag or
                 done.tag == cc.esi.affiliation_store.job_tag or done.tag == cc.esi.names_store.job_tag or
-                cc.esi.character_reads_store.isJobTag(done.tag));
+                done.tag == cc.esi.online_sweep.job_tag or cc.esi.character_reads_store.isJobTag(done.tag));
             if (cc.esi.character_reads_store.isJobTag(done.tag)) {
                 const ended = self.reads_store.onDone(done);
                 self.reads.onStored(ended.slot, ended.result, now, self.login.unixNow(now));
@@ -1284,6 +1292,8 @@ fn Serving(comptime IO: type) type {
                 self.affiliations.onStored(self.affiliation_store.onDone(done), now);
             } else if (done.tag == cc.esi.names_store.job_tag) {
                 self.names.onStored(self.names_store.onDone(done), now);
+            } else if (done.tag == cc.esi.online_sweep.job_tag) {
+                self.online.onClaimed(self.online_store.onDone(done), now, self.login.unixNow(now));
             } else {
                 assert(self.mail_on);
                 self.mail.onDone(done, now);

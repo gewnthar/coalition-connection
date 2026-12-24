@@ -149,8 +149,8 @@ pub const login_links_max: u32 = 16;
 
 /// The login routes' copy of one link job: the checked character, its row, the user's
 /// main's name, the sealed refresh token it stores, and the query's state. Reason: they
-/// come to under 1152 bytes; src/live/login.zig checks it at compile time.
-pub const login_link_size_max: u32 = 1152;
+/// come to under 1216 bytes; src/live/login.zig checks it at compile time.
+pub const login_link_size_max: u32 = 1216;
 
 /// Character lists the login routes hold at once (src/live/login.zig): one per characters
 /// page being read from Postgres or written out, and, once the config names first admins,
@@ -456,6 +456,18 @@ pub const character_read_fast_gap_s: u32 = 60;
 /// Seconds between reads of a character's skills, skill queue or wallet, at the soonest.
 /// Reason: they change slowly, and ESI caches them for minutes.
 pub const character_read_slow_gap_s: u32 = 300;
+
+/// Seconds between two reads of a character's last time in game, at the soonest. Reason:
+/// the sweep reads it once a day; 20 hours lets a day's read come a little early.
+pub const character_online_gap_s: u32 = 20 * 3600;
+
+/// Read jobs the daily sweep of last times in game may run at once (src/esi/online_sweep.zig).
+/// Reason: at most 4 of the 16, so a pilot's own page always finds room.
+pub const online_sweep_jobs_max: u8 = 4;
+
+/// Seconds between the sweep's looks for characters whose last time in game is due.
+/// Reason: one indexed claim a minute is light and keeps a day's reads spread out.
+pub const online_sweep_interval_s: u32 = 60;
 
 /// Highest page number a paged ESI request may name. Reason: bounds the query string;
 /// the reads that page stay well below it.
@@ -985,6 +997,20 @@ pub const admin_leave_days_ahead: u32 = 14;
 /// longest, about 1.8 KiB, so 128 rows fit the characters page's buffer with room; a
 /// coalition rarely has more members leaving in the same fortnight.
 pub const admin_leave_rows_max: u32 = 128;
+
+/// Rows one page of the inactivity list shows (src/admin/inactivity.zig); later pages
+/// reach the rest. Reason: leadership's decision of 2026-12-24; 100 rows with a name and a
+/// corporation escaped at their longest come to under 180 KiB, inside the characters
+/// page's buffer.
+pub const admin_inactive_rows_max: u32 = 100;
+
+/// Days after a check-in email before the same person can be sent another
+/// (src/admin/checkin.zig). Reason: leadership's decision of 2026-12-24, two weeks.
+pub const admin_checkin_days: u32 = 14;
+
+/// Check-in emails one leader may send in a UTC day (src/admin/checkin.zig). Reason:
+/// leadership's decision of 2026-12-24; a page of the inactivity list is 100 people.
+pub const admin_checkins_daily_max: u32 = 100;
 
 /// Names the availability overview lists for one hour at most (src/admin/availability.zig);
 /// past them the page says how many more play then. Reason: 256 names escaped at their

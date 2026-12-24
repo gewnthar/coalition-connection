@@ -203,14 +203,14 @@ pub const Unlink = query.Statement(
     &.{.int8},
 );
 
-/// Names `$2` the main of user `$1` when they have none, then returns their main's name.
-/// The outer read sees the users table as the statement began, so the coalesce takes the
-/// main just named, or else the one they had. No row means the user or their main is gone.
+/// The login's own statement, run at every login: names `$2` the main of user `$1` when
+/// they have none, notes the login's time in `last_login_at`, then returns their main's
+/// name: the one just named, or else the one they had. No row means the user or their
+/// main is gone.
 pub const NameMain = query.Statement(
-    "WITH named AS (UPDATE users SET main_character_id = $2 WHERE id = $1 AND main_character_id IS NULL " ++
-        "RETURNING main_character_id) " ++
-        "SELECT name FROM characters WHERE user_id = $1 AND character_id = coalesce(" ++
-        "(SELECT main_character_id FROM named), (SELECT main_character_id FROM users WHERE id = $1))",
+    "WITH named AS (UPDATE users SET main_character_id = coalesce(main_character_id, $2), last_login_at = now() " ++
+        "WHERE id = $1 RETURNING main_character_id) " ++
+        "SELECT name FROM characters WHERE user_id = $1 AND character_id = (SELECT main_character_id FROM named)",
     &.{ .int8, .int8 },
     &.{.text},
 );

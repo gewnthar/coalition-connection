@@ -23,8 +23,8 @@
 //!   error.
 //!
 //!   It does no I/O and imports nothing but std and its own files beside it, one of
-//!   answers per area (stand_in_login.zig, stand_in_account.zig, stand_in_contact.zig and
-//!   stand_in_groups.zig), so a build tool can take this file as a module's root alone.
+//!   answers per area (stand_in_login.zig, stand_in_account.zig, stand_in_contact.zig,
+//!   stand_in_checkin.zig and stand_in_groups.zig), so a build tool can take this file as a module's root alone.
 //!   The schema's version is the caller's, so every connection to one stand-in database
 //!   shares it.
 //!
@@ -58,6 +58,7 @@ const stand_in_login = @import("stand_in_login.zig");
 const stand_in_account = @import("stand_in_account.zig");
 const stand_in_contact = @import("stand_in_contact.zig");
 const stand_in_groups = @import("stand_in_groups.zig");
+const stand_in_checkin = @import("stand_in_checkin.zig");
 const ContactBound = stand_in_contact.ContactBound;
 pub const GroupAction = stand_in_groups.GroupAction;
 pub const GroupRead = stand_in_groups.GroupRead;
@@ -213,6 +214,10 @@ const Extended = enum(u8) {
     save_leave,
     append_audit,
     list_leaves,
+    list_inactive,
+    /// The check-in statements (src/admin/checkin.zig, stand_in_checkin.zig).
+    checkin_candidates,
+    checkin_queue,
     list_availability,
     /// A group statement (src/storage/groups.zig); `group_action` says which.
     group_change,
@@ -254,7 +259,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "WITH created AS (INSERT INTO users", .kind = .create_user },
         .{ .start = "WITH linked AS (INSERT INTO characters", .kind = .link_alt },
         .{ .start = "WITH gone AS (DELETE FROM characters WHERE character_id = $1 AND owner_hash = $2 AND user_id = $3", .kind = .unlink },
-        .{ .start = "WITH named AS (UPDATE users SET main_character_id = $2", .kind = .name_main },
+        .{ .start = "WITH named AS (UPDATE users SET main_character_id = coalesce(main_character_id, $2)", .kind = .name_main },
         .{ .start = "WITH stored AS (INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext, scopes)", .kind = .store_token },
         .{ .start = "SELECT c.character_id, c.name, coalesce(c.character_id = u.main_character_id, false), c.label, coalesce(t.scopes, 0)", .kind = .list_characters },
         .{ .start = "SELECT c.character_id, c.name, c.label, c.corporation_id, nc.name", .kind = .my_characters },
@@ -271,6 +276,9 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "UPDATE users SET leave_start = to_timestamp($2), leave_end = to_timestamp($3), leave_note = $4 WHERE id = $1 RETURNING id", .kind = .save_leave },
         .{ .start = "INSERT INTO audit_log (actor_user_id, action, subject_user_id, detail) VALUES ($1, $2, $3, $4) RETURNING id", .kind = .append_audit },
         .{ .start = "SELECT c.name, (SELECT count(*) FROM characters a WHERE a.user_id = u.id), extract(epoch FROM u.leave_start)::int8", .kind = .list_leaves },
+        .{ .start = "WITH people AS (SELECT u.id, m.name AS main, n.name AS corporation, u.last_login_at", .kind = .list_inactive },
+        .{ .start = "WITH asked AS (SELECT $4::int8 AS who), people AS (SELECT u.id", .kind = .checkin_candidates },
+        .{ .start = "WITH admitted AS (SELECT checkin_admit($9, $1) AS who), mail_queued AS (INSERT INTO mail_queue", .kind = .checkin_queue },
         .{ .start = "SELECT u.timezone, u.availability, c.name FROM users u JOIN characters c ON c.user_id = u.id AND c.character_id = u.main_character_id ORDER BY u.timezone NULLS LAST, u.id", .kind = .list_availability },
         .{ .start = "SELECT confirmed_version, confirmed_key_id, confirmed_nonce, confirmed_tag, confirmed_ciphertext, pending_version", .kind = .read_contact },
         .{ .start = "WITH contact_admitted AS (SELECT contact_admit($1) AS who), mail_queued AS (INSERT INTO mail_queue", .kind = .set_contact },
@@ -340,6 +348,9 @@ pub const leave_time_max: i64 = 253_402_300_799;
 /// same reason.
 pub const leave_list_days_ahead: i64 = 14;
 pub const leave_list_rows_max: u32 = 128;
+/// Who hasn't been seen's rows a page (src/admin/inactivity.zig), repeated for the same
+/// reason; its test checks they agree.
+pub const inactive_rows_max: u32 = 100;
 /// The token store's parameters, and the longest ciphertext it keeps: the token module's
 /// `token_size_max`, which this file can't import (a test in src/users/link.zig checks they match).
 pub const store_parameters: u32 = 9;
@@ -425,6 +436,12 @@ pub const Users = struct {
         leave_end: ?i64 = null,
         leave_note: [bound_size_max]u8 = undefined,
         leave_note_len: ?u8 = null,
+        /// The last login here and the last check-in (migration 19), in UTC seconds.
+        last_login: ?i64 = null,
+        last_checkin: ?i64 = null,
+        /// The check-ins this person sent on day `checkins_day` (days since 1970, UTC).
+        checkins_day: i64 = -1,
+        checkins: u8 = 0,
 
         /// The stored timezone, or null for NULL.
         pub fn timezoneSlice(user: *const User) ?[]const u8 {
@@ -534,10 +551,15 @@ pub const Users = struct {
     audit_subject: i64 = 0,
     audit_action: [bound_size_max]u8 = undefined,
     audit_action_len: u8 = 0,
+    /// The last entry's detail, its first `audit_detail.len` bytes at most.
+    audit_detail: [64]u8 = undefined,
+    audit_detail_len: u8 = 0,
     users: [users_max]User = @splat(.{}),
     characters: [characters_max]Character = @splat(.{}),
     /// The contact email rows (migration 10), one per user who asked; `user` 0 is free.
     contacts: [users_max]Contact = @splat(.{}),
+    /// What `now()` is for the statements that read it (the check-ins), UTC seconds.
+    clock: i64 = 1_797_940_800,
     /// Confirmation emails queued, as `mail_admit` let them in.
     contact_mails: u32 = 0,
     /// The next contact statement is refused with this SQLSTATE, once.
@@ -561,6 +583,22 @@ pub const Users = struct {
 
     /// Whether user `a` comes before `b` on the do-not-kick list: by the leave's end, then
     /// by the main's name byte for byte, then by ID.
+    /// Who hasn't been seen's order: never seen first, then longest unseen, then by main's
+    /// name byte for byte, then by ID.
+    pub fn unseenBefore(self: *const Users, a: *const User, b: *const User) bool {
+        assert(a.main > 0 and b.main > 0);
+        assert(a.id != b.id);
+        if ((a.last_login == null) != (b.last_login == null)) return a.last_login == null;
+        if (a.last_login != null and a.last_login.? != b.last_login.?) return a.last_login.? < b.last_login.?;
+        const a_name = self.characterRowConst(a.main).?.nameSlice();
+        const b_name = self.characterRowConst(b.main).?.nameSlice();
+        return switch (std.mem.order(u8, a_name, b_name)) {
+            .lt => true,
+            .gt => false,
+            .eq => a.id < b.id,
+        };
+    }
+
     pub fn leaveBefore(self: *const Users, a: *const User, b: *const User) bool {
         assert(a.leave_end != null and b.leave_end != null);
         assert(a.main > 0 and b.main > 0);
@@ -766,6 +804,7 @@ pub const StandIn = struct {
     /// The last contact statement's Bind: its user, and the address and hash a set binds
     /// or the nonce a confirmation does.
     bound_contact: ContactBound = .{},
+    bound_checkin: stand_in_checkin.CheckinBound = .{},
 
     pub fn init(options: Options, schema: *u32) StandIn {
         assert(options.password.len > 0 and options.user.len > 0);
@@ -937,9 +976,10 @@ pub const StandIn = struct {
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
                     .store_token => try stand_in_login.bindToken(self, whole[5..]),
                     .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => try stand_in_contact.bindContact(self, whole[5..]),
+                    .checkin_candidates, .checkin_queue => try stand_in_checkin.bindCheckin(self, whole[5..]),
                     .set_choices, .turn_off_leadership, .turn_off_alerts => try stand_in_contact.bindContact(self, whole[5..]),
                     else => {},
                 }
@@ -951,11 +991,12 @@ pub const StandIn = struct {
                     .migration_read => self.read(out),
                     .role_check => self.roleCheck(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch, .due_affiliations, .due_names => self.tokens(out),
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability => stand_in_login.login(self, out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability => stand_in_login.login(self, out),
                     .store_token => stand_in_login.storeToken(self, out),
                     .group_change => stand_in_groups.groupChange(self, out),
                     .group_read => stand_in_groups.groupRead(self, out),
                     .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => stand_in_contact.contact(self, out),
+                    .checkin_candidates, .checkin_queue => stand_in_checkin.checkin(self, out),
                     .set_choices, .turn_off_leadership, .turn_off_alerts => stand_in_contact.contact(self, out),
                     .unknown => {
                         try out.message('E', "SERROR\x00C42601\x00Msyntax error\x00\x00");

@@ -184,7 +184,7 @@ test "setup section: the email line only with email on, each item done or linked
 
 test "setup section: a ticked feature says how many have it, names ten escaped, counts the rest" {
     var buffer: [section_size_max]u8 = undefined;
-    var list: Checklist = .{ .ticked = features.known, .characters = 3 };
+    var list: Checklist = .{ .ticked = 0b10, .characters = 3 };
     list.counts[0] = .{ .with = 3 };
     const held = try renderTest(&buffer, &list, false);
     try testing.expect(std.mem.find(u8, held, "<li>Done: My characters: all 3 of your characters have it.</li>") != null);

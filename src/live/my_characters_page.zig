@@ -88,7 +88,7 @@ pub fn status(mine: *const Mine, part: Part, ticked: bool, held: bool, now: i64)
 pub fn anyDue(mine: *const Mine, ticked: bool, now: i64) bool {
     assert(mine.id > 0);
     const granted = (mine.scopes orelse return false) & scopes.known;
-    for (parts.all) |part| {
+    for (parts.mine) |part| {
         if (parts.wanted(part, ticked, granted) and parts.due(part, mine.stored[@backingInt(part)], now)) return true;
     }
     return false;
@@ -626,7 +626,7 @@ fn testMine(mine: *Mine, id: u32, name: []const u8, read_at: ?i64) void {
     mine.name_len = @intCast(name.len);
     mine.label = .{};
     var held: scopes.Mask = 0;
-    for (parts.all) |part| held |= part.scope();
+    for (parts.mine) |part| held |= part.scope();
     mine.scopes = held;
     for (&mine.stored) |*stored| stored.* = .{ .read_at = read_at, .expires_at = (read_at orelse 0) + 300 };
 }

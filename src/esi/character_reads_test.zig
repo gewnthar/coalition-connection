@@ -11,6 +11,7 @@ const scopes = @import("../sso/scopes.zig");
 const queue = @import("queue.zig");
 const answer = @import("answer.zig");
 const parts = @import("character_parts.zig");
+const limits = @import("limits.zig");
 const store = @import("character_store.zig");
 const reads = @import("character_reads.zig");
 
@@ -135,7 +136,7 @@ const Run = struct {
     fn plan(run: *Run, held: scopes.Mask, ticked: bool, rows: []const parts.Stored) void {
         const job = run.store.take(0);
         const out = job.plan.out;
-        out.* = .{ .version = 1, .ciphertext_len = 1, .stored_at_us = 5, .scopes = held, .ticked = ticked };
+        out.* = .{ .version = 1, .ciphertext_len = 1, .stored_at_us = 5, .scopes = held, .ticked = if (ticked) 0b110 else 0 };
         out.ciphertext[0] = 9;
         for (rows, 0..) |row, index| out.parts[index].stored = row;
         run.done(1);
@@ -332,4 +333,75 @@ test "character reads: the waiting line holds 256 and refuses the next at once" 
     try testing.expectEqual(@as(u32, reads.running_max), static.run.store.submitted);
     try testing.expectEqual(reads.Requested.queued, try static.run.reads.request(reads.waiting_max + 1, user));
     static.run.check();
+}
+
+test "character reads: a sweep's job reads only last time in game, in the background lane" {
+    var run: Run = .{};
+    run.init();
+    try testing.expectEqual(@as(u32, reads.sweep_max), run.reads.sweepRoom());
+    try run.reads.requestSweep(character, user, 1, wall);
+    try testing.expectEqual(@as(u32, 1), run.reads.sweeping());
+    // One job a character: neither a second sweep's nor a pilot's runs beside it.
+    try testing.expectError(error.Busy, run.reads.requestSweep(character, user, 1, wall));
+    try testing.expectEqual(reads.Requested.already, try run.reads.request(character, user));
+    // Every part due, both features ticked: only last time in game is wanted.
+    run.plan(scopes.known, true, &.{});
+    try testing.expect(run.reads.onFetched(reads.refreshTag(0), 100, 1, wall));
+    _ = run.store.take(0);
+    run.done(1);
+    try testing.expectEqual(parts.Part.online.routeOf(), run.esi.last.?.params.route);
+    try testing.expectEqual(limits.Lane.background, run.esi.last.?.lane);
+    run.reads.onAnswer(run.esi.reply(200, "{\"online\":false,\"last_logout\":\"2026-12-20T12:30:00Z\"}", null), 1, wall);
+    const stored = run.store.take(0);
+    try testing.expectEqual(@as(?i64, 1_797_769_800), stored.online.seen);
+    run.done(1);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.done)]);
+    try testing.expectEqual(@as(u64, 0), run.reads.counts.asked[@backingInt(parts.Part.skills)]);
+    try testing.expectEqual(@as(u32, 0), run.reads.sweeping());
+    run.check();
+}
+
+test "character reads: a sweep's job needs the feature ticked, and a pilot's never reads it" {
+    var run: Run = .{};
+    run.init();
+    try run.reads.requestSweep(character, user, 1, wall);
+    // Only My characters ticked: nothing is due for the sweep.
+    const job = run.store.take(0);
+    job.plan.out.* = .{ .version = 1, .ciphertext_len = 1, .stored_at_us = 5, .scopes = scopes.known, .ticked = 0b10 };
+    run.done(1);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.nothing_due)]);
+    // A pilot's job with only last time in game ticked has nothing due either.
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    const mine = run.store.take(0);
+    mine.plan.out.* = .{ .version = 1, .ciphertext_len = 1, .stored_at_us = 5, .scopes = scopes.known, .ticked = 0b100 };
+    run.done(1);
+    try testing.expectEqual(@as(u64, 2), run.reads.counts.ended[@backingInt(reads.Outcome.nothing_due)]);
+    try testing.expectEqual(@as(u32, 0), run.refresher.started);
+    run.check();
+}
+
+test "character reads: sweep jobs take at most their share, and never ahead of a waiting pilot" {
+    var run: Run = .{};
+    run.init();
+    var id: u32 = 1;
+    while (id <= reads.sweep_max) : (id += 1) try run.reads.requestSweep(id, user, 1, wall);
+    try testing.expectEqual(@as(u32, 0), run.reads.sweepRoom());
+    try testing.expectError(error.Busy, run.reads.requestSweep(id, user, 1, wall));
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.sweep_refused);
+    var pilot: u32 = 100;
+    while (pilot < 100 + reads.running_max - reads.sweep_max) : (pilot += 1) _ = try run.reads.request(pilot, user);
+    run.reads.tick(1, wall);
+    // Every slot taken: the pilots' jobs filled the rest.
+    try testing.expectEqual(@as(u32, reads.running_max), run.reads.running());
+    run.check();
+    // A pilot's job that waits keeps the sweep out of a free slot.
+    var other: Run = .{};
+    other.init();
+    _ = try other.reads.request(character, user);
+    try testing.expectEqual(@as(u32, 0), other.reads.sweepRoom());
+    try testing.expectError(error.Busy, other.reads.requestSweep(character + 1, user, 1, wall));
+    other.reads.tick(1, wall);
+    try testing.expectEqual(@as(u32, reads.sweep_max), other.reads.sweepRoom());
+    other.check();
 }

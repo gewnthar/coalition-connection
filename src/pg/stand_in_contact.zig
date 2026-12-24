@@ -30,7 +30,7 @@ pub const ContactBound = struct {
     alerts: bool = false,
 };
 
-fn writeSealed(out: *Output, sealed: ?Users.SealedAddress) Error!void {
+pub fn writeSealed(out: *Output, sealed: ?Users.SealedAddress) Error!void {
     const held = sealed orelse {
         for (0..5) |_| try out.int(i32, -1);
         return;

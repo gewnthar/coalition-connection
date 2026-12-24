@@ -129,7 +129,9 @@ pub const schema_sql = std.fmt.comptimePrint(
 , .{ route_number_max, route.id_max, route.pages_max, route.etag_size_max, route.pages_max });
 
 /// The highest route number a stored read may name: fixed by migration 11, whose SQL may
-/// never change. Routes added after it (POST /universe/names) keep no reads here.
+/// never change. Routes added after it keep no reads here (POST /universe/names), or are
+/// let in by a migration of their own (last time in game, migration 19 in
+/// src/esi/online.zig).
 const route_number_max: u8 = @backingInt(route.Route.wallet_journal);
 
 comptime {

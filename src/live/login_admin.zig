@@ -19,6 +19,17 @@
 //!   when they have none), and `cell=N` for the hour whose names it lists; any other value
 //!   of either is answered 400, once the session and the permission are checked.
 //!
+//!   `/admin/inactive` (who hasn't been seen, core 69, admin/inactivity.zig) is an admin
+//!   page the same way: its audit entry names the filter and page it shows. It takes
+//!   `days=14|30|60|90` and `page=N`; any other value of either is answered 400, once the
+//!   session and the permission are checked.
+//!
+//!   `/admin/inactive/checkin` is its check-in form (admin/checkin.zig), posted from the
+//!   list with its filter and page, and a person or none for everyone on it who can get
+//!   one. Refused unless the Origin is the site's, and 404 with email off. One view slot
+//!   holds the job from the read of who can get one, through each check-in sealed here and
+//!   queued, to the page that says how they went.
+//!
 //!   `/admin/users` lists the people (core 57, admin/user_pages.zig): one page of them by
 //!   their main's name, found by the start of any of their characters' names (`?name=`),
 //!   with `?page=N`; `/admin/user?id=N` is one person's page, whose audit entry naming them
@@ -36,6 +47,8 @@ const users = @import("../users/root.zig");
 const admin = @import("../admin/root.zig");
 const leave_list = admin.leave_list;
 const availability = admin.availability;
+const inactivity = admin.inactivity;
+const checkin = admin.checkin;
 const group_reads = admin.group_reads;
 const group_forms = admin.group_forms;
 const group_pages = admin.group_pages;
@@ -61,6 +74,8 @@ const AdminJob = union(enum) {
     audit: audit_type.Write,
     leave_list: leave_list.Job,
     availability: availability.Job,
+    inactive: inactivity.Job,
+    checkin: checkin.Job,
     groups: group_reads.GroupsJob,
     group: group_reads.GroupJob,
     requests: group_reads.RequestsJob,
@@ -71,7 +86,7 @@ const AdminJob = union(enum) {
 };
 
 /// What an admin page view's slot runs next.
-const ViewKind = enum(u8) { audit, leave_list, availability, groups, group, requests, person, change, users, user };
+const ViewKind = enum(u8) { audit, leave_list, availability, inactive, checkin, groups, group, requests, person, change, users, user };
 
 /// One admin page view's job, held from its submission until the driver hands its end back
 /// and, for a page's rows whose wait still waits, until that wait's page is written.
@@ -82,6 +97,8 @@ pub const ViewHeld = struct {
     /// A wait answered with this view's page holds it until it is released.
     owned: bool = false,
     job: AdminJob = undefined,
+    /// An audit entry's detail, which must stay put until the driver starts its write.
+    detail: [inactive_detail_size_max]u8 = undefined,
 
     pub fn free(held: *const ViewHeld) bool {
         assert(held.ended == null or held.tag != null);
@@ -93,6 +110,7 @@ pub const ViewHeld = struct {
 /// The audit actions of the admin pages' views.
 const leave_list_viewed = audit_type.Action.named("admin.leave_list.viewed");
 const availability_viewed = audit_type.Action.named("admin.availability.viewed");
+const inactive_viewed = audit_type.Action.named("admin.inactive.viewed");
 const user_viewed = audit_type.Action.named("admin.user.viewed");
 
 /// `/admin/`: the login at once when no session cookie names a session, or else the
@@ -108,6 +126,14 @@ pub fn startAdmin(self: anytype, index: u32, request: *const http_request.Reques
         // Answered only once the session and the permission are checked.
         readOverviewQuery(wait, query) catch {
             wait.query_invalid = true;
+        };
+    }
+    if (wait.admin_target == admin.inactive_page) {
+        const query = if (end < request.target.len) request.target[end + 1 ..] else "";
+        // Answered only once the session and the permission are checked.
+        wait.inactive_view = inactivity.parseView(query) catch view: {
+            wait.query_invalid = true;
+            break :view .{};
         };
     }
     if (wait.admin_target) |at| if (admin.pages[at].view) |kind| {
@@ -135,6 +161,15 @@ pub fn startAdminForm(self: anytype, index: u32, request: *const http_request.Re
     const at = (admin.find(admin.pages, request.target[0..end]) catch unreachable).?; // `match` found it.
     wait.admin_target = at;
     const kind = admin.pages[at].form.?;
+    if (kind == .checkin) {
+        wait.checkin_form = checkin.parseForm(body) catch form: {
+            wait.query_invalid = true;
+            break :form wait.checkin_form;
+        };
+        self.startUserLookup(index, request, now);
+        assert(wait.step == .looking_up or wait.step == .answered);
+        return;
+    }
     wait.group_form = group_forms.parseForm(kind, body) catch form: {
         wait.query_invalid = true;
         break :form wait.group_form;
@@ -188,8 +223,11 @@ pub fn submitView(self: anytype, index: u32, kind: ViewKind, now: u64) void {
     const held = &self.views[slot];
     const unix = self.unixNow(now);
     switch (kind) {
-        .audit => held.job = .{ .audit = .init(.{ .actor = wait.user, .action = actionOf(wait.admin_target.?), .subject = subjectOf(wait), .detail = "" }) },
+        // The detail stays in the slot until the driver starts the job.
+        .audit => held.job = .{ .audit = .init(.{ .actor = wait.user, .action = actionOf(wait.admin_target.?), .subject = subjectOf(wait), .detail = detailOf(wait, &held.detail) }) },
         .leave_list => held.job = .{ .leave_list = .init(unix) },
+        .inactive => held.job = .{ .inactive = .init(unix, wait.inactive_view) },
+        .checkin => held.job = .{ .checkin = .init(wait.user, unix, wait.checkin_form, self.settings.mail_daily_max) },
         .availability => {
             const week = weekFor(wait, unix) catch return self.finish(index, .unavailable);
             held.job = .{ .availability = .init(&week, wait.cell) };
@@ -245,7 +283,8 @@ pub fn onViewed(self: anytype, slot: usize, now: u64) void {
     switch (held.job) {
         .person => return onPerson(self, index, slot, ended_well, now),
         .change => return onChanged(self, index, slot, result),
-        .audit, .leave_list, .availability, .groups, .group, .requests, .users, .user => {},
+        .checkin => return onCheckin(self, index, slot, ended_well, now),
+        .audit, .leave_list, .availability, .inactive, .groups, .group, .requests, .users, .user => {},
     }
     if (!ended_well) {
         freeView(self, slot);
@@ -264,7 +303,7 @@ pub fn onViewed(self: anytype, slot: usize, now: u64) void {
         .requests => |*job| job.answered,
         .users => |*job| job.answered,
         .user => |*job| @intFromBool(job.found),
-        .audit, .leave_list, .availability, .person, .change => null,
+        .audit, .leave_list, .availability, .inactive, .checkin, .person, .change => null,
     };
     const whole = held.job == .group or held.job == .user;
     const past = if (answered) |rows| rows == 0 and (whole or wait.group_view.page > 0) else false;
@@ -283,6 +322,11 @@ pub fn startGroupForm(self: anytype, index: u32, now: u64) void {
     const wait = &self.waits[index];
     assert(wait.route == .admin_form and !wait.query_invalid);
     assert(admin.opens(admin.pages, wait.admin_target, wait.permissions));
+    if (admin.pages[wait.admin_target.?].form == .checkin) {
+        // With email off there are no buttons, and nothing to post them to.
+        if (self.settings.mail_daily_max == 0) return self.finish(index, .missing);
+        return submitView(self, index, .checkin, now);
+    }
     if (wait.group_form == .add) return submitView(self, index, .person, now);
     submitView(self, index, .change, now);
 }
@@ -336,6 +380,56 @@ pub fn onChanged(self: anytype, index: u32, slot: usize, result: pg_driver.JobEr
     self.finish(index, .see_admin);
 }
 
+/// A check-in job's end: after the read, or after one check-in, the next one, or the page
+/// that says how they went. A read that failed is a retry; a check-in that failed stops
+/// the rest, and the page says how far it got.
+pub fn onCheckin(self: anytype, index: u32, slot: usize, ended_well: bool, now: u64) void {
+    const wait = &self.waits[index];
+    const job = &self.views[slot].job.checkin;
+    assert(wait.route == .admin_form and wait.step == .viewing);
+    assert(job.leader == wait.user);
+    switch (job.phase) {
+        .read => {
+            if (!ended_well) {
+                freeView(self, slot);
+                return self.finish(index, .unavailable);
+            }
+            job.startQueueing();
+        },
+        .queue => if (!ended_well) job.record(.interrupted),
+    }
+    queueNext(self, index, slot, now);
+}
+
+/// Seals and queues the next check-in from the view in `slot`, or answers with the page
+/// once none is left to send.
+fn queueNext(self: anytype, index: u32, slot: usize, now: u64) void {
+    const wait = &self.waits[index];
+    const held = &self.views[slot];
+    const job = &held.job.checkin;
+    assert(job.phase == .queue and held.tag == null);
+    assert(wait.tag == 0);
+    const ready = if (self.token_keys) |keys|
+        checkin.sealNext(@TypeOf(self.*).Io, .{ .io = self.io, .keys = keys, .origin = self.settings.origin }, job)
+    else stop: {
+        job.record(.interrupted);
+        break :stop false;
+    };
+    if (ready) submit: {
+        const storage = self.storage orelse break :submit;
+        if (storage.stopping) break :submit;
+        const tag = self.nextTag(index);
+        storage.submitTimed(tag, job.queueExchange(), now, list_timeout_ns) catch break :submit;
+        held.tag = tag;
+        wait.tag = tag;
+        return;
+    }
+    if (!job.finished()) job.record(.interrupted);
+    held.owned = true;
+    wait.view = @intCast(slot);
+    self.finish(index, .admin_page);
+}
+
 /// Answers a groups form with the page that says why it changed nothing.
 pub fn notify(self: anytype, index: u32, notice: group_forms.Notice) void {
     const wait = &self.waits[index];
@@ -358,8 +452,9 @@ pub fn freeView(self: anytype, slot: usize) void {
 /// holds, with its headers, into the characters page's buffer: only one page is
 /// written at a time.
 pub fn adminPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
-    assert(wait.route == .admin and count.* == 1);
-    assert(admin.opens(admin.pages, wait.admin_target, wait.permissions));
+    // A check-in form is answered with the page that says how its check-ins went.
+    assert(wait.route == .admin or (wait.route == .admin_form and wait.view != null));
+    assert(count.* == 1 and admin.opens(admin.pages, wait.admin_target, wait.permissions));
     assert((wait.admin_target == null) == (wait.view == null));
     self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
     count.* = 2;
@@ -368,6 +463,8 @@ pub fn adminPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     const slot = wait.view orelse return admin.renderMenu(buffer, admin.pages, wait.permissions) catch unreachable;
     const written = switch (self.views[slot].job) {
         .leave_list => |*job| leave_list.render(buffer, job),
+        .inactive => |*job| inactivity.render(buffer, job, self.settings.mail_daily_max > 0),
+        .checkin => |*job| checkin.render(buffer, job),
         .availability => |*job| availability.render(buffer, job, .{
             .zone_name = if (wait.local_time and wait.account.timezone.len > 0) wait.account.timezone.slice() else null,
             .zone_missing = wait.local_time and wait.account.timezone.len == 0,
@@ -419,11 +516,28 @@ fn actionOf(target: u8) audit_type.Action {
         leave_list_viewed
     else if (target == admin.availability_page)
         availability_viewed
+    else if (target == admin.inactive_page)
+        inactive_viewed
     else
         user_viewed;
     assert(audit_type.actionValid(action.code));
-    assert(target == admin.leave_list_page or target == admin.availability_page or admin.pages[target].view == .user);
+    assert(target == admin.leave_list_page or target == admin.availability_page or target == admin.inactive_page or admin.pages[target].view == .user);
     return action;
+}
+
+/// Bytes of the longest "days=90 page=327".
+const inactive_detail_size_max: u32 = 32;
+
+comptime {
+    assert(std.fmt.count("days={d} page={d}", .{ std.math.maxInt(u16), inactivity.page_max }) <= inactive_detail_size_max);
+}
+
+/// A view's audit detail: the filter and page of who hasn't been seen, or nothing.
+fn detailOf(wait: *const Wait, out: *[inactive_detail_size_max]u8) []const u8 {
+    assert(wait.admin_target != null);
+    assert(wait.inactive_view.page <= inactivity.page_max);
+    if (wait.admin_target != admin.inactive_page) return "";
+    return std.fmt.bufPrint(out, "days={d} page={d}", .{ wait.inactive_view.days, wait.inactive_view.page }) catch unreachable;
 }
 
 /// The person a view's audit entry names: the one whose page it is, or none.
@@ -440,6 +554,7 @@ fn auditedView(target: u8) ViewKind {
     assert(target < admin.pages.len);
     if (target == admin.leave_list_page) return .leave_list;
     if (target == admin.availability_page) return .availability;
+    if (target == admin.inactive_page) return .inactive;
     assert(admin.pages[target].view == .user);
     return .user;
 }
@@ -461,6 +576,8 @@ comptime {
     // The admin pages are written into the characters page's buffer too.
     assert(leave_list.page_size_max <= characters_page_size_max);
     assert(availability.page_size_max <= characters_page_size_max);
+    assert(inactivity.page_size_max <= characters_page_size_max);
+    assert(checkin.page_size_max <= characters_page_size_max);
     // A person's page, every character and group at its longest, sizes the shared buffer,
     // and still fits one response.
     assert(user_pages.users_page_size_max <= characters_page_size_max);

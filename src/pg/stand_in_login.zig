@@ -134,6 +134,7 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .append_audit => "\x00\x01id" ++ column ++ int8,
         .list_leaves => "\x00\x06name" ++ column ++ text ++ "count" ++ column ++ int8 ++ "leave_start" ++ column ++ int8 ++
             "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text ++ "total" ++ column ++ int8,
+        .list_inactive => comptime describe(inactive_types),
         .list_availability => "\x00\x03timezone" ++ column ++ text ++ "availability" ++ column ++ text ++ "name" ++ column ++ text,
         .my_characters => comptime describe(my_list_types),
         .my_detail => comptime describe(my_detail_types),
@@ -161,6 +162,7 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .save_leave => try stand_in_account.saveLeave(self, store, out),
         .append_audit => try stand_in_account.appendAudit(self, store, out),
         .list_leaves => try stand_in_account.listLeaves(self, store, out),
+        .list_inactive => try stand_in_account.listInactive(self, store, out),
         .list_availability => try stand_in_account.listAvailability(self, store, out),
         else => unreachable,
     };
@@ -240,6 +242,8 @@ pub fn nameMain(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 
         if (row.user != user.id) return "23503";
         user.main = id;
     }
+    // The login's own statement sets the last login (migration 19), at the store's clock.
+    user.last_login = store.clock;
     // The main is one of the user's own characters: the two-column foreign key.
     if (user.main == 0) return null;
     const main = store.characterRow(user.main) orelse return null;
@@ -412,6 +416,9 @@ pub const my_detail_types = "28t22888";
 /// The column types of the setup checklist's read (src/users/setup.zig, whose tests check
 /// these against it).
 pub const setup_types = "tbb8t8";
+/// The column types of who hasn't been seen (src/admin/inactivity.zig, whose stand-in test
+/// checks these against it).
+pub const inactive_types = "tt8b888888b";
 /// The feature whose tick lets every part be read (src/esi/character_store.zig).
 pub const my_feature_id: u6 = 1;
 

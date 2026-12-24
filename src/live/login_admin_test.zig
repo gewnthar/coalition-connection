@@ -442,3 +442,195 @@ test "login: a person's page answers 503 when its entry can't be written, and re
 }
 
 // ---- The contact email and the privacy page ----------------------------------------------
+
+fn inactiveGet(comptime query: []const u8) []const u8 {
+    return "GET /admin/inactive" ++ query ++ " HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n";
+}
+
+test "login: who hasn't been seen writes its entry with the filter, then lists the longest unseen first" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const admin_user = try plantAdmin(&f);
+    f.world.users.userRow(admin_user).?.last_login = vectors.now;
+    const cee = try plantPerson(&f, 90000005, "Cee Dee");
+    f.world.users.userRow(cee).?.last_login = vectors.now - 45 * day;
+    const dee = try plantAway(&f, 90000006, "Dee Eff", -1, 3);
+    f.world.users.userRow(dee).?.last_login = vectors.now - 31 * day;
+    f.world.users.userRow(dee).?.features = 4;
+    // Never logged in since the time was recorded: first.
+    _ = try plantPerson(&f, 90000007, "Eve Gee");
+    const fay = try plantPerson(&f, 90000008, "Fay Hu");
+    f.world.users.userRow(fay).?.last_login = vectors.now - 29 * day;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, inactiveGet("")));
+    const page = body(&f);
+    const eve = "<tr><td>Eve Gee</td><td></td><td>not since this was recorded</td><td>not shared</td><td></td><td>none</td></tr>\n";
+    const cee_row = "<tr><td>Cee Dee</td><td></td><td>Wed 2025-10-22 05:46</td><td>not shared</td><td></td><td>none</td></tr>\n";
+    const dee_row = "<tr><td>Dee Eff</td><td></td><td>Wed 2025-11-05 05:46</td><td>not since this was recorded</td><td>Fri 2025-12-05 05:46 to Tue 2025-12-09 05:46</td><td>none</td></tr>\n";
+    try testing.expect(std.mem.find(u8, page, eve ++ cee_row ++ dee_row ++ "</table>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "Fay Hu") == null);
+    try testing.expect(std.mem.find(u8, page, "Ann Bee") == null);
+    try testing.expectEqualStrings("admin.inactive.viewed", lastAudit(&f));
+    try testing.expectEqualStrings("days=30 page=0", f.world.users.audit_detail[0..f.world.users.audit_detail_len]);
+    try testing.expectEqual(@as(u32, 1), f.world.users.audits);
+    // A shorter filter takes Fay in; a later page has nobody.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, inactiveGet("?days=14")));
+    try testing.expect(std.mem.find(u8, body(&f), "Fay Hu") != null);
+    try testing.expectEqualStrings("days=14 page=0", f.world.users.audit_detail[0..f.world.users.audit_detail_len]);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, inactiveGet("?days=90&page=1")));
+    try testing.expect(std.mem.find(u8, body(&f), "<p>Nobody on this page.</p>") != null);
+    try testing.expectEqualStrings("days=90 page=1", f.world.users.audit_detail[0..f.world.users.audit_detail_len]);
+    // A filter that isn't one of the four is refused, once the permission is checked.
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, inactiveGet("?days=7")));
+    try testing.expectEqual(@as(u32, 3), f.world.users.audits);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}
+
+test "login: who hasn't been seen needs its permission, and reads nothing without its entry" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    // No admin permission: refused before anything is written or read.
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, inactiveGet("")));
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, inactiveGet("?days=7")));
+    try testing.expectEqual(@as(u32, 0), f.world.users.audits);
+    try testing.expect(f.world.users.link(90000002, 1, "hashB", "Bob Cee"));
+    f.login.settings.first_admins = try admin.FirstAdmins.parse("90000002");
+    f.world.users.refuse_audit = true;
+    f.world.users.refuse_view = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, inactiveGet("")));
+    try testing.expect(f.world.users.refuse_view);
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, inactiveGet("")));
+    try testing.expect(!f.world.users.refuse_view);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}
+
+// ---- Check-ins -----------------------------------------------------------------------------
+
+const tokens = @import("../tokens/root.zig");
+const mail_message = @import("../mail/message.zig");
+
+/// Gives user `user` a confirmed address that opens with the fixture's keys, and their
+/// choice for messages from leadership.
+fn plantAddress(f: *Fixture, user: i64, text: []const u8, leadership: bool) !void {
+    var random: mail_message.TestRandom = .{};
+    var sealed: tokens.Sealed = undefined;
+    try tokens.seal.seal(mail_message.TestRandom, &random, &f.token_keys, .contact_address, @intCast(user), text, &sealed);
+    const row = for (&f.world.users.contacts) |*free| {
+        if (free.user == 0) break free;
+    } else return error.TestUnexpectedResult;
+    row.* = .{ .user = user, .leadership = leadership };
+    row.confirmed = .{ .version = sealed.version, .key_id = sealed.key_id, .nonce = sealed.nonce, .tag = sealed.tag, .len = sealed.len };
+    @memcpy(row.confirmed.?.ciphertext[0..sealed.len], sealed.ciphertextSlice());
+}
+
+fn checkinPost(comptime form_body: []const u8) []const u8 {
+    return groupPost(admin.inactivity.checkin_path, form_body);
+}
+
+test "login: a check-in goes to whoever can get one, once, and the page says how it went" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const leader = try plantAdmin(&f);
+    f.world.users.userRow(leader).?.last_login = vectors.now;
+    f.world.users.clock = vectors.now;
+    f.login.settings.mail_daily_max = 300;
+    const cee = try plantPerson(&f, 90000005, "Cee Dee");
+    f.world.users.userRow(cee).?.last_login = vectors.now - 45 * day;
+    try plantAddress(&f, cee, "cee@example.org", true);
+    // An address, but messages from leadership not ticked.
+    const dee = try plantPerson(&f, 90000006, "Dee Eff");
+    f.world.users.userRow(dee).?.last_login = vectors.now - 40 * day;
+    try plantAddress(&f, dee, "dee@example.org", false);
+    // On leave.
+    const eve = try plantAway(&f, 90000007, "Eve Gee", -1, 3);
+    try plantAddress(&f, eve, "eve@example.org", true);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, inactiveGet("")));
+    const list = body(&f);
+    var digits: [64]u8 = undefined;
+    try testing.expect(std.mem.find(u8, list, try std.fmt.bufPrint(&digits, "name=\"user\" value=\"{d}\"", .{cee})) != null);
+    try testing.expect(std.mem.find(u8, list, try std.fmt.bufPrint(&digits, "name=\"user\" value=\"{d}\"", .{dee})) == null);
+    try testing.expect(std.mem.find(u8, list, "<td>can&#39;t be emailed</td>") != null);
+    try testing.expect(std.mem.find(u8, list, "Send a check-in to everyone on this page who can get one") != null);
+    try testing.expect(std.mem.find(u8, list, "dee@example.org") == null and std.mem.find(u8, list, "cee@example.org") == null);
+    const audits = f.world.users.audits;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, checkinPost("days=30&page=0")));
+    try testing.expect(std.mem.find(u8, body(&f), "<p>Sent: 1.</p>\n") != null);
+    try testing.expectEqual(audits + 1, f.world.users.audits);
+    try testing.expectEqualStrings("admin.inactive.checkin", lastAudit(&f));
+    try testing.expectEqual(cee, f.world.users.audit_subject);
+    try testing.expectEqual(leader, f.world.users.audit_actor);
+    try testing.expectEqual(@as(?i64, vectors.now), f.world.users.userRow(cee).?.last_checkin);
+    try testing.expectEqual(@as(?i64, null), f.world.users.userRow(dee).?.last_checkin);
+    // The email went to Cee's own address, sealed as a check-in for Cee.
+    const mail = &f.world.users.last_mail;
+    try testing.expectEqual(@as(i16, 2), mail.kind);
+    const stored: tokens.seal.Stored = .{ .version = tokens.seal.version, .key_id = @intCast(mail.key_id), .nonce = &mail.nonce, .tag = &mail.tag, .ciphertext = mail.ciphertext[0..mail.len] };
+    var plain: [mail_message.size_max]u8 = undefined;
+    const opened = try mail_message.openMessage(&f.token_keys, stored, .checkin, @intCast(cee), &plain);
+    try testing.expectEqualStrings("cee@example.org", opened.recipient);
+    try testing.expect(std.mem.find(u8, opened.text, "checking in on Cee Dee, last seen there or in the game 45 days ago.") != null);
+    // Again for Cee alone: too soon, so nobody can get one, and nothing more is written.
+    var request: [512]u8 = undefined;
+    const one = try std.fmt.bufPrint(&digits, "days=30&page=0&user={d}", .{cee});
+    const text = try std.fmt.bufPrint(&request, "POST /admin/inactive/checkin HTTP/1.1\r\nHost: a\r\nOrigin: https://auth.example.org\r\n" ++
+        planted_cookie ++ "Content-Length: {d}\r\n\r\n{s}", .{ one.len, one });
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, text));
+    try testing.expect(std.mem.find(u8, body(&f), "<p>Nobody there can get a check-in now.</p>\n<p>Sent: 0.</p>\n") != null);
+    try testing.expectEqual(audits + 1, f.world.users.audits);
+    // A later page has nobody on it, so nobody there gets one.
+    f.world.users.userRow(cee).?.last_checkin = vectors.now - 15 * day;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, checkinPost("days=30&page=1")));
+    try testing.expect(std.mem.find(u8, body(&f), "<p>Sent: 0.</p>\n") != null);
+    try testing.expectEqual(audits + 1, f.world.users.audits);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}
+
+test "login: the leader's daily check-ins stop the rest, and with email off there are none" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const leader = try plantAdmin(&f);
+    f.world.users.userRow(leader).?.last_login = vectors.now;
+    f.world.users.clock = vectors.now;
+    f.login.settings.mail_daily_max = 300;
+    const cee = try plantPerson(&f, 90000005, "Cee Dee");
+    try plantAddress(&f, cee, "cee@example.org", true);
+    const dee = try plantPerson(&f, 90000006, "Dee Eff");
+    try plantAddress(&f, dee, "dee@example.org", true);
+    const row = f.world.users.userRow(leader).?;
+    row.checkins = 100;
+    row.checkins_day = @divFloor(vectors.now, day);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, checkinPost("days=14&page=0")));
+    try testing.expect(std.mem.find(u8, body(&f), "<p>Sent: 0.</p>\n<p>Stopped: you sent 100 check-ins today, the most a day.</p>\n<p>Not sent: 2.</p>\n") != null);
+    try testing.expectEqual(@as(?i64, null), f.world.users.userRow(cee).?.last_checkin);
+    // A new day.
+    row.checkins_day -= 1;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, checkinPost("days=14&page=0")));
+    try testing.expect(std.mem.find(u8, body(&f), "<p>Sent: 2.</p>\n") != null);
+    try testing.expectEqual(@as(u8, 2), row.checkins);
+    // A form this page never wrote is refused.
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, checkinPost("days=7&page=0")));
+    // Email off: no buttons, and the form isn't there.
+    f.login.settings.mail_daily_max = 0;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, inactiveGet("?days=14")));
+    try testing.expect(std.mem.find(u8, body(&f), "checkin") == null);
+    try testing.expectEqual(http_response.Status.not_found, try f.ask(2, checkinPost("days=14&page=0")));
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}
+
+test "login: a check-in needs the inactivity permission and the site's own origin" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    f.login.settings.mail_daily_max = 300;
+    const audits = f.world.users.audits;
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, checkinPost("days=30&page=0")));
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(1, "POST /admin/inactive/checkin HTTP/1.1\r\nHost: a\r\nOrigin: https://evil.example\r\n" ++
+        planted_cookie ++ "Content-Length: 14\r\n\r\ndays=30&page=0"));
+    try testing.expectEqual(audits, f.world.users.audits);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}

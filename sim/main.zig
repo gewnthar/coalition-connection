@@ -133,22 +133,23 @@ const pinned = struct {
     /// Added with the Postgres loop workload.
     const pg_loop: Pin = .{ .trace = 0x2d9cd44758b52031, .counts = 0x6c81265bbaa3fae7 };
     /// The ESI queue workload (sim/esi_queue.zig); moved when POST /universe/names joined
-    /// the routes it draws from.
-    const esi_queue: Pin = .{ .trace = 0x10edfc7b3a2171f0, .counts = 0x738469d6c2124ad0 };
+    /// the routes it draws from, and again when GET /characters/{id}/online did.
+    const esi_queue: Pin = .{ .trace = 0xd025333d7760b9ec, .counts = 0x0f068bbe0582084d };
     /// The ESI rate-limit workload (sim/esi_limits.zig); moved with the queue's.
-    const esi_limits: Pin = .{ .trace = 0x2ab17e922d0c2cf3, .counts = 0x4801e33a31cc1a85 };
+    const esi_limits: Pin = .{ .trace = 0xeae0497989b70157, .counts = 0x54b9cc051572d6c7 };
     /// The ESI paged-read workload (sim/esi_pages.zig).
     const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
     /// The affiliation sweep workload (sim/affiliation.zig).
     const affiliation: Pin = .{ .trace = 0x30fd5f53032d57f2, .counts = 0x4f7ff77790c603c5 };
     /// The key-rotation workload (sim/contact_keys.zig).
     const contact_keys: Pin = .{ .trace = 0x2f1aec51a81e5aea, .counts = 0xddc80424db85ee40 };
-    /// The scope-grant workload (sim/grants.zig).
-    const grants: Pin = .{ .trace = 0x2033390562de193a, .counts = 0x37fab2bff994f1f2 };
+    /// The scope-grant workload (sim/grants.zig); moved when Last time in game added a scope.
+    const grants: Pin = .{ .trace = 0x5bc850b9ea5888ba, .counts = 0xf21c02c5800bb45c };
     /// The name sweep workload (sim/names.zig).
     const names: Pin = .{ .trace = 0x1f2c1eac6f3da38f, .counts = 0xaaf7b16a0297ad42 };
-    /// The character read workload (sim/character_reads.zig).
-    const character_reads: Pin = .{ .trace = 0x883fc385b0fa9850, .counts = 0xe34417534cfd7577 };
+    /// The character read workload (sim/character_reads.zig); moved when the daily sweep of
+    /// last times in game joined it.
+    const character_reads: Pin = .{ .trace = 0x7c388777635086f6, .counts = 0x0fd0b48657a65bbc };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -750,6 +751,9 @@ fn runCharacterReads(seed: u64) SimError!void {
     });
     std.debug.print("sim: character_reads stored={d} guard_stopped={d} store_failures={d} unticks={d} removals={d} grants={d} partial={d} revokes={d} restarts={d} committed={d} calms={d}\n", .{
         r.stored, r.guard_stopped, r.store_failures, r.unticks, r.removals, r.grants, r.partial_grants, r.revokes, r.restarts, r.restarts_committed, r.calms_checked,
+    });
+    std.debug.print("sim: character_reads claims={d} claimed={d} online_stored={d} online_unticks={d} online_checked={d}\n", .{
+        r.claims, r.claimed, r.online_stored, r.online_unticks, r.online_checked,
     });
     try checkPinned(seed, "character_reads", "trace", r.trace, pinned.character_reads.trace);
     try checkPinned(seed, "character_reads", "counts", digest(r), pinned.character_reads.counts);

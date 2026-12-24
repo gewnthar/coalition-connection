@@ -23,7 +23,8 @@
 //!   The permissions a person holds, whether a page is open to them, and the menu's HTML.
 //!
 //!   The pages so far are the do-not-kick list (leave_list.zig) and the availability
-//!   overview (availability.zig), each viewed only after its audit entry is written, and
+//!   overview (availability.zig) and who hasn't been seen (inactivity.zig), each viewed only
+//!   after its audit entry is written, and
 //!   the groups pages (group_pages.zig) with their forms (group_forms.zig), whose changes
 //!   each write their own audit entry, and the users pages (user_pages.zig), which only
 //!   show; a person's page is viewed only after its audit entry naming them is written.
@@ -51,6 +52,7 @@ pub const Permission = enum(u8) {
     groups,
     leave_list,
     availability,
+    inactivity,
 };
 
 /// The permissions one person holds, as a set.
@@ -73,6 +75,8 @@ pub const Page = struct {
 /// The do-not-kick list (leave_list.zig) and the availability overview (availability.zig).
 pub const leave_list_path = "/admin/leave";
 pub const availability_path = "/admin/availability";
+/// Who hasn't been seen (inactivity.zig).
+pub const inactive_path = "/admin/inactive";
 
 /// Every admin page and form address, pages in menu order. Each must name its permission
 /// and sit under `path`: a form's address is checked as its page is, so deny by default
@@ -80,6 +84,7 @@ pub const availability_path = "/admin/availability";
 pub const pages: []const Page = &.{
     .{ .path = leave_list_path, .title = "Do-not-kick list", .permission = .leave_list },
     .{ .path = availability_path, .title = "Availability overview", .permission = .availability },
+    .{ .path = inactive_path, .title = "Who has not been seen", .permission = .inactivity },
     .{ .path = "/admin/groups", .title = "Groups", .permission = .groups, .view = .groups },
     .{ .path = "/admin/requests", .title = "Waiting requests to join groups", .permission = .groups, .view = .requests },
     .{ .path = "/admin/users", .title = "Users", .permission = .users, .view = .users },
@@ -90,14 +95,18 @@ pub const pages: []const Page = &.{
     .{ .path = "/admin/group/delete", .title = "Delete a group", .permission = .groups, .form = .delete, .menu = false },
     .{ .path = "/admin/group/member", .title = "Change the members of a group", .permission = .groups, .form = .member, .menu = false },
     .{ .path = "/admin/requests/decide", .title = "Decide a request to join", .permission = .groups, .form = .decide, .menu = false },
+    .{ .path = inactivity.checkin_path, .title = "Send check-ins", .permission = .inactivity, .form = .checkin, .menu = false },
 };
 
 /// The pages' places in `pages`, as `find` names them.
 pub const leave_list_page: u8 = 0;
 pub const availability_page: u8 = 1;
+pub const inactive_page: u8 = 2;
 
 pub const leave_list = @import("leave_list.zig");
 pub const availability = @import("availability.zig");
+pub const inactivity = @import("inactivity.zig");
+pub const checkin = @import("checkin.zig");
 pub const group_reads = @import("group_reads.zig");
 pub const group_forms = @import("group_forms.zig");
 pub const group_pages = @import("group_pages.zig");
@@ -107,6 +116,8 @@ pub const user_pages = @import("user_pages.zig");
 comptime {
     assert(std.mem.eql(u8, pages[leave_list_page].path, leave_list_path));
     assert(std.mem.eql(u8, pages[availability_page].path, availability_path));
+    assert(std.mem.eql(u8, pages[inactive_page].path, inactive_path));
+    assert(std.mem.eql(u8, inactivity.list_path, inactive_path));
     // Each form and each groups page has exactly one address, and none is in the menu but
     // the lists.
     for (std.enums.values(group_forms.FormKind)) |kind| {
@@ -349,6 +360,8 @@ const testing = std.testing;
 test {
     _ = leave_list;
     _ = availability;
+    _ = inactivity;
+    _ = checkin;
     _ = group_reads;
     _ = group_forms;
     _ = group_pages;
@@ -431,6 +444,21 @@ test "admin: each real page opens only with its own permission" {
     try testing.expect(!opens(pages, availability_page, only_leave));
     try testing.expect(opens(pages, availability_page, only_availability));
     try testing.expect(!opens(pages, leave_list_page, only_availability));
+    // Who hasn't been seen needs its own permission, and no other opens it.
+    var only_inactivity: Permissions = .empty;
+    only_inactivity.insert(.inactivity);
+    try testing.expect(opens(pages, inactive_page, only_inactivity));
+    try testing.expect(!opens(pages, inactive_page, only_leave));
+    try testing.expect(!opens(pages, leave_list_page, only_inactivity));
+    try testing.expect(opens(pages, inactive_page, .full));
+    // Its check-in form too: a form, never in the menu, and no other permission posts it.
+    const checkin_at = (try find(pages, inactivity.checkin_path)).?;
+    try testing.expect(isForm(checkin_at));
+    try testing.expect(opens(pages, checkin_at, only_inactivity));
+    try testing.expect(!opens(pages, checkin_at, only_leave));
+    var others: Permissions = .full;
+    others.remove(.inactivity);
+    try testing.expect(!opens(pages, checkin_at, others));
     try testing.expectEqual(@as(Target, availability_page), try find(pages, availability_path));
 }
 
@@ -509,7 +537,8 @@ test "admin: the groups pages are in the menu, their forms and the group's page 
         try testing.expect(!opens(pages, @intCast(at), others));
         forms_found += @intFromBool(isForm(@intCast(at)));
     }
-    try testing.expectEqual(@as(u32, std.enums.values(group_forms.FormKind).len), forms_found);
+    // Every form but the check-in form, which needs the inactivity permission.
+    try testing.expectEqual(@as(u32, std.enums.values(group_forms.FormKind).len - 1), forms_found);
     try testing.expectEqual(@as(Target, null), try find(pages, "/admin/"));
     try testing.expect(isForm((try find(pages, "/admin/requests/decide")).?));
     try testing.expect(!isForm((try find(pages, "/admin/group")).?));

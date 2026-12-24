@@ -34,8 +34,9 @@ const form = @import("../live/form.zig");
 const reads = @import("group_reads.zig");
 const user_reads = @import("user_reads.zig");
 
-/// The forms, one per address (admin/root.zig names them).
-pub const FormKind = enum(u8) { create, edit, delete, member, decide };
+/// The forms, one per address (admin/root.zig names them): the groups forms, and the
+/// check-in form of who hasn't been seen, which checkin.zig reads.
+pub const FormKind = enum(u8) { create, edit, delete, member, decide, checkin };
 
 /// The pages, one per address: the groups pages and the users pages (user_reads.zig).
 pub const ViewKind = enum(u8) { groups, group, requests, users, user };
@@ -94,6 +95,8 @@ pub fn parseForm(kind: FormKind, body: []const u8) FormError!Form {
             .group = try idField(body, "group"),
             .user = try idField(body, "user"),
         } },
+        // Not a groups form: checkin.zig reads it, and nothing here can.
+        .checkin => return error.FieldInvalid,
     };
     // A form names its group, but a create, which makes one.
     switch (result) {
