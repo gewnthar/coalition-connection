@@ -661,46 +661,34 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(capacity > 0 and capacity <= constants.connection_table_size_max);
             assert(settings.timeout_ns > 0 and settings.callback_path.len > 1);
             const gpa = startup.allocator();
-            const waits = try gpa.alloc(Wait, capacity);
+            const waits = try allocDefault(gpa, Wait, capacity);
             errdefer gpa.free(waits);
-            const exchanges = try gpa.alloc(Exchange, exchanges_max);
+            // Zeroed, so a buffer never used holds nothing either.
+            const exchanges = try allocDefault(gpa, Exchange, exchanges_max);
             errdefer gpa.free(exchanges);
-            const links = try gpa.alloc(Held, links_max);
+            const links = try allocDefault(gpa, Held, links_max);
             errdefer gpa.free(links);
-            const lists = try gpa.alloc(Listing, lists_max);
+            const lists = try allocDefault(gpa, Listing, lists_max);
             errdefer gpa.free(lists);
-            const choices = try gpa.alloc(Choice, choices_max);
+            const choices = try allocDefault(gpa, Choice, choices_max);
             errdefer gpa.free(choices);
-            const accounts = try gpa.alloc(AccountHeld, accounts_max);
+            const accounts = try allocDefault(gpa, AccountHeld, accounts_max);
             errdefer gpa.free(accounts);
-            const views = try gpa.alloc(ViewHeld, views_max);
+            const views = try allocDefault(gpa, ViewHeld, views_max);
             errdefer gpa.free(views);
-            const groupings = try gpa.alloc(GroupHeld, groupings_max);
+            const groupings = try allocDefault(gpa, GroupHeld, groupings_max);
             errdefer gpa.free(groupings);
-            const mines = try gpa.alloc(MineHeld, mines_max);
+            const mines = try allocDefault(gpa, MineHeld, mines_max);
             errdefer gpa.free(mines);
-            const contacts = try gpa.alloc(ContactHeld, contacts_max);
+            const contacts = try allocDefault(gpa, ContactHeld, contacts_max);
             errdefer gpa.free(contacts);
-            const setups = try gpa.alloc(SetupHeld, setups_max);
+            const setups = try allocDefault(gpa, SetupHeld, setups_max);
             errdefer gpa.free(setups);
             const characters_buffer = try gpa.alloc(u8, pages_buffer_size);
             errdefer gpa.free(characters_buffer);
-            const sent = try gpa.alloc(Sent, driver_type.commands_max);
+            const sent = try allocDefault(gpa, Sent, driver_type.commands_max);
             errdefer gpa.free(sent);
             const answered = try gpa.alloc(u16, capacity);
-            @memset(waits, .{});
-            @memset(sent, .{});
-            @memset(links, .{});
-            @memset(lists, .{});
-            @memset(choices, .{});
-            @memset(accounts, .{});
-            @memset(views, .{});
-            @memset(groupings, .{});
-            @memset(mines, .{});
-            @memset(contacts, .{});
-            @memset(setups, .{});
-            // Zeroed, so a buffer never used holds nothing either.
-            for (exchanges) |*exchange| exchange.* = .{};
             var result: Self = .{
                 .io = io_type,
                 .driver = driver,
@@ -727,6 +715,15 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             result.basic_len = token_endpoint.writeBasic(&result.basic, settings.sso.client_id, settings.client_secret);
             checkRedirect(&result.settings, &result.url_buffer);
             return result;
+        }
+
+        /// `count` entries of `T`, each set to its defaults in place, taken during startup.
+        fn allocDefault(gpa: std.mem.Allocator, comptime T: type, count: u32) error{OutOfMemory}![]T {
+            assert(count > 0);
+            const items = try gpa.alloc(T, count);
+            for (items) |*item| item.* = .{};
+            assert(items.len == count);
+            return items;
         }
 
         /// Checks that a redirect to EVE can be written with every scope the code knows:
