@@ -149,8 +149,8 @@ pub const login_links_max: u32 = 16;
 
 /// The login routes' copy of one link job: the checked character, its row, the user's
 /// main's name, the sealed refresh token it stores, and the query's state. Reason: they
-/// come to under 1152 bytes; src/live/login.zig checks it at compile time.
-pub const login_link_size_max: u32 = 1152;
+/// come to under 1216 bytes; src/live/login.zig checks it at compile time.
+pub const login_link_size_max: u32 = 1216;
 
 /// Character lists the login routes hold at once (src/live/login.zig): one per characters
 /// page being read from Postgres or written out, and, once the config names first admins,
@@ -456,6 +456,18 @@ pub const character_read_fast_gap_s: u32 = 60;
 /// Seconds between reads of a character's skills, skill queue or wallet, at the soonest.
 /// Reason: they change slowly, and ESI caches them for minutes.
 pub const character_read_slow_gap_s: u32 = 300;
+
+/// Seconds between two reads of a character's last time in game, at the soonest. Reason:
+/// the sweep reads it once a day; 20 hours lets a day's read come a little early.
+pub const character_online_gap_s: u32 = 20 * 3600;
+
+/// Read jobs the daily sweep of last times in game may run at once (src/esi/online_sweep.zig).
+/// Reason: at most 4 of the 16, so a pilot's own page always finds room.
+pub const online_sweep_jobs_max: u8 = 4;
+
+/// Seconds between the sweep's looks for characters whose last time in game is due.
+/// Reason: one indexed claim a minute is light and keeps a day's reads spread out.
+pub const online_sweep_interval_s: u32 = 60;
 
 /// Highest page number a paged ESI request may name. Reason: bounds the query string;
 /// the reads that page stay well below it.

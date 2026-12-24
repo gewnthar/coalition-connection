@@ -53,6 +53,7 @@ pub const Route = enum(u8) {
     wallet,
     wallet_journal,
     names,
+    online,
 
     pub fn info(route: Route) Info {
         return switch (route) {
@@ -64,6 +65,7 @@ pub const Route = enum(u8) {
             .wallet => character("/wallet", false),
             .wallet_journal => character("/wallet/journal", true),
             .names => .{ .method = .post, .before = "/universe/names", .after = "", .subject = .none, .token = false, .paged = false, .body = true },
+            .online => character("/online", false),
         };
     }
 };

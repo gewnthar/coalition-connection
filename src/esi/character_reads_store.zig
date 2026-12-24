@@ -166,6 +166,7 @@ fn startQuery(exchange: *Exchange, writer: *wire.Writer) Error!query.Query {
         .location => |l| return query.startExtended(writer, store.StoreLocation, &store.locationParameters(l.meta.character_id, l.meta.user_id, l.meta.etag, l.meta.expires, l.location)),
         .ship => |s| return query.startExtended(writer, store.StoreShip, &store.shipParameters(s.meta.character_id, s.meta.user_id, s.meta.etag, s.meta.expires, s.ship)),
         .wallet => |w| return query.startExtended(writer, store.StoreWallet, &store.walletParameters(w.meta.character_id, w.meta.user_id, w.meta.etag, w.meta.expires, w.cents)),
+        .online => |o| return query.startExtended(writer, store.StoreOnline, &store.onlineParameters(o.meta.character_id, o.meta.user_id, o.meta.etag, o.meta.expires, o.seen)),
         .unchanged => |u| return query.startExtended(writer, store.Unchanged, &store.unchangedParameters(u.character_id, u.part, u.expires)),
         .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.character_id, r.user_id, r.part)),
     }
@@ -249,8 +250,8 @@ const Run = struct {
 
 /// A RowDescription of binary columns of `types`.
 fn describe(backend: *Backend, types: []const query.Type) void {
-    var body: [2 + 32 * 19]u8 = undefined;
-    assert(types.len <= 32);
+    var body: [2 + 40 * 19]u8 = undefined;
+    assert(types.len <= 40);
     std.mem.writeInt(i16, body[0..2], @intCast(types.len), .big);
     var at: u32 = 2;
     for (types) |kind| {
@@ -306,14 +307,15 @@ test "character reads store: a plan decodes its row into the job's plan" {
     fields[4] = "ct";
     fields[5] = &numbers[0];
     fields[6] = &numbers[1];
-    fields[7] = "\x00";
+    std.mem.writeInt(i64, &numbers[2], 0, .big);
+    fields[7] = &numbers[2];
     for (0..parts.all.len) |index| fields[10 + 4 * index] = "\x00";
     dataRow(&backend, &fields);
     backend.end("SELECT 1\x00");
     try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try run.feed(&backend));
     try testing.expectEqual(@as(u32, 1), try run.done({}));
     try testing.expectEqual(@as(i64, 77), static.planned.stored_at_us);
-    try testing.expect(!static.planned.ticked);
+    try testing.expectEqual(@as(u64, 0), static.planned.ticked);
     try testing.expectEqualStrings("ct", static.planned.stored().ciphertext);
 }
 

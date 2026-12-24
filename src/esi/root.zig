@@ -47,6 +47,8 @@ pub const id_sweep = @import("id_sweep.zig");
 pub const names = @import("names.zig");
 pub const names_sweep = @import("names_sweep.zig");
 pub const names_store = @import("names_store.zig");
+pub const online = @import("online.zig");
+pub const online_sweep = @import("online_sweep.zig");
 pub const affiliation_store = @import("affiliation_store.zig");
 pub const character_parts = @import("character_parts.zig");
 pub const character_store = @import("character_store.zig");
@@ -71,6 +73,8 @@ test {
     _ = names;
     _ = names_sweep;
     _ = names_store;
+    _ = online;
+    _ = online_sweep;
     _ = affiliation_store;
     _ = character_parts;
     _ = character_store;

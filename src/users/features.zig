@@ -58,6 +58,12 @@ pub const all = [_]Feature{
             "esi-wallet.read_character_wallet.v1",
         }),
     },
+    .{
+        .id = 2,
+        .name = "Last time in game",
+        .reads = "When each character was last in the game. Leadership sees the latest time of all your characters, so nobody removes you by mistake.",
+        .scopes = scopeBits(&.{"esi-location.read_online.v1"}),
+    },
 };
 
 /// Every feature's bit.
@@ -242,22 +248,27 @@ const testing = std.testing;
 test "features: the table maps numbers to scopes, and unknown numbers are refused" {
     const mine = try byId(1);
     try testing.expectEqualStrings("My characters", mine.name);
-    try testing.expectEqual(scopes.known, mine.scopes);
+    try testing.expectEqual(@as(scopes.Mask, 31), mine.scopes);
+    const online = try byId(2);
+    try testing.expectEqualStrings("Last time in game", online.name);
+    try testing.expectEqual(@as(scopes.Mask, 32), online.scopes);
+    try testing.expectEqual(scopes.known, mine.scopes | online.scopes);
     try testing.expectError(error.FeatureUnknown, byId(0));
     try testing.expectError(error.FeatureUnknown, byId(all.len + 1));
     try testing.expectEqual(@as(Set, 0b10), try setOf(2));
     try testing.expectEqual(@as(Set, 0), try setOf(0));
     try testing.expectError(error.FeatureUnknown, setOf(1));
-    try testing.expectError(error.FeatureUnknown, setOf(4));
+    try testing.expectEqual(@as(Set, 0b110), try setOf(6));
+    try testing.expectError(error.FeatureUnknown, setOf(8));
     try testing.expectError(error.FeatureUnknown, setOf(-2));
 }
 
 test "features: the statements log each change, and a set's parameters are checked" {
-    try testing.expect(std.mem.find(u8, SetFeatures.text, "CASE feature WHEN 1 THEN 'My characters' ELSE") != null);
+    try testing.expect(std.mem.find(u8, SetFeatures.text, "CASE feature WHEN 1 THEN 'My characters' WHEN 2 THEN 'Last time in game' ELSE") != null);
     try testing.expect(std.mem.find(u8, SetFeatures.text, "'feature.chosen'") != null);
     try testing.expect(std.mem.find(u8, SetFeatures.text, "'feature.dropped'") != null);
     try testing.expect(std.mem.find(u8, RemoveAccess.text, "'access.removed'") != null);
-    try testing.expect(std.mem.find(u8, RemoveAccess.text, "CASE WHEN scopes & 31 = 31 THEN 'My characters' END") != null);
+    try testing.expect(std.mem.find(u8, RemoveAccess.text, "CASE WHEN scopes & 31 = 31 THEN 'My characters' END, CASE WHEN scopes & 32 = 32 THEN 'Last time in game' END") != null);
     try testing.expect(std.mem.find(u8, SetFeatures.text, "ELSE 'feature ' || feature END") != null);
     const parameters = try setParameters(4, known);
     try testing.expectEqual(@as(i64, 4), parameters[0].?.int8);
@@ -270,11 +281,13 @@ test "features: a set's scopes, what a token covers, and the names logged" {
     try testing.expectEqual(@as(scopes.Mask, 0), scopesFor(0));
     try testing.expectEqual(scopes.known, scopesFor(known));
     try testing.expectEqual(known, covered(known, scopes.known));
-    // One scope short covers nothing.
-    try testing.expectEqual(@as(Set, 0), covered(known, scopes.known & ~@as(scopes.Mask, 1)));
+    // One scope short covers nothing of its feature, and the other feature still counts.
+    try testing.expectEqual(@as(Set, 0b100), covered(known, scopes.known & ~@as(scopes.Mask, 1)));
+    try testing.expectEqual(@as(Set, 0b10), covered(known, 31));
     try testing.expectEqual(@as(Set, 0), covered(0, scopes.known));
     var buffer: [names_text_size_max]u8 = undefined;
-    try testing.expectEqualStrings("My characters", try namesText(known, &buffer));
+    try testing.expectEqualStrings("My characters, Last time in game", try namesText(known, &buffer));
+    try testing.expectEqualStrings("Last time in game", try namesText(0b100, &buffer));
     try testing.expectEqualStrings("", try namesText(0, &buffer));
     try testing.expectError(error.NoSpaceLeft, namesText(known, buffer[0..3]));
 }

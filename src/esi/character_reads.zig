@@ -19,6 +19,11 @@
 //!   whether waiting or running. A full queue is refused at once. Nothing is held across a
 //!   restart: what was due stays due.
 //!
+//!   A pilot's job reads My characters' parts. The daily sweep of last times in game
+//!   (src/esi/online_sweep.zig) starts jobs of its own that read only that part, in the
+//!   background lane: they never wait, and at most `sweep_max` run at once, so a pilot's
+//!   own page always finds room.
+//!
 //! Generic over the store (`submit(*Store, slot: u8, Job, now: u64) error{Busy}!void`, its
 //! result handed back through `onStored`), the refresher (src/tokens/refresh.zig's
 //! `start`, `finish`, `result` and `release`, its pool results handed back through
@@ -50,6 +55,7 @@ const store = @import("character_store.zig");
 
 pub const running_max = constants.character_reads_running_max;
 pub const waiting_max = constants.character_reads_waiting_max;
+pub const sweep_max = constants.online_sweep_jobs_max;
 
 const Part = parts.Part;
 const Planned = store.Planned;
@@ -66,6 +72,8 @@ comptime {
     assert(waiting_max <= std.math.maxInt(u16));
     assert((esi_tag_base & queue.tag_marker) == 0 and (refresh_tag_base & queue.tag_marker) == 0);
     assert(esi_tag_base + running_max <= refresh_tag_base);
+    assert(sweep_max > 0 and sweep_max < running_max);
+    assert(parts.all.len <= 8); // One bit a part in `Slot.due`.
 }
 
 pub fn esiTag(slot: u8) u64 {
@@ -106,6 +114,7 @@ pub const Job = union(enum) {
     location: struct { meta: Meta, location: parts.Location },
     ship: struct { meta: Meta, ship: *const parts.Ship },
     wallet: struct { meta: Meta, cents: i64 },
+    online: struct { meta: Meta, seen: ?i64 },
     unchanged: struct { character_id: u32, part: Part, expires: i64 },
     refused: struct { character_id: u32, user_id: u64, part: Part },
 };
@@ -139,6 +148,9 @@ pub const Counts = struct {
     already: u64 = 0,
     refused_full: u64 = 0,
     started: u64 = 0,
+    /// Jobs the sweep started, and those it asked for that couldn't start.
+    sweep_started: u64 = 0,
+    sweep_refused: u64 = 0,
     ended: [@typeInfo(Outcome).@"enum".field_names.len]u64 = @splat(0),
     asked: [parts.all.len]u64 = @splat(0),
     stored: [parts.all.len]u64 = @splat(0),
@@ -165,6 +177,8 @@ const Slot = struct {
     submitted: bool = false,
     character_id: u32 = 0,
     user_id: u64 = 0,
+    /// The sweep started this job: it reads only last time in game.
+    sweep: bool = false,
     /// Parts wanted and due, one bit per part, as planned.
     due: u8 = 0,
     /// The part asked for or being stored.
@@ -228,6 +242,53 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             self.waiting_len += 1;
             assert(self.holds(character_id));
             return .queued;
+        }
+
+        /// Starts a sweep's job for `character_id` of person `user_id` in a free slot, unless
+        /// one is waiting or running for it already, `sweep_max` sweep jobs run, or no slot
+        /// is free: a sweep's job never waits.
+        pub fn requestSweep(self: *Self, character_id: u32, user_id: u64, now: u64, wall: i64) error{ Busy, CharacterIdInvalid, UserIdInvalid }!void {
+            assert(self.sweeping() <= sweep_max);
+            if (character_id == 0 or character_id > route.id_max) return error.CharacterIdInvalid;
+            if (user_id == 0 or user_id > std.math.maxInt(i64)) return error.UserIdInvalid;
+            const index = self.sweepSlot(character_id) orelse {
+                self.counts.sweep_refused += 1;
+                return error.Busy;
+            };
+            self.slots[index] = .{ .phase = .plan, .character_id = character_id, .user_id = user_id, .sweep = true };
+            self.counts.started += 1;
+            self.counts.sweep_started += 1;
+            self.advance(index, now, wall);
+            assert(self.sweeping() <= sweep_max);
+        }
+
+        /// A free slot for a sweep's job, or null when it may not start now.
+        fn sweepSlot(self: *const Self, character_id: u32) ?u8 {
+            assert(character_id > 0);
+            if (self.sweeping() >= sweep_max or self.holds(character_id)) return null;
+            // Waiting pilots' jobs come first: a slot goes to the sweep only when none waits.
+            if (self.waiting_len > 0) return null;
+            for (&self.slots, 0..) |*slot, index| {
+                if (slot.phase == .free) return @intCast(index);
+            }
+            return null;
+        }
+
+        /// How many sweep jobs could start now: none while a pilot's job waits.
+        pub fn sweepRoom(self: *const Self) u32 {
+            const sweeps = self.sweeping();
+            assert(sweeps <= sweep_max);
+            if (self.waiting_len > 0) return 0;
+            const free = running_max - self.running();
+            return @min(sweep_max - sweeps, free);
+        }
+
+        /// Sweep jobs running.
+        pub fn sweeping(self: *const Self) u32 {
+            var count: u32 = 0;
+            for (&self.slots) |*slot| count += @intFromBool(slot.phase != .free and slot.sweep);
+            assert(count <= running_max);
+            return count;
         }
 
         /// Whether a job for the character is waiting or running.
@@ -365,7 +426,10 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             var due: u8 = 0;
             for (parts.all) |part| {
                 const row = &slot.planned.parts[@backingInt(part)];
-                if (parts.wanted(part, slot.planned.ticked, slot.planned.scopes) and parts.due(part, row.stored, wall)) {
+                // A sweep's job reads only last time in game; a pilot's, only the rest.
+                if ((part == .online) != slot.sweep) continue;
+                const ticked = slot.planned.ticked & (@as(u64, 1) << part.feature()) != 0;
+                if (parts.wanted(part, ticked, slot.planned.scopes) and parts.due(part, row.stored, wall)) {
                     due |= @as(u8, 1) << @intCast(@backingInt(part));
                 }
             }
@@ -417,7 +481,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             const row = &slot.planned.parts[at];
             const esi_request: queue.Request = .{
                 .tag = esiTag(index),
-                .lane = .live,
+                .lane = if (slot.sweep) .background else .live,
                 .params = .{ .route = part.routeOf(), .subject = slot.character_id, .token = slot.access[0..slot.access_len], .etag = row.etagSlice() },
                 .stored = .{ .expires = if (row.stored.read_at == null) 0 else row.stored.expires_at, .wall = wall },
             };
@@ -487,10 +551,10 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 } else |_| {}
             }
             const meta: Meta = .{ .character_id = id, .user_id = slot.user_id, .etag = if (slot.etag_len == 0) null else slot.etag[0..slot.etag_len], .expires = expires };
-            return parse(slot, part, meta, response.body) catch null;
+            return parse(slot, part, meta, response.body, wall) catch null;
         }
 
-        fn parse(slot: *Slot, part: Part, meta: Meta, body: []const u8) parts.ParseError!Job {
+        fn parse(slot: *Slot, part: Part, meta: Meta, body: []const u8, wall: i64) parts.ParseError!Job {
             assert(meta.character_id == slot.character_id);
             assert(slot.phase == .ask);
             switch (part) {
@@ -511,6 +575,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                     return .{ .ship = .{ .meta = meta, .ship = &slot.data.ship } };
                 },
                 .wallet => return .{ .wallet = .{ .meta = meta, .cents = try parts.parseWallet(body) } },
+                .online => return .{ .online = .{ .meta = meta, .seen = (try parts.parseOnline(body)).seenAt(wall) } },
             }
         }
 
@@ -526,6 +591,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             slot.phase = .free;
             slot.character_id = 0;
             slot.user_id = 0;
+            slot.sweep = false;
             assert(self.running() < running_max);
         }
 
@@ -534,10 +600,12 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             var ended: u64 = 0;
             for (self.counts.ended) |count| ended += count;
             assert(ended + self.running() == self.counts.started);
-            assert(self.counts.started + self.waiting_len + self.counts.already + self.counts.refused_full == self.counts.requested);
+            assert(self.sweeping() <= sweep_max);
+            assert(self.counts.sweep_started <= self.counts.started);
+            assert(self.counts.started - self.counts.sweep_started + self.waiting_len + self.counts.already + self.counts.refused_full == self.counts.requested);
             for (&self.slots, 0..) |*slot, at| {
                 if (slot.phase == .free) {
-                    assert(slot.access_len == 0 and !slot.submitted);
+                    assert(slot.access_len == 0 and !slot.submitted and !slot.sweep);
                     assert(std.mem.allEqual(u8, &slot.access, 0));
                     continue;
                 }

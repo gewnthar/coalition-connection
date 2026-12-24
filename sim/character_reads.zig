@@ -10,6 +10,12 @@
 //! while jobs run. ESI's answers change, so ETags bring 304s, and now and then ESI refuses
 //! a part with a 403.
 //!
+//! Beside them runs the real daily sweep of last times in game
+//! (src/esi/online_sweep.zig), whose claims the model answers by the rules of
+//! src/esi/online.zig: a due row for each character with a token whose person ticked
+//! Last time in game, added and deleted as the triggers do, and moved a day on when
+//! claimed. Pilots tick and untick that feature too, also while a sweep's job runs.
+//!
 //! The run alternates storms and calms. In a storm ESI answers 503s and loses answers, SSO
 //! fails refreshes, Postgres fails jobs, and the process restarts now and then (jobs, the
 //! queue and the refresher start over; a store job out may or may not have been
@@ -17,12 +23,16 @@
 //!
 //! Checked as the run goes:
 //!   - every request is for a part its job's plan found ticked, granted and due, under
-//!     that character's own access token;
+//!     that character's own access token; a sweep's job asks only for last time in game,
+//!     a pilot's never;
 //!   - nothing is asked for before its Expires and its gap, and never once refused;
 //!   - no ETag outlives its rows, and nothing is stored for a character without its token
 //!     and its tick;
 //!   - in a calm, a read asked for every character reads every part that was wanted and
 //!     due at the calm's start, within a bound;
+//!   - in a calm, a character the sweep claimed while its last time in game was wanted
+//!     and due has it read by the calm's end (two people tick the feature as each calm
+//!     starts, since a character read once is not due again for 20 hours);
 //!   - the jobs' and the queue's own counts agree every tick.
 //!
 //! Each event folds into a trace hash, and the workload runs twice per seed: both runs
@@ -62,12 +72,19 @@ const store_ticks_max: u32 = 2;
 const lost_ticks: u32 = queue.live_deadline_ns / tick_ns + 5;
 const parts_count: u32 = parts.all.len;
 const all_scopes: u8 = (1 << parts_count) - 1;
+/// Last time in game's index among the parts.
+const online_part: u32 = @backingInt(parts.Part.online);
+/// A calm's claims are checked this long after it began. Reason: the pilots' reads end
+/// within `calm_check_ticks`, then a claim a minute takes up to four characters.
+const calm_online_ticks: u32 = calm_ticks - calm_settle_ticks - 1;
 
 comptime {
     assert(calm_settle_ticks + calm_check_ticks < calm_ticks);
     assert(calm_settle_ticks > lost_ticks + 10 * (reply_ticks_max + store_ticks_max + 2));
     assert(id_base + characters_max <= parts.id_max);
     assert(characters_max % users_max == 0);
+    assert(online_part == parts_count - 1);
+    assert(calm_check_ticks < calm_online_ticks);
 }
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -96,6 +113,11 @@ pub const Counts = struct {
     restarts: u64 = 0,
     restarts_committed: u64 = 0,
     calms_checked: u64 = 0,
+    online_unticks: u64 = 0,
+    claims: u64 = 0,
+    claimed: u64 = 0,
+    online_stored: u64 = 0,
+    online_checked: u64 = 0,
     trace: u64 = fnv_offset,
 };
 
@@ -115,6 +137,9 @@ const Character = struct {
 
 /// What a job's plan found, kept by slot for the checks.
 const Snapshot = struct { character: u32 = 0, due: u8 = 0, live: bool = false };
+
+/// Who started a character's job: a pilot's request or the sweep.
+const Kind = enum(u8) { pilot, sweep };
 
 const Pending = struct { tag: u64, request: tls.Request, ready: u32, lost: bool };
 
@@ -198,6 +223,22 @@ const Store = struct {
     }
 };
 
+/// Plays the claim's store: the same calls as src/esi/online_sweep.zig's `Store`.
+const OnlineStore = struct {
+    world: *World,
+    out: ?*[esi.online_sweep.claim_max]esi.online.Claimed = null,
+    limit: u8 = 0,
+    ready: u32 = 0,
+
+    pub fn submit(s: *OnlineStore, out: *[esi.online_sweep.claim_max]esi.online.Claimed, limit: u8, now: u64) error{Busy}!void {
+        assert(now == s.world.now());
+        assert(limit >= 1 and limit <= esi.online_sweep.claim_max);
+        if (s.out != null) return error.Busy;
+        if (s.world.phase == .storm and s.world.chance(5)) return error.Busy;
+        s.* = .{ .world = s.world, .out = out, .limit = limit, .ready = s.world.tick + 1 + s.world.draw(store_ticks_max) };
+    }
+};
+
 const Phase = enum { storm, calm };
 
 const World = struct {
@@ -208,6 +249,15 @@ const World = struct {
     stamps: i64,
     characters: [characters_max]Character,
     ticked: [users_max]bool,
+    /// Each person's tick of Last time in game.
+    ticked_online: [users_max]bool,
+    /// Each character's character_online row: when it is due, or null with none.
+    due_at: [characters_max]?i64,
+    /// Who started each character's job, and whether its last time in game was wanted and
+    /// due when the sweep claimed it in a calm.
+    kind: [characters_max]Kind,
+    claim_due: [characters_max]bool,
+    claimed_at: [characters_max]?i64,
     /// Each character's last plan: one job a character runs at a time.
     snapshots: [characters_max]Snapshot,
     /// What was wanted and due for each character at a calm's start.
@@ -248,26 +298,47 @@ const World = struct {
         return index % users_max + 1;
     }
 
-    /// What the triggers delete: every row read for the character.
+    /// What the triggers delete when the character or its token goes: every row read for
+    /// it, and its due row.
     fn forget(w: *World, index: u32) void {
         const c = &w.characters[index];
         c.rows = @splat(null);
         c.data = @splat(false);
+        w.due_at[index] = null;
     }
 
-    fn guard(w: *const World, index: u32) bool {
+    /// What an untick deletes: My characters' rows, or last time in game and its due row.
+    fn forgetFeature(w: *World, index: u32, online: bool) void {
         const c = &w.characters[index];
-        return c.linked and c.token and w.ticked[userOf(index) - 1];
+        for (0..parts_count) |p| {
+            if ((p == online_part) != online) continue;
+            c.rows[p] = null;
+            c.data[p] = false;
+        }
+        if (online) w.due_at[index] = null;
     }
 
-    /// Parts wanted and due at `wall`, by the rules, worked out here on their own.
-    fn wantedDue(w: *const World, index: u32, at: i64) u8 {
+    fn tickedFor(w: *const World, index: u32, p: usize) bool {
+        const user = userOf(index) - 1;
+        return if (p == online_part) w.ticked_online[user] else w.ticked[user];
+    }
+
+    /// The store's guard for part `p`: the token, and the tick of the part's feature.
+    fn guard(w: *const World, index: u32, p: usize) bool {
         const c = &w.characters[index];
-        if (!c.linked or !c.token or !w.ticked[userOf(index) - 1]) return 0;
+        return c.linked and c.token and w.tickedFor(index, p);
+    }
+
+    /// Parts wanted and due at `wall` for a job of `kind`, by the rules, worked out here
+    /// on their own.
+    fn wantedDue(w: *const World, index: u32, at: i64, kind: Kind) u8 {
+        const c = &w.characters[index];
+        if (!c.linked or !c.token) return 0;
         var due: u8 = 0;
         for (0..parts_count) |p| {
+            if ((p == online_part) != (kind == .sweep) or !w.tickedFor(index, p)) continue;
             if (c.scopes & (@as(u8, 1) << @intCast(p)) == 0) continue;
-            const gap: i64 = if (p == 2 or p == 3) 60 else 300;
+            const gap: i64 = if (p == online_part) 72_000 else if (p == 2 or p == 3) 60 else 300;
             const ok = if (c.rows[p]) |row| !row.refused and at >= row.expires_at and at >= row.read_at + gap else true;
             if (ok) due |= @as(u8, 1) << @intCast(p);
         }
@@ -294,9 +365,11 @@ const World = struct {
             for (0..parts_count) |p| {
                 const row = c.rows[p] orelse continue;
                 if (row.etag != 0 and !c.data[p]) w.fail("{d} part {d}: an ETag without rows", .{ id_base + index, p });
-                if (c.data[p] and !w.guard(@intCast(index))) w.fail("{d} part {d}: rows without token or tick", .{ id_base + index, p });
+                if (c.data[p] and !w.guard(@intCast(index), p)) w.fail("{d} part {d}: rows without token or tick", .{ id_base + index, p });
                 if (c.data[p] and c.scopes & (@as(u8, 1) << @intCast(p)) == 0) w.fail("{d} part {d}: rows its token doesn't grant", .{ id_base + index, p });
             }
+            // A due row only while the token and the tick are there.
+            if (w.due_at[index] != null and !w.guard(@intCast(index), online_part)) w.fail("{d}: a due row without token or tick", .{id_base + index});
         }
     }
 };
@@ -324,6 +397,8 @@ const Workload = struct {
     buffers: [queue.out_max]queue.Buffers,
     q: queue.Queue(Pool),
     jobs: reads.Reads(Store, Refresher, queue.Queue(Pool)),
+    online_store: OnlineStore,
+    sweep: esi.online_sweep.Sweep(OnlineStore, reads.Reads(Store, Refresher, queue.Queue(Pool))),
 };
 
 fn start(wl: *Workload) void {
@@ -333,6 +408,8 @@ fn start(wl: *Workload) void {
     wl.q.init(&wl.pool, &wl.buffers);
     for (parts.all) |part| wl.q.limits.assumeNoBucket(part.routeOf());
     wl.jobs.init(&wl.store, &wl.refresher, &wl.q);
+    wl.online_store = .{ .world = &wl.world };
+    wl.sweep.init(&wl.online_store, &wl.jobs, wl.world.now());
 }
 
 fn restart(wl: *Workload) void {
@@ -344,6 +421,8 @@ fn restart(wl: *Workload) void {
             _ = apply(w, slot.job.?);
         }
     }
+    // A claim out may or may not have been committed: either way its rows moved a day on.
+    if (wl.online_store.out != null and w.chance(50)) _ = claim(w, wl.online_store.out.?, wl.online_store.limit);
     start(wl);
     w.fold(0x5e57);
 }
@@ -354,6 +433,7 @@ fn bodyOf(part: u32, version: u32, out: []u8) []const u8 {
         1 => std.fmt.bufPrint(out, "[{{\"queue_position\":0,\"skill_id\":3300,\"finished_level\":{d},\"start_date\":\"2026-12-24T03:57:00Z\",\"finish_date\":\"2027-01-0{d}T00:00:00Z\"}},{{\"queue_position\":1,\"skill_id\":3301,\"finished_level\":1}}]", .{ version % 6, 1 + version % 9 }),
         2 => std.fmt.bufPrint(out, "{{\"solar_system_id\":{d}}}", .{30000000 + version}),
         3 => std.fmt.bufPrint(out, "{{\"ship_type_id\":{d},\"ship_name\":\"S{d}\"}}", .{ 600 + version, version }),
+        online_part => std.fmt.bufPrint(out, "{{\"online\":{s},\"last_logout\":\"2026-12-2{d}T12:30:00Z\"}}", .{ if (version % 2 == 0) "true" else "false", version % 10 }),
         else => std.fmt.bufPrint(out, "{d}.{d:0>2}", .{ version, version % 100 }),
     } catch unreachable;
 }
@@ -438,7 +518,9 @@ fn apply(w: *World, job: reads.Job) u32 {
             const index = plan.character_id - id_base;
             const c = &w.characters[index];
             if (!c.linked or !c.token or World.userOf(index) != plan.user_id) return 0;
-            plan.out.* = .{ .version = 1, .ciphertext_len = 1, .stored_at_us = c.stamp, .scopes = c.scopes, .ticked = w.ticked[World.userOf(index) - 1] };
+            const user = World.userOf(index) - 1;
+            const ticked: u64 = (@as(u64, @intFromBool(w.ticked[user])) << 1) | (@as(u64, @intFromBool(w.ticked_online[user])) << 2);
+            plan.out.* = .{ .version = 1, .ciphertext_len = 1, .stored_at_us = c.stamp, .scopes = c.scopes, .ticked = ticked };
             for (0..parts_count) |p| {
                 const row = c.rows[p] orelse continue;
                 const out = &plan.out.parts[p];
@@ -471,17 +553,18 @@ fn apply(w: *World, job: reads.Job) u32 {
         .refused => |r| {
             const c = &w.characters[r.character_id - id_base];
             const p = @backingInt(r.part);
-            if (!w.guard(r.character_id - id_base) or World.userOf(r.character_id - id_base) != r.user_id) return 0;
+            if (!w.guard(r.character_id - id_base, p) or World.userOf(r.character_id - id_base) != r.user_id) return 0;
             if (c.scopes & (@as(u8, 1) << @intCast(p)) == 0) return 0;
             if (c.rows[p]) |*row| row.refused = true else c.rows[p] = .{ .read_at = w.wall(), .expires_at = w.wall(), .refused = true, .etag = 0 };
             return 1;
         },
-        inline .skills, .queue, .location, .ship, .wallet => |stored, tag| {
+        inline .skills, .queue, .location, .ship, .wallet, .online => |stored, tag| {
             const meta = stored.meta;
             const index = meta.character_id - id_base;
             const p: u32 = @backingInt(@field(parts.Part, if (tag == .queue) "skillqueue" else @tagName(tag)));
             // The guard: token, tick, the same person, and the part's scope still granted.
-            if (!w.guard(index) or World.userOf(index) != meta.user_id) return 0;
+            if (!w.guard(index, p) or World.userOf(index) != meta.user_id) return 0;
+            if (tag == .online) w.counts.online_stored += 1;
             if (w.characters[index].scopes & (@as(u8, 1) << @intCast(p)) == 0) return 0;
             const etag: u32 = if (meta.etag) |text| std.fmt.parseInt(u32, text[2 .. text.len - 1], 10) catch unreachable else 0;
             w.characters[index].rows[p] = .{ .read_at = w.wall(), .expires_at = meta.expires, .refused = false, .etag = etag };
@@ -502,7 +585,10 @@ fn finishJobs(wl: *Workload) void {
             wl.jobs.onStored(@intCast(index), error.StoreFailed, w.now(), w.wall());
             continue;
         }
-        if (job == .plan) w.snapshots[job.plan.character_id - id_base] = .{ .character = job.plan.character_id - id_base, .due = w.wantedDue(job.plan.character_id - id_base, w.wall()), .live = true };
+        if (job == .plan) {
+            const at = job.plan.character_id - id_base;
+            w.snapshots[at] = .{ .character = at, .due = w.wantedDue(at, w.wall(), w.kind[at]), .live = true };
+        }
         const rows = apply(w, job);
         switch (job) {
             .plan, .refreshed, .forget => {},
@@ -528,10 +614,11 @@ fn worldEvents(wl: *Workload) void {
             const user = w.draw(users_max);
             if (w.ticked[user]) {
                 w.counts.unticks += 1;
-                for (0..characters_max) |i| if (World.userOf(@intCast(i)) == user + 1) w.forget(@intCast(i));
+                for (0..characters_max) |i| if (World.userOf(@intCast(i)) == user + 1) w.forgetFeature(@intCast(i), false);
             }
             w.ticked[user] = !w.ticked[user];
         },
+        5 => tickOnline(w, w.draw(users_max)),
         1 => if (c.linked) {
             w.counts.removals += 1;
             c.linked = false;
@@ -560,10 +647,73 @@ fn grant(w: *World, index: u32) void {
     if (scopes != all_scopes) w.counts.partial_grants += 1;
     w.stamps += 1;
     c.* = .{ .token = true, .scopes = scopes, .stamp = w.stamps, .rows = c.rows, .data = c.data, .version = c.version };
-    // A new grant clears refused marks.
+    // A new grant clears refused marks, and makes the due row due at once.
     for (&c.rows) |*row| if (row.*) |*r| {
         r.refused = false;
     };
+    if (w.ticked_online[World.userOf(index) - 1]) w.due_at[index] = @min(w.due_at[index] orelse w.wall(), w.wall());
+}
+
+/// A person ticks or unticks Last time in game: a due row for each of their characters
+/// with a token, or every row of it gone.
+fn tickOnline(w: *World, user: u32) void {
+    const on = !w.ticked_online[user];
+    w.ticked_online[user] = on;
+    if (!on) w.counts.online_unticks += 1;
+    for (0..characters_max) |i| {
+        const index: u32 = @intCast(i);
+        if (World.userOf(index) != user + 1) continue;
+        if (!on) {
+            w.forgetFeature(index, true);
+        } else if (w.characters[index].linked and w.characters[index].token and w.due_at[index] == null) {
+            w.due_at[index] = w.wall();
+        }
+    }
+}
+
+/// Runs the claim as Postgres would: up to `limit` due rows, longest due first, each moved
+/// a day on.
+fn claim(w: *World, out: *[esi.online_sweep.claim_max]esi.online.Claimed, limit: u8) u8 {
+    var rows: u8 = 0;
+    while (rows < limit) : (rows += 1) {
+        var best: ?u32 = null;
+        for (w.due_at, 0..) |due, i| {
+            const at = due orelse continue;
+            if (at > w.wall()) continue;
+            if (best == null or at < w.due_at[best.?].?) best = @intCast(i);
+        }
+        const index = best orelse break;
+        w.due_at[index] = w.wall() + esi.online.due_s;
+        out[rows] = .{ .character_id = id_base + index, .user_id = World.userOf(index) };
+    }
+    return rows;
+}
+
+/// Ends the claim when it is ready: its rows, or a failure in a storm; then marks each
+/// claimed character's job the sweep's.
+fn finishClaim(wl: *Workload) void {
+    const w = &wl.world;
+    const out = wl.online_store.out orelse return;
+    if (wl.online_store.ready > w.tick) return;
+    const limit = wl.online_store.limit;
+    wl.online_store.out = null;
+    w.counts.claims += 1;
+    if (w.phase == .storm and w.chance(8)) {
+        w.counts.store_failures += 1;
+        return wl.sweep.onClaimed(error.StoreFailed, w.now(), w.wall());
+    }
+    const rows = claim(w, out, limit);
+    w.counts.claimed += rows;
+    for (out[0..rows]) |claimed| {
+        const index = claimed.character_id - id_base;
+        // A pilot's job holding it keeps it: the sweep's request is refused.
+        if (wl.jobs.holds(claimed.character_id)) continue;
+        w.kind[index] = .sweep;
+        w.claim_due[index] = w.phase == .calm and w.wantedDue(index, w.wall(), .sweep) != 0;
+        w.claimed_at[index] = w.wall();
+    }
+    w.fold(0xc1a1 +% @as(u64, rows));
+    wl.sweep.onClaimed(rows, w.now(), w.wall());
 }
 
 fn requestReads(wl: *Workload, every: bool) void {
@@ -573,9 +723,14 @@ fn requestReads(wl: *Workload, every: bool) void {
         const index: u32 = if (every) @intCast(i) else w.draw(characters_max);
         if (!w.characters[index].linked) continue;
         w.counts.requests += 1;
-        _ = wl.jobs.request(id_base + index, World.userOf(index)) catch {
+        const requested = wl.jobs.request(id_base + index, World.userOf(index)) catch {
             w.counts.queue_full += 1;
+            continue;
         };
+        if (requested == .queued) {
+            w.kind[index] = .pilot;
+            w.claim_due[index] = false;
+        }
     }
 }
 
@@ -585,7 +740,16 @@ fn beginCalm(wl: *Workload) void {
     assert(w.tick == w.phase_end - calm_ticks + calm_settle_ticks);
     w.calm_start = w.tick;
     w.calm_checked = false;
-    for (0..characters_max) |index| w.calm_due[index] = w.wantedDue(@intCast(index), w.wall());
+    for (0..characters_max) |index| w.calm_due[index] = w.wantedDue(@intCast(index), w.wall(), .pilot);
+    w.claim_due = @splat(false);
+    // Two people tick Last time in game as the calm starts, so its sweep has first reads to
+    // make: a character read once is not due again for 20 hours.
+    var ticks: u32 = 0;
+    for (0..users_max) |user| {
+        if (ticks == 2 or w.ticked_online[user] or w.chance(50)) continue;
+        tickOnline(w, @intCast(user));
+        ticks += 1;
+    }
     requestReads(wl, true);
 }
 
@@ -603,6 +767,20 @@ fn checkCalm(w: *World) void {
     }
     w.counts.calms_checked += 1;
     w.calm_checked = true;
+}
+
+/// Every character the sweep claimed in this calm while its last time in game was wanted
+/// and due has it read since, or refused.
+fn checkCalmOnline(w: *World) void {
+    for (&w.characters, 0..) |*c, index| {
+        if (!w.claim_due[index] or c.revoked) continue;
+        const row = c.rows[online_part] orelse {
+            w.fail("{d}: claimed in a calm, last time in game never read", .{id_base + index});
+            continue;
+        };
+        if (!row.refused and row.read_at < w.claimed_at[index].?) w.fail("{d}: claimed in a calm, not read since", .{id_base + index});
+        w.counts.online_checked += 1;
+    }
 }
 
 fn step(wl: *Workload) Error!void {
@@ -624,11 +802,14 @@ fn step(wl: *Workload) Error!void {
         wl.jobs.onAnswer(answer, w.now(), w.wall());
     }
     wl.jobs.tick(w.now(), w.wall());
+    finishClaim(wl);
+    wl.sweep.tick(w.now());
     finishJobs(wl);
     wl.q.checkInvariants();
     wl.jobs.checkInvariants();
     w.checkRows();
     if (w.phase == .calm and !w.calm_checked and w.tick == w.calm_start + calm_check_ticks) checkCalm(w);
+    if (w.phase == .calm and w.tick == w.calm_start + calm_online_ticks) checkCalmOnline(w);
     w.tick += 1;
     if (w.broken) return error.InvariantBroken;
 }
@@ -646,12 +827,19 @@ fn runOnce(seed: u64, wl: *Workload) Error!Counts {
     w.snapshots = @splat(.{});
     for (&w.characters) |*c| c.* = .{};
     for (&w.ticked, 0..) |*ticked, user| ticked.* = user % 4 != 0;
+    w.ticked_online = @splat(false);
+    w.due_at = @splat(null);
+    w.kind = @splat(.pilot);
+    w.claim_due = @splat(false);
+    w.claimed_at = @splat(null);
+    for (0..users_max) |user| if (user % 3 != 0) tickOnline(w, @intCast(user));
     for (0..characters_max) |index| if (index % 5 != 0) grant(w, @intCast(index));
     start(wl);
     while (w.tick < ticks_total) try step(wl);
     const c = w.counts;
     if (c.calms_checked == 0 or c.answered_304 == 0 or c.answered_403 == 0 or c.guard_stopped == 0) return error.InvariantBroken;
     if (c.refresh_refused == 0 or c.partial_grants == 0 or c.restarts == 0) return error.InvariantBroken;
+    if (c.online_stored == 0 or c.online_unticks == 0 or c.online_checked == 0 or c.claims == 0) return error.InvariantBroken;
     return c;
 }
 

@@ -39,21 +39,36 @@ const Part = parts.Part;
 const id_max = route.id_max;
 const etag_size_max = route.etag_size_max;
 
-/// The feature whose tick lets every part be read.
+/// The feature whose tick lets My characters' five parts be read.
 pub const feature_id: u8 = 1;
 
-/// The routes of the five parts, as numbers, lowest and highest.
+/// The routes of My characters' five parts, as numbers, lowest and highest. Last time in
+/// game has a route of its own, outside them, and its rows go by src/esi/online_store.zig.
 const route_low: u8 = @backingInt(Part.skills.routeOf());
 const route_high: u8 = @backingInt(Part.wallet.routeOf());
 
 comptime {
-    assert((features.byId(feature_id) catch unreachable).scopes & scopes.known == scopes.known);
-    for (parts.all) |part| {
+    var mine_scopes: scopes.Mask = 0;
+    for (parts.mine) |part| {
         const number = @backingInt(part.routeOf());
         assert(number >= route_low and number <= route_high);
         assert(number - route_low == @backingInt(part));
+        mine_scopes |= part.scope();
     }
-    assert(route_high - route_low + 1 == parts.all.len);
+    assert(route_high - route_low + 1 == parts.mine.len);
+    assert((features.byId(feature_id) catch unreachable).scopes == mine_scopes);
+    for (parts.all) |part| {
+        assert((features.byId(part.feature()) catch unreachable).scopes & part.scope() != 0);
+    }
+    assert(@backingInt(Part.online.routeOf()) > route_high);
+}
+
+/// Whether `number` is the route of one of the parts.
+fn partRoute(number: i16) bool {
+    for (parts.all) |part| {
+        if (@backingInt(part.routeOf()) == number) return true;
+    }
+    return false;
 }
 
 /// Migration 16.
@@ -149,14 +164,14 @@ const plan_head_columns: u16 = 8;
 const plan_part_columns: u16 = 4;
 
 /// A read job's plan: the token of character $1 when it belongs to person $2, its scopes,
-/// whether the person ticked the feature, and each part's esi_reads row (read time and
+/// the features the person ticked (bit `n` for feature `n`), and each part's esi_reads row (read time and
 /// Expires in Unix seconds, refused, ETag). No row when the character isn't the person's
 /// or has no token.
 pub const Plan = query.Statement(
     blk: {
         var columns: []const u8 = "SELECT t.version, t.key_id, t.nonce, t.tag, t.ciphertext, " ++
-            "(extract(epoch FROM t.stored_at) * 1000000)::int8, t.scopes, EXISTS (SELECT 1 FROM user_features f " ++
-            "WHERE f.user_id = c.user_id AND f.feature = " ++ std.fmt.comptimePrint("{d}", .{feature_id}) ++ ")";
+            "(extract(epoch FROM t.stored_at) * 1000000)::int8, t.scopes, (SELECT coalesce(bit_or(1::int8 << f.feature), 0) " ++
+            "FROM user_features f WHERE f.user_id = c.user_id)";
         var joins: []const u8 = " FROM characters c JOIN esi_tokens t ON t.character_id = c.character_id";
         for (parts.all) |part| {
             columns = columns ++ partColumns(part);
@@ -170,7 +185,7 @@ pub const Plan = query.Statement(
 
 fn planTypes() [plan_head_columns + plan_part_columns * parts.all.len]query.Type {
     var types: [plan_head_columns + plan_part_columns * parts.all.len]query.Type = undefined;
-    types[0..plan_head_columns].* = .{ .int2, .int2, .bytea, .bytea, .bytea, .int8, .int8, .bool };
+    types[0..plan_head_columns].* = .{ .int2, .int2, .bytea, .bytea, .bytea, .int8, .int8, .int8 };
     for (0..parts.all.len) |index| {
         types[plan_head_columns + index * plan_part_columns ..][0..plan_part_columns].* = .{ .int8, .int8, .bool, .text };
     }
@@ -181,15 +196,19 @@ comptime {
     assert(Plan.column_types.len == plan_head_columns + plan_part_columns * parts.all.len);
 }
 
-/// The lock every store takes first: the character's token and its person's tick, so
-/// neither goes while the statement writes, and nothing is written once either has gone.
-/// The character must still be person $`user`'s, and its token must hold `scope`: a token
-/// granted again meanwhile with less, or a character linked to someone else, stores
-/// nothing.
-fn guard(comptime user: u8, comptime scope: []const u8) []const u8 {
+/// The lock every store takes first: the character's token and its person's tick of
+/// `feature`, so neither goes while the statement writes, and nothing is written once
+/// either has gone. The character must still be person $`user`'s, and its token must hold
+/// `scope`: a token granted again meanwhile with less, or a character linked to someone
+/// else, stores nothing.
+fn guard(comptime user: u8, comptime scope: []const u8, comptime feature: []const u8) []const u8 {
     return std.fmt.comptimePrint("WITH ok AS (SELECT t.character_id FROM esi_tokens t JOIN characters c ON c.character_id = t.character_id " ++
-        "JOIN user_features f ON f.user_id = c.user_id AND f.feature = {d} WHERE t.character_id = $1 AND c.user_id = ${d} " ++
-        "AND t.scopes & {s} <> 0 FOR SHARE OF t, f), ", .{ feature_id, user, scope });
+        "JOIN user_features f ON f.user_id = c.user_id AND f.feature = {s} WHERE t.character_id = $1 AND c.user_id = ${d} " ++
+        "AND t.scopes & {s} <> 0 FOR SHARE OF t, f), ", .{ feature, user, scope });
+}
+
+fn featureOf(comptime part: Part) []const u8 {
+    return std.fmt.comptimePrint("{d}", .{part.feature()});
 }
 
 fn scopeOf(comptime part: Part) []const u8 {
@@ -220,7 +239,7 @@ fn named(comptime ids: []const u8) []const u8 {
 /// Skills: total $4, unallocated $5; lists of IDs $6, trained levels $7, active levels
 /// $8, points $9.
 pub const StoreSkills = query.Statement(
-    guard(10, scopeOf(.skills)) ++ stateUpsert("total_sp, unallocated_sp", "$4, $5", "total_sp = EXCLUDED.total_sp, unallocated_sp = EXCLUDED.unallocated_sp") ++
+    guard(10, scopeOf(.skills), featureOf(.skills)) ++ stateUpsert("total_sp, unallocated_sp", "$4, $5", "total_sp = EXCLUDED.total_sp, unallocated_sp = EXCLUDED.unallocated_sp") ++
         "kept AS (INSERT INTO character_skills (character_id, skill_id, trained_level, active_level, skill_points) " ++
         "SELECT ok.character_id, s.id, s.trained, s.active, s.points FROM ok, unnest(string_to_array($6, ',')::int8[], " ++
         "string_to_array($7, ',')::int2[], string_to_array($8, ',')::int2[], string_to_array($9, ',')::int8[]) " ++
@@ -236,7 +255,7 @@ pub const StoreSkills = query.Statement(
 /// The queue: lists of positions $4, skill IDs $5, levels $6, start and finish times $7
 /// and $8 (Unix seconds, an empty field for none).
 pub const StoreQueue = query.Statement(
-    guard(9, scopeOf(.skillqueue)) ++ "kept AS (INSERT INTO character_queue (character_id, position, skill_id, level, starts_at, finishes_at) " ++
+    guard(9, scopeOf(.skillqueue), featureOf(.skillqueue)) ++ "kept AS (INSERT INTO character_queue (character_id, position, skill_id, level, starts_at, finishes_at) " ++
         "SELECT ok.character_id, q.position, q.id, q.level, to_timestamp(q.starts), to_timestamp(q.finishes) FROM ok, " ++
         "unnest(string_to_array($4, ',')::int2[], string_to_array($5, ',')::int8[], string_to_array($6, ',')::int2[], " ++
         "string_to_array($7, ',', '')::int8[], string_to_array($8, ',', '')::int8[]) AS q(position, id, level, starts, finishes) " ++
@@ -251,7 +270,7 @@ pub const StoreQueue = query.Statement(
 
 /// Location: system $4, station $5 and structure $6, each null when not docked there.
 pub const StoreLocation = query.Statement(
-    guard(7, scopeOf(.location)) ++ stateUpsert("system_id, station_id, structure_id", "$4, $5, $6", "system_id = EXCLUDED.system_id, " ++
+    guard(7, scopeOf(.location), featureOf(.location)) ++ stateUpsert("system_id, station_id, structure_id", "$4, $5, $6", "system_id = EXCLUDED.system_id, " ++
         "station_id = EXCLUDED.station_id, structure_id = EXCLUDED.structure_id") ++
         named("SELECT unnest(ARRAY[$4::int8, $5::int8]) FROM ok") ++ vouch(@backingInt(Part.location.routeOf())) ++ vouched_count,
     &.{ .int8, .text, .int8, .int8, .int8, .int8, .int8 },
@@ -260,7 +279,7 @@ pub const StoreLocation = query.Statement(
 
 /// Ship: type $4, name $5.
 pub const StoreShip = query.Statement(
-    guard(6, scopeOf(.ship)) ++ stateUpsert("ship_type_id, ship_name", "$4, $5", "ship_type_id = EXCLUDED.ship_type_id, ship_name = EXCLUDED.ship_name") ++
+    guard(6, scopeOf(.ship), featureOf(.ship)) ++ stateUpsert("ship_type_id, ship_name", "$4, $5", "ship_type_id = EXCLUDED.ship_type_id, ship_name = EXCLUDED.ship_name") ++
         named("SELECT $4::int8 FROM ok") ++ vouch(@backingInt(Part.ship.routeOf())) ++ vouched_count,
     &.{ .int8, .text, .int8, .int8, .text, .int8 },
     &.{.int8},
@@ -268,7 +287,7 @@ pub const StoreShip = query.Statement(
 
 /// Wallet: hundredths of ISK $4.
 pub const StoreWallet = query.Statement(
-    guard(5, scopeOf(.wallet)) ++ stateUpsert("wallet_cents", "$4", "wallet_cents = EXCLUDED.wallet_cents") ++
+    guard(5, scopeOf(.wallet), featureOf(.wallet)) ++ stateUpsert("wallet_cents", "$4", "wallet_cents = EXCLUDED.wallet_cents") ++
         vouch(@backingInt(Part.wallet.routeOf())) ++ vouched_count,
     &.{ .int8, .text, .int8, .int8, .int8 },
     &.{.int8},
@@ -283,13 +302,25 @@ pub const Unchanged = query.Statement(
     &.{.int8},
 );
 
-/// A 401 or 403: route $2 of character $1 of person $3, whose scope is $4, is refused from
-/// now, until a new grant. What was stored stays.
+/// Last time in game: the one time kept, $4 (Unix seconds, null when ESI knows none). Its
+/// row is there already (src/esi/online.zig's triggers add it); one that isn't comes due
+/// a day on.
+pub const StoreOnline = query.Statement(
+    guard(5, scopeOf(.online), featureOf(.online)) ++ "seen AS (INSERT INTO character_online (character_id, seen_at, due_at) " ++
+        std.fmt.comptimePrint("SELECT character_id, to_timestamp($4), now() + interval '{d} seconds' FROM ok ", .{@import("online.zig").due_s}) ++
+        "ON CONFLICT (character_id) DO UPDATE SET seen_at = EXCLUDED.seen_at), " ++
+        vouch(@backingInt(Part.online.routeOf())) ++ vouched_count,
+    &.{ .int8, .text, .int8, .int8, .int8 },
+    &.{.int8},
+);
+
+/// A 401 or 403: route $2 of character $1 of person $3, whose scope is $4 and feature $5,
+/// is refused from now, until a new grant. What was stored stays.
 pub const Refused = query.Statement(
-    guard(3, "$4") ++ "vouched AS (INSERT INTO esi_reads (route, subject, page, etag, expires_at, read_at, refused_at) " ++
+    guard(3, "$4", "$5") ++ "vouched AS (INSERT INTO esi_reads (route, subject, page, etag, expires_at, read_at, refused_at) " ++
         "SELECT $2, character_id, 0, NULL, now(), now(), now() FROM ok ON CONFLICT (route, subject, page) DO UPDATE SET " ++
         "refused_at = now() RETURNING subject)" ++ vouched_count,
-    &.{ .int8, .int2, .int8, .int8 },
+    &.{ .int8, .int2, .int8, .int8, .int8 },
     &.{.int8},
 );
 
@@ -298,6 +329,8 @@ pub const RowError = token_store.RowError || error{
     PlanInvalid,
     /// Scopes outside the ones the app knows.
     ScopesInvalid,
+    /// Ticked features outside the ones the app knows.
+    FeaturesInvalid,
     /// A stored ETag longer than the client takes.
     EtagInvalid,
 };
@@ -327,7 +360,8 @@ pub const Planned = struct {
     ciphertext: [seal.token_size_max]u8 = undefined,
     stored_at_us: i64 = 0,
     scopes: scopes.Mask = 0,
-    ticked: bool = false,
+    /// The features the person ticked.
+    ticked: features.Set = 0,
     parts: [parts.all.len]PartRow = @splat(.{}),
 
     /// The sealed token as `seal.open` takes it.
@@ -370,7 +404,7 @@ pub fn decodePlan(fields: *const [Plan.column_types.len]?[]const u8, out: *Plann
     const held = try decodeInt(fields[6]);
     if (held <= 0 or @as(u64, @intCast(held)) & ~scopes.known != 0) return error.ScopesInvalid;
     out.scopes = @intCast(held);
-    out.ticked = query.decodeBool(fields[7] orelse return error.PlanInvalid) catch return error.PlanInvalid;
+    out.ticked = features.setOf(try decodeInt(fields[7])) catch return error.FeaturesInvalid;
     for (&out.parts, 0..) |*row, index| {
         const at = plan_head_columns + plan_part_columns * index;
         try decodePart(fields[at..][0..plan_part_columns], row);
@@ -508,18 +542,24 @@ pub fn walletParameters(character_id: u32, user_id: u64, etag: ?[]const u8, expi
     return .{ h[0], h[1], h[2], .{ .int8 = cents }, userValue(user_id) };
 }
 
+pub fn onlineParameters(character_id: u32, user_id: u64, etag: ?[]const u8, expires: i64, seen: ?i64) StoreOnline.Parameters {
+    assert(seen == null or seen.? >= 0);
+    const h = head(character_id, etag, expires);
+    return .{ h[0], h[1], h[2], if (seen) |time| .{ .int8 = time } else null, userValue(user_id) };
+}
+
 pub fn unchangedParameters(character_id: u32, part: Part, expires: i64) Unchanged.Parameters {
     assert(character_id >= 1 and character_id <= id_max);
     const number: i16 = @backingInt(part.routeOf());
-    assert(number >= route_low and number <= route_high);
+    assert(partRoute(number));
     return .{ .{ .int8 = character_id }, .{ .int2 = number }, .{ .int8 = expires } };
 }
 
 pub fn refusedParameters(character_id: u32, user_id: u64, part: Part) Refused.Parameters {
     assert(character_id >= 1 and character_id <= id_max);
     const number: i16 = @backingInt(part.routeOf());
-    assert(number >= route_low and number <= route_high);
-    return .{ .{ .int8 = character_id }, .{ .int2 = number }, userValue(user_id), .{ .int8 = @intCast(part.scope()) } };
+    assert(partRoute(number));
+    return .{ .{ .int8 = character_id }, .{ .int2 = number }, userValue(user_id), .{ .int8 = @intCast(part.scope()) }, .{ .int8 = part.feature() } };
 }
 
 // ---- Tests -------------------------------------------------------------------------------
@@ -543,7 +583,7 @@ test "character store: the migration bounds each column and deletes on every way
 }
 
 test "character store: each store locks its guard and vouches in the same statement" {
-    inline for (.{ StoreSkills, StoreQueue, StoreLocation, StoreShip, StoreWallet, Refused }) |Statement| {
+    inline for (.{ StoreSkills, StoreQueue, StoreLocation, StoreShip, StoreWallet, StoreOnline, Refused }) |Statement| {
         try testing.expect(std.mem.startsWith(u8, Statement.text, "WITH ok AS (SELECT t.character_id FROM esi_tokens t"));
         try testing.expect(contains(Statement.text, "FOR SHARE OF t, f"));
         try testing.expect(contains(Statement.text, "AND c.user_id = $"));
@@ -552,12 +592,17 @@ test "character store: each store locks its guard and vouches in the same statem
     try testing.expect(contains(StoreSkills.text, "SELECT 1, character_id, 0, $2"));
     try testing.expect(contains(StoreSkills.text, "AND c.user_id = $10 AND t.scopes & 1 <> 0"));
     try testing.expect(contains(StoreWallet.text, "AND c.user_id = $5 AND t.scopes & 16 <> 0"));
-    try testing.expect(contains(Refused.text, "AND c.user_id = $3 AND t.scopes & $4 <> 0"));
+    try testing.expect(contains(Refused.text, "f.feature = $5 WHERE t.character_id = $1 AND c.user_id = $3 AND t.scopes & $4 <> 0"));
+    try testing.expect(contains(StoreWallet.text, "f.feature = 1 WHERE"));
+    try testing.expect(contains(StoreOnline.text, "f.feature = 2 WHERE t.character_id = $1 AND c.user_id = $5 AND t.scopes & 32 <> 0"));
+    try testing.expect(contains(StoreOnline.text, "SELECT 8, character_id, 0, $2"));
+    try testing.expect(contains(StoreOnline.text, "ON CONFLICT (character_id) DO UPDATE SET seen_at = EXCLUDED.seen_at"));
     try testing.expect(contains(StoreWallet.text, "SELECT 5, character_id, 0, $2"));
     try testing.expect(contains(StoreSkills.text, "skill_id <> ALL (string_to_array($6, ',')::int8[])"));
     try testing.expect(contains(StoreQueue.text, "position <> ALL (string_to_array($4, ',')::int2[])"));
     try testing.expect(contains(Plan.text, "LEFT JOIN esi_reads r4 ON r4.route = 5 AND r4.subject = c.character_id"));
-    try testing.expect(contains(Plan.text, "f.feature = 1)"));
+    try testing.expect(contains(Plan.text, "coalesce(bit_or(1::int8 << f.feature), 0) FROM user_features f WHERE f.user_id = c.user_id)"));
+    try testing.expect(contains(Plan.text, "LEFT JOIN esi_reads r5 ON r5.route = 8 AND r5.subject = c.character_id"));
     try testing.expect(contains(Unchanged.text, "refused_at IS NULL"));
 }
 
@@ -571,7 +616,19 @@ test "character store: each stored ID goes into eve_names, and only the guarded 
     try testing.expect(contains(StoreLocation.text, "ARRAY[$4::int8, $5::int8]"));
     try testing.expect(!contains(StoreLocation.text, "$6::int8"));
     try testing.expect(contains(StoreShip.text, "SELECT $4::int8 FROM ok"));
-    inline for (.{ StoreWallet, Refused, Unchanged }) |Statement| try testing.expect(!contains(Statement.text, "eve_names"));
+    inline for (.{ StoreWallet, StoreOnline, Refused, Unchanged }) |Statement| try testing.expect(!contains(Statement.text, "eve_names"));
+}
+
+test "character store: last time in game stores its time, or null when ESI knows none" {
+    const known = onlineParameters(9, 4, "\"e\"", 30, 1_797_940_800);
+    try testing.expectEqual(@as(i64, 1_797_940_800), known[3].?.int8);
+    try testing.expectEqual(@as(i64, 4), known[4].?.int8);
+    try testing.expectEqual(@as(?query.Value, null), onlineParameters(9, 4, null, 30, null)[3]);
+    const refused = refusedParameters(9, 4, .online);
+    try testing.expectEqual(@as(i16, 8), refused[1].?.int2);
+    try testing.expectEqual(@as(i64, 32), refused[3].?.int8);
+    try testing.expectEqual(@as(i64, 2), refused[4].?.int8);
+    try testing.expectEqual(@as(i64, 1), refusedParameters(9, 4, .wallet)[4].?.int8);
 }
 
 test "character store: lists write nulls as empty fields" {
@@ -608,7 +665,8 @@ fn planFields(storage: *[Plan.column_types.len][8]u8, fields: *[Plan.column_type
     fields[5] = &storage[5];
     std.mem.writeInt(i64, &storage[6], @intCast(scopes.known), .big);
     fields[6] = &storage[6];
-    fields[7] = "\x01";
+    std.mem.writeInt(i64, &storage[7], 0b110, .big);
+    fields[7] = &storage[7];
 }
 
 test "character store: a plan decodes, and each bad field is named" {
@@ -627,7 +685,7 @@ test "character store: a plan decodes, and each bad field is named" {
     static.fields[27] = "\"abc\"";
     try decodePlan(&static.fields, &static.planned);
     try testing.expectEqual(@as(i64, 1234), static.planned.stored_at_us);
-    try testing.expect(static.planned.ticked);
+    try testing.expectEqual(@as(features.Set, 0b110), static.planned.ticked);
     try testing.expectEqualStrings("sealed", static.planned.stored().ciphertext);
     try testing.expectEqual(@as(?i64, null), static.planned.parts[0].stored.read_at);
     try testing.expectEqual(@as(?[]const u8, null), static.planned.parts[0].etagSlice());
@@ -649,7 +707,13 @@ test "character store: a plan decodes, and each bad field is named" {
     std.mem.writeInt(i64, &static.storage[6], 1, .big);
     static.fields[7] = null;
     try testing.expectError(error.PlanInvalid, decodePlan(&static.fields, &static.planned));
-    static.fields[7] = "\x01";
+    // A feature the app doesn't know, or bit 0, which no feature uses.
+    static.fields[7] = &static.storage[7];
+    std.mem.writeInt(i64, &static.storage[7], 1 << 9, .big);
+    try testing.expectError(error.FeaturesInvalid, decodePlan(&static.fields, &static.planned));
+    std.mem.writeInt(i64, &static.storage[7], 1, .big);
+    try testing.expectError(error.FeaturesInvalid, decodePlan(&static.fields, &static.planned));
+    std.mem.writeInt(i64, &static.storage[7], 0b10, .big);
     static.fields[1] = null;
     try testing.expectError(error.RowInvalid, decodePlan(&static.fields, &static.planned));
 }

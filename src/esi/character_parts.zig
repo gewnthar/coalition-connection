@@ -50,6 +50,8 @@ pub const Part = enum(u8) {
     location,
     ship,
     wallet,
+    /// Last time in game: read once a day by the sweep, never for the pilot's own page.
+    online,
 
     pub fn routeOf(part: Part) route.Route {
         return switch (part) {
@@ -58,6 +60,15 @@ pub const Part = enum(u8) {
             .location => .location,
             .ship => .ship,
             .wallet => .wallet,
+            .online => .online,
+        };
+    }
+
+    /// The feature (src/users/features.zig) whose tick lets the part be read.
+    pub fn feature(part: Part) u6 {
+        return switch (part) {
+            .skills, .skillqueue, .location, .ship, .wallet => 1,
+            .online => 2,
         };
     }
 
@@ -69,6 +80,7 @@ pub const Part = enum(u8) {
             .location => comptime scopes.bitOf("esi-location.read_location.v1").?,
             .ship => comptime scopes.bitOf("esi-location.read_ship_type.v1").?,
             .wallet => comptime scopes.bitOf("esi-wallet.read_character_wallet.v1").?,
+            .online => comptime scopes.bitOf("esi-location.read_online.v1").?,
         };
     }
 
@@ -77,11 +89,14 @@ pub const Part = enum(u8) {
         return switch (part) {
             .location, .ship => constants.character_read_fast_gap_s,
             .skills, .skillqueue, .wallet => constants.character_read_slow_gap_s,
+            .online => constants.character_online_gap_s,
         };
     }
 };
 
 pub const all = std.enums.values(Part);
+/// The parts a pilot's own page shows and asks for: My characters'. They come first.
+pub const mine = all[0..5];
 
 comptime {
     var bits: scopes.Mask = 0;
@@ -91,6 +106,7 @@ comptime {
         bits |= part.scope();
     }
     assert(bits & ~scopes.known == 0);
+    for (all, 0..) |part, index| assert((part.feature() == 1) == (index < mine.len));
 }
 
 /// What is stored about a part's last read.
@@ -484,6 +500,58 @@ pub fn parseShip(body: []const u8, out: *Ship) ParseError!void {
     assert(out.type_id >= 1 and out.name_len <= out.name.len);
 }
 
+/// What `/characters/{id}/online` says. Either time may be missing.
+pub const Online = struct {
+    online: bool,
+    last_login: ?i64 = null,
+    last_logout: ?i64 = null,
+
+    /// The one time kept: `now` when online, else the later of the last login and logout;
+    /// null when neither is known. A time ahead of `now` is cut to it.
+    pub fn seenAt(online: Online, now: i64) ?i64 {
+        assert(now >= 0);
+        assert(online.last_login == null or online.last_login.? >= 0);
+        if (online.online) return now;
+        const login = online.last_login orelse -1;
+        const logout = online.last_logout orelse -1;
+        const later = @max(login, logout);
+        if (later < 0) return null;
+        return @min(later, now);
+    }
+};
+
+/// Reads `{"online": b, "last_login": "...", "last_logout": "...", "logins": n}`; only
+/// `online` is required.
+pub fn parseOnline(body: []const u8) ParseError!Online {
+    var reader = try begin(body);
+    reader.objectBegin() catch return error.AnswerSyntax;
+    const Field = enum { online, last_login, last_logout, unknown };
+    var result: Online = .{ .online = false };
+    var seen: u32 = 0;
+    var members: u32 = 0;
+    while (try nextMember(Field, &reader, members)) |field| : (members += 1) {
+        switch (field) {
+            .online => {
+                try mark(&seen, 0);
+                result.online = reader.boolean() catch return error.AnswerSyntax;
+            },
+            .last_login => {
+                try mark(&seen, 1);
+                result.last_login = try readDate(&reader);
+            },
+            .last_logout => {
+                try mark(&seen, 2);
+                result.last_logout = try readDate(&reader);
+            },
+            .unknown => {},
+        }
+    }
+    reader.end() catch return error.AnswerSyntax;
+    if (seen & 1 == 0) return error.FieldInvalid;
+    assert(result.last_login == null or result.last_login.? >= 0);
+    return result;
+}
+
 /// Digits the wallet's whole part may have. Reason: far above any wallet, and any value
 /// that long fits an i64 in hundredths.
 const wallet_digits_max: u32 = 15;
@@ -676,4 +744,22 @@ test "character parts: the wallet reads in hundredths from its digits" {
     try testing.expectEqual(@as(i64, 99999999999999999), try parseWallet("999999999999999.99"));
     const bad = [_][]const u8{ "", "-", "1e5", "1.5E2", "01", "+1", "1.", ".5", "1.5.5", "\"1\"", "1 2", "1000000000000000", "null", "--1" };
     for (bad) |text| try testing.expectError(error.WalletInvalid, parseWallet(text));
+}
+
+test "character parts: last time in game reads its three members and keeps the later time" {
+    const both = try parseOnline("{\"online\":false,\"last_login\":\"2026-12-20T10:00:00Z\",\"last_logout\":\"2026-12-20T12:30:00Z\",\"logins\":9}");
+    try testing.expect(!both.online);
+    try testing.expectEqual(@as(?i64, 1_797_769_800), both.seenAt(1_797_940_800));
+    const on = try parseOnline(" { \"online\" : true } ");
+    try testing.expectEqual(@as(?i64, 5), on.seenAt(5));
+    try testing.expectEqual(@as(?i64, null), (try parseOnline("{\"online\":false}")).seenAt(5));
+    // A login after the logout counts, and a time ahead of the clock is cut to it.
+    const later: Online = .{ .online = false, .last_login = 90, .last_logout = 40 };
+    try testing.expectEqual(@as(?i64, 90), later.seenAt(100));
+    try testing.expectEqual(@as(?i64, 60), later.seenAt(60));
+    try testing.expectError(error.FieldInvalid, parseOnline("{\"last_login\":\"2026-12-20T10:00:00Z\"}"));
+    try testing.expectError(error.FieldInvalid, parseOnline("{\"online\":true,\"online\":false}"));
+    try testing.expectError(error.AnswerSyntax, parseOnline("{\"online\":1}"));
+    try testing.expectError(error.AnswerSyntax, parseOnline("{\"online\":truex}"));
+    try testing.expectError(error.DateInvalid, parseOnline("{\"online\":false,\"last_logout\":\"yesterday\"}"));
 }

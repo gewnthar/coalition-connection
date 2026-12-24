@@ -104,7 +104,7 @@ pub const Mine = struct {
     wallet_cents: ?i64,
     /// The token's known scopes, or null with no token.
     scopes: ?u64,
-    stored: [parts.all.len]parts.Stored,
+    stored: [parts.mine.len]parts.Stored,
 
     pub fn nameSlice(mine: *const Mine) []const u8 {
         assert(mine.name_len > 0 and mine.name_len <= users.name_size_max);
@@ -158,7 +158,7 @@ pub const List = query.Statement(
             "LEFT JOIN eve_names nc ON nc.id = c.corporation_id LEFT JOIN eve_names na ON na.id = c.alliance_id " ++
             "LEFT JOIN eve_names nt ON nt.id = t.skill_id LEFT JOIN eve_names nsy ON nsy.id = s.system_id " ++
             "LEFT JOIN eve_names nst ON nst.id = s.station_id LEFT JOIN eve_names nsh ON nsh.id = s.ship_type_id";
-        for (parts.all) |part| {
+        for (parts.mine) |part| {
             columns = columns ++ partColumns(part);
             joins = joins ++ partJoin(part);
         }
@@ -169,13 +169,13 @@ pub const List = query.Statement(
     &listTypes(),
 );
 
-fn listTypes() [head_columns + part_columns * parts.all.len]query.Type {
-    var types: [head_columns + part_columns * parts.all.len]query.Type = undefined;
+fn listTypes() [head_columns + part_columns * parts.mine.len]query.Type {
+    var types: [head_columns + part_columns * parts.mine.len]query.Type = undefined;
     types[0..head_columns].* = .{
         .int8, .text, .text, .int8, .text, .int8, .text, .int8, .int8, .text, .int2, .int8, .int8,
         .int8, .text, .int8, .text, .bool, .int8, .text, .text, .int8, .int8, .bool, .text,
     };
-    for (0..parts.all.len) |index| types[head_columns + index * part_columns ..][0..part_columns].* = .{ .int8, .int8, .bool };
+    for (0..parts.mine.len) |index| types[head_columns + index * part_columns ..][0..part_columns].* = .{ .int8, .int8, .bool };
     return types;
 }
 
@@ -199,7 +199,7 @@ pub const Detail = query.Statement(
 );
 
 comptime {
-    assert(List.column_types.len == head_columns + part_columns * parts.all.len);
+    assert(List.column_types.len == head_columns + part_columns * parts.mine.len);
 }
 
 pub const Phase = enum(u8) { listing, detailing };
@@ -516,7 +516,7 @@ pub fn testListRow(out: *TestRow, id: i64, name: []const u8, wallet: ?i64, read_
     out.int(i64, 0b111);
     out.boolean(true);
     out.text("Europe/Berlin");
-    for (parts.all) |_| {
+    for (parts.mine) |_| {
         if (read_at) |at| {
             out.int(i64, at);
             out.int(i64, at + 120);

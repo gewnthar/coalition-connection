@@ -20,7 +20,7 @@ const parts = cc.esi.character_parts;
 
 pub const Error = error{ Mismatch, LimitMissed };
 
-const Kind = enum(u8) { skills, queue, location, ship, wallet };
+const Kind = enum(u8) { skills, queue, location, ship, wallet, online };
 const Fault = enum(u8) { level, repeated, dropped, exponent, leading_zero };
 
 /// Entries drawn per answer. Reason: the limits themselves are unit-tested; short answers
@@ -30,7 +30,7 @@ const body_size_max: u32 = 8 * 1024;
 
 const Counts = struct {
     iterations: u32 = 0,
-    clean: [5]u32 = @splat(0),
+    clean: [6]u32 = @splat(0),
     faults: [5]u32 = @splat(0),
     broken: u32 = 0,
 };
@@ -245,6 +245,51 @@ fn checkLocation(random: std.Random, body: *Body, counts: *Counts, fault: ?Fault
     counts.clean[@backingInt(Kind.location)] += 1;
 }
 
+/// Last time in game: `online` always, each time maybe; dropped, `online` is missing, and
+/// repeated, it comes twice.
+fn checkOnline(random: std.Random, body: *Body, counts: *Counts, fault: ?Fault) Error!void {
+    var want: parts.Online = .{ .online = random.boolean() };
+    var dates: [2][24]u8 = undefined;
+    var quoted: [2][28]u8 = undefined;
+    var names: [4][]const u8 = undefined;
+    var values: [4][]const u8 = undefined;
+    var len: usize = 0;
+    if (fault != .dropped) {
+        names[len] = "online";
+        values[len] = if (want.online) "true" else "false";
+        len += 1;
+    }
+    if (fault == .repeated) {
+        names[len] = "online";
+        values[len] = "false";
+        len += 1;
+    }
+    for ([_][]const u8{ "last_login", "last_logout" }, 0..) |name, at| {
+        if (random.boolean()) continue;
+        const date = drawDate(random, &dates[at]) catch return error.Mismatch;
+        const time = parts.parseDate(date) catch return error.Mismatch;
+        if (at == 0) want.last_login = time else want.last_logout = time;
+        names[len] = name;
+        values[len] = std.fmt.bufPrint(&quoted[at], "\"{s}\"", .{date}) catch return error.Mismatch;
+        len += 1;
+    }
+    object(random, body.start(), names[0..len], values[0..len]) catch return error.Mismatch;
+    const result = parts.parseOnline(body.writer.buffered());
+    if (fault) |kind| {
+        if (result != error.FieldInvalid) return error.Mismatch;
+        counts.faults[@backingInt(kind)] += 1;
+        return;
+    }
+    const got = result catch return error.Mismatch;
+    if (!std.meta.eql(want, got)) return error.Mismatch;
+    // The time kept is never ahead of the clock, and is the clock when online.
+    const now = random.intRangeAtMost(i64, 0, 7_289_654_399);
+    if (got.seenAt(now)) |seen| {
+        if (seen > now or (got.online and seen != now)) return error.Mismatch;
+    } else if (got.online or got.last_login != null or got.last_logout != null) return error.Mismatch;
+    counts.clean[@backingInt(Kind.online)] += 1;
+}
+
 fn checkShip(random: std.Random, body: *Body, outs: *Outs, counts: *Counts) Error!void {
     const alphabet = "abcXYZ 019<>&'-";
     var name: [64]u8 = undefined;
@@ -312,6 +357,9 @@ fn checkBroken(kind: Kind, bytes: []const u8, outs: *Outs) Error!void {
             if (outs.ship.type_id == 0 or outs.ship.name_len > parts.ship_name_size_max) return error.Mismatch;
         } else |_| {},
         .wallet => _ = parts.parseWallet(bytes) catch {},
+        .online => if (parts.parseOnline(bytes)) |online| {
+            if (online.seenAt(100)) |seen| if (seen > 100 or seen < 0) return error.Mismatch;
+        } else |_| {},
     }
 }
 
@@ -322,6 +370,7 @@ fn step(random: std.Random, body: *Body, model: *Models, outs: *Outs, counts: *C
         .location => .dropped,
         .ship => null,
         .wallet => if (random.boolean()) .exponent else .leading_zero,
+        .online => if (random.boolean()) .dropped else .repeated,
     };
     switch (kind) {
         .skills => try checkSkills(random, body, model, outs, counts, fault),
@@ -329,6 +378,7 @@ fn step(random: std.Random, body: *Body, model: *Models, outs: *Outs, counts: *C
         .location => try checkLocation(random, body, counts, fault),
         .ship => try checkShip(random, body, outs, counts),
         .wallet => try checkWallet(random, body, counts, fault),
+        .online => try checkOnline(random, body, counts, fault),
     }
     // The same answer, cut or with one byte changed.
     const len: u32 = @intCast(body.writer.end);

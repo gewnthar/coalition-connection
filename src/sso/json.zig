@@ -250,6 +250,17 @@ pub const Reader = struct {
         return value;
     }
 
+    /// Takes `true` or `false`.
+    pub fn boolean(reader: *Reader) Error!bool {
+        assert(reader.at <= reader.text.len);
+        reader.skipSpace();
+        const rest = reader.text[reader.at..];
+        const result = if (std.mem.startsWith(u8, rest, "true")) true else if (std.mem.startsWith(u8, rest, "false")) false else return error.Syntax;
+        reader.at += if (result) 4 else 5;
+        assert(reader.at <= reader.text.len);
+        return result;
+    }
+
     /// Skips one value of any type, checking its syntax, with containers nested at most
     /// `depth_max` deep.
     pub fn skip(reader: *Reader) Error!void {
