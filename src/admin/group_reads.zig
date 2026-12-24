@@ -112,6 +112,10 @@ pub const ListRequests = query.Statement(std.fmt.comptimePrint(
     .{rows_max},
 ), &.{.int8}, &.{ .int8, .text, .int8, .text, .text, .int8, .int8 });
 
+/// Migration 20's first half: `FindPerson` looks a name up through an index, not by reading
+/// every character.
+pub const name_index_sql = "CREATE INDEX characters_name ON characters (name)";
+
 /// The people who hold a character named exactly $1: none, one, or (two rows) more than
 /// one, since a name alone isn't unique in the table.
 pub const FindPerson = query.Statement(

@@ -1,0 +1,149 @@
+name: Speed
+
+# The speed test (tools/speed.zig) on the Postgres and Valkey images the units pin. Not
+# required for merging: a shared runner's timing is noisy, so it fails only on a page three
+# times worse than tools/speed_baseline.zon, or on a failed request, memory still growing,
+# a connection the server still holds after the load, or a statement whose plan reads a
+# whole table that grows with people or characters.
+#
+# On a pull request: the query plans, then every page for 10 seconds a run. Once a week, or
+# by hand: the long run, the pages' mix at half rate for an hour, with Postgres and Valkey
+# each restarted once; every page must work again within 30 seconds of each restart.
+
+on:
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.17.1
+  ZIG_PUBLIC_KEY: RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
+  # deploy/postgres.container's and deploy/valkey.container's images.
+  POSTGRES_IMAGE: docker.io/library/postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+  VALKEY_IMAGE: docker.io/valkey/valkey@sha256:92ba8a0e8a8830667bf251bf1784f154bbe9ac3087d80d2c65463ac079f4397e
+
+jobs:
+  speed:
+    runs-on: ubuntu-latest
+    # The pull request's run takes about 10 minutes, the long run about 70.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: Install minisign
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q minisign
+
+      - name: Install Zig ${{ env.ZIG_VERSION }} (signature and SHA-256 checked)
+        run: bash .github/install-zig.sh
+
+      # Postgres keeps its data in the container, so a restart keeps it. It doesn't wait for
+      # the disk (fsync=off): a shared runner's disk stalls for a third of a second now and
+      # then, and a page that writes would show that and not the app. Valkey gets the
+      # app's user from its config, as deploy/valkey/start.sh gives it, and an append-only
+      # file, so a restart keeps the user and the sessions.
+      - name: Start Postgres and Valkey
+        run: |
+          set -euo pipefail
+          shellcheck tools/speed.sh tools/speed_plans.sh
+          docker run -d --name speed-postgres -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_PASSWORD=madeUpSpeedSuperuserPassword0123456789 -e POSTGRES_DB=coalition \
+            "$POSTGRES_IMAGE" -c fsync=off > /dev/null
+          docker run -d --name speed-valkey -p 127.0.0.1:6379:6379 --entrypoint sh "$VALKEY_IMAGE" -c \
+            'printf "%s\n" "port 6379" "bind 0.0.0.0" "protected-mode no" "appendonly yes" "dir /data" "user coalition on >madeUpSpeedValkeyPassword0123456789ab resetchannels -@all +hello +auth +ping +get +set +del ~login:* ~session:*" | exec valkey-server -' \
+            > /dev/null
+          ready=0
+          for _ in $(seq 1 60); do
+            if docker exec speed-postgres pg_isready -q -h 127.0.0.1 -U postgres &&
+              docker exec speed-valkey valkey-cli ping > /dev/null 2>&1; then ready=1; break; fi
+            sleep 1
+          done
+          test "$ready" -eq 1
+          docker exec speed-postgres createdb -U postgres plans
+
+      - name: Query plans on the filled database
+        if: github.event_name == 'pull_request'
+        env:
+          PSQL: docker exec -i speed-postgres psql -U postgres -d plans
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/plans"
+          sh tools/speed_plans.sh "$RUNNER_TEMP/plans"
+
+      - name: Every page, 10 seconds a run
+        if: github.event_name == 'pull_request'
+        env:
+          PSQL: docker exec -i speed-postgres psql -U postgres -d coalition
+          VALKEY_CLI: docker exec -i speed-valkey valkey-cli
+        run: |
+          set -euo pipefail
+          status=0
+          sh tools/speed.sh "$RUNNER_TEMP/speed" 10 run > "$RUNNER_TEMP/speed.out" || status=$?
+          cat "$RUNNER_TEMP/speed.out"
+          {
+            echo "## Speed, 10 seconds a run"
+            grep '^|' "$RUNNER_TEMP/speed.out" || echo "No numbers: the run stopped early."
+            echo
+            echo '<details><summary>JSON</summary>'
+            echo
+            echo '```json'
+            cat "$RUNNER_TEMP/speed/speed.json" 2> /dev/null || true
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: The long run, an hour, with a restart of each service
+        if: github.event_name != 'pull_request'
+        env:
+          PSQL: docker exec -i speed-postgres psql -U postgres -d coalition
+          VALKEY_CLI: docker exec -i speed-valkey valkey-cli
+        run: |
+          set -euo pipefail
+          sh tools/speed.sh "$RUNNER_TEMP/speed" 3600 long > "$RUNNER_TEMP/speed.out" &
+          run=$!
+          # The measured hour starts when the tool writes its marker; the restarts come 20
+          # and 40 minutes into it. A setup that fails ends the wait early.
+          started=0
+          for _ in $(seq 1 900); do
+            if [ -e "$RUNNER_TEMP/speed/long-started" ]; then started=1; break; fi
+            kill -0 "$run" 2> /dev/null || break
+            sleep 1
+          done
+          restarted=0
+          if [ "$started" -eq 1 ]; then
+            sleep 1200
+            docker restart speed-postgres > /dev/null && sleep 1200 &&
+              docker restart speed-valkey > /dev/null && restarted=1
+          fi
+          status=0
+          wait "$run" || status=$?
+          if [ "$restarted" -ne 1 ]; then
+            echo "The long run never started, or a restart failed."
+            status=1
+          fi
+          cat "$RUNNER_TEMP/speed.out"
+          {
+            echo "## Speed, the long run"
+            grep '^|' "$RUNNER_TEMP/speed.out" || echo "No numbers: the run stopped early."
+            echo
+            echo '```json'
+            cat "$RUNNER_TEMP/speed/speed.json" 2> /dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: The server's log
+        if: always()
+        run: tail -n 50 "$RUNNER_TEMP/speed/server.log" 2> /dev/null || true
+
+      - name: Stop Postgres and Valkey
+        if: always()
+        run: docker rm -f speed-postgres speed-valkey > /dev/null 2>&1 || true

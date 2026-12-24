@@ -44,6 +44,10 @@ comptime {
     assert(rows_max > 0 and rows_max <= std.math.maxInt(u16));
 }
 
+/// Migration 20's second half: `ListLeaves` reads only the people with a leave, through an
+/// index on its end, not every person.
+pub const leave_index_sql = "CREATE INDEX users_leave_end ON users (leave_end) WHERE leave_end IS NOT NULL";
+
 /// The members on leave at `$1` (UTC seconds) or starting within `days_ahead` days of it,
 /// soonest back first, then by name byte for byte and by user: the main's name, the member's characters,
 /// the leave's start and end as int8 seconds, its note, and how many match in all. The
