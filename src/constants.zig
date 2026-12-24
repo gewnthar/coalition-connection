@@ -469,8 +469,8 @@ pub const sde_header_size_max: u32 = 16 * 1024;
 /// read on the socket also has its own step timeout.
 pub const sde_stream_timeout_ms: u32 = 2 * 60 * 60 * 1000;
 
-/// Time after startup before the first look at the static data. Reason: the board's
-/// choice: a minute, so startup itself isn't slowed.
+/// Time after startup before the first look at the static data. Reason: a minute, so
+/// startup itself isn't slowed.
 pub const sde_first_wait_ns: u64 = 60 * std.time.ns_per_s;
 
 /// Time between looks at the static data. Reason: CCP releases it with the game's patches,
