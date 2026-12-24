@@ -136,6 +136,7 @@ pub fn Pool(comptime Transport: type) type {
         /// sink, must stay valid until its completion is taken.
         pub fn submit(self: *Self, request: tls.Request) SubmitError!u32 {
             request.check();
+            assert(self.requests[1] != -1); // Started, and not stopped yet.
             const slot = std.mem.findScalar(bool, &self.busy, false) orelse return error.PoolFull;
             assert(!self.slots[slot].done.load(.acquire));
             self.busy[slot] = true;
@@ -254,12 +255,14 @@ const Echo = struct {
     calls: u32 = 0,
 
     fn fetch(self: *Echo, request: tls.Request) tls.FetchError!u32 {
+        assert(request.bytes.len > 0);
         self.calls += 1;
         if (std.mem.eql(u8, request.bytes, "fail")) return error.Timeout;
         if (request.sink) |sink| {
             var reader: std.Io.Reader = .fixed(request.bytes);
             return sink.consume(sink.context, &reader);
         }
+        assert(request.response.len >= request.bytes.len);
         @memcpy(request.response[0..request.bytes.len], request.bytes);
         return @intCast(request.bytes.len);
     }

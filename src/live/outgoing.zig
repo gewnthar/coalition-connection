@@ -360,6 +360,7 @@ const HeldPool = struct {
     pub fn submit(self: *HeldPool, request: tls.Request) pool_type.SubmitError!u32 {
         request.check();
         const slot = std.mem.findScalar(bool, &self.slots, false) orelse return error.PoolFull;
+        assert(self.held_count < self.held.len);
         self.slots[slot] = true;
         self.held[self.held_count] = @intCast(slot);
         self.results[slot] = if (std.mem.eql(u8, request.bytes, keys.request)) error.ConnectFailed else 1;
