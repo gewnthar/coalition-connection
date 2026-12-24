@@ -132,11 +132,10 @@ pub fn Pool(comptime Transport: type) type {
             return self.completions[0];
         }
 
-        /// Hands a request to the workers. `request.bytes` and `request.response` must stay
-        /// valid until its completion is taken.
+        /// Hands a request to the workers. `request.bytes` and `request.response`, or its
+        /// sink, must stay valid until its completion is taken.
         pub fn submit(self: *Self, request: tls.Request) SubmitError!u32 {
-            assert(request.bytes.len > 0);
-            assert(request.response.len > 0);
+            request.check();
             const slot = std.mem.findScalar(bool, &self.busy, false) orelse return error.PoolFull;
             assert(!self.slots[slot].done.load(.acquire));
             self.busy[slot] = true;
@@ -257,8 +256,23 @@ const Echo = struct {
     fn fetch(self: *Echo, request: tls.Request) tls.FetchError!u32 {
         self.calls += 1;
         if (std.mem.eql(u8, request.bytes, "fail")) return error.Timeout;
+        if (request.sink) |sink| {
+            var reader: std.Io.Reader = .fixed(request.bytes);
+            return sink.consume(sink.context, &reader);
+        }
         @memcpy(request.response[0..request.bytes.len], request.bytes);
         return @intCast(request.bytes.len);
+    }
+};
+
+/// A sink that counts the bytes it is handed.
+const Counter = struct {
+    read: u32 = 0,
+
+    fn consume(context: *anyopaque, reader: *std.Io.Reader) tls.FetchError!u32 {
+        const self: *Counter = @ptrCast(@alignCast(context));
+        self.read = @intCast(reader.buffered().len);
+        return self.read;
     }
 };
 
@@ -300,6 +314,20 @@ test "pool: requests complete with their own results, errors included" {
     }
     try testing.expect(seen[0] and seen[1] and seen[2]);
     try testing.expectEqual(@as(?Completion, null), pool.poll());
+}
+
+test "pool: a request whose reply a sink reads completes like any other" {
+    var transports: [workers_max]Echo = @splat(.{});
+    var pool: Pool(Echo) = .{ .transports = &transports };
+    try pool.start();
+    defer pool.stopWorkers();
+    var counter: Counter = .{};
+    const sink: tls.Sink = .{ .context = &counter, .consume = Counter.consume, .deadline_ns = std.math.maxInt(u64) };
+    const slot = try pool.submit(.{ .host = .sde, .bytes = "stream", .response = &.{}, .sink = sink });
+    const completion = try next(&pool);
+    try testing.expectEqual(slot, completion.slot);
+    try testing.expectEqual(@as(u32, 6), try completion.result);
+    try testing.expectEqual(@as(u32, 6), counter.read);
 }
 
 test "pool: a full pool refuses until a completion is taken" {

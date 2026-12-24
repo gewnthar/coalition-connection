@@ -202,6 +202,7 @@ const Out = struct {
     pub fn submitStream(self: *Out, tag: u64, request: tls.Request) error{PoolFull}!void {
         assert(tag == sde.loader.stream_tag);
         assert(self.request == null and self.done == null);
+        request.check();
         self.request = request;
     }
 

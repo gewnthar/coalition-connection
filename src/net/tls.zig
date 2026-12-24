@@ -66,6 +66,13 @@ pub const Request = struct {
     response: []u8,
     /// Reads the reply as it arrives, in place of `response`, until its own deadline.
     sink: ?Sink = null,
+
+    /// What the pool and every stand-in for it check before they take a request: bytes to
+    /// send, and one place for the reply, the buffer or the sink.
+    pub fn check(request: *const Request) void {
+        assert(request.bytes.len > 0);
+        assert((request.response.len > 0) != (request.sink != null));
+    }
 };
 
 /// A reader of a reply too large for any buffer (src/sde/stream.zig): handed the TLS

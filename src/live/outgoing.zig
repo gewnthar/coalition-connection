@@ -358,7 +358,7 @@ const HeldPool = struct {
     results: [requests_max]tls.FetchError!u32 = undefined,
 
     pub fn submit(self: *HeldPool, request: tls.Request) pool_type.SubmitError!u32 {
-        assert(request.bytes.len > 0);
+        request.check();
         const slot = std.mem.findScalar(bool, &self.slots, false) orelse return error.PoolFull;
         self.slots[slot] = true;
         self.held[self.held_count] = @intCast(slot);
