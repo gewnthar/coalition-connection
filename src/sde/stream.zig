@@ -153,13 +153,14 @@ pub const Stream = struct {
     fn body(stream: *Stream, reader: *std.Io.Reader, decompress: ?*std.compress.flate.Decompress) Error!u32 {
         assert(stream.index_len == 0);
         assert(reader.buffer.len > 0 or decompress == null);
+        var check: Check = .{ .decompress = decompress };
         return switch (stream.mode) {
-            .index => stream.readIndex(reader) catch |err| return mapRead(err, decompress),
-            .table => stream.readTable(reader) catch |err| return mapRead(err, decompress),
+            .index => stream.readIndex(reader, &check) catch |err| return mapRead(err, decompress),
+            .table => stream.readTable(reader, &check) catch |err| return mapRead(err, decompress),
         };
     }
 
-    fn readIndex(stream: *Stream, reader: *std.Io.Reader) (Error || error{ReadFailed})!u32 {
+    fn readIndex(stream: *Stream, reader: *std.Io.Reader, check: *Check) (Error || error{ReadFailed})!u32 {
         assert(stream.mode == .index);
         assert(stream.index_len == 0);
         const length = try reader.readSliceShort(&stream.index_text);
@@ -170,16 +171,18 @@ pub const Stream = struct {
             }
         }
         stream.index_len = @intCast(length);
+        check.update(stream.index_text[0..length]);
+        try check.verify();
         assert(stream.index_len <= index_size_max);
         return stream.index_len;
     }
 
-    fn readTable(stream: *Stream, reader: *std.Io.Reader) (Error || error{ReadFailed})!u32 {
+    fn readTable(stream: *Stream, reader: *std.Io.Reader, check: *Check) (Error || error{ReadFailed})!u32 {
         assert(stream.mode == .table);
         assert(stream.rows_len == 0);
         var lines: u32 = 0;
         while (lines <= records_max) : (lines += 1) {
-            const line = (try nextLine(reader, &stream.line)) orelse break;
+            const line = (try nextLine(reader, &stream.line, check)) orelse break;
             if (line.len == 0) continue;
             if (stream.records == records_max) return error.RecordsTooMany;
             try records.parse(stream.table, line, &stream.rows[stream.rows_len], &stream.seen);
@@ -187,6 +190,7 @@ pub const Stream = struct {
             stream.records += 1;
             if (stream.rows_len == batch_rows_max) try stream.hand(false);
         } else return error.RecordsTooMany;
+        try check.verify();
         try stream.hand(true);
         assert(stream.rows_len == 0);
         return stream.records;
@@ -273,6 +277,29 @@ fn nowNs() u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
+/// gzip's own check, which std's inflater reads but leaves to its caller: the CRC-32 and
+/// the length, modulo 2^32, of everything inflated.
+const Check = struct {
+    decompress: ?*std.compress.flate.Decompress,
+    crc: std.hash.Crc32 = .init(),
+    size: u32 = 0,
+
+    fn update(check: *Check, bytes: []const u8) void {
+        assert(bytes.len <= line_size_max or bytes.len <= index_size_max);
+        check.crc.update(bytes);
+        check.size +%= @truncate(bytes.len);
+    }
+
+    /// At the body's end: fails unless an inflated body's trailer matches what came out.
+    fn verify(check: *const Check) Error!void {
+        const decompress = check.decompress orelse return;
+        assert(decompress.container_metadata == .gzip);
+        const trailer = decompress.container_metadata.gzip;
+        if (trailer.crc != check.crc.final() or trailer.count != check.size) return error.GzipInvalid;
+        assert(trailer.count == check.size);
+    }
+};
+
 /// A read error from the body: a failure of the connection under gzip, or of gzip itself.
 fn mapRead(err: (Error || error{ReadFailed}), decompress: ?*std.compress.flate.Decompress) Error {
     assert(@intFromError(err) != 0);
@@ -289,7 +316,7 @@ fn mapRead(err: (Error || error{ReadFailed}), decompress: ?*std.compress.flate.D
 
 /// The next line, without its newline, or null at the end; a line longer than `out` is
 /// refused.
-fn nextLine(reader: *std.Io.Reader, out: []u8) (Error || error{ReadFailed})!?[]const u8 {
+fn nextLine(reader: *std.Io.Reader, out: []u8, check: *Check) (Error || error{ReadFailed})!?[]const u8 {
     assert(out.len == line_size_max);
     var writer: std.Io.Writer = .fixed(out);
     // One past the buffer: a line of exactly `out.len` stops at its newline, and a longer
@@ -299,9 +326,11 @@ fn nextLine(reader: *std.Io.Reader, out: []u8) (Error || error{ReadFailed})!?[]c
         error.StreamTooLong, error.WriteFailed => return error.LineTooLong,
     };
     assert(length == writer.end);
+    check.update(out[0..length]);
     if (reader.peekByte()) |byte| {
         assert(byte == '\n');
         reader.toss(1);
+        check.update("\n");
     } else |err| switch (err) {
         error.EndOfStream => if (length == 0) return null,
         error.ReadFailed => return error.ReadFailed,
@@ -525,4 +554,30 @@ test "stream: a cancelled stream stops at its next batch" {
     stream.cancel();
     var reader: std.Io.Reader = .fixed("HTTP/1.1 200 OK\r\n\r\n{\"_key\":1}\n");
     try testing.expectError(error.Cancelled, stream.consume(&reader));
+}
+
+test "stream: a body whose gzip check fails is refused, though it inflates" {
+    const stream = try testStream();
+    defer testing.allocator.destroy(stream);
+    var packed_buffer: [512]u8 = undefined;
+    const packed_body = try gzipped(&packed_buffer, "{\"_key\":1}\n{\"_key\":2}\n");
+    var reply: [1024]u8 = undefined;
+    @memcpy(reply[0..ok_head.len], ok_head);
+    @memcpy(reply[ok_head.len..][0..packed_body.len], packed_body);
+    const length = ok_head.len + packed_body.len;
+    // The CRC-32, the trailer's first four bytes, changed.
+    reply[length - 8] ^= 1;
+    var reader: std.Io.Reader = .fixed(reply[0..length]);
+    try testing.expectError(error.GzipInvalid, stream.consume(&reader));
+    try testing.expectEqual(@as(u32, 0), Taker.lasts);
+    // The length, the last four, changed.
+    reply[length - 8] ^= 1;
+    reply[length - 1] ^= 1;
+    stream.begin(.table, .categories, 1);
+    reader = .fixed(reply[0..length]);
+    try testing.expectError(error.GzipInvalid, stream.consume(&reader));
+    reply[length - 1] ^= 1;
+    stream.begin(.table, .categories, 1);
+    reader = .fixed(reply[0..length]);
+    try testing.expectEqual(@as(u32, 2), try stream.consume(&reader));
 }
