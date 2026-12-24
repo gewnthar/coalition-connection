@@ -33,7 +33,9 @@
 //! that keeps its own rate-limit windows and misbehaves (sim/esi_limits.zig), and a
 //! fifteenth reads paged data that changes between pages, through restarts
 //! (sim/esi_pages.zig). The scope-grant workload runs pilots' feature choices, grants,
-//! racing logins, removals and revoked tokens against the stand-in (sim/grants.zig). As
+//! racing logins, removals and revoked tokens against the stand-in (sim/grants.zig). The
+//! character read workload runs pilots' read jobs through the ESI queue, a scripted SSO and
+//! a model of Postgres, with ticks, grants and removals racing them (sim/character_reads.zig). As
 //! components land, each one joins this loop as a real workload (logins, ESI polling, live
 //! updates). A failing seed replays exactly. On seed 1, the seed CI runs, each workload's
 //! trace and counts must also equal the values pinned below, so a change in what a run
@@ -61,6 +63,7 @@ const esi_pages_workload = @import("esi_pages.zig");
 const affiliation_workload = @import("affiliation.zig");
 const contact_keys_workload = @import("contact_keys.zig");
 const grants_workload = @import("grants.zig");
+const character_reads_workload = @import("character_reads.zig");
 
 const io = cc.io;
 const constants = cc.constants;
@@ -140,6 +143,8 @@ const pinned = struct {
     const contact_keys: Pin = .{ .trace = 0x2f1aec51a81e5aea, .counts = 0xddc80424db85ee40 };
     /// The scope-grant workload (sim/grants.zig).
     const grants: Pin = .{ .trace = 0x2033390562de193a, .counts = 0x37fab2bff994f1f2 };
+    /// The character read workload (sim/character_reads.zig).
+    const character_reads: Pin = .{ .trace = 0xc54d8440a633c47f, .counts = 0xdfdff91cf68f9189 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -372,6 +377,7 @@ pub fn main() SimError!void {
     try runAffiliation(seed);
     try runContactKeys(seed);
     try runGrants(seed);
+    try runCharacterReads(seed);
 }
 
 /// Runs the placeholder send workload above on its own table and prints what it did.
@@ -708,6 +714,23 @@ fn runGrants(seed: u64) SimError!void {
     try checkPinned(seed, "grants", "trace", g.trace, pinned.grants.trace);
     try checkPinned(seed, "grants", "counts", digest(g), pinned.grants.counts);
     std.debug.print("sim: grants trace={x:0>16} ok\n", .{g.trace});
+}
+
+/// Runs the character read workload (sim/character_reads.zig) and prints what it did.
+fn runCharacterReads(seed: u64) SimError!void {
+    const r = character_reads_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the character read workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: character_reads requests={d} full={d} asked={d} 200={d} 304={d} 403={d} 503={d} lost={d} refreshed={d} refused={d} failed={d}\n", .{
+        r.requests, r.queue_full, r.asked, r.answered_200, r.answered_304, r.answered_403, r.unavailable, r.lost, r.refreshed, r.refresh_refused, r.refresh_failed,
+    });
+    std.debug.print("sim: character_reads stored={d} guard_stopped={d} store_failures={d} unticks={d} removals={d} grants={d} partial={d} revokes={d} restarts={d} committed={d} calms={d}\n", .{
+        r.stored, r.guard_stopped, r.store_failures, r.unticks, r.removals, r.grants, r.partial_grants, r.revokes, r.restarts, r.restarts_committed, r.calms_checked,
+    });
+    try checkPinned(seed, "character_reads", "trace", r.trace, pinned.character_reads.trace);
+    try checkPinned(seed, "character_reads", "counts", digest(r), pinned.character_reads.counts);
+    std.debug.print("sim: character_reads trace={x:0>16} ok\n", .{r.trace});
 }
 
 /// Runs the ESI paged-read workload (sim/esi_pages.zig) and prints what it did.
