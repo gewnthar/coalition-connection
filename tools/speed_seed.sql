@@ -55,7 +55,7 @@ WHERE (u % 3 <> 0) OR (f = 1 AND u % 10 <> 0);
 -- A token for every character, under one made-up key.
 INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext, scopes)
 SELECT 90000000 + c, 1, 1, decode(repeat('00', 24), 'hex'), decode(repeat('00', 16), 'hex'),
-    decode(repeat('00', 300), 'hex'), 2047
+    decode(repeat('00', 300), 'hex'), 63
 FROM generate_series(1, 75000) AS c;
 
 -- Skills (50 each), a queue (10 each) and state for every third character.

@@ -38,18 +38,20 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests, the server's start and refusals, and the startup-trip harness");
     test_step.dependOn(&run_tests.step);
 
-    addServer(b, root, target, optimize, test_step);
+    const server = addServer(b, root, target, optimize, test_step);
     addRanges(b, root, target, optimize, test_step);
     addRunners(b, root, target, optimize, seed);
     addStartupTrip(b, target, test_step);
     addRules(b, test_step);
     addSpeedPlans(b, root, target, optimize, test_step);
+    addSpeed(b, root, target, optimize, server, test_step);
     // The unit tests, the server's tests and its two starts (one per I/O type), one run per
     // refused server command line, the range generator's tests and its three runs, one per
     // trip case and one per bad argument list, the rules check's tests and its run, and the
-    // speed plans' tests and their check that the statement list is complete.
+    // speed plans' tests and their check that the statement list is complete, and the speed
+    // test's own tests.
     assert(test_step.dependencies.items.len ==
-        4 + server_refusals.len + 4 + trip.cases.len + trip.bad_arguments.len + 2 + 2);
+        4 + server_refusals.len + 4 + trip.cases.len + trip.bad_arguments.len + 2 + 2 + 1);
 }
 
 /// A command line the server must refuse, what it must log and the status it must exit with.
@@ -103,7 +105,7 @@ fn addServer(
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     test_step: *std.Build.Step,
-) void {
+) *std.Build.Step.Compile {
     // The version is a semantic version; a malformed one stops the build here.
     const version = std.SemanticVersion.parse(package.version) catch |err| {
         std.debug.panic("build.zig.zon: version {s} is not a semantic version: {t}", .{ package.version, err });
@@ -150,6 +152,7 @@ fn addServer(
         test_step.dependOn(&refused.step);
     }
     assert(test_step.dependencies.items.len == dependencies_before + 3 + server_refusals.len);
+    return exe;
 }
 
 /// The files deploy/ci keeps for CI: the two lists it generates from, and what they
@@ -335,6 +338,36 @@ fn addStartupTrip(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *s
         test_step.dependOn(&run.step);
     }
     assert(test_step.dependencies.items.len == dependencies_before + trip.cases.len + trip.bad_arguments.len);
+}
+
+/// The speed test (tools/speed.zig): `zig build speed -- <mode> ...` runs it on the built
+/// server (tools/speed.sh sets up Postgres, Valkey and the config first). `zig build test`
+/// runs its tests. Never installed.
+fn addSpeed(
+    b: *std.Build,
+    root: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    server: *std.Build.Step.Compile,
+    test_step: *std.Build.Step,
+) void {
+    assert(std.mem.eql(u8, server.name, "coalition-connection"));
+    const dependencies_before = test_step.dependencies.items.len;
+    const module = b.createModule(.{
+        .root_source_file = b.path("tools/speed.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "coalition_connection", .module = root }},
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
+    const exe = b.addExecutable(.{ .name = "speed", .root_module = module });
+    const step = b.step("speed", "Load the built server (-- sessions | run <config> <socket> <seconds> <baseline|none> <work> | long <config> <socket> <seconds> <work>)");
+    const run = b.addRunArtifact(exe);
+    run.addArtifactArg(server);
+    run.addPassthruArgs();
+    run.has_side_effects = true;
+    step.dependOn(&run.step);
+    assert(test_step.dependencies.items.len == dependencies_before + 1);
 }
 
 /// The speed test's query plans (tools/speed_plans.zig). `zig build speed-sql -- <mode>`
