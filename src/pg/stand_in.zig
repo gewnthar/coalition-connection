@@ -91,6 +91,10 @@ pub const Options = struct {
     server_nonce: []const u8 = "standInServerNonce",
     /// The applied version the migrator's read reports as changed since it ran, if any.
     changed: ?u32 = null,
+    /// What the server's role check (src/pg/roles.zig) finds the signed-in role may do
+    /// to `audit_log`: kept apart from it, as the migrate command's grants leave the
+    /// app's role, or owning it or allowed to change its rows, as an owner's would be.
+    audit: Audit = .kept_apart,
     /// The password salted with `salt` over `iterations` (PBKDF2), when the caller worked
     /// it out once for every connection; otherwise each login works it out again.
     salted: ?*const [key_size]u8 = null,
@@ -102,6 +106,11 @@ pub fn saltedPassword(options: *const Options, out: *[key_size]u8) void {
     assert(options.iterations >= 4096);
     std.crypto.pwhash.pbkdf2(out, options.password, &options.salt, options.iterations, HmacSha256) catch unreachable;
 }
+
+pub const Audit = enum { kept_apart, owned, writable };
+
+/// The tags Postgres answers the migrate command's grants with, one per statement.
+const grant_tags = [_][]const u8{ "DO", "REVOKE", "GRANT", "DO", "REVOKE", "GRANT", "REVOKE", "REVOKE", "REVOKE", "GRANT", "GRANT" };
 
 pub const Error = error{
     /// The client sent something Postgres would refuse outright.
@@ -209,6 +218,8 @@ const Extended = enum(u8) {
     turn_off_alerts,
     /// The affiliation sweep's read of due characters (src/esi/affiliation.zig).
     due_affiliations,
+    /// The server's check of its role and the schema's version (src/pg/roles.zig).
+    role_check,
     unknown,
 };
 
@@ -216,6 +227,7 @@ const Extended = enum(u8) {
 fn extendedOf(text: []const u8) Extended {
     const known = [_]struct { start: []const u8, kind: Extended }{
         .{ .start = "SELECT coalesce(max(version), 0)::int4, count(*)::int8, (SELECT min(m.version) FROM schema_migrations", .kind = .migration_read },
+        .{ .start = "SELECT coalesce(max(version), 0)::int4, coalesce((SELECT pg_has_role(current_user, relowner, 'MEMBER')", .kind = .role_check },
         .{ .start = "SELECT DISTINCT key_id FROM esi_tokens", .kind = .keys_in_use },
         .{ .start = "SELECT version, key_id, nonce, tag, ciphertext FROM token_key_checks", .kind = .checks },
         .{ .start = "INSERT INTO token_key_checks", .kind = .insert_check },
@@ -898,6 +910,7 @@ pub const StandIn = struct {
                 self.queries += 1;
                 return switch (self.extended) {
                     .migration_read => self.read(out),
+                    .role_check => self.roleCheck(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch, .due_affiliations => self.tokens(out),
                     .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability => stand_in_login.login(self, out),
                     .store_token => stand_in_login.storeToken(self, out),
@@ -927,6 +940,14 @@ pub const StandIn = struct {
         } else if (std.mem.find(u8, text, "INSERT INTO schema_migrations") != null) {
             self.schema.* += 1;
             try out.message('C', "INSERT 0 1\x00");
+        } else if (std.mem.startsWith(u8, text, "DO $grant$ BEGIN IF current_user = ")) {
+            // The grants, which change no version.
+            for (grant_tags) |tag| {
+                try out.begin('C');
+                try out.bytes(tag);
+                try out.bytes("\x00");
+                out.finish();
+            }
         } else if (std.mem.eql(u8, text, "SELECT 1")) {
             try out.message('T', "\x00\x01?column?\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00");
             try out.message('D', "\x00\x01\x00\x00\x00\x011");
@@ -960,6 +981,37 @@ pub const StandIn = struct {
         } else {
             try out.int(i32, -1);
         }
+        out.finish();
+        try out.message('C', "SELECT 1\x00");
+        try out.ready();
+        assert(self.schema.* == version);
+    }
+
+    /// The server's role check: the schema's version and what the options say the role may
+    /// do to the audit log. With no version yet the stand-in has no `schema_migrations`
+    /// table, so it answers as Postgres does, with 42P01.
+    fn roleCheck(self: *StandIn, out: *Output) Error!void {
+        assert(self.state == .ready);
+        assert(self.extended == .role_check);
+        const version = self.schema.*;
+        if (version == 0) {
+            try out.message('E', "SERROR\x00C42P01\x00Mrelation \"schema_migrations\" does not exist\x00\x00");
+            return out.ready();
+        }
+        try out.message('1', "");
+        try out.message('2', "");
+        try out.message('T', "\x00\x03coalesce\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x01" ++
+            "coalesce\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01" ++
+            "coalesce\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01");
+        try out.begin('D');
+        try out.int(i16, 3);
+        try out.int(i32, 4);
+        try out.int(i32, @intCast(version));
+        try out.int(i32, 1);
+        try out.int(u8, @intFromBool(self.options.audit == .owned));
+        try out.int(i32, 1);
+        // An owner may always change its own table's rows, as has_table_privilege says.
+        try out.int(u8, @intFromBool(self.options.audit != .kept_apart));
         out.finish();
         try out.message('C', "SELECT 1\x00");
         try out.ready();

@@ -21,6 +21,7 @@ pub const startup = @import("startup.zig");
 pub const query = @import("query.zig");
 pub const pool = @import("pool.zig");
 pub const migrate = @import("migrate.zig");
+pub const roles = @import("roles.zig");
 pub const driver = @import("driver.zig");
 pub const stand_in = @import("stand_in.zig");
 
@@ -31,6 +32,7 @@ test {
     _ = query;
     _ = pool;
     _ = migrate;
+    _ = roles;
     _ = driver;
     _ = stand_in;
 }
