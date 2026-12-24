@@ -108,6 +108,11 @@
 //!                  flags and leaves near and past what Postgres sends, each taken row
 //!                  checked for consistency, with every refusal required to come up (see
 //!                  fuzz/user_rows.zig).
+//!   character_parts the answers for a pilot's own characters: skills, skill queue,
+//!                  location, ship and wallet drawn from a model in any member order, read
+//!                  back exactly; named faults give their errors, and a cut or a changed
+//!                  byte gives an error or a result inside every bound (see
+//!                  fuzz/character_parts.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -138,6 +143,7 @@ const contact_form_fuzz = @import("contact_form.zig");
 const group_text_fuzz = @import("group_text.zig");
 const user_query_fuzz = @import("user_query.zig");
 const user_rows_fuzz = @import("user_rows.zig");
+const character_parts_fuzz = @import("character_parts.zig");
 
 const capacity: u32 = 16;
 const Queue = cc.BoundedQueue(u32, capacity);
@@ -1205,6 +1211,7 @@ pub fn main() FuzzError!void {
     try group_text_fuzz.run(seed);
     try user_query_fuzz.run(seed);
     try user_rows_fuzz.run(seed);
+    try character_parts_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };
