@@ -376,6 +376,34 @@ pub const affiliation_failure_wait_ns: u64 = 60 * std.time.ns_per_s;
 /// Reason: one bad ID among 1,000 is found in at most 21 (one, then two per halving).
 pub const affiliation_requests_max: u32 = 24;
 
+/// Most IDs in one POST /universe/names body. Reason: ESI's own limit.
+pub const names_ids_max: u32 = 1_000;
+
+/// Seconds after a name is read before it is read again. Reason: names of skills, ships
+/// and places almost never change; corporations and alliances rarely do.
+pub const names_due_s: u32 = 30 * 86_400;
+
+/// Seconds an ID ESI refused, or left out of an answer, waits before it is asked about
+/// again. Reason: a bad ID stays bad; a day keeps it from costing a split every pass.
+pub const names_retry_s: u32 = 86_400;
+
+/// Time between the name sweep's reads of IDs with no name while no batch is out.
+/// Reason: a page that shows a new skill or place names it within seconds.
+pub const names_sweep_interval_ns: u64 = 10 * std.time.ns_per_s;
+
+/// Time the name sweep waits after a failure. Reason: ESI or Postgres being down is not
+/// fixed by asking again at once.
+pub const names_failure_wait_ns: u64 = 60 * std.time.ns_per_s;
+
+/// Most ESI requests one name batch makes, splitting around a refused ID. Reason: one bad
+/// ID among 1,000 is found in at most 21 (one, then two per halving).
+pub const names_requests_max: u32 = 24;
+
+/// Longest name kept from POST /universe/names, in bytes. Reason: EVE's names of
+/// characters, corporations, alliances, items and places are far shorter; a longer one is
+/// left unnamed rather than cut.
+pub const eve_name_size_max: u32 = 200;
+
 /// Read jobs for pilots' own characters running at once. Reason: each holds one refresh and
 /// at most one ESI request, well inside `esi_requests_out_max`.
 pub const character_reads_running_max: u32 = 16;
@@ -1470,6 +1498,11 @@ comptime {
     assert(character_reads_waiting_max >= character_reads_running_max);
     assert(character_read_fast_gap_s < character_read_slow_gap_s);
     assert(affiliation_sweep_interval_ns < affiliation_failure_wait_ns);
+    assert(names_ids_max <= esi_affiliation_ids_max);
+    assert(names_retry_s < names_due_s);
+    assert(names_sweep_interval_ns < names_failure_wait_ns);
+    assert(names_requests_max >= 1 + 2 * std.math.log2_int_ceil(u32, names_ids_max));
+    assert(eve_name_size_max <= std.math.maxInt(u8));
     // A batch must be able to split down to one ID: 1 + 2 * ceil(log2(ids_max)).
     assert(affiliation_requests_max >= 1 + 2 * std.math.log2_int_ceil(u32, esi_affiliation_ids_max));
     assert(esi_queue_open_max + esi_requests_out_max <= std.math.maxInt(u16));

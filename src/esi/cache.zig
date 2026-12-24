@@ -128,11 +128,14 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\);
 , .{ route_number_max, route.id_max, route.pages_max, route.etag_size_max, route.pages_max });
 
-const route_number_max: u8 = @backingInt(std.enums.values(route.Route)[std.enums.values(route.Route).len - 1]);
+/// The highest route number a stored read may name: fixed by migration 11, whose SQL may
+/// never change. Routes added after it (POST /universe/names) keep no reads here.
+const route_number_max: u8 = @backingInt(route.Route.wallet_journal);
 
 comptime {
     // The rows name routes by number: the numbers must be dense from 0.
     for (std.enums.values(route.Route), 0..) |r, index| assert(@backingInt(r) == index);
+    assert(route_number_max == 6 and @backingInt(route.Route.names) > route_number_max);
     assert(expires_default_s <= expires_ahead_max_s);
 }
 

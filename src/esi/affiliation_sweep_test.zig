@@ -54,8 +54,8 @@ const Store = struct {
             },
             .store => |stored| {
                 store.kind = .store;
-                @memcpy(store.stored[0..stored.affiliations.len], stored.affiliations);
-                store.stored_len = @intCast(stored.affiliations.len);
+                @memcpy(store.stored[0..stored.items.len], stored.items);
+                store.stored_len = @intCast(stored.items.len);
                 store.expires = stored.expires;
             },
             .postpone => |ids| {
