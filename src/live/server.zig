@@ -70,7 +70,7 @@
 //! the driver, and `finished` waits for the login to finish too. `Server` has no login.
 //!
 //! Storage: a login server may also hold the Postgres driver (src/pg/driver.zig), handed
-//! over with `attachStorage` once startup has migrated the schema through it. The loop
+//! over with `attachStorage` once startup has checked the schema through it. The loop
 //! hands it its completions (their ids say so) and ticks it after its polls; a stop stops
 //! it beside the Valkey driver, once no wait is left, and `finished` waits for it to
 //! finish. The login submits its own jobs, and each that ends goes back to it; what
@@ -402,7 +402,7 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
         }
 
         /// Hands the server the Postgres driver, during startup, before the first tick. Its
-        /// slots may already be logged in: startup migrates the schema through it first.
+        /// slots may already be logged in: startup checks the schema through it first.
         pub fn attachStorage(self: *Self, storage: *Storage) void {
             comptime assert(routing);
             assert(self.storage == null and self.ticks == 0);

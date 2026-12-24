@@ -6,18 +6,29 @@
 //! EVE client secret, the Valkey and Postgres passwords and the CA bundle and start the
 //! outgoing workers (`Outbound`), size memory through the startup allocator (the connection
 //! table, the local listener, the I/O type, the server loop's buffers, the Valkey driver,
-//! the login routes and the Postgres driver), end startup, bring the database's schema to
-//! the binary's version, check the listener, say it is ready, then serve until a stop
-//! signal, and stop in order.
+//! the login routes and the Postgres driver), end startup, check the database's schema and
+//! its own role, check the listener, say it is ready, then serve until a stop signal, and
+//! stop in order.
 //!
-//! Schema: before it serves, the server runs the migrator (src/pg/migrate.zig) as a job on
+//! Schema: before it serves, the server checks the schema (src/pg/roles.zig) as a job on
 //! the Postgres driver, signing in at 127.0.0.1 on the config's `postgres_port` as the
-//! `postgres_username` role with the password from `postgres_password_file`. A job the
-//! driver couldn't run (Postgres down, restarting, or slow) is tried again, until
-//! `postgres_migration_wait_ns` has passed; then it exits with `MigrationTimedOut`. A
-//! migration that fails (a newer schema, a step Postgres refused) exits at once with the
-//! migrator's error. A stop signal meanwhile stops it cleanly, without serving. The
-//! driver's connections then stay with the loop for the requests that query it.
+//! `postgres_username` role with the password from `postgres_password_file`. It waits for
+//! exactly its own version, checking again every `postgres_schema_retry_ns` while the
+//! schema is older or missing, and tries a job the driver couldn't run (Postgres down,
+//! restarting, or slow) again, until `postgres_migration_wait_ns` has passed; then it
+//! exits with `MigrationTimedOut`. A newer schema, or a role that owns `audit_log` or may
+//! update, delete or truncate it, exits at once with the error that names it. A stop
+//! signal meanwhile stops it cleanly, without serving. The driver's connections then stay
+//! with the loop for the requests that query it.
+//!
+//! Migrate: `coalition-connection migrate <config file> <owner password file>` reads the
+//! same config, then signs in as `postgres_owner_username` with the password in the file
+//! its command line names, runs the migrator (src/pg/migrate.zig) until the schema is the
+//! binary's, grants the app's role what it uses (src/pg/roles.zig), logs one line and
+//! exits 0. It runs on epoll, retries and gives up as the server's check does, and exits 1
+//! with the migrator's or the grants' error when Postgres refuses either, or on a stop
+//! signal. The migrate unit runs it before the server's unit starts; the server's
+//! container never gets the owner's password.
 //!
 //! Login: the loop serves `/login` and EVE's callback (src/live/login.zig) with the config's
 //! client ID and callback URL, the secret from its file, Valkey at the pod's 127.0.0.1:6379
@@ -26,8 +37,9 @@
 //! that can't be read, stops startup with a line naming the file.
 //!
 //! Inputs: the path of the config file, which src/config.zig reads and checks, after one
-//! optional option: `coalition-connection [--io=epoll] <config file>`. `--io=epoll` is the
-//! only option; a path starting with `-` is refused rather than read as one. SIGTERM (what a
+//! optional option: `coalition-connection [--io=epoll] <config file>`, or the migrate
+//! command above. `--io=epoll` is the only option and `migrate` the only command word; a
+//! path starting with `-` is refused rather than read as one. SIGTERM (what a
 //! supervisor such as systemd or Podman sends) or SIGINT (Ctrl-C) stops it.
 //!
 //! Outputs: one line on stdout, `coalition-connection <version>`, once the listener is open
