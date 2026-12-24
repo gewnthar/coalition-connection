@@ -1,10 +1,13 @@
 //! A choice on the characters page (roadmap core 36, part 2): one Postgres job that runs
-//! `ChooseMain`, `RemoveCharacter` or `SetLabel` for a user and the character they picked.
+//! `ChooseMain`, `RemoveCharacter` or `SetLabel` for a user and the character they picked,
+//! `RemoveAccess` (features.zig) for the character whose token they remove, or
+//! `SetFeatures` for the features they chose.
 //!
 //! Job:
 //!   Run the one statement and keep the name it returns: for `make_main`, the new main's,
 //!   which the caller writes into the user's session; for `remove`, the removed
-//!   character's; for `set_label`, the labelled character's. A character the statement
+//!   character's; for `set_label`, the labelled character's; for `remove_access`, the
+//!   character's, token or not; for `set_features`, the user's main's. A character the statement
 //!   can't act on (not the user's, or for `remove` their main) returns no row and changes nothing; the job then ends with `chosen` false,
 //!   not an error, since the request named a character it can't act on. A refused
 //!   statement ends the job at the ReadyForQuery that follows, so the connection stays in
@@ -29,6 +32,7 @@ const users = @import("root.zig");
 const wire = @import("../pg/wire.zig");
 const query = @import("../pg/query.zig");
 const driver = @import("../pg/driver.zig");
+const features = @import("features.zig");
 
 const UserId = users.UserId;
 
@@ -47,6 +51,10 @@ pub const Action = enum(u8) {
     remove,
     /// Set or clear its label (`SetLabel`).
     set_label,
+    /// Delete its stored token (`RemoveAccess`).
+    remove_access,
+    /// Make the user's chosen features a set (`SetFeatures`); names no character.
+    set_features,
 };
 
 pub const Choose = struct {
@@ -55,6 +63,8 @@ pub const Choose = struct {
     character: u64,
     /// For `set_label`, the label it sets; empty clears it.
     label: users.label.Label = .{},
+    /// For `set_features`, the set it makes the user's.
+    features: features.Set = 0,
     query: query.Query = undefined,
     name: [users.name_size_max]u8 = undefined,
     name_len: u8 = 0,
@@ -66,8 +76,15 @@ pub const Choose = struct {
     pub fn init(action: Action, user: UserId, character: u64) Choose {
         assert(user > 0 and user <= std.math.maxInt(i64));
         assert(character > 0 and character <= std.math.maxInt(i64));
-        assert(action != .set_label);
+        assert(action != .set_label and action != .set_features);
         return .{ .action = action, .user = user, .character = character };
+    }
+
+    /// A job that makes `user`'s chosen features `set`.
+    pub fn initFeatures(user: UserId, set: features.Set) Choose {
+        assert(user > 0 and user <= std.math.maxInt(i64));
+        assert(set & ~features.known == 0);
+        return .{ .action = .set_features, .user = user, .character = 0, .features = set };
     }
 
     /// A job that sets the character's label to `label`, or clears it when empty.
@@ -113,15 +130,21 @@ pub const Choose = struct {
     fn startQuery(self: *Choose, writer: *wire.Writer) Error!query.Query {
         assert(!self.done and self.name_len == 0);
         assert(self.action == .set_label or self.label.len == 0);
+        assert(self.action == .set_features or self.features == 0);
         if (self.action == .set_label) {
             const parameters = try users.labelParameters(self.user, self.character, &self.label);
             return query.startExtended(writer, users.SetLabel, &parameters);
+        }
+        if (self.action == .set_features) {
+            const parameters = try features.setParameters(self.user, self.features);
+            return query.startExtended(writer, features.SetFeatures, &parameters);
         }
         const parameters = try users.chooseParameters(self.user, self.character);
         return switch (self.action) {
             .make_main => query.startExtended(writer, users.ChooseMain, &parameters),
             .remove => query.startExtended(writer, users.RemoveCharacter, &parameters),
-            .set_label => unreachable,
+            .remove_access => query.startExtended(writer, features.RemoveAccess, &parameters),
+            .set_label, .set_features => unreachable,
         };
     }
 

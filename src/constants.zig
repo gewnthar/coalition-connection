@@ -161,9 +161,10 @@ pub const login_link_size_max: u32 = 1152;
 pub const login_lists_max: u32 = 16;
 
 /// The login routes' copy of one character list: every character one user may have, each
-/// an ID, a name, a main flag and a label, and the query's state. Reason: 256 rows of 208
-/// bytes and the query come to under 54 KiB; src/live/login.zig checks it at compile time.
-pub const login_list_size_max: u32 = 54 * 1024;
+/// an ID, a name, a main flag, a label and its token's scopes, and the query's state.
+/// Reason: 256 rows of 216 bytes and the query come to under 56 KiB; src/live/login.zig
+/// checks it at compile time.
+pub const login_list_size_max: u32 = 56 * 1024;
 
 /// Main choices and removals the login routes hold at once (src/live/login.zig): one per
 /// request to choose a main or remove a character, while Postgres runs its one statement.

@@ -60,6 +60,8 @@ pub const List = struct {
     query: query.Query = undefined,
     rows: [rows_max]Listed = undefined,
     count: u32 = 0,
+    /// The user's chosen features (features.zig), as every row carries them.
+    features: u64 = 0,
     done: bool = false,
     sqlstate: ?[5]u8 = null,
     failure: ?Error = null,
@@ -142,8 +144,13 @@ pub const List = struct {
         assert(!self.done);
         assert(self.count <= rows_max);
         if (self.count == rows_max) return error.RowsTooMany;
-        const listed_row = try users.decodeListed(try row.field(), try row.field(), try row.field(), try row.field());
+        var listed_row = try users.decodeListed(try row.field(), try row.field(), try row.field(), try row.field());
         if (listed_row.main and self.count > 0) return error.MainUnexpected;
+        listed_row.scopes = try users.decodeScopes(try row.field());
+        const set = try users.decodeFeatures(try row.field());
+        // The statement reads the set once for every row.
+        if (self.count > 0 and set != self.features) return error.FeaturesInvalid;
+        self.features = set;
         self.rows[self.count] = listed_row;
         self.count += 1;
         assert(!self.rows[self.count - 1].main or self.count == 1);
@@ -280,7 +287,7 @@ test "list: a refused statement ends the job with its SQLSTATE, keeping the conn
 
 test "list: rows past the limit, a bad row, or a main out of place fail the job" {
     var job: List = .init(7);
-    var row_bytes: [96]u8 = undefined;
+    var row_bytes: [128]u8 = undefined;
     const Case = struct { id: i64, name: []const u8, main: u8, want: ?Error };
     const cases = [_]Case{
         .{ .id = 1, .name = "Ann Bee", .main = 0, .want = null },
@@ -309,12 +316,36 @@ test "list: rows past the limit, a bad row, or a main out of place fail the job"
     try testing.expect(fresh.rows[0].main);
 }
 
-/// A DataRow's body with the four columns, as `query.Row` reads it; a null label is NULL.
-fn testRow(buffer: *[96]u8, id: i64, name: []const u8, main: u8, label: ?[]const u8) query.Row {
+test "list: each row's token scopes are kept, and the user's features must match on every row" {
+    var job: List = .init(7);
+    var row_bytes: [128]u8 = undefined;
+    var first = testRowWith(&row_bytes, 1, "Ann Bee", 1, null, 0b11, 0b10);
+    try job.takeRow(&first);
+    var second = testRowWith(&row_bytes, 2, "Bob Cee", 0, null, 0, 0b10);
+    try job.takeRow(&second);
+    try testing.expectEqual(@as(u64, 0b11), job.rows[0].scopes);
+    try testing.expectEqual(@as(u64, 0), job.rows[1].scopes);
+    try testing.expectEqual(@as(u64, 0b10), job.features);
+    var other = testRowWith(&row_bytes, 3, "Cid Dee", 0, null, 0, 0);
+    try testing.expectError(error.FeaturesInvalid, job.takeRow(&other));
+    var unknown = testRowWith(&row_bytes, 3, "Cid Dee", 0, null, 0, 0b1000);
+    try testing.expectError(error.FeaturesInvalid, job.takeRow(&unknown));
+    var negative = testRowWith(&row_bytes, 3, "Cid Dee", 0, null, -1, 0b10);
+    try testing.expectError(error.ScopesInvalid, job.takeRow(&negative));
+    try testing.expectEqual(@as(u32, 2), job.count);
+}
+
+/// A DataRow's body with the six columns, as `query.Row` reads it; a null label is NULL,
+/// and the token's scopes and the user's features are 0.
+fn testRow(buffer: *[128]u8, id: i64, name: []const u8, main: u8, label: ?[]const u8) query.Row {
+    return testRowWith(buffer, id, name, main, label, 0, 0);
+}
+
+fn testRowWith(buffer: *[128]u8, id: i64, name: []const u8, main: u8, label: ?[]const u8, scopes: i64, set: i64) query.Row {
     const label_len: usize = if (label) |text| text.len else 0;
-    assert(name.len + label_len + 27 <= buffer.len);
+    assert(name.len + label_len + 51 <= buffer.len);
     var at: usize = 0;
-    std.mem.writeInt(i16, buffer[at..][0..2], 4, .big);
+    std.mem.writeInt(i16, buffer[at..][0..2], 6, .big);
     at += 2;
     std.mem.writeInt(i32, buffer[at..][0..4], 8, .big);
     std.mem.writeInt(i64, buffer[at + 4 ..][0..8], id, .big);
@@ -333,5 +364,10 @@ fn testRow(buffer: *[96]u8, id: i64, name: []const u8, main: u8, label: ?[]const
         std.mem.writeInt(i32, buffer[at..][0..4], -1, .big);
         at += 4;
     }
-    return .{ .reader = .{ .body = buffer[0..at], .position = 2 }, .columns = 4 };
+    for ([_]i64{ scopes, set }) |value| {
+        std.mem.writeInt(i32, buffer[at..][0..4], 8, .big);
+        std.mem.writeInt(i64, buffer[at + 4 ..][0..8], value, .big);
+        at += 12;
+    }
+    return .{ .reader = .{ .body = buffer[0..at], .position = 2 }, .columns = 6 };
 }

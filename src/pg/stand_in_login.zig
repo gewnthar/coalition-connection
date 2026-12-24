@@ -122,10 +122,10 @@ pub fn login(self: anytype, out: *Output) Error!void {
     const text = "\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x01";
     try out.message('T', switch (kind) {
         .find_character => "\x00\x02user_id" ++ column ++ int8 ++ "owner_hash" ++ column ++ text,
-        .name_main, .choose_main, .remove_character, .set_label => "\x00\x01name" ++ column ++ text,
-        .list_characters => "\x00\x04character_id" ++ column ++ int8 ++ "name" ++ column ++ text ++
+        .name_main, .choose_main, .remove_character, .set_label, .set_features, .remove_access => "\x00\x01name" ++ column ++ text,
+        .list_characters => "\x00\x06character_id" ++ column ++ int8 ++ "name" ++ column ++ text ++
             "coalesce" ++ column ++ "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01" ++
-            "label" ++ column ++ text,
+            "label" ++ column ++ text ++ "coalesce" ++ column ++ int8 ++ "features" ++ column ++ int8,
         .read_account => "\x00\x02timezone" ++ column ++ text ++ "availability" ++ column ++ text,
         .save_account, .save_leave => "\x00\x01id" ++ column ++ int8,
         .read_leave => "\x00\x03leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++
@@ -146,6 +146,8 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .choose_main => try chooseMain(self, store, out),
         .remove_character => try removeCharacter(self, store, out),
         .set_label => try setLabel(self, store, out),
+        .set_features => try setFeatures(self, store, out),
+        .remove_access => try removeAccess(self, store, out),
         .read_account => try stand_in_account.readAccount(self, store, out),
         .save_account => try stand_in_account.saveAccount(self, store, out),
         .read_leave => try stand_in_account.readLeave(self, store, out),
@@ -232,6 +234,7 @@ pub fn nameMain(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 
         user.main = id;
     }
     // The main is one of the user's own characters: the two-column foreign key.
+    if (user.main == 0) return null;
     const main = store.characterRow(user.main) orelse return null;
     assert(main.user == user.id);
     try out.begin('D');
@@ -322,6 +325,69 @@ pub fn setLabel(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 
     return null;
 }
 
+/// The user's chosen features made the bound set, an audit entry for each feature
+/// chosen or dropped, and the main's name back when the user has one.
+pub fn setFeatures(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const owner_of = try self.boundId(0);
+    const bytes = try self.boundText(1);
+    if (bytes.len != 8) return error.Malformed;
+    const set = std.mem.readInt(i64, bytes[0..8], .big);
+    // Bits 1 to 62 only, as generate_series(1, 62) reads them.
+    if (set < 0 or set & 1 != 0) return error.Malformed;
+    if (store.refuse_features) {
+        store.refuse_features = false;
+        return "57014";
+    }
+    // The foreign key: a user Postgres doesn't hold can't choose.
+    const user = store.userRow(owner_of) orelse return if (set == 0) null else "23503";
+    const changed: u64 = @intCast(user.features ^ set);
+    user.features = set;
+    if (changed != 0) featuresAudit(store, owner_of, if (set & @as(i64, @intCast(changed)) != 0) "feature.chosen" else "feature.dropped", @popCount(changed));
+    const main = store.characterRow(user.main) orelse return null;
+    try out.begin('D');
+    try out.int(i16, 1);
+    try out.int(i32, main.name_len);
+    try out.bytes(main.nameSlice());
+    out.finish();
+    return null;
+}
+
+/// The bound character's token deleted when the character is the bound user's, with its
+/// audit entry, and its name back when it is theirs.
+pub fn removeAccess(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const owner_of = try self.boundId(0);
+    const id = try self.boundId(1);
+    if (store.refuse_features) {
+        store.refuse_features = false;
+        return "57014";
+    }
+    const row = store.characterRow(id) orelse return null;
+    if (row.user != owner_of) return null;
+    if (store.tokenRow(id)) |token| {
+        token.* = .{};
+        featuresAudit(store, owner_of, "access.removed", 1);
+    }
+    try out.begin('D');
+    try out.int(i16, 1);
+    try out.int(i32, row.name_len);
+    try out.bytes(row.nameSlice());
+    out.finish();
+    return null;
+}
+
+/// `count` audit entries of `action` by `user` about themselves.
+fn featuresAudit(store: *Users, user: i64, action: []const u8, count: u32) void {
+    assert(action.len <= bound_size_max);
+    assert(count > 0);
+    store.audits += count;
+    store.audit_actor = user;
+    store.audit_subject = user;
+    @memcpy(store.audit_action[0..action.len], action);
+    store.audit_action_len = @intCast(action.len);
+}
+
 /// The user's characters, as `ListCharacters` sorts them: the main first, then grouped
 /// by label byte for byte with those with none last, then by name byte for byte, then
 /// by ID.
@@ -333,7 +399,8 @@ pub fn listCharacters(self: anytype, store: *Users, out: *Output) Error!?*const 
         return "57014";
     }
     // The join: a user Postgres doesn't hold has no rows.
-    const main: i64 = if (store.userRowConst(owner_of)) |user| user.main else return null;
+    const user = store.userRowConst(owner_of) orelse return null;
+    const main = user.main;
     var picked: [Users.characters_max]*const Users.Character = undefined;
     var count: u32 = 0;
     for (&store.characters) |*row| {
@@ -347,7 +414,7 @@ pub fn listCharacters(self: anytype, store: *Users, out: *Output) Error!?*const 
     assert(count == store.countOf(owner_of));
     for (picked[0..count]) |row| {
         try out.begin('D');
-        try out.int(i16, 4);
+        try out.int(i16, 6);
         try out.int(i32, 8);
         try out.int(i64, row.id);
         try out.int(i32, row.name_len);
@@ -358,6 +425,11 @@ pub fn listCharacters(self: anytype, store: *Users, out: *Output) Error!?*const 
             try out.int(i32, @intCast(label.len));
             try out.bytes(label);
         } else try out.int(i32, -1);
+        const token: i64 = if (store.tokenRowConst(row.id)) |held| held.scopes else 0;
+        try out.int(i32, 8);
+        try out.int(i64, token);
+        try out.int(i32, 8);
+        try out.int(i64, user.features);
         out.finish();
     }
     return null;

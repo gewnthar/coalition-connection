@@ -200,6 +200,8 @@ const Extended = enum(u8) {
     choose_main,
     remove_character,
     set_label,
+    set_features,
+    remove_access,
     read_account,
     save_account,
     read_leave,
@@ -246,8 +248,10 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "WITH gone AS (DELETE FROM characters WHERE character_id = $1 AND owner_hash = $2 AND user_id = $3", .kind = .unlink },
         .{ .start = "WITH named AS (UPDATE users SET main_character_id = $2", .kind = .name_main },
         .{ .start = "WITH stored AS (INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext, scopes)", .kind = .store_token },
-        .{ .start = "SELECT c.character_id, c.name, coalesce(c.character_id = u.main_character_id, false), c.label", .kind = .list_characters },
+        .{ .start = "SELECT c.character_id, c.name, coalesce(c.character_id = u.main_character_id, false), c.label, coalesce(t.scopes, 0)", .kind = .list_characters },
         .{ .start = "UPDATE characters SET label = $3 WHERE user_id = $1 AND character_id = $2", .kind = .set_label },
+        .{ .start = "WITH dropped AS (DELETE FROM user_features WHERE user_id = $1", .kind = .set_features },
+        .{ .start = "WITH gone AS (DELETE FROM esi_tokens t USING characters c", .kind = .remove_access },
         .{ .start = "UPDATE users u SET main_character_id = c.character_id FROM characters c", .kind = .choose_main },
         .{ .start = "WITH owner AS (SELECT main_character_id FROM users WHERE id = $1 FOR NO KEY UPDATE) DELETE", .kind = .remove_character },
         .{ .start = "SELECT timezone, availability FROM users WHERE id = $1", .kind = .read_account },
@@ -398,6 +402,8 @@ pub const Users = struct {
     pub const User = struct {
         id: i64 = 0,
         main: i64 = 0,
+        /// The chosen features as a set (migration 15's `user_features`).
+        features: i64 = 0,
         /// The timezone and availability as stored (migration 6); null is NULL.
         timezone: [bound_size_max]u8 = undefined,
         timezone_len: ?u8 = null,
@@ -498,6 +504,8 @@ pub const Users = struct {
     refuse_remove: bool = false,
     /// The next `SetLabel` is refused as canceled (57014), once.
     refuse_label: bool = false,
+    /// The next `SetFeatures` or `RemoveAccess` is refused as canceled (57014), once.
+    refuse_features: bool = false,
     /// The next `SaveAccount` is refused as canceled (57014), once.
     refuse_account: bool = false,
     /// The next `SaveLeave` is refused as canceled (57014), once.
@@ -568,6 +576,15 @@ pub const Users = struct {
     pub fn characterRow(self: *Users, id: i64) ?*Character {
         assert(id > 0);
         for (&self.characters) |*row| if (row.id == id) return row;
+        return null;
+    }
+
+    pub fn tokenRowConst(self: *const Users, character: i64) ?*const Token {
+        assert(character > 0);
+        for (&self.tokens) |*row| if (row.character == character) {
+            assert(row.len > 0 and row.stores > 0);
+            return row;
+        };
         return null;
     }
 
@@ -907,7 +924,7 @@ pub const StandIn = struct {
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
                     .store_token => try stand_in_login.bindToken(self, whole[5..]),
                     .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => try stand_in_contact.bindContact(self, whole[5..]),
                     .set_choices, .turn_off_leadership, .turn_off_alerts => try stand_in_contact.bindContact(self, whole[5..]),
@@ -921,7 +938,7 @@ pub const StandIn = struct {
                     .migration_read => self.read(out),
                     .role_check => self.roleCheck(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch, .due_affiliations => self.tokens(out),
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability => stand_in_login.login(self, out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability => stand_in_login.login(self, out),
                     .store_token => stand_in_login.storeToken(self, out),
                     .group_change => stand_in_groups.groupChange(self, out),
                     .group_read => stand_in_groups.groupRead(self, out),

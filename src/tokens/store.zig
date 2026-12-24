@@ -106,21 +106,6 @@ pub const Store = query.Statement(
 /// The audit action a stored token logs.
 pub const granted_action = "access.granted";
 
-/// A character's token, deleted at its pilot's asking ($2, who must hold the character),
-/// with its audit entry (detail $3). Returns the character's ID when a token went.
-pub const Remove = query.Statement(
-    "WITH gone AS (DELETE FROM esi_tokens t USING characters c WHERE t.character_id = $1 " ++
-        "AND c.character_id = t.character_id AND c.user_id = $2 RETURNING t.character_id), " ++
-        "logged AS (INSERT INTO audit_log (actor_user_id, action, subject_user_id, detail) " ++
-        "SELECT $2, '" ++ removed_action ++ "', $2, $3 FROM gone RETURNING id) " ++
-        "SELECT character_id FROM gone",
-    &.{ .int8, .int8, .text },
-    &.{.int8},
-);
-
-/// The audit action a removed token logs.
-pub const removed_action = "access.removed";
-
 /// Up to `sweep_rows_max` token rows sealed under the previous key ($1), after character
 /// $2, in character order: the sweep's cursor, so a row that doesn't open is passed once
 /// and never read again ahead of the rest.
@@ -304,17 +289,6 @@ pub fn storeParameters(
     };
 }
 
-/// The parameters that remove `character_id`'s token at `user`'s asking, logged with
-/// `detail`.
-pub fn removeParameters(character_id: u64, user: u64, detail: []const u8) error{ CharacterIdInvalid, UserIdInvalid }!Remove.Parameters {
-    assert(detail.len > 0);
-    if (character_id == 0 or character_id > std.math.maxInt(i64)) return error.CharacterIdInvalid;
-    if (user == 0 or user > std.math.maxInt(i64)) return error.UserIdInvalid;
-    const parameters: Remove.Parameters = .{ .{ .int8 = @intCast(character_id) }, .{ .int8 = @intCast(user) }, .{ .text = detail } };
-    assert(parameters[0].?.int8 > 0);
-    return parameters;
-}
-
 /// The parameters that move `character_id`'s row, read with `old_nonce`, to `sealed`.
 /// The character ID came from a row `decodeCharacterId` checked.
 pub fn resealParameters(character_id: u64, sealed: *const seal.Sealed, old_nonce: *const [seal.nonce_length]u8) Reseal.Parameters {
@@ -433,11 +407,6 @@ test "parameters: each statement's values, written as an extended query" {
     try testing.expectError(error.ScopesInvalid, storeParameters(9, &sealed, 0, 4, "d"));
     try testing.expectError(error.ScopesInvalid, storeParameters(9, &sealed, too_big, 4, "d"));
     try testing.expectError(error.UserIdInvalid, storeParameters(9, &sealed, 1, 0, "d"));
-    const removal = try removeParameters(9, 4, "character 9");
-    try testing.expectEqual(@as(i64, 4), removal[1].?.int8);
-    _ = try query.startExtended(&writer, Remove, &removal);
-    try testing.expectError(error.CharacterIdInvalid, removeParameters(0, 4, "d"));
-    try testing.expectError(error.UserIdInvalid, removeParameters(9, too_big, "d"));
     const old: [seal.nonce_length]u8 = @splat(0x11);
     const moved = resealParameters(9, &sealed, &old);
     try testing.expectEqual(@as(i64, 9), moved[0].?.int8);
