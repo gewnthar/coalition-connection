@@ -45,7 +45,7 @@ const claim_errors = [_]jwt.Error{
 };
 /// The claims a token may leave out: from here on in `claim_names`.
 const optional_first: u32 = 6;
-const unknown_names = [_][]const u8{ "scp", "jti", "azp_", "tenant", "iss_", "Name" };
+const unknown_names = [_][]const u8{ "scps", "jti", "azp_", "tenant", "iss_", "Name" };
 /// Authorized parties the checks refuse, the last longer than their buffer.
 const bad_parties = [_][]const u8{ "other", "", vectors.client_id ++ "x", vectors.client_id ++ vectors.client_id ++ "x" };
 const spaces = [_][]const u8{ "", "", "", " ", "\n", "\t ", "\r\n" };
