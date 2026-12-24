@@ -522,7 +522,8 @@ const privacy_page = html.markup(
     \\<li>On your characters page you can untick a feature, which stops its reads for every character at once
     \\though a kept token still holds its scopes, and remove a character's access, which deletes its token here.
     \\Unticking My characters, removing a character's access or removing the character deletes everything read for
-    \\it at once, and so does EVE refusing its token, as it does once you revoke this app there.
+    \\it at once. Once you revoke this app at EVE, the next read finds EVE refusing the token and deletes the token
+    \\and everything read for the character.
     \\To take access back at EVE too, revoke this app under third-party applications in your EVE Online account
     \\management.</li>
     \\<li>On your account page you can clear your timezone, when you play and your leave of absence, turn your email

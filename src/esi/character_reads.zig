@@ -56,8 +56,10 @@ const Planned = store.Planned;
 
 /// The ESI requests' tags: this base plus the slot.
 const esi_tag_base: u64 = 0xc4a0_0000;
-/// The refreshes' tags in the outgoing pool: this base plus the slot.
-const refresh_tag_base: u64 = 0xc4f0_0000;
+/// The refreshes' tags in the outgoing pool: this base plus the slot. Bit 62 keeps them
+/// apart from the login's exchanges, whose tags put a turn above 16 bits of index and would
+/// need 2^46 turns to reach it, and from the ESI queue's, which set bit 63.
+const refresh_tag_base: u64 = 1 << 62;
 
 comptime {
     assert(running_max <= std.math.maxInt(u8));
@@ -90,7 +92,7 @@ pub fn isRefreshTag(tag: u64) bool {
     return result;
 }
 
-pub const Meta = struct { character_id: u32, etag: ?[]const u8, expires: i64 };
+pub const Meta = struct { character_id: u32, user_id: u64, etag: ?[]const u8, expires: i64 };
 
 /// What the store is asked to do. Every result is a row count: 0 means nothing was found
 /// or written.
@@ -105,7 +107,7 @@ pub const Job = union(enum) {
     ship: struct { meta: Meta, ship: *const parts.Ship },
     wallet: struct { meta: Meta, cents: i64 },
     unchanged: struct { character_id: u32, part: Part, expires: i64 },
-    refused: struct { character_id: u32, part: Part },
+    refused: struct { character_id: u32, user_id: u64, part: Part },
 };
 
 pub const StoreError = error{StoreFailed};
@@ -208,9 +210,10 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
 
         /// Queues a job for `character_id` of person `user_id`, unless one is waiting or
         /// running for it already. A full queue is refused at once.
-        pub fn request(self: *Self, character_id: u32, user_id: u64) error{ QueueFull, CharacterIdInvalid }!Requested {
-            assert(user_id > 0);
+        pub fn request(self: *Self, character_id: u32, user_id: u64) error{ QueueFull, CharacterIdInvalid, UserIdInvalid }!Requested {
+            assert(self.waiting_len <= waiting_max);
             if (character_id == 0 or character_id > route.id_max) return error.CharacterIdInvalid;
+            if (user_id == 0 or user_id > std.math.maxInt(i64)) return error.UserIdInvalid;
             self.counts.requested += 1;
             if (self.holds(character_id)) {
                 self.counts.already += 1;
@@ -472,7 +475,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             switch (response.status) {
                 200 => {},
                 304 => return .{ .unchanged = .{ .character_id = id, .part = part, .expires = expires } },
-                401, 403 => return .{ .refused = .{ .character_id = id, .part = part } },
+                401, 403 => return .{ .refused = .{ .character_id = id, .user_id = slot.user_id, .part = part } },
                 else => return null,
             }
             slot.etag_len = 0;
@@ -483,7 +486,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                     slot.etag_len = @intCast(etag.len);
                 } else |_| {}
             }
-            const meta: Meta = .{ .character_id = id, .etag = if (slot.etag_len == 0) null else slot.etag[0..slot.etag_len], .expires = expires };
+            const meta: Meta = .{ .character_id = id, .user_id = slot.user_id, .etag = if (slot.etag_len == 0) null else slot.etag[0..slot.etag_len], .expires = expires };
             return parse(slot, part, meta, response.body) catch null;
         }
 
@@ -523,7 +526,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             slot.phase = .free;
             slot.character_id = 0;
             slot.user_id = 0;
-            assert(std.mem.allEqual(u8, &slot.access, 0));
+            assert(self.running() < running_max);
         }
 
         /// Checks every slot and count. Tests and the simulator call it.

@@ -106,8 +106,8 @@ pub const Stored = struct {
 /// Whether the part is read at all: its feature ticked and the token's scope held.
 pub fn wanted(part: Part, ticked: bool, held: scopes.Mask) bool {
     assert(held & ~scopes.known == 0);
+    assert(part.scope() & scopes.known != 0);
     const result = ticked and (held & part.scope()) != 0;
-    assert(!result or held != 0);
     return result;
 }
 
@@ -116,9 +116,8 @@ pub fn due(part: Part, stored: Stored, now: i64) bool {
     assert(part.gap() > 0);
     if (stored.refused) return false;
     const read_at = stored.read_at orelse return true;
-    const result = now >= stored.expires_at and now >= read_at +| part.gap();
-    assert(!result or now >= stored.expires_at);
-    return result;
+    assert(stored.expires_at != std.math.minInt(i64) or read_at != std.math.minInt(i64));
+    return now >= stored.expires_at and now >= read_at +| part.gap();
 }
 
 pub const ParseError = error{
@@ -212,10 +211,10 @@ fn nextMember(comptime Field: type, reader: *json.Reader, members: u32) ParseErr
 
 /// Marks `bit` seen in `seen`; a member given twice is refused.
 fn mark(seen: *u32, bit: u5) ParseError!void {
+    assert(seen.* < @as(u32, 1) << 8);
     const flag = @as(u32, 1) << bit;
     if (seen.* & flag != 0) return error.FieldInvalid;
     seen.* |= flag;
-    assert(seen.* & flag != 0);
 }
 
 fn readInt(reader: *json.Reader, min: i64, max: i64, invalid: ParseError) ParseError!i64 {
@@ -402,12 +401,13 @@ pub fn parseDate(text: []const u8) ParseError!i64 {
     const hour = digits(text[11..13]);
     const minute = digits(text[14..16]);
     const second = digits(text[17..19]);
-    if (year < civil.year_min or year > civil.year_max or month < 1 or month > 12) return error.DateInvalid;
+    // Nothing in a skill queue is from before 1970: an earlier year is refused.
+    if (year < 1970 or year > civil.year_max or month < 1 or month > 12) return error.DateInvalid;
     if (day < 1 or day > civil.monthLength(@intCast(year), @intCast(month))) return error.DateInvalid;
     if (hour > 23 or minute > 59 or second > 59) return error.DateInvalid;
     const days = civil.daysFromCivil(.{ .year = @intCast(year), .month = @intCast(month), .day = @intCast(day) });
     const result = days * civil.seconds_per_day + hour * 3600 + minute * 60 + second;
-    assert(result >= civil.time_min and result <= civil.time_max);
+    assert(result >= 0 and result <= civil.time_max);
     return result;
 }
 
@@ -634,7 +634,7 @@ test "character parts: dates are exact, and only one shape reads" {
         "",                        "2026-12-24T10:00:00",             "2026-12-24T10:00:00+00:00",
         "2026-13-01T00:00:00Z",    "2026-02-29T00:00:00Z",            "2026-12-24T24:00:00Z",
         "2026-12-24T10:60:00Z",    "2026-12-24T10:00:60Z",            "2026-12-24T10:00:00.Z",
-        "2026-12-24T10:00:00.1xZ", "1799-12-31T00:00:00Z",            "2201-01-01T00:00:00Z",
+        "2026-12-24T10:00:00.1xZ", "1969-12-31T23:59:59Z",            "2201-01-01T00:00:00Z",
         "2026-12-00T00:00:00Z",    "2026-12-24T10:00:00.1234567890Z",
     };
     for (bad) |text| try testing.expectError(error.DateInvalid, parseDate(text));

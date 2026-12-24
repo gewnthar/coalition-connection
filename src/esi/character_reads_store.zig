@@ -60,7 +60,7 @@ const Exchange = struct {
     rows: u32 = 0,
     failure: ?Error = null,
     sqlstate: ?[5]u8 = null,
-    lists: store.Lists = undefined,
+    lists: store.Lists = @splat(.{}),
     times: store.List = .{},
 };
 
@@ -89,7 +89,11 @@ pub fn Store(comptime Storage: type) type {
             const exchange = &self.exchanges[slot];
             assert(exchange.job == null);
             if (self.storage.stopping) return error.Busy;
-            exchange.* = .{ .job = job };
+            // Field by field: the lists stay, and are reset as each statement writes them.
+            exchange.job = job;
+            exchange.rows = 0;
+            exchange.failure = null;
+            exchange.sqlstate = null;
             self.storage.submit(job_tag_base + slot, .{ .context = exchange, .start = start, .receive = receive }, now) catch {
                 exchange.job = null;
                 return error.Busy;
@@ -157,13 +161,13 @@ fn startQuery(exchange: *Exchange, writer: *wire.Writer) Error!query.Query {
         .plan => |plan| return query.startExtended(writer, store.Plan, &.{ .{ .int8 = plan.character_id }, .{ .int8 = @intCast(plan.user_id) } }),
         .refreshed => |r| return query.startExtended(writer, token_store.Refreshed, &token_store.refreshedParameters(r.character_id, r.sealed, r.stored_at_us)),
         .forget => |f| return query.startExtended(writer, token_store.Forget, &token_store.forgetParameters(f.character_id, f.stored_at_us)),
-        .skills => |s| return query.startExtended(writer, store.StoreSkills, &store.skillsParameters(s.meta.character_id, s.meta.etag, s.meta.expires, s.summary, s.list, &exchange.lists)),
-        .queue => |q| return query.startExtended(writer, store.StoreQueue, &store.queueParameters(q.meta.character_id, q.meta.etag, q.meta.expires, q.list, &exchange.lists, &exchange.times)),
-        .location => |l| return query.startExtended(writer, store.StoreLocation, &store.locationParameters(l.meta.character_id, l.meta.etag, l.meta.expires, l.location)),
-        .ship => |s| return query.startExtended(writer, store.StoreShip, &store.shipParameters(s.meta.character_id, s.meta.etag, s.meta.expires, s.ship)),
-        .wallet => |w| return query.startExtended(writer, store.StoreWallet, &store.walletParameters(w.meta.character_id, w.meta.etag, w.meta.expires, w.cents)),
+        .skills => |s| return query.startExtended(writer, store.StoreSkills, &store.skillsParameters(s.meta.character_id, s.meta.user_id, s.meta.etag, s.meta.expires, s.summary, s.list, &exchange.lists)),
+        .queue => |q| return query.startExtended(writer, store.StoreQueue, &store.queueParameters(q.meta.character_id, q.meta.user_id, q.meta.etag, q.meta.expires, q.list, &exchange.lists, &exchange.times)),
+        .location => |l| return query.startExtended(writer, store.StoreLocation, &store.locationParameters(l.meta.character_id, l.meta.user_id, l.meta.etag, l.meta.expires, l.location)),
+        .ship => |s| return query.startExtended(writer, store.StoreShip, &store.shipParameters(s.meta.character_id, s.meta.user_id, s.meta.etag, s.meta.expires, s.ship)),
+        .wallet => |w| return query.startExtended(writer, store.StoreWallet, &store.walletParameters(w.meta.character_id, w.meta.user_id, w.meta.etag, w.meta.expires, w.cents)),
         .unchanged => |u| return query.startExtended(writer, store.Unchanged, &store.unchangedParameters(u.character_id, u.part, u.expires)),
-        .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.character_id, r.part)),
+        .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.character_id, r.user_id, r.part)),
     }
 }
 
@@ -180,8 +184,8 @@ fn takeRow(exchange: *Exchange, row: *query.Row) Error!void {
         // Every other statement returns the character's ID, which is all a row says.
         else => assert(row.columns == 1),
     }
+    assert(exchange.failure == null);
     exchange.rows += 1;
-    assert(exchange.rows == 1);
 }
 
 fn fail(exchange: *Exchange, err: Error) error{ExchangeFailed} {
@@ -326,7 +330,7 @@ test "character reads store: each part's statement goes with its lists, and a se
     @memcpy(static.ship.name[0..4], "Moa!");
     static.sealed.version = seal.version;
     static.sealed.len = 3;
-    const meta: reads.Meta = .{ .character_id = 9, .etag = "\"e\"", .expires = 100 };
+    const meta: reads.Meta = .{ .character_id = 9, .user_id = 4, .etag = "\"e\"", .expires = 100 };
     const skills = [_]parts.Skill{ .{ .skill_id = 3300, .trained_level = 5, .active_level = 4, .points = 256000 }, .{ .skill_id = 3301, .trained_level = 1, .active_level = 1, .points = 250 } };
     const entries = [_]parts.QueueEntry{.{ .position = 0, .skill_id = 3300, .level = 5, .start = null, .finish = 99 }};
     const jobs = [_]struct { job: reads.Job, text: []const u8 }{
@@ -336,7 +340,7 @@ test "character reads store: each part's statement goes with its lists, and a se
         .{ .job = .{ .ship = .{ .meta = meta, .ship = &static.ship } }, .text = "Moa!" },
         .{ .job = .{ .wallet = .{ .meta = meta, .cents = -5 } }, .text = "wallet_cents" },
         .{ .job = .{ .unchanged = .{ .character_id = 9, .part = .ship, .expires = 5 } }, .text = "refused_at IS NULL" },
-        .{ .job = .{ .refused = .{ .character_id = 9, .part = .ship } }, .text = "refused_at = now()" },
+        .{ .job = .{ .refused = .{ .character_id = 9, .user_id = 4, .part = .ship } }, .text = "refused_at = now()" },
         .{ .job = .{ .refreshed = .{ .character_id = 9, .sealed = &static.sealed, .stored_at_us = 8 } }, .text = "UPDATE esi_tokens" },
         .{ .job = .{ .forget = .{ .character_id = 9, .stored_at_us = 8 } }, .text = "DELETE FROM esi_tokens" },
     };
@@ -367,7 +371,7 @@ test "character reads store: busy while stopping or with the line full" {
     const run = &static.run;
     run.store.init(&run.storage);
     run.storage.full = true;
-    const job: reads.Job = .{ .wallet = .{ .meta = .{ .character_id = 1, .etag = null, .expires = 1 }, .cents = 0 } };
+    const job: reads.Job = .{ .wallet = .{ .meta = .{ .character_id = 1, .user_id = 1, .etag = null, .expires = 1 }, .cents = 0 } };
     try testing.expectError(error.Busy, run.store.submit(2, job, 1));
     try testing.expect(run.store.exchanges[2].job == null);
     run.storage.full = false;

@@ -193,6 +193,7 @@ const Store = struct {
     pub fn submit(s: *Store, slot: u8, job: reads.Job, now: u64) error{Busy}!void {
         assert(now == s.world.now());
         assert(s.slots[slot].job == null);
+        if (s.world.phase == .storm and s.world.chance(5)) return error.Busy;
         s.slots[slot] = .{ .job = job, .ready = s.world.tick + 1 + s.world.draw(store_ticks_max) };
     }
 };
@@ -294,6 +295,7 @@ const World = struct {
                 const row = c.rows[p] orelse continue;
                 if (row.etag != 0 and !c.data[p]) w.fail("{d} part {d}: an ETag without rows", .{ id_base + index, p });
                 if (c.data[p] and !w.guard(@intCast(index))) w.fail("{d} part {d}: rows without token or tick", .{ id_base + index, p });
+                if (c.data[p] and c.scopes & (@as(u8, 1) << @intCast(p)) == 0) w.fail("{d} part {d}: rows its token doesn't grant", .{ id_base + index, p });
             }
         }
     }
@@ -349,7 +351,7 @@ fn restart(wl: *Workload) void {
 fn bodyOf(part: u32, version: u32, out: []u8) []const u8 {
     return switch (part) {
         0 => std.fmt.bufPrint(out, "{{\"skills\":[{{\"skill_id\":3300,\"trained_skill_level\":{d},\"active_skill_level\":1,\"skillpoints_in_skill\":{d}}}],\"total_sp\":{d}}}", .{ version % 6, version, version }),
-        1 => std.fmt.bufPrint(out, "[{{\"queue_position\":0,\"skill_id\":3300,\"finished_level\":{d}}}]", .{version % 6}),
+        1 => std.fmt.bufPrint(out, "[{{\"queue_position\":0,\"skill_id\":3300,\"finished_level\":{d},\"start_date\":\"2026-12-24T03:57:00Z\",\"finish_date\":\"2027-01-0{d}T00:00:00Z\"}},{{\"queue_position\":1,\"skill_id\":3301,\"finished_level\":1}}]", .{ version % 6, 1 + version % 9 }),
         2 => std.fmt.bufPrint(out, "{{\"solar_system_id\":{d}}}", .{30000000 + version}),
         3 => std.fmt.bufPrint(out, "{{\"ship_type_id\":{d},\"ship_name\":\"S{d}\"}}", .{ 600 + version, version }),
         else => std.fmt.bufPrint(out, "{d}.{d:0>2}", .{ version, version % 100 }),
@@ -467,17 +469,20 @@ fn apply(w: *World, job: reads.Job) u32 {
             return 1;
         },
         .refused => |r| {
-            if (!w.guard(r.character_id - id_base)) return 0;
             const c = &w.characters[r.character_id - id_base];
             const p = @backingInt(r.part);
+            if (!w.guard(r.character_id - id_base) or World.userOf(r.character_id - id_base) != r.user_id) return 0;
+            if (c.scopes & (@as(u8, 1) << @intCast(p)) == 0) return 0;
             if (c.rows[p]) |*row| row.refused = true else c.rows[p] = .{ .read_at = w.wall(), .expires_at = w.wall(), .refused = true, .etag = 0 };
             return 1;
         },
         inline .skills, .queue, .location, .ship, .wallet => |stored, tag| {
             const meta = stored.meta;
             const index = meta.character_id - id_base;
-            if (!w.guard(index)) return 0;
             const p: u32 = @backingInt(@field(parts.Part, if (tag == .queue) "skillqueue" else @tagName(tag)));
+            // The guard: token, tick, the same person, and the part's scope still granted.
+            if (!w.guard(index) or World.userOf(index) != meta.user_id) return 0;
+            if (w.characters[index].scopes & (@as(u8, 1) << @intCast(p)) == 0) return 0;
             const etag: u32 = if (meta.etag) |text| std.fmt.parseInt(u32, text[2 .. text.len - 1], 10) catch unreachable else 0;
             w.characters[index].rows[p] = .{ .read_at = w.wall(), .expires_at = meta.expires, .refused = false, .etag = etag };
             w.characters[index].data[p] = true;

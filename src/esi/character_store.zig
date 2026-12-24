@@ -182,9 +182,18 @@ comptime {
 
 /// The lock every store takes first: the character's token and its person's tick, so
 /// neither goes while the statement writes, and nothing is written once either has gone.
-const guard = "WITH ok AS (SELECT t.character_id FROM esi_tokens t JOIN characters c ON c.character_id = t.character_id " ++
-    "JOIN user_features f ON f.user_id = c.user_id AND f.feature = " ++ std.fmt.comptimePrint("{d}", .{feature_id}) ++
-    " WHERE t.character_id = $1 FOR SHARE OF t, f), ";
+/// The character must still be person $`user`'s, and its token must hold `scope`: a token
+/// granted again meanwhile with less, or a character linked to someone else, stores
+/// nothing.
+fn guard(comptime user: u8, comptime scope: []const u8) []const u8 {
+    return std.fmt.comptimePrint("WITH ok AS (SELECT t.character_id FROM esi_tokens t JOIN characters c ON c.character_id = t.character_id " ++
+        "JOIN user_features f ON f.user_id = c.user_id AND f.feature = {d} WHERE t.character_id = $1 AND c.user_id = ${d} " ++
+        "AND t.scopes & {s} <> 0 FOR SHARE OF t, f), ", .{ feature_id, user, scope });
+}
+
+fn scopeOf(comptime part: Part) []const u8 {
+    return std.fmt.comptimePrint("{d}", .{part.scope()});
+}
 
 /// The esi_reads row for route `number`: ETag $2 and Expires $3 (Unix seconds).
 fn vouch(comptime number: u8) []const u8 {
@@ -203,7 +212,7 @@ const vouched_count = " SELECT subject FROM vouched";
 /// Skills: total $4, unallocated $5; lists of IDs $6, trained levels $7, active levels
 /// $8, points $9.
 pub const StoreSkills = query.Statement(
-    guard ++ stateUpsert("total_sp, unallocated_sp", "$4, $5", "total_sp = EXCLUDED.total_sp, unallocated_sp = EXCLUDED.unallocated_sp") ++
+    guard(10, scopeOf(.skills)) ++ stateUpsert("total_sp, unallocated_sp", "$4, $5", "total_sp = EXCLUDED.total_sp, unallocated_sp = EXCLUDED.unallocated_sp") ++
         "kept AS (INSERT INTO character_skills (character_id, skill_id, trained_level, active_level, skill_points) " ++
         "SELECT ok.character_id, s.id, s.trained, s.active, s.points FROM ok, unnest(string_to_array($6, ',')::int8[], " ++
         "string_to_array($7, ',')::int2[], string_to_array($8, ',')::int2[], string_to_array($9, ',')::int8[]) " ++
@@ -211,14 +220,14 @@ pub const StoreSkills = query.Statement(
         "trained_level = EXCLUDED.trained_level, active_level = EXCLUDED.active_level, skill_points = EXCLUDED.skill_points), " ++
         "dropped AS (DELETE FROM character_skills WHERE character_id IN (SELECT character_id FROM ok) " ++
         "AND skill_id <> ALL (string_to_array($6, ',')::int8[])), " ++ vouch(@backingInt(Part.skills.routeOf())) ++ vouched_count,
-    &.{ .int8, .text, .int8, .int8, .int8, .text, .text, .text, .text },
+    &.{ .int8, .text, .int8, .int8, .int8, .text, .text, .text, .text, .int8 },
     &.{.int8},
 );
 
 /// The queue: lists of positions $4, skill IDs $5, levels $6, start and finish times $7
 /// and $8 (Unix seconds, an empty field for none).
 pub const StoreQueue = query.Statement(
-    guard ++ "kept AS (INSERT INTO character_queue (character_id, position, skill_id, level, starts_at, finishes_at) " ++
+    guard(9, scopeOf(.skillqueue)) ++ "kept AS (INSERT INTO character_queue (character_id, position, skill_id, level, starts_at, finishes_at) " ++
         "SELECT ok.character_id, q.position, q.id, q.level, to_timestamp(q.starts), to_timestamp(q.finishes) FROM ok, " ++
         "unnest(string_to_array($4, ',')::int2[], string_to_array($5, ',')::int8[], string_to_array($6, ',')::int2[], " ++
         "string_to_array($7, ',', '')::int8[], string_to_array($8, ',', '')::int8[]) AS q(position, id, level, starts, finishes) " ++
@@ -226,32 +235,32 @@ pub const StoreQueue = query.Statement(
         "starts_at = EXCLUDED.starts_at, finishes_at = EXCLUDED.finishes_at), " ++
         "dropped AS (DELETE FROM character_queue WHERE character_id IN (SELECT character_id FROM ok) " ++
         "AND position <> ALL (string_to_array($4, ',')::int2[])), " ++ vouch(@backingInt(Part.skillqueue.routeOf())) ++ vouched_count,
-    &.{ .int8, .text, .int8, .text, .text, .text, .text, .text },
+    &.{ .int8, .text, .int8, .text, .text, .text, .text, .text, .int8 },
     &.{.int8},
 );
 
 /// Location: system $4, station $5 and structure $6, each null when not docked there.
 pub const StoreLocation = query.Statement(
-    guard ++ stateUpsert("system_id, station_id, structure_id", "$4, $5, $6", "system_id = EXCLUDED.system_id, " ++
+    guard(7, scopeOf(.location)) ++ stateUpsert("system_id, station_id, structure_id", "$4, $5, $6", "system_id = EXCLUDED.system_id, " ++
         "station_id = EXCLUDED.station_id, structure_id = EXCLUDED.structure_id") ++
         vouch(@backingInt(Part.location.routeOf())) ++ vouched_count,
-    &.{ .int8, .text, .int8, .int8, .int8, .int8 },
+    &.{ .int8, .text, .int8, .int8, .int8, .int8, .int8 },
     &.{.int8},
 );
 
 /// Ship: type $4, name $5.
 pub const StoreShip = query.Statement(
-    guard ++ stateUpsert("ship_type_id, ship_name", "$4, $5", "ship_type_id = EXCLUDED.ship_type_id, ship_name = EXCLUDED.ship_name") ++
+    guard(6, scopeOf(.ship)) ++ stateUpsert("ship_type_id, ship_name", "$4, $5", "ship_type_id = EXCLUDED.ship_type_id, ship_name = EXCLUDED.ship_name") ++
         vouch(@backingInt(Part.ship.routeOf())) ++ vouched_count,
-    &.{ .int8, .text, .int8, .int8, .text },
+    &.{ .int8, .text, .int8, .int8, .text, .int8 },
     &.{.int8},
 );
 
 /// Wallet: hundredths of ISK $4.
 pub const StoreWallet = query.Statement(
-    guard ++ stateUpsert("wallet_cents", "$4", "wallet_cents = EXCLUDED.wallet_cents") ++
+    guard(5, scopeOf(.wallet)) ++ stateUpsert("wallet_cents", "$4", "wallet_cents = EXCLUDED.wallet_cents") ++
         vouch(@backingInt(Part.wallet.routeOf())) ++ vouched_count,
-    &.{ .int8, .text, .int8, .int8 },
+    &.{ .int8, .text, .int8, .int8, .int8 },
     &.{.int8},
 );
 
@@ -264,13 +273,13 @@ pub const Unchanged = query.Statement(
     &.{.int8},
 );
 
-/// A 401 or 403: route $2 of character $1 is refused from now, until a new grant. What was
-/// stored stays.
+/// A 401 or 403: route $2 of character $1 of person $3, whose scope is $4, is refused from
+/// now, until a new grant. What was stored stays.
 pub const Refused = query.Statement(
-    guard ++ "vouched AS (INSERT INTO esi_reads (route, subject, page, etag, expires_at, read_at, refused_at) " ++
+    guard(3, "$4") ++ "vouched AS (INSERT INTO esi_reads (route, subject, page, etag, expires_at, read_at, refused_at) " ++
         "SELECT $2, character_id, 0, NULL, now(), now(), now() FROM ok ON CONFLICT (route, subject, page) DO UPDATE SET " ++
         "refused_at = now() RETURNING subject)" ++ vouched_count,
-    &.{ .int8, .int2 },
+    &.{ .int8, .int2, .int8, .int8 },
     &.{.int8},
 );
 
@@ -326,10 +335,11 @@ pub const Planned = struct {
 
     /// Wipes the sealed token; nothing else in a plan is secret.
     pub fn wipe(planned: *Planned) void {
+        assert(planned.ciphertext_len <= planned.ciphertext.len);
+        assert(planned.nonce_len <= planned.nonce.len);
         std.crypto.secureZero(u8, &planned.ciphertext);
         std.crypto.secureZero(u8, &planned.nonce);
         planned.ciphertext_len = 0;
-        assert(planned.ciphertext[0] == 0 and planned.nonce[0] == 0);
     }
 };
 
@@ -361,8 +371,8 @@ pub fn decodePlan(fields: *const [Plan.column_types.len]?[]const u8, out: *Plann
 
 fn decodeInt(field: ?[]const u8) RowError!i64 {
     const bytes = field orelse return error.PlanInvalid;
+    assert(bytes.len <= std.math.maxInt(u32));
     const value = query.decodeInt(i64, bytes) catch return error.PlanInvalid;
-    assert(bytes.len == 8);
     return value;
 }
 
@@ -400,11 +410,11 @@ pub const List = struct {
     bytes: [list_size_max]u8 = undefined,
 
     pub fn reset(list: *List) void {
+        assert(list.len <= list_size_max);
         list.len = 0;
-        assert(list.len == 0);
     }
 
-    pub fn add(list: *List, index: usize, value: ?i64) void {
+    pub fn add(list: *List, index: u32, value: ?i64) void {
         assert(list.len <= list_size_max);
         assert(value == null or (value.? >= 0 and value.? <= 9_999_999_999));
         var writer: std.Io.Writer = .fixed(list.bytes[list.len..]);
@@ -422,30 +432,39 @@ pub const List = struct {
 
 pub const Lists = [4]List;
 
+fn userValue(user_id: u64) ?query.Value {
+    assert(user_id > 0 and user_id <= std.math.maxInt(i64));
+    const value: query.Value = .{ .int8 = @intCast(user_id) };
+    assert(value.int8 > 0);
+    return value;
+}
+
 fn head(character_id: u32, etag: ?[]const u8, expires: i64) [3]?query.Value {
     assert(character_id >= 1 and character_id <= id_max);
     assert(etag == null or etag.?.len <= etag_size_max);
     return .{ .{ .int8 = character_id }, if (etag) |text| .{ .text = text } else null, .{ .int8 = expires } };
 }
 
-pub fn skillsParameters(character_id: u32, etag: ?[]const u8, expires: i64, summary: parts.Skills, list: []const parts.Skill, lists: *Lists) StoreSkills.Parameters {
+pub fn skillsParameters(character_id: u32, user_id: u64, etag: ?[]const u8, expires: i64, summary: parts.Skills, list: []const parts.Skill, lists: *Lists) StoreSkills.Parameters {
     assert(list.len == summary.count and list.len <= parts.skills_max);
     for (lists) |*each| each.reset();
-    for (list, 0..) |skill, index| {
+    for (list, 0..) |skill, at| {
+        const index: u32 = @intCast(at);
         lists[0].add(index, skill.skill_id);
         lists[1].add(index, skill.trained_level);
         lists[2].add(index, skill.active_level);
         lists[3].add(index, skill.points);
     }
     const h = head(character_id, etag, expires);
-    return .{ h[0], h[1], h[2], .{ .int8 = summary.total_sp }, .{ .int8 = summary.unallocated_sp }, .{ .text = lists[0].slice() }, .{ .text = lists[1].slice() }, .{ .text = lists[2].slice() }, .{ .text = lists[3].slice() } };
+    return .{ h[0], h[1], h[2], .{ .int8 = summary.total_sp }, .{ .int8 = summary.unallocated_sp }, .{ .text = lists[0].slice() }, .{ .text = lists[1].slice() }, .{ .text = lists[2].slice() }, .{ .text = lists[3].slice() }, userValue(user_id) };
 }
 
-pub fn queueParameters(character_id: u32, etag: ?[]const u8, expires: i64, list: []const parts.QueueEntry, lists: *Lists, times: *List) StoreQueue.Parameters {
+pub fn queueParameters(character_id: u32, user_id: u64, etag: ?[]const u8, expires: i64, list: []const parts.QueueEntry, lists: *Lists, times: *List) StoreQueue.Parameters {
     assert(list.len <= parts.queue_max);
     for (lists) |*each| each.reset();
     times.reset();
-    for (list, 0..) |entry, index| {
+    for (list, 0..) |entry, at| {
+        const index: u32 = @intCast(at);
         assert(entry.position < parts.queue_max);
         lists[0].add(index, entry.position);
         lists[1].add(index, entry.skill_id);
@@ -454,28 +473,29 @@ pub fn queueParameters(character_id: u32, etag: ?[]const u8, expires: i64, list:
         times.add(index, entry.finish);
     }
     const h = head(character_id, etag, expires);
-    return .{ h[0], h[1], h[2], .{ .text = lists[0].slice() }, .{ .text = lists[1].slice() }, .{ .text = lists[2].slice() }, .{ .text = lists[3].slice() }, .{ .text = times.slice() } };
+    return .{ h[0], h[1], h[2], .{ .text = lists[0].slice() }, .{ .text = lists[1].slice() }, .{ .text = lists[2].slice() }, .{ .text = lists[3].slice() }, .{ .text = times.slice() }, userValue(user_id) };
 }
 
-pub fn locationParameters(character_id: u32, etag: ?[]const u8, expires: i64, location: parts.Location) StoreLocation.Parameters {
+pub fn locationParameters(character_id: u32, user_id: u64, etag: ?[]const u8, expires: i64, location: parts.Location) StoreLocation.Parameters {
     assert(location.system_id >= 1);
     const h = head(character_id, etag, expires);
     return .{
         h[0],                            h[1],                                                                     h[2],
         .{ .int8 = location.system_id }, if (location.station_id == 0) null else .{ .int8 = location.station_id }, if (location.structure_id == 0) null else .{ .int8 = @intCast(location.structure_id) },
+        userValue(user_id),
     };
 }
 
-pub fn shipParameters(character_id: u32, etag: ?[]const u8, expires: i64, ship: *const parts.Ship) StoreShip.Parameters {
+pub fn shipParameters(character_id: u32, user_id: u64, etag: ?[]const u8, expires: i64, ship: *const parts.Ship) StoreShip.Parameters {
     assert(ship.type_id >= 1);
     const h = head(character_id, etag, expires);
-    return .{ h[0], h[1], h[2], .{ .int8 = ship.type_id }, .{ .text = ship.nameSlice() } };
+    return .{ h[0], h[1], h[2], .{ .int8 = ship.type_id }, .{ .text = ship.nameSlice() }, userValue(user_id) };
 }
 
-pub fn walletParameters(character_id: u32, etag: ?[]const u8, expires: i64, cents: i64) StoreWallet.Parameters {
+pub fn walletParameters(character_id: u32, user_id: u64, etag: ?[]const u8, expires: i64, cents: i64) StoreWallet.Parameters {
     const h = head(character_id, etag, expires);
-    assert(h[0].?.int8 == character_id);
-    return .{ h[0], h[1], h[2], .{ .int8 = cents } };
+    assert((h[1] == null) == (etag == null));
+    return .{ h[0], h[1], h[2], .{ .int8 = cents }, userValue(user_id) };
 }
 
 pub fn unchangedParameters(character_id: u32, part: Part, expires: i64) Unchanged.Parameters {
@@ -485,11 +505,11 @@ pub fn unchangedParameters(character_id: u32, part: Part, expires: i64) Unchange
     return .{ .{ .int8 = character_id }, .{ .int2 = number }, .{ .int8 = expires } };
 }
 
-pub fn refusedParameters(character_id: u32, part: Part) Refused.Parameters {
+pub fn refusedParameters(character_id: u32, user_id: u64, part: Part) Refused.Parameters {
     assert(character_id >= 1 and character_id <= id_max);
     const number: i16 = @backingInt(part.routeOf());
     assert(number >= route_low and number <= route_high);
-    return .{ .{ .int8 = character_id }, .{ .int2 = number } };
+    return .{ .{ .int8 = character_id }, .{ .int2 = number }, userValue(user_id), .{ .int8 = @intCast(part.scope()) } };
 }
 
 // ---- Tests -------------------------------------------------------------------------------
@@ -514,11 +534,15 @@ test "character store: the migration bounds each column and deletes on every way
 
 test "character store: each store locks its guard and vouches in the same statement" {
     inline for (.{ StoreSkills, StoreQueue, StoreLocation, StoreShip, StoreWallet, Refused }) |Statement| {
-        try testing.expect(std.mem.startsWith(u8, Statement.text, guard));
+        try testing.expect(std.mem.startsWith(u8, Statement.text, "WITH ok AS (SELECT t.character_id FROM esi_tokens t"));
         try testing.expect(contains(Statement.text, "FOR SHARE OF t, f"));
+        try testing.expect(contains(Statement.text, "AND c.user_id = $"));
         try testing.expect(contains(Statement.text, "INSERT INTO esi_reads"));
     }
     try testing.expect(contains(StoreSkills.text, "SELECT 1, character_id, 0, $2"));
+    try testing.expect(contains(StoreSkills.text, "AND c.user_id = $10 AND t.scopes & 1 <> 0"));
+    try testing.expect(contains(StoreWallet.text, "AND c.user_id = $5 AND t.scopes & 16 <> 0"));
+    try testing.expect(contains(Refused.text, "AND c.user_id = $3 AND t.scopes & $4 <> 0"));
     try testing.expect(contains(StoreWallet.text, "SELECT 5, character_id, 0, $2"));
     try testing.expect(contains(StoreSkills.text, "skill_id <> ALL (string_to_array($6, ',')::int8[])"));
     try testing.expect(contains(StoreQueue.text, "position <> ALL (string_to_array($4, ',')::int2[])"));
@@ -536,14 +560,14 @@ test "character store: lists write nulls as empty fields" {
     list.reset();
     try testing.expectEqualStrings("", list.slice());
     const static = struct {
-        var lists: Lists = undefined;
+        var lists: Lists = @splat(.{});
         var times: List = .{};
     };
     const queue = [_]parts.QueueEntry{
         .{ .position = 0, .skill_id = 3300, .level = 4, .start = 10, .finish = 20 },
         .{ .position = 1, .skill_id = 3301, .level = 1, .start = null, .finish = null },
     };
-    const parameters = queueParameters(9, null, 30, &queue, &static.lists, &static.times);
+    const parameters = queueParameters(9, 4, null, 30, &queue, &static.lists, &static.times);
     try testing.expectEqual(@as(?query.Value, null), parameters[1]);
     try testing.expectEqualStrings("0,1", parameters[3].?.text);
     try testing.expectEqualStrings("10,", parameters[6].?.text);

@@ -144,7 +144,7 @@ const pinned = struct {
     /// The scope-grant workload (sim/grants.zig).
     const grants: Pin = .{ .trace = 0x2033390562de193a, .counts = 0x37fab2bff994f1f2 };
     /// The character read workload (sim/character_reads.zig).
-    const character_reads: Pin = .{ .trace = 0xc54d8440a633c47f, .counts = 0xdfdff91cf68f9189 };
+    const character_reads: Pin = .{ .trace = 0x883fc385b0fa9850, .counts = 0xe34417534cfd7577 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
