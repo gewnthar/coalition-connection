@@ -431,6 +431,53 @@ pub const names_requests_max: u32 = 24;
 /// left unnamed rather than cut.
 pub const eve_name_size_max: u32 = 200;
 
+/// Longest name kept from EVE's static data, in bytes. Reason: the same names ESI gives;
+/// a record with a longer one is refused, so a table is never stored with a name cut.
+pub const sde_name_size_max: u32 = eve_name_size_max;
+
+/// Most types one planet schematic takes in or gives out. Reason: EVE's schematics have
+/// at most three inputs and one output; twice that leaves room without a guess at waste.
+pub const sde_schematic_types_max: u32 = 8;
+
+/// Longest line of a static data table, in bytes. Reason: one record a line, and the
+/// longest records (types with every language's description) are some tens of KiB.
+pub const sde_line_size_max: u32 = 256 * 1024;
+
+/// Rows a batch of static data holds when the loop stores it. Reason: one statement of
+/// 500 short rows stays well under a Postgres message, and 50,000 types take 100 of them.
+pub const sde_batch_rows_max: u32 = 500;
+
+/// Longest release name, table version or ETag kept from the static data's index, in
+/// bytes. Reason: CCP's are a number or a short hash; a longer one is refused.
+pub const sde_token_size_max: u32 = 64;
+
+/// Longest path of a static data file, in bytes. Reason: /tranquility/<release>/<table>
+/// with its extension is under 100.
+pub const sde_path_size_max: u32 = 256;
+
+/// Largest static data index, in bytes, after inflating. Reason: a few dozen tables with
+/// a handful of links each is some tens of KiB.
+pub const sde_index_size_max: u32 = 1024 * 1024;
+
+/// Most header bytes a static data reply may send. Reason: CDN replies send under 2 KiB.
+pub const sde_header_size_max: u32 = 16 * 1024;
+
+/// Deadline for one static data stream, in milliseconds. Reason: the largest table, some
+/// tens of MiB inflated, arrives in seconds; the loop storing each batch adds little.
+pub const sde_stream_timeout_ms: u32 = 30 * 60 * 1000;
+
+/// Time after startup before the first look at the static data. Reason: the board's
+/// choice: a minute, so startup itself isn't slowed.
+pub const sde_first_wait_ns: u64 = 60 * std.time.ns_per_s;
+
+/// Time between looks at the static data. Reason: CCP releases it with the game's patches,
+/// at most a few times a month.
+pub const sde_interval_ns: u64 = 24 * 60 * 60 * std.time.ns_per_s;
+
+/// Time the static data loader waits after a failure. Reason: a host or database being
+/// down is not fixed by asking again soon.
+pub const sde_failure_wait_ns: u64 = 60 * 60 * std.time.ns_per_s;
+
 /// Read jobs for pilots' own characters running at once. Reason: each holds one refresh and
 /// at most one ESI request, well inside `esi_requests_out_max`.
 pub const character_reads_running_max: u32 = 16;

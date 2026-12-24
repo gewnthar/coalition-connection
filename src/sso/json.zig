@@ -250,6 +250,26 @@ pub const Reader = struct {
         return value;
     }
 
+    /// Reads a number in JSON's grammar as a finite f64: fractions and exponents allowed.
+    pub fn float(reader: *Reader) Error!f64 {
+        reader.skipSpace();
+        const start = reader.at;
+        try reader.number();
+        assert(reader.at > start);
+        const value = std.fmt.parseFloat(f64, reader.text[start..reader.at]) catch return error.Syntax;
+        // A number past f64's range parses as an infinity: refused, so callers get a value.
+        if (!std.math.isFinite(value)) return error.Syntax;
+        return value;
+    }
+
+    /// Whether the next value is an object (without taking anything but space).
+    pub fn atObject(reader: *Reader) bool {
+        assert(reader.at > 0);
+        reader.skipSpace();
+        assert(reader.at <= reader.text.len);
+        return reader.peek() == '{';
+    }
+
     /// Takes `true` or `false`.
     pub fn boolean(reader: *Reader) Error!bool {
         assert(reader.at <= reader.text.len);
@@ -517,4 +537,34 @@ test "json: a trailing comma in an object or array is refused" {
     _ = try reader.string(&value);
     try testing.expect(try reader.element(false));
     try testing.expectError(error.Syntax, reader.string(&value));
+}
+
+test "json: float takes any JSON number and refuses the rest" {
+    const cases = [_]struct { text: []const u8, value: f64 }{
+        .{ .text = "0", .value = 0 },
+        .{ .text = " -1.5", .value = -1.5 },
+        .{ .text = "2.5e2", .value = 250 },
+        .{ .text = "0.858", .value = 0.858 },
+        .{ .text = "1E-2", .value = 0.01 },
+    };
+    for (cases) |case| {
+        var reader = Reader.init(case.text);
+        try testing.expectEqual(case.value, try reader.float());
+        try reader.end();
+    }
+    const refused = [_][]const u8{ "", "-", "1.", ".5", "1e", "\"1\"", "1e999", "-1e999", "nan" };
+    for (refused) |text| {
+        var reader = Reader.init(text);
+        try testing.expectError(error.Syntax, reader.float());
+    }
+}
+
+test "json: atObject sees an object next and nothing else" {
+    var reader = Reader.init("[ {}, 1]");
+    try reader.arrayBegin();
+    try testing.expect(try reader.element(true));
+    try testing.expect(reader.atObject());
+    try reader.skip();
+    try testing.expect(try reader.element(false));
+    try testing.expect(!reader.atObject());
 }
