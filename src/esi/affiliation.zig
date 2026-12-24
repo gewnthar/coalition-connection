@@ -21,6 +21,7 @@ const constants = @import("../constants.zig");
 const route = @import("route.zig");
 const json = @import("../sso/json.zig");
 const query = @import("../pg/query.zig");
+const names = @import("names.zig");
 
 pub const ids_max = route.ids_max;
 pub const id_max = route.id_max;
@@ -195,17 +196,20 @@ pub const DueBatch = query.Statement(
 /// faction IDs, in the same order; $5 is the answer's Expires in Unix seconds, or null.
 /// Only rows that still exist change. `affiliation_changed_at` moves only when one of the
 /// IDs differs. Each is due again `due_s` on, or at Expires when that is later, but never
-/// more than `retry_s` on.
+/// more than `retry_s` on. Each corporation and alliance a row now names goes into
+/// eve_names, due at once, when it isn't there.
 pub const Store = query.Statement(
     std.fmt.comptimePrint(
-        "UPDATE characters AS c SET corporation_id = a.corporation_id, alliance_id = a.alliance_id, " ++
+        "WITH a AS (SELECT * FROM unnest(string_to_array($1, ',')::int8[], string_to_array($2, ',')::int8[], " ++
+            "string_to_array($3, ',', '')::int8[], string_to_array($4, ',', '')::int8[]) " ++
+            "AS a(character_id, corporation_id, alliance_id, faction_id)), named AS (" ++
+            names.addDue("SELECT unnest(ARRAY[a.corporation_id, a.alliance_id]) FROM a JOIN characters AS k ON k.character_id = a.character_id") ++
+            ") UPDATE characters AS c SET corporation_id = a.corporation_id, alliance_id = a.alliance_id, " ++
             "faction_id = a.faction_id, affiliation_changed_at = CASE WHEN " ++
             "(c.corporation_id, c.alliance_id, c.faction_id) IS DISTINCT FROM (a.corporation_id, a.alliance_id, a.faction_id) " ++
             "THEN now() ELSE c.affiliation_changed_at END, affiliation_due_at = " ++
             "LEAST(GREATEST(now() + interval '{d} seconds', to_timestamp($5::float8)), now() + interval '{d} seconds') " ++
-            "FROM unnest(string_to_array($1, ',')::int8[], string_to_array($2, ',')::int8[], " ++
-            "string_to_array($3, ',', '')::int8[], string_to_array($4, ',', '')::int8[]) " ++
-            "AS a(character_id, corporation_id, alliance_id, faction_id) WHERE c.character_id = a.character_id",
+            "FROM a WHERE c.character_id = a.character_id",
         .{ due_s, retry_s },
     ),
     &.{ .text, .text, .text, .text, .int8 },
@@ -294,6 +298,9 @@ test "affiliation: the statements and the migration name what they keep" {
     try testing.expect(std.mem.find(u8, DueBatch.text, "LIMIT 1000") != null);
     try testing.expect(std.mem.find(u8, DueBatch.text, "ORDER BY affiliation_due_at, character_id") != null);
     try testing.expect(std.mem.find(u8, Store.text, "interval '3600 seconds'") != null);
+    try testing.expect(std.mem.find(u8, Store.text, "INSERT INTO eve_names (id, due_at)") != null);
+    try testing.expect(std.mem.find(u8, Store.text, "ARRAY[a.corporation_id, a.alliance_id]") != null);
+    try testing.expect(std.mem.find(u8, Store.text, ") UPDATE characters AS c") != null);
     try testing.expect(std.mem.find(u8, Defer.text, "interval '86400 seconds'") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "affiliation_due_at timestamptz NOT NULL DEFAULT now()") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "CREATE INDEX characters_affiliation_due") != null);

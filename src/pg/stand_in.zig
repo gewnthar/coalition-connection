@@ -249,7 +249,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "SELECT user_id, confirmed_version, confirmed_key_id, confirmed_nonce, confirmed_tag, confirmed_ciphertext FROM contact_addresses", .kind = .sweep_batch },
         .{ .start = "SELECT user_id, pending_version, pending_key_id, pending_nonce, pending_tag, pending_ciphertext FROM contact_addresses", .kind = .sweep_batch },
         .{ .start = "SELECT character_id FROM characters WHERE affiliation_due_at <= now()", .kind = .due_affiliations },
-        .{ .start = "SELECT u.id FROM (SELECT skill_id AS id FROM character_skills", .kind = .due_names },
+        .{ .start = "SELECT id FROM eve_names WHERE due_at <= now()", .kind = .due_names },
         .{ .start = "SELECT user_id, owner_hash FROM characters WHERE character_id = $1", .kind = .find_character },
         .{ .start = "WITH created AS (INSERT INTO users", .kind = .create_user },
         .{ .start = "WITH linked AS (INSERT INTO characters", .kind = .link_alt },

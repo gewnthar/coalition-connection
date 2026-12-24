@@ -3,8 +3,9 @@
 //! The real name sweep (src/esi/names_sweep.zig, on src/esi/id_sweep.zig) runs through the
 //! real ESI queue (src/esi/queue.zig) over a scripted outgoing pool that plays POST
 //! /universe/names, and stores into a model of eve_names and the rows that use IDs, which
-//! runs each job after a drawn delay, as Postgres would. Rows start using IDs (each due at
-//! once) and stop using them at a drawn pace, also while requests are out, and ESI renames
+//! runs each job after a drawn delay, as Postgres would. Rows start using IDs and stop
+//! using them at a drawn pace, also while requests are out; the statement that stores a
+//! row adds its ID to eve_names, due at once, only when it isn't there. ESI renames
 //! now and then. Some IDs ESI refuses, which makes their whole batch a 404; some it leaves
 //! out of a good answer.
 //!
@@ -15,7 +16,7 @@
 //! Checked as the run goes:
 //!   - no ID is asked about before it is due: unnamed, or named `names_due_s` ago, or put
 //!     off `names_retry_s` ago;
-//!   - an ID no row uses is never asked about by a batch read after it stopped being used;
+//!   - every ID asked about is in eve_names (the sweep reads nothing else);
 //!   - every name stored is one ESI gave for that ID;
 //!   - in a calm, every ID due when it began is settled (stored, or put off a day) within a
 //!     bound worked out from how many were due and how many of them ESI refuses;
@@ -115,14 +116,15 @@ pub const Counts = struct {
 const Id = struct {
     exists: bool = false,
     used: bool = false,
-    unused_at: u64 = 0,
     due_at: u64 = 0,
     settled_at: u64 = 0,
     /// What ESI knows: the name's version, 0 to `renames_max`.
     version: u32 = 0,
     bad: bool = false,
     omitted: bool = false,
-    /// What eve_names holds: whether a name is stored, and its version.
+    /// What eve_names holds: whether the ID has a row, whether a name is stored, and its
+    /// version.
+    listed: bool = false,
     named: bool = false,
     stored_version: u32 = 0,
     stored_at: u64 = 0,
@@ -186,7 +188,6 @@ const World = struct {
     phase_end: u32,
     ids: [ids_total]Id,
     count: u32,
-    last_read_at: u64,
     skipped_ns: u64,
     skip_pending: bool,
     calm_start: u64,
@@ -240,7 +241,8 @@ const World = struct {
     fn use(w: *World) void {
         if (w.count == ids_total) return;
         const c = &w.ids[w.count];
-        c.* = .{ .exists = true, .used = true, .due_at = w.now() };
+        // The storing statement's insert: a new row in eve_names, due at once.
+        c.* = .{ .exists = true, .used = true, .listed = true, .due_at = w.now() };
         c.bad = w.chanceMille(bad_per_mille);
         c.omitted = !c.bad and w.chanceMille(omitted_per_mille);
         w.count += 1;
@@ -252,7 +254,6 @@ const World = struct {
     fn unuse(w: *World, c: *Id) void {
         if (!c.exists) return;
         c.exists = false;
-        c.unused_at = w.now();
         w.counts.unuses += 1;
     }
 
@@ -262,8 +263,7 @@ const World = struct {
         w.counts.renames += 1;
     }
 
-    /// Checks one request as it goes out: every ID in it is due, and none stopped being
-    /// used before the batch it came from was read.
+    /// Checks one request as it goes out: every ID in it has a row in eve_names and is due.
     fn onAsked(w: *World, bytes: []const u8) void {
         const body = bytes[(std.mem.find(u8, bytes, "\r\n\r\n") orelse return w.fail("no body", .{})) + 4 ..];
         var parts = std.mem.splitScalar(u8, body[1 .. body.len - 1], ',');
@@ -273,8 +273,8 @@ const World = struct {
             const id = std.fmt.parseInt(u32, part, 10) catch return w.fail("bad id text", .{});
             const slot = slotOf(id) orelse return w.fail("unknown id {d}", .{id});
             const c = &w.ids[slot];
-            if (c.exists and c.due_at > w.now()) w.fail("{d} asked about before it is due", .{id});
-            if (!c.exists and c.unused_at <= w.last_read_at) w.fail("{d} asked about after it was last used", .{id});
+            if (!c.listed) w.fail("{d} asked about with no row in eve_names", .{id});
+            if (c.due_at > w.now()) w.fail("{d} asked about before it is due", .{id});
             w.asked[n] = slot;
         }
         // While the request is out, a row stops using one of its IDs, or ESI renames one.
@@ -339,8 +339,9 @@ fn worldEvents(w: *World) void {
     if (w.chance(use_percent)) w.use();
     if (w.count > 0 and w.chance(unuse_percent)) w.unuse(&w.ids[w.draw(w.count)]);
     if (w.count > 0 and w.chance(unuse_percent)) {
-        // A row uses an ID again: due as eve_names left it.
+        // A row uses an ID again: its insert finds the row there, due as eve_names left it.
         const c = &w.ids[w.draw(w.count)];
+        assert(c.listed);
         if (!c.exists) {
             c.exists = true;
             w.counts.uses += 1;
@@ -457,12 +458,12 @@ fn storeOne(w: *World, item: *const names.Name) void {
     c.settled_at = w.now();
 }
 
-/// The model's `DueBatch`: used IDs that are due, those never asked about first, up to the
-/// limit. A never-asked ID's `due_at` is when it was first used, before any stored one's.
+/// The model's `DueBatch`: eve_names rows that are due, used or not, longest due first, up
+/// to the limit. A never-asked ID's `due_at` is when it was first used.
 fn readDue(w: *World, batch: *[names.ids_max]u32) u32 {
     var len: u32 = 0;
     for (w.ids[0..w.count], 0..) |*c, slot| {
-        if (c.exists and c.due_at <= w.now()) {
+        if (c.listed and c.due_at <= w.now()) {
             w.order[len] = @intCast(slot);
             len += 1;
         }
@@ -472,16 +473,14 @@ fn readDue(w: *World, batch: *[names.ids_max]u32) u32 {
     for (w.order[0..taken], batch[0..taken]) |slot, *id| id.* = id_base + slot;
     // The real store's `takeRow` refuses an ID outside ESI's: the model never reads one.
     for (batch[0..taken]) |id| if (id == 0 or id > names.id_max) w.fail("read ID {d}", .{id});
-    w.last_read_at = w.now();
     return taken;
 }
 
 fn lessDue(w: *World, a: u16, b: u16) bool {
     const id_a = &w.ids[a];
     const id_b = &w.ids[b];
-    const fresh_a = !id_a.named and id_a.settled_at == 0;
-    const fresh_b = !id_b.named and id_b.settled_at == 0;
-    if (fresh_a != fresh_b) return fresh_a;
+    assert(a < w.count and b < w.count);
+    assert(id_a.listed and id_b.listed);
     return id_a.due_at < id_b.due_at or (id_a.due_at == id_b.due_at and a < b);
 }
 
@@ -509,7 +508,7 @@ fn beginCalm(wl: *Workload) void {
     w.calm_due_len = 0;
     var bad: u64 = 0;
     for (w.ids[0..w.count], 0..) |*c, slot| {
-        if (!c.exists or c.due_at > w.now()) continue;
+        if (!c.listed or c.due_at > w.now()) continue;
         w.calm_due[w.calm_due_len] = @intCast(slot);
         w.calm_due_len += 1;
         bad += @intFromBool(c.bad);
@@ -524,7 +523,7 @@ fn beginCalm(wl: *Workload) void {
 fn checkCalm(w: *World) void {
     for (w.calm_due[0..w.calm_due_len]) |slot| {
         const c = &w.ids[slot];
-        if (c.exists and c.settled_at < w.calm_start) w.fail("{d} due at a calm's start, still unsettled", .{id_base + slot});
+        if (c.settled_at < w.calm_start) w.fail("{d} due at a calm's start, still unsettled", .{id_base + slot});
     }
     w.counts.calms_checked += 1;
     w.calm_due_len = 0;
@@ -571,7 +570,6 @@ fn runOnce(seed: u64, wl: *Workload) Error!Counts {
     w.phase = .storm;
     w.phase_end = storm_ticks;
     w.count = 0;
-    w.last_read_at = 0;
     w.skipped_ns = 0;
     w.skip_pending = false;
     w.calm_due_len = 0;

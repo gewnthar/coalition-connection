@@ -285,13 +285,32 @@ const used_ids = "SELECT skill_id AS id FROM character_skills UNION SELECT skill
     "UNION SELECT station_id FROM character_state UNION SELECT corporation_id FROM characters " ++
     "UNION SELECT alliance_id FROM characters";
 
-/// Up to `ids_max` used IDs with no name yet or due again, those never asked about first.
+/// Inserts each ID `source` selects (one column, `id`) into eve_names, due at once, when
+/// it isn't there. IDs go in ascending order, so two statements at once take the same
+/// rows' locks in the same order and can't deadlock; nulls and IDs ESI can't name are left
+/// out, and a row already there keeps its name and due time.
+pub fn addDue(comptime source: []const u8) []const u8 {
+    comptime assert(source.len > 0);
+    comptime assert(std.mem.find(u8, source, "SELECT") != null);
+    return std.fmt.comptimePrint(
+        "INSERT INTO eve_names (id, due_at) SELECT DISTINCT d.id, now() FROM ({s}) AS d(id) " ++
+            "WHERE d.id BETWEEN 1 AND {d} ORDER BY d.id ON CONFLICT (id) DO NOTHING",
+        .{ source, id_max },
+    );
+}
+
+/// Migration 18: the sweep reads only eve_names, through an index that matches its order,
+/// and every ID a stored row uses that eve_names lacks is added, due at once. From here on
+/// the statements that store an ID add it themselves.
+pub const due_index_sql = "DROP INDEX eve_names_due;\n" ++
+    "CREATE INDEX eve_names_due ON eve_names (due_at, id);\n" ++ addDue(used_ids);
+
+/// Up to `ids_max` IDs that are due, longest due first: an index range, never a scan of
+/// the rows that use IDs.
 pub const DueBatch = query.Statement(
     std.fmt.comptimePrint(
-        "SELECT u.id FROM (" ++ used_ids ++ ") AS u LEFT JOIN eve_names AS n ON n.id = u.id " ++
-            "WHERE u.id BETWEEN 1 AND {d} AND (n.id IS NULL OR n.due_at <= now()) " ++
-            "ORDER BY n.due_at NULLS FIRST, u.id LIMIT {d}",
-        .{ id_max, ids_max },
+        "SELECT id FROM eve_names WHERE due_at <= now() ORDER BY due_at, id LIMIT {d}",
+        .{ids_max},
     ),
     &.{},
     &.{.int8},
@@ -416,9 +435,19 @@ test "names: the columns are written in the answer's order" {
     try testing.expectEqualStrings("7,123", static.ids[0..5]);
 }
 
-test "names: the statements read used IDs and keep a name a refusal finds" {
-    try testing.expect(std.mem.find(u8, DueBatch.text, "NULLS FIRST") != null);
-    try testing.expect(std.mem.find(u8, DueBatch.text, "structure") == null);
+test "names: the sweep reads only due eve_names rows and keeps a name a refusal finds" {
+    try testing.expect(std.mem.find(u8, DueBatch.text, "FROM eve_names WHERE due_at <= now() ORDER BY due_at, id LIMIT 1000") != null);
+    try testing.expect(std.mem.find(u8, DueBatch.text, "character") == null);
+    try testing.expect(std.mem.find(u8, due_index_sql, "structure") == null);
+    try testing.expect(std.mem.find(u8, due_index_sql, "eve_names (due_at, id)") != null);
     try testing.expect(std.mem.find(u8, Defer.text, "SET name") == null);
     try testing.expect(std.mem.find(u8, Store.text, "chr(31)") != null);
+}
+
+test "names: an ID stored goes into eve_names in ID order, due at once, and keeps a name there" {
+    const text = comptime addDue("SELECT $4::int8");
+    try testing.expect(std.mem.find(u8, text, "SELECT DISTINCT d.id, now() FROM (SELECT $4::int8) AS d(id)") != null);
+    try testing.expect(std.mem.find(u8, text, "BETWEEN 1 AND 2147483647 ORDER BY d.id ON CONFLICT (id) DO NOTHING") != null);
+    try testing.expect(std.mem.find(u8, text, "DO UPDATE") == null);
+    try testing.expect(std.mem.find(u8, due_index_sql, addDue(used_ids)) != null);
 }

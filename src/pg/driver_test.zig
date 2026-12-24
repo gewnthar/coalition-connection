@@ -335,13 +335,13 @@ test "postgres driver: the server's role check waits for its version and refuses
     try testing.expectEqual(@as(?roles.Error, error.SchemaNewer), (try roleCheck(latest + 1, .owned)).failure);
 }
 
-test "postgres driver: a schema one step behind, as the character reads step left it, runs only the names step" {
+test "postgres driver: a schema one step behind, as the names step left it, runs only the due-names step" {
     const Migrator = migrate.Migrator(&migrate.schema);
-    // The newest step keeps EVE's names for the IDs stored rows use, on top of 16.
+    // The newest step indexes eve_names for the sweep and adds the IDs it lacks, on top of 17.
     const newest = migrate.schema[migrate.schema.len - 1];
-    try testing.expectEqual(@as(u32, 17), newest.version);
-    try testing.expectEqualStrings(@import("../esi/names.zig").schema_sql, newest.sql);
-    try testing.expectEqualStrings(@import("../esi/character_store.zig").schema_sql, migrate.schema[migrate.schema.len - 2].sql);
+    try testing.expectEqual(@as(u32, 18), newest.version);
+    try testing.expectEqualStrings(@import("../esi/names.zig").due_index_sql, newest.sql);
+    try testing.expectEqualStrings(@import("../esi/names.zig").schema_sql, migrate.schema[migrate.schema.len - 2].sql);
     var f: Fixture = undefined;
     try f.setUp(1);
     defer f.tearDown();

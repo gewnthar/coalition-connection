@@ -247,7 +247,7 @@ test "name store: a read copies each due ID into the batch, and refuses one outs
     run.* = .{};
     run.store.init(&run.storage);
     try run.begin(.{ .read = &static.batch });
-    try testing.expect(written(run, "LEFT JOIN eve_names"));
+    try testing.expect(written(run, "FROM eve_names WHERE due_at <= now()"));
     var backend: Backend = .{};
     backend.head(&.{@backingInt(query.Type.int8)});
     backend.idRow(30000142);
