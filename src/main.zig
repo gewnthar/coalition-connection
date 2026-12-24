@@ -240,7 +240,8 @@ pub const OutboundError = error{
     /// The wall clock couldn't be read, so a token's expiry couldn't be checked.
     ClockUnavailable,
 } || cc.secret_file.Error || cc.valkey.driver.PasswordError || cc.pg.driver.PasswordError || tls.LoadFileError ||
-    cc.net.pool.StartError || cc.live.login.SettingsError || cc.tokens.keys.LoadError || cc.mail.brevo.SettingsError;
+    cc.net.pool.StartError || cc.live.login.SettingsError || cc.tokens.keys.LoadError || cc.mail.brevo.SettingsError ||
+    cc.tokens.refresh.SettingsError;
 
 /// Everything setting up the secrets, the outgoing pool, the connection table, the
 /// listener, the I/O type, the server loop and the login routes can fail with, and the
@@ -778,6 +779,8 @@ const Outbound = struct {
     /// The ESI queue, set up over `outgoing`, and its requests' buffers: memory table rows.
     esi: *Esi,
     esi_buffers: *[cc.esi.queue.out_max]cc.esi.queue.Buffers,
+    /// The client ID and Basic authorization the character reads' refreshes send.
+    refresh_settings: cc.tokens.refresh.Settings,
 
     /// Reads and checks both secrets and the login's settings, reads the CA bundle and
     /// starts the workers, during startup. Logs each failure by name and path, never a
@@ -794,6 +797,10 @@ const Outbound = struct {
             // Only the secret can be wrong here: the config checked the ID and the URL's
             // form, but not whether a request can reach the URL's path.
             std.log.err("EVE client secret {s} or callback URL path: {t}", .{ config.eve_client_secret_file.path(), err });
+            return err;
+        };
+        self.refresh_settings = cc.tokens.refresh.Settings.init(config.eveClientId(), secret) catch |err| {
+            std.log.err("EVE client secret {s}: {t}", .{ config.eve_client_secret_file.path(), err });
             return err;
         };
         self.login.first_admins = config.first_admins;
@@ -1095,6 +1102,9 @@ fn Serving(comptime IO: type) type {
         const Mail = cc.mail.Sender(IO, Outgoing);
         const AffiliationStore = cc.esi.affiliation_store.Store(Server.Storage);
         const Affiliations = cc.esi.affiliation_sweep.Sweep(AffiliationStore, Esi);
+        const Refresher = cc.tokens.refresh.Refresher(IO, Outgoing);
+        const ReadsStore = cc.esi.character_reads_store.Store(Server.Storage);
+        const Reads = cc.esi.character_reads.Reads(ReadsStore, Refresher, Esi);
         const name = if (IO == Real) "io_uring ring" else "epoll";
 
         /// The one instance. Each server process serves once, on one of the two types.
@@ -1126,6 +1136,11 @@ fn Serving(comptime IO: type) type {
         /// ESI queue's one caller, beside the other jobs.
         affiliation_store: AffiliationStore,
         affiliations: Affiliations,
+        /// Read jobs for pilots' own characters, their refreshes and their store. Nothing
+        /// asks for a read yet.
+        refresher: Refresher,
+        reads_store: ReadsStore,
+        reads: Reads,
 
         /// Sets up the components (`open`), ends startup, checks the listener and says the
         /// server is ready, then serves until a stop and stops in order. A failed setup
@@ -1167,6 +1182,9 @@ fn Serving(comptime IO: type) type {
             self.login.attachEsi(outbound.esi);
             self.affiliation_store.init(&self.storage);
             self.affiliations.init(&self.affiliation_store, outbound.esi, self.io.now());
+            self.refresher = .{ .io = &self.io, .out = &outbound.outgoing, .keys = &outbound.token_keys, .cache = &outbound.cache, .settings = &outbound.refresh_settings };
+            self.reads_store.init(&self.storage);
+            self.reads.init(&self.reads_store, &self.refresher, outbound.esi);
             self.server.attachStorageJobs(self.storageJobs());
             announceReady(self.listener.socket, self.listener.path()) catch |err| {
                 try self.closeUnserved(startup, stop);
@@ -1197,18 +1215,32 @@ fn Serving(comptime IO: type) type {
             var taken: u32 = 0;
             while (taken < cc.esi.queue.open_max) : (taken += 1) {
                 const answer = self.esi.nextAnswer() orelse break;
-                // The affiliation sweep is the queue's only caller yet.
-                assert(answer.tag == cc.esi.affiliation_sweep.esi_tag);
-                self.affiliations.onAnswer(answer, now);
+                if (cc.esi.character_reads.isEsiTag(answer.tag)) {
+                    self.reads.onAnswer(answer, now, self.login.unixNow(now));
+                } else {
+                    assert(answer.tag == cc.esi.affiliation_sweep.esi_tag);
+                    self.affiliations.onAnswer(answer, now);
+                }
             }
             self.affiliations.tick(now);
+            // The read jobs' refreshes come back through the login's pool loop.
+            taken = 0;
+            while (taken < cc.tokens.refresh.refreshes_max) : (taken += 1) {
+                const done = self.login.nextRefreshDone() orelse break;
+                const ours = self.reads.onFetched(done.tag, done.result, now, self.login.unixNow(now));
+                assert(ours);
+            }
+            self.reads.tick(now, self.login.unixNow(now));
         }
 
         fn doneJobs(context: *anyopaque, done: cc.pg.driver.Done, now: u64) void {
             const self: *Self = @ptrCast(@alignCast(context));
             assert(done.tag == cc.tokens.sweep.job_tag or done.tag == cc.mail.sender.job_tag or
-                done.tag == cc.esi.affiliation_store.job_tag);
-            if (done.tag == cc.tokens.sweep.job_tag) {
+                done.tag == cc.esi.affiliation_store.job_tag or cc.esi.character_reads_store.isJobTag(done.tag));
+            if (cc.esi.character_reads_store.isJobTag(done.tag)) {
+                const ended = self.reads_store.onDone(done);
+                self.reads.onStored(ended.slot, ended.result, now, self.login.unixNow(now));
+            } else if (done.tag == cc.tokens.sweep.job_tag) {
                 self.sweep.onDone(done, now);
             } else if (done.tag == cc.esi.affiliation_store.job_tag) {
                 self.affiliations.onStored(self.affiliation_store.onDone(done), now);

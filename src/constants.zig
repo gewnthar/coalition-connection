@@ -376,6 +376,32 @@ pub const affiliation_failure_wait_ns: u64 = 60 * std.time.ns_per_s;
 /// Reason: one bad ID among 1,000 is found in at most 21 (one, then two per halving).
 pub const affiliation_requests_max: u32 = 24;
 
+/// Read jobs for pilots' own characters running at once. Reason: each holds one refresh and
+/// at most one ESI request, well inside `esi_requests_out_max`.
+pub const character_reads_running_max: u32 = 16;
+
+/// Read jobs waiting for a running slot, at most one per character. Reason: a pilot with a
+/// full account waiting behind a few others; a full queue answers at once.
+pub const character_reads_waiting_max: u32 = 256;
+
+/// Most skills one character's skills answer may hold. Reason: EVE has about 500 skills;
+/// twice that leaves room for new ones.
+pub const character_skills_max: u32 = 1_024;
+
+/// Most entries one character's skill queue may hold. Reason: EVE's queue holds 150.
+pub const character_queue_max: u32 = 256;
+
+/// Longest ship name stored, in bytes. Reason: EVE caps names well below it.
+pub const character_ship_name_size_max: u32 = 256;
+
+/// Seconds between reads of a character's location or ship, at the soonest. Reason: both
+/// change often, and ESI caches them for a few seconds only.
+pub const character_read_fast_gap_s: u32 = 60;
+
+/// Seconds between reads of a character's skills, skill queue or wallet, at the soonest.
+/// Reason: they change slowly, and ESI caches them for minutes.
+pub const character_read_slow_gap_s: u32 = 300;
+
 /// Highest page number a paged ESI request may name. Reason: bounds the query string;
 /// the reads that page stay well below it.
 pub const esi_pages_max: u16 = 512;
@@ -1440,6 +1466,9 @@ comptime {
     assert(esi_live_deadline_ns < esi_background_deadline_ns);
     assert(esi_live_streak_max >= 1);
     assert(affiliation_due_s < affiliation_retry_s);
+    assert(character_reads_running_max < esi_requests_out_max);
+    assert(character_reads_waiting_max >= character_reads_running_max);
+    assert(character_read_fast_gap_s < character_read_slow_gap_s);
     assert(affiliation_sweep_interval_ns < affiliation_failure_wait_ns);
     // A batch must be able to split down to one ID: 1 + 2 * ceil(log2(ids_max)).
     assert(affiliation_requests_max >= 1 + 2 * std.math.log2_int_ceil(u32, esi_affiliation_ids_max));

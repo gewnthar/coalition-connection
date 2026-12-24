@@ -173,7 +173,7 @@ comptime {
 /// A row's `stored_at` in whole microseconds, as `int8`: what a login or a refresh last set
 /// it to. The re-encrypt sweep leaves it, so it names the token a row holds, not its
 /// sealing. Postgres keeps microseconds, and `extract` answers in exact numeric.
-const stored_at_us = "(extract(epoch FROM stored_at) * 1000000)::int8";
+pub const stored_at_us = "(extract(epoch FROM stored_at) * 1000000)::int8";
 
 /// A character's sealed token, and its `stored_at` in microseconds: the five columns in
 /// `decodeSealed`'s order, then the int8. No row when none is stored.
