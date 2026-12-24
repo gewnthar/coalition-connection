@@ -425,6 +425,8 @@ pub const Wait = struct {
     query_invalid: bool = false,
     /// A groups page: the page of its list, and the group of a group's page.
     group_view: group_forms.View = .{},
+    /// Who hasn't been seen: the filter and page asked for.
+    inactive_view: admin.inactivity.View = .{},
     /// A groups form: what it asks for, once read.
     group_form: group_forms.Form = .{ .delete = .{ .group = 1 } },
     /// A groups form whose change changed nothing: why, and the page it links back to; or

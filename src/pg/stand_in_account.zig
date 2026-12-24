@@ -13,6 +13,7 @@ const bound_max = stand_in.bound_max;
 const idRow = stand_in.idRow;
 const leave_list_days_ahead = stand_in.leave_list_days_ahead;
 const leave_list_rows_max = stand_in.leave_list_rows_max;
+const inactive_rows_max = stand_in.inactive_rows_max;
 const leave_note_size_max = stand_in.leave_note_size_max;
 const leave_seconds_max = stand_in.leave_seconds_max;
 const leave_time_max = stand_in.leave_time_max;
@@ -177,7 +178,7 @@ pub fn saveLeave(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8
     return null;
 }
 
-/// The audit log's INSERT: the entry is counted, its actor and action kept, and its
+/// The audit log's INSERT: the entry is counted, its actor, action and detail kept, and its
 /// ID (the count) comes back. The table's checks, repeated: an actor above zero, an
 /// action of 1 to 48 bytes of dot-separated lowercase words, a subject NULL or above
 /// zero, a detail of at most 1024 bytes with no control character.
@@ -191,8 +192,11 @@ pub fn appendAudit(self: anytype, store: *Users, out: *Output) Error!?*const [5]
     }
     if (!auditActionAllowed(action)) return "23514";
     const subject: i64 = if (self.bound_len[2] != null) try self.boundId(2) else 0;
-    if (!auditDetailAllowed(try self.boundText(3))) return "23514";
+    const detail = try self.boundText(3);
+    if (!auditDetailAllowed(detail)) return "23514";
     store.audits += 1;
+    store.audit_detail_len = @intCast(@min(detail.len, store.audit_detail.len));
+    @memcpy(store.audit_detail[0..store.audit_detail_len], detail[0..store.audit_detail_len]);
     store.audit_actor = actor;
     store.audit_subject = subject;
     @memcpy(store.audit_action[0..action.len], action);
@@ -242,6 +246,63 @@ pub fn listLeaves(self: anytype, store: *Users, out: *Output) Error!?*const [5]u
         out.finish();
     }
     return null;
+}
+
+/// Who hasn't been seen: users with a main last seen at or before the bound cutoff, or
+/// never, longest unseen first (never first), then by name byte for byte and by ID, a page
+/// of them from the bound row. The stand-in keeps no corporations and no times in game:
+/// a person's time is their last login here.
+pub fn listInactive(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const now = try self.boundId(0);
+    const cutoff = now - try self.boundId(1);
+    const offset_bytes = try self.boundText(2);
+    if (offset_bytes.len != 8) return error.Malformed;
+    const offset = std.mem.readInt(i64, offset_bytes[0..8], .big);
+    if (offset < 0) return error.Malformed;
+    if (store.refuse_view) {
+        store.refuse_view = false;
+        return "57014";
+    }
+    var picked: [Users.users_max]*const Users.User = undefined;
+    var count: u32 = 0;
+    for (&store.users) |*row| {
+        if (row.id == 0 or row.main == 0) continue;
+        if (row.last_login) |time| if (time > cutoff) continue;
+        var at = count;
+        while (at > 0 and store.unseenBefore(row, picked[at - 1])) : (at -= 1) picked[at] = picked[at - 1];
+        picked[at] = row;
+        count += 1;
+    }
+    assert(count <= Users.users_max);
+    const first: u32 = @intCast(@min(offset, count));
+    for (picked[first..@min(count, first + inactive_rows_max)]) |row| {
+        const name = store.characterRowConst(row.main).?.nameSlice();
+        const on_leave = row.leave_end != null and row.leave_end.? > now;
+        try out.begin('D');
+        try out.int(i16, 10);
+        try out.int(i32, @intCast(name.len));
+        try out.bytes(name);
+        try out.int(i32, -1);
+        try optionalInt(out, row.last_login);
+        try out.int(i32, 1);
+        try out.bytes(&.{@intFromBool(row.features & 4 != 0)});
+        try out.int(i32, -1);
+        try optionalInt(out, if (on_leave) row.leave_start else null);
+        try optionalInt(out, if (on_leave) row.leave_end else null);
+        try optionalInt(out, row.last_checkin);
+        try optionalInt(out, count);
+        try optionalInt(out, row.id);
+        out.finish();
+    }
+    return null;
+}
+
+fn optionalInt(out: *Output, value: ?i64) Error!void {
+    if (value) |number| {
+        try out.int(i32, 8);
+        try out.int(i64, number);
+    } else try out.int(i32, -1);
 }
 
 /// The availability overview: every user with a main, by timezone (NULL last) byte for

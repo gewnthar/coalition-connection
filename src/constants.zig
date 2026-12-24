@@ -998,6 +998,12 @@ pub const admin_leave_days_ahead: u32 = 14;
 /// coalition rarely has more members leaving in the same fortnight.
 pub const admin_leave_rows_max: u32 = 128;
 
+/// Rows one page of the inactivity list shows (src/admin/inactivity.zig); later pages
+/// reach the rest. Reason: leadership's decision of 2026-12-24; 100 rows with a name and a
+/// corporation escaped at their longest come to under 180 KiB, inside the characters
+/// page's buffer.
+pub const admin_inactive_rows_max: u32 = 100;
+
 /// Names the availability overview lists for one hour at most (src/admin/availability.zig);
 /// past them the page says how many more play then. Reason: 256 names escaped at their
 /// longest come to under 100 KiB, and a longer list is no help to someone reading it.

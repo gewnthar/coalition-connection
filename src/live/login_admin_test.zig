@@ -442,3 +442,66 @@ test "login: a person's page answers 503 when its entry can't be written, and re
 }
 
 // ---- The contact email and the privacy page ----------------------------------------------
+
+fn inactiveGet(comptime query: []const u8) []const u8 {
+    return "GET /admin/inactive" ++ query ++ " HTTP/1.1\r\nHost: a\r\n" ++ planted_cookie ++ "\r\n";
+}
+
+test "login: who hasn't been seen writes its entry with the filter, then lists the longest unseen first" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const admin_user = try plantAdmin(&f);
+    f.world.users.userRow(admin_user).?.last_login = vectors.now;
+    const cee = try plantPerson(&f, 90000005, "Cee Dee");
+    f.world.users.userRow(cee).?.last_login = vectors.now - 45 * day;
+    const dee = try plantAway(&f, 90000006, "Dee Eff", -1, 3);
+    f.world.users.userRow(dee).?.last_login = vectors.now - 31 * day;
+    f.world.users.userRow(dee).?.features = 4;
+    // Never logged in since the time was recorded: first.
+    _ = try plantPerson(&f, 90000007, "Eve Gee");
+    const fay = try plantPerson(&f, 90000008, "Fay Hu");
+    f.world.users.userRow(fay).?.last_login = vectors.now - 29 * day;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, inactiveGet("")));
+    const page = body(&f);
+    const eve = "<tr><td>Eve Gee</td><td></td><td>not since this was recorded</td><td>not shared</td><td></td><td>none</td></tr>\n";
+    const cee_row = "<tr><td>Cee Dee</td><td></td><td>Wed 2025-10-22 05:46</td><td>not shared</td><td></td><td>none</td></tr>\n";
+    const dee_row = "<tr><td>Dee Eff</td><td></td><td>Wed 2025-11-05 05:46</td><td>not since this was recorded</td><td>Fri 2025-12-05 05:46 to Tue 2025-12-09 05:46</td><td>none</td></tr>\n";
+    try testing.expect(std.mem.find(u8, page, eve ++ cee_row ++ dee_row ++ "</table>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "Fay Hu") == null);
+    try testing.expect(std.mem.find(u8, page, "Ann Bee") == null);
+    try testing.expectEqualStrings("admin.inactive.viewed", lastAudit(&f));
+    try testing.expectEqualStrings("days=30 page=0", f.world.users.audit_detail[0..f.world.users.audit_detail_len]);
+    try testing.expectEqual(@as(u32, 1), f.world.users.audits);
+    // A shorter filter takes Fay in; a later page has nobody.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, inactiveGet("?days=14")));
+    try testing.expect(std.mem.find(u8, body(&f), "Fay Hu") != null);
+    try testing.expectEqualStrings("days=14 page=0", f.world.users.audit_detail[0..f.world.users.audit_detail_len]);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, inactiveGet("?days=90&page=1")));
+    try testing.expect(std.mem.find(u8, body(&f), "<p>Nobody on this page.</p>") != null);
+    try testing.expectEqualStrings("days=90 page=1", f.world.users.audit_detail[0..f.world.users.audit_detail_len]);
+    // A filter that isn't one of the four is refused, once the permission is checked.
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, inactiveGet("?days=7")));
+    try testing.expectEqual(@as(u32, 3), f.world.users.audits);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}
+
+test "login: who hasn't been seen needs its permission, and reads nothing without its entry" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    // No admin permission: refused before anything is written or read.
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, inactiveGet("")));
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, inactiveGet("?days=7")));
+    try testing.expectEqual(@as(u32, 0), f.world.users.audits);
+    try testing.expect(f.world.users.link(90000002, 1, "hashB", "Bob Cee"));
+    f.login.settings.first_admins = try admin.FirstAdmins.parse("90000002");
+    f.world.users.refuse_audit = true;
+    f.world.users.refuse_view = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, inactiveGet("")));
+    try testing.expect(f.world.users.refuse_view);
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, inactiveGet("")));
+    try testing.expect(!f.world.users.refuse_view);
+    try testing.expect(viewsFree(&f) and listsFree(&f));
+}

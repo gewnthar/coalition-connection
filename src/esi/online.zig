@@ -2,8 +2,10 @@
 //! statement by which the daily sweep claims the characters that are due.
 //!
 //! Job:
-//!   Migration 19 lets esi_reads hold this route's rows, gives users `last_login_at`, which the login's own statement sets
-//!   (src/users/root.zig's `NameMain`); it stays null until someone's next login. It makes
+//!   Migration 19 lets esi_reads hold this route's rows, and gives users `last_login_at`,
+//!   which the login's own statement sets (src/users/root.zig's `NameMain`) and which stays
+//!   null until someone's next login, and `last_checkin_at`, the last check-in email
+//!   leadership sent them (src/admin/checkin.zig). It makes
 //!   `character_online`: one time a character (`seen_at`, null when ESI knows none) and
 //!   when it is next due (`due_at`, through an index). A row is there for each character
 //!   that has a token and whose person ticked Last time in game: triggers add it when the
@@ -49,7 +51,7 @@ comptime {
 pub const schema_sql = std.fmt.comptimePrint(
     \\ALTER TABLE esi_reads DROP CONSTRAINT esi_reads_route_check,
     \\    ADD CONSTRAINT esi_reads_route_check CHECK (route BETWEEN 0 AND {[stored]d} OR route = {[route]d});
-    \\ALTER TABLE users ADD COLUMN last_login_at timestamptz;
+    \\ALTER TABLE users ADD COLUMN last_login_at timestamptz, ADD COLUMN last_checkin_at timestamptz;
     \\CREATE TABLE character_online (
     \\    character_id int8 PRIMARY KEY REFERENCES characters (character_id) ON DELETE CASCADE,
     \\    seen_at timestamptz,
@@ -148,7 +150,7 @@ fn contains(text: []const u8, part: []const u8) bool {
 
 test "online: the migration adds the last login, the time and its triggers" {
     try testing.expect(contains(schema_sql, "CHECK (route BETWEEN 0 AND 6 OR route = 8);"));
-    try testing.expect(contains(schema_sql, "ALTER TABLE users ADD COLUMN last_login_at timestamptz;"));
+    try testing.expect(contains(schema_sql, "ALTER TABLE users ADD COLUMN last_login_at timestamptz, ADD COLUMN last_checkin_at timestamptz;"));
     try testing.expect(contains(schema_sql, "CREATE INDEX character_online_due ON character_online (due_at, character_id);"));
     try testing.expect(contains(schema_sql, "DELETE FROM esi_reads WHERE route = 8 AND subject = ANY (ids);"));
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, schema_sql, "IF NEW.feature = 2 THEN") + std.mem.count(u8, schema_sql, "IF OLD.feature = 2 THEN"));

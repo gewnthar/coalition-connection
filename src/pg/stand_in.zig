@@ -213,6 +213,7 @@ const Extended = enum(u8) {
     save_leave,
     append_audit,
     list_leaves,
+    list_inactive,
     list_availability,
     /// A group statement (src/storage/groups.zig); `group_action` says which.
     group_change,
@@ -271,6 +272,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "UPDATE users SET leave_start = to_timestamp($2), leave_end = to_timestamp($3), leave_note = $4 WHERE id = $1 RETURNING id", .kind = .save_leave },
         .{ .start = "INSERT INTO audit_log (actor_user_id, action, subject_user_id, detail) VALUES ($1, $2, $3, $4) RETURNING id", .kind = .append_audit },
         .{ .start = "SELECT c.name, (SELECT count(*) FROM characters a WHERE a.user_id = u.id), extract(epoch FROM u.leave_start)::int8", .kind = .list_leaves },
+        .{ .start = "WITH people AS (SELECT u.id, m.name AS main, n.name AS corporation, u.last_login_at", .kind = .list_inactive },
         .{ .start = "SELECT u.timezone, u.availability, c.name FROM users u JOIN characters c ON c.user_id = u.id AND c.character_id = u.main_character_id ORDER BY u.timezone NULLS LAST, u.id", .kind = .list_availability },
         .{ .start = "SELECT confirmed_version, confirmed_key_id, confirmed_nonce, confirmed_tag, confirmed_ciphertext, pending_version", .kind = .read_contact },
         .{ .start = "WITH contact_admitted AS (SELECT contact_admit($1) AS who), mail_queued AS (INSERT INTO mail_queue", .kind = .set_contact },
@@ -340,6 +342,9 @@ pub const leave_time_max: i64 = 253_402_300_799;
 /// same reason.
 pub const leave_list_days_ahead: i64 = 14;
 pub const leave_list_rows_max: u32 = 128;
+/// Who hasn't been seen's rows a page (src/admin/inactivity.zig), repeated for the same
+/// reason; its test checks they agree.
+pub const inactive_rows_max: u32 = 100;
 /// The token store's parameters, and the longest ciphertext it keeps: the token module's
 /// `token_size_max`, which this file can't import (a test in src/users/link.zig checks they match).
 pub const store_parameters: u32 = 9;
@@ -425,6 +430,9 @@ pub const Users = struct {
         leave_end: ?i64 = null,
         leave_note: [bound_size_max]u8 = undefined,
         leave_note_len: ?u8 = null,
+        /// The last login here and the last check-in (migration 19), in UTC seconds.
+        last_login: ?i64 = null,
+        last_checkin: ?i64 = null,
 
         /// The stored timezone, or null for NULL.
         pub fn timezoneSlice(user: *const User) ?[]const u8 {
@@ -534,6 +542,9 @@ pub const Users = struct {
     audit_subject: i64 = 0,
     audit_action: [bound_size_max]u8 = undefined,
     audit_action_len: u8 = 0,
+    /// The last entry's detail, its first `audit_detail.len` bytes at most.
+    audit_detail: [64]u8 = undefined,
+    audit_detail_len: u8 = 0,
     users: [users_max]User = @splat(.{}),
     characters: [characters_max]Character = @splat(.{}),
     /// The contact email rows (migration 10), one per user who asked; `user` 0 is free.
@@ -561,6 +572,22 @@ pub const Users = struct {
 
     /// Whether user `a` comes before `b` on the do-not-kick list: by the leave's end, then
     /// by the main's name byte for byte, then by ID.
+    /// Who hasn't been seen's order: never seen first, then longest unseen, then by main's
+    /// name byte for byte, then by ID.
+    pub fn unseenBefore(self: *const Users, a: *const User, b: *const User) bool {
+        assert(a.main > 0 and b.main > 0);
+        assert(a.id != b.id);
+        if ((a.last_login == null) != (b.last_login == null)) return a.last_login == null;
+        if (a.last_login != null and a.last_login.? != b.last_login.?) return a.last_login.? < b.last_login.?;
+        const a_name = self.characterRowConst(a.main).?.nameSlice();
+        const b_name = self.characterRowConst(b.main).?.nameSlice();
+        return switch (std.mem.order(u8, a_name, b_name)) {
+            .lt => true,
+            .gt => false,
+            .eq => a.id < b.id,
+        };
+    }
+
     pub fn leaveBefore(self: *const Users, a: *const User, b: *const User) bool {
         assert(a.leave_end != null and b.leave_end != null);
         assert(a.main > 0 and b.main > 0);
@@ -937,7 +964,7 @@ pub const StandIn = struct {
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
                     .store_token => try stand_in_login.bindToken(self, whole[5..]),
                     .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => try stand_in_contact.bindContact(self, whole[5..]),
                     .set_choices, .turn_off_leadership, .turn_off_alerts => try stand_in_contact.bindContact(self, whole[5..]),
@@ -951,7 +978,7 @@ pub const StandIn = struct {
                     .migration_read => self.read(out),
                     .role_check => self.roleCheck(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch, .due_affiliations, .due_names => self.tokens(out),
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability => stand_in_login.login(self, out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability => stand_in_login.login(self, out),
                     .store_token => stand_in_login.storeToken(self, out),
                     .group_change => stand_in_groups.groupChange(self, out),
                     .group_read => stand_in_groups.groupRead(self, out),
