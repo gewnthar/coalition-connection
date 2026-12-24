@@ -62,6 +62,7 @@ const esi_limits_workload = @import("esi_limits.zig");
 const esi_pages_workload = @import("esi_pages.zig");
 const affiliation_workload = @import("affiliation.zig");
 const names_workload = @import("names.zig");
+const sde_workload = @import("sde.zig");
 const contact_keys_workload = @import("contact_keys.zig");
 const grants_workload = @import("grants.zig");
 const character_reads_workload = @import("character_reads.zig");
@@ -147,6 +148,8 @@ const pinned = struct {
     const grants: Pin = .{ .trace = 0x5bc850b9ea5888ba, .counts = 0xf21c02c5800bb45c };
     /// The name sweep workload (sim/names.zig).
     const names: Pin = .{ .trace = 0x1f2c1eac6f3da38f, .counts = 0xaaf7b16a0297ad42 };
+    /// The static data workload (sim/sde.zig).
+    const sde: Pin = .{ .trace = 0x3fe39b95f322e71b, .counts = 0xfef7a0454bbd6d34 };
     /// The character read workload (sim/character_reads.zig); moved when the daily sweep of
     /// last times in game joined it.
     const character_reads: Pin = .{ .trace = 0x7c388777635086f6, .counts = 0x0fd0b48657a65bbc };
@@ -381,6 +384,7 @@ pub fn main() SimError!void {
     try runEsiPages(seed);
     try runAffiliation(seed);
     try runNames(seed);
+    try runSde(seed);
     try runContactKeys(seed);
     try runGrants(seed);
     try runCharacterReads(seed);
@@ -700,6 +704,28 @@ fn runNames(seed: u64) SimError!void {
     try checkPinned(seed, "names", "trace", n.trace, pinned.names.trace);
     try checkPinned(seed, "names", "counts", digest(n), pinned.names.counts);
     std.debug.print("sim: names trace={x:0>16} ok\n", .{n.trace});
+}
+
+/// Runs the static data workload (sim/sde.zig) and prints what it did.
+fn runSde(seed: u64) SimError!void {
+    const s = sde_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the static data workload\n", .{seed});
+        return switch (err) {
+            error.InvariantBroken => error.InvariantBroken,
+            error.OutOfBounds => error.InvariantBroken,
+        };
+    };
+    std.debug.print("sim: sde releases={d} looks={d} unchanged={d} loaded={d} host down={d} cut={d} bad={d} store failures={d} failures={d} restarts={d} committed={d} checks={d}\n", .{
+        s.releases, s.looks, s.unchanged, s.tables_loaded, s.host_down, s.cut, s.bad_record, s.store_failures, s.failures, s.restarts, s.restarts_committed, s.checks,
+    });
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ s.releases, s.unchanged, s.tables_loaded, s.host_down, s.cut, s.bad_record, s.store_failures, s.restarts, s.restarts_committed };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "sde", "trace", s.trace, pinned.sde.trace);
+    try checkPinned(seed, "sde", "counts", digest(s), pinned.sde.counts);
+    std.debug.print("sim: sde trace={x:0>16} ok\n", .{s.trace});
 }
 
 /// Runs the key-rotation workload (sim/contact_keys.zig) and prints what it did.

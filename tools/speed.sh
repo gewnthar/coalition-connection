@@ -55,22 +55,26 @@ zig build speed --release=safe -- sessions > "$work/sessions.resp"
 # shellcheck disable=SC2086
 $valkey --pipe < "$work/sessions.resp" > "$work/sessions.log"
 
+# The CA bundle is a made-up authority, which no real host's certificate comes from: the
+# server's own requests (names, static data) end at the TLS handshake, so the test never
+# asks EVE's servers for made-up IDs.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+    -subj "/CN=Speed test authority" -keyout "$work/ca-key.pem" -out "$work/ca-bundle.pem" 2> /dev/null
+
 # The config: the example's, with the socket, the secrets and the CA bundle in the work
-# folder or this machine's, the proxy user this one, room for the held run's connections,
-# and person 1's first character as the admin.
+# folder, the proxy user this one, room for the held run's connections, and person 1's
+# first character as the admin.
 printf '%s\n' "madeUpEveClientSecret0123456789" > "$work/eve-client-secret"
 printf '%s\n' "$valkey_password" > "$work/valkey-password"
 printf '%s\n' "$postgres_password" > "$work/postgres-password"
 printf '%s\n' "$owner_password" > "$work/owner-password"
 printf '\001madeUpTokenKey0123456789abcdefgh' > "$work/token-key"
-bundle=/etc/ssl/certs/ca-certificates.crt
-[ -r "$bundle" ] || bundle=/etc/pki/tls/certs/ca-bundle.crt
 sed -e "s|\"/run/coalition-connection/app.sock\"|\"$work/app.sock\"|" \
     -e "s|\.connections_max = 1024,|.connections_max = 4096,|" \
     -e "s|\.proxy_user = 101,|.proxy_user = $(id -u),|" \
     -e "s|\"/run/secrets/eve-client-secret\"|\"$work/eve-client-secret\"|" \
     -e "s|\"/run/secrets/valkey-password\"|\"$work/valkey-password\"|" \
-    -e "s|\"/etc/coalition-connection/app/ca-bundle.pem\"|\"$bundle\"|" \
+    -e "s|\"/etc/coalition-connection/app/ca-bundle.pem\"|\"$work/ca-bundle.pem\"|" \
     -e "s|\.postgres_port = 5432,|.postgres_port = $port,|" \
     -e "s|\"/run/secrets/postgres-app-password\"|\"$work/postgres-password\"|" \
     -e "s|\"/run/secrets/token-key\"|\"$work/token-key\"|" \

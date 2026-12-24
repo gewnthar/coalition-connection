@@ -141,6 +141,20 @@ SELECT now() - (u % 400) * interval '1 day' - e * interval '1 hour', 1 + (u + e)
     CASE WHEN e % 2 = 0 THEN 'login' ELSE 'admin.inactive_view' END, u, 'entry ' || e
 FROM generate_series(1, 25000) AS u, generate_series(1, 10) AS e;
 
+-- EVE's static data, at its real size: it doesn't grow with people.
+INSERT INTO sde_categories (id, name, release) SELECT n, 'Category ' || n, '1' FROM generate_series(1, 50) AS n;
+INSERT INTO sde_groups (id, category_id, name, release)
+SELECT n, 1 + n % 50, 'Group ' || n, '1' FROM generate_series(1, 1500) AS n;
+INSERT INTO sde_types (id, group_id, name, published, volume, capacity, release)
+SELECT n, 1 + n % 1500, 'Type ' || n, n % 3 <> 0, n % 1000, 0, '1' FROM generate_series(1, 50000) AS n;
+INSERT INTO sde_schematics (id, name, cycle_time, types, release)
+SELECT n, 'Schematic ' || n, 3600, '[{"type_id":1,"quantity":40,"input":true}]', '1' FROM generate_series(1, 70) AS n;
+INSERT INTO sde_systems (id, name, security, release)
+SELECT 30000000 + n, 'System ' || n, (n % 20) / 10.0 - 1, '1' FROM generate_series(1, 8500) AS n;
+INSERT INTO sde_tables (name, version, release, loaded_at)
+VALUES ('types', 'v1', '1', now()), ('groups', 'v1', '1', now()), ('categories', 'v1', '1', now()),
+    ('planetSchematics', 'v1', '1', now()), ('mapSolarSystems', 'v1', '1', now());
+
 COMMIT;
 
 ANALYZE;

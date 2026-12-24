@@ -64,10 +64,10 @@ explicit inputs and outputs. The rules that keep it that way:
   error. The ESI client alone knows the rate-limit state, so no component can starve
   another or trip the error limit.
 - **Outgoing HTTPS reaches a fixed list of hosts.** The list is in `src/net/hosts.zig`:
-  EVE's login and ESI hosts so far. A release that adds a service adds its host there on
-  purpose, in a slice of its own, with any secret it needs as a Podman secret: the sending
-  service for [email](#email), Discord's webhooks and CCP's static data export in 0.2, the
-  rest of Discord in 0.5, and zKillboard in 0.9 if SRP reads killmail links from it.
+  EVE's login and ESI hosts, the sending service for [email](#email), and CCP's
+  [static data](#static-data) export, sde.evetech.net. A release that adds a service adds
+  its host there on purpose, in a slice of its own, with any secret it needs as a Podman
+  secret: Discord's webhooks in 0.2, the rest of Discord in 0.5, and zKillboard in 0.9 if SRP reads killmail links from it.
   Openfire runs on each coalition's own server, so its address is the list's one entry that
   comes from the config file, read once at startup.
 - **`access` decides; it does not act.** It computes each user's state, groups and
@@ -291,6 +291,30 @@ of the key's first use sends the same key, and an answer that names a duplicate 
 sent. Queued rows are short-lived, so the re-encrypt sweep leaves them; the startup check
 counts their key IDs with the tokens', and a retired key has no queued row once a day has
 passed since the rotation.
+
+## Static data
+
+Built 2026-12-24 (core 70). EVE's types, groups, categories, planet schematics and solar
+systems come from CCP's static data export at sde.evetech.net, loaded into Postgres by
+`src/sde/`. A minute after start and then once a day (an hour after a failure) the loader
+asks `/tranquility/latest/`, follows its redirect only to a path under `/tranquility/` on
+the same host, and reads that release's index with the ETag of the last index whose tables
+all loaded. A table whose version changed is read again whole; one whose version didn't
+isn't read at all.
+
+A table is far larger than an answer's 4 MiB, so it is streamed: the outgoing pool runs at
+most one stream at a time, leaving its other workers free. That worker inflates the gzip in
+a fixed window, checks gzip's own CRC and length (std's inflater leaves that to its caller),
+splits the lines (each at most 256 KiB) and parses each record, skipping fields it doesn't
+read; the loop stores finished batches, one statement each, and the worker waits until its
+batch is taken. The statement for a table's last batch, sent only once the body has ended
+cleanly, also deletes the rows that release doesn't have and notes the table's version: a
+table is never marked loaded that isn't whole, and one left half loaded by a failure or a
+restart is loaded whole at the next look. Every table and field name is in one compile-time
+list (`src/sde/tables.zig`), and a load logs by name any field it never found.
+
+Skills, ship types and systems take their names from these tables; `eve_names` keeps
+corporations, alliances and stations.
 
 ## SRP skill checks
 

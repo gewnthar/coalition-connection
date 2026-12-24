@@ -337,15 +337,15 @@ test "postgres driver: the server's role check waits for its version and refuses
 
 test "postgres driver: a schema one step behind, as the names step left it, runs only the last-seen step" {
     const Migrator = migrate.Migrator(&migrate.schema);
-    // The newest step adds the two indexes the speed test's plans asked for, on top of 19,
-    // which added the last login and last time in game, and the check-ins.
+    // The newest step adds EVE's static data and drops the names it now gives, on top of
+    // 20, which added the two indexes the speed test's plans asked for.
     const newest = migrate.schema[migrate.schema.len - 1];
-    try testing.expectEqual(@as(u32, 20), newest.version);
-    try testing.expect(std.mem.startsWith(u8, newest.sql, @import("../admin/group_reads.zig").name_index_sql));
-    try testing.expect(std.mem.endsWith(u8, newest.sql, @import("../admin/leave_list.zig").leave_index_sql));
+    try testing.expectEqual(@as(u32, 21), newest.version);
+    try testing.expect(std.mem.startsWith(u8, newest.sql, @import("../sde/store.zig").schema_sql));
+    try testing.expect(std.mem.endsWith(u8, newest.sql, @import("../sde/store.zig").names_cleanup_sql));
     const before = migrate.schema[migrate.schema.len - 2].sql;
-    try testing.expect(std.mem.startsWith(u8, before, @import("../esi/online.zig").schema_sql));
-    try testing.expect(std.mem.endsWith(u8, before, @import("../admin/checkin.zig").schema_sql));
+    try testing.expect(std.mem.startsWith(u8, before, @import("../admin/group_reads.zig").name_index_sql));
+    try testing.expect(std.mem.endsWith(u8, before, @import("../admin/leave_list.zig").leave_index_sql));
     var f: Fixture = undefined;
     try f.setUp(1);
     defer f.tearDown();

@@ -122,6 +122,10 @@
 //!                  category and name, read back exactly; named faults give their errors,
 //!                  and a cut or a changed byte gives an error or a result inside every
 //!                  bound (see fuzz/names.zig).
+//!   sde            EVE's static data: records of every table drawn from a model, read
+//!                  back exactly, named faults giving their errors, cuts and changed bytes
+//!                  read inside every bound; and replies, plain or gzip, whole or broken,
+//!                  whose records reach the loop in order or not at all (see fuzz/sde.zig).
 //!   my_rows        the My characters pages' rows from Postgres, read back exactly, and a
 //!                  changed byte refused by name or read inside every bound (see
 //!                  fuzz/my_rows.zig).
@@ -158,6 +162,7 @@ const user_query_fuzz = @import("user_query.zig");
 const user_rows_fuzz = @import("user_rows.zig");
 const character_parts_fuzz = @import("character_parts.zig");
 const names_fuzz = @import("names.zig");
+const sde_fuzz = @import("sde.zig");
 const my_rows_fuzz = @import("my_rows.zig");
 
 const capacity: u32 = 16;
@@ -1229,6 +1234,7 @@ pub fn main() FuzzError!void {
     try user_rows_fuzz.run(seed);
     try character_parts_fuzz.run(seed);
     try names_fuzz.run(seed);
+    try sde_fuzz.run(seed);
     try my_rows_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;

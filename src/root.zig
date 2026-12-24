@@ -18,6 +18,7 @@ pub const tz = @import("tz/root.zig");
 pub const sso = @import("sso/root.zig");
 pub const net = @import("net/root.zig");
 pub const esi = @import("esi/root.zig");
+pub const sde = @import("sde/root.zig");
 pub const access = @import("access/root.zig");
 pub const storage = @import("storage/root.zig");
 pub const valkey = @import("valkey/root.zig");
@@ -48,6 +49,7 @@ test {
     _ = sso;
     _ = net;
     _ = esi;
+    _ = sde;
     _ = access;
     _ = storage;
     _ = valkey;

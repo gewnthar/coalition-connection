@@ -62,7 +62,27 @@ comptime {
 pub const Request = struct {
     host: hosts.Host,
     bytes: []const u8,
+    /// The reply's buffer; empty when a sink reads the reply instead.
     response: []u8,
+    /// Reads the reply as it arrives, in place of `response`, until its own deadline.
+    sink: ?Sink = null,
+
+    /// What the pool and every stand-in for it check before they take a request: bytes to
+    /// send, and one place for the reply, the buffer or the sink.
+    pub fn check(request: *const Request) void {
+        assert(request.bytes.len > 0);
+        assert((request.response.len > 0) != (request.sink != null));
+    }
+};
+
+/// A reader of a reply too large for any buffer (src/sde/stream.zig): handed the TLS
+/// reader once the request is sent, on the worker's thread. Its errors other than a
+/// timeout or a lost connection are its own to name: it returns `error.StreamFailed`.
+pub const Sink = struct {
+    context: *anyopaque,
+    consume: *const fn (context: *anyopaque, reader: *std.Io.Reader) FetchError!u32,
+    /// The monotonic time, in nanoseconds, by which the whole exchange must end.
+    deadline_ns: u64,
 };
 
 pub const FetchError = error{
@@ -81,6 +101,8 @@ pub const FetchError = error{
     ResponseTooLarge,
     /// The pool was stopping, so the request never ran.
     Stopped,
+    /// A sink refused the reply; it keeps the reason.
+    StreamFailed,
     /// No socket could be made.
     SystemResources,
 };
@@ -122,6 +144,12 @@ pub const Timeouts = struct {
     request_ms: u32 = constants.outgoing_request_timeout_ms,
 };
 
+/// Where a reply goes: a buffer, or a sink that reads it as it arrives.
+const Reply = struct {
+    buffer: []u8,
+    sink: ?Sink = null,
+};
+
 pub const Fetcher = struct {
     trust: *Trust,
     timeouts: Timeouts = .{},
@@ -134,10 +162,13 @@ pub const Fetcher = struct {
     /// Runs one exchange with an allowed host on port 443.
     pub fn fetch(self: *Fetcher, request: Request) FetchError!u32 {
         assert(request.bytes.len > 0);
-        assert(request.response.len > 0);
-        const deadline = socket.nowNs() + @as(u64, self.timeouts.request_ms) * std.time.ns_per_ms;
+        assert((request.response.len > 0) != (request.sink != null));
+        const deadline = if (request.sink) |sink|
+            sink.deadline_ns
+        else
+            socket.nowNs() + @as(u64, self.timeouts.request_ms) * std.time.ns_per_ms;
         const name = request.host.name();
-        return self.fetchFrom(name, name, 443, request.bytes, request.response, deadline);
+        return self.fetchFrom(name, name, 443, request.bytes, .{ .buffer = request.response, .sink = request.sink }, deadline);
     }
 
     /// The exchange itself. `connect_name` is what DNS looks up and `certificate_name`
@@ -148,11 +179,12 @@ pub const Fetcher = struct {
         certificate_name: []const u8,
         port: u16,
         bytes: []const u8,
-        response: []u8,
+        reply: Reply,
         deadline_ns: u64,
     ) FetchError!u32 {
         assert(certificate_name.len > 0);
-        assert(response.len <= std.math.maxInt(u32));
+        assert(reply.buffer.len <= std.math.maxInt(u32));
+        const response = reply.buffer;
         const fd = try self.connectAny(connect_name, port, deadline_ns);
         defer _ = std.os.linux.close(fd);
         var reader: socket.Reader = .init(fd, &self.socket_read, deadline_ns);
@@ -162,6 +194,12 @@ pub const Fetcher = struct {
         client.writer.writeAll(bytes) catch return classify(&reader, &writer, error.ConnectionFailed);
         client.writer.flush() catch return classify(&reader, &writer, error.ConnectionFailed);
         writer.interface.flush() catch return classify(&reader, &writer, error.ConnectionFailed);
+        if (reply.sink) |sink| {
+            return sink.consume(sink.context, &client.reader) catch |err| switch (err) {
+                error.StreamFailed => if (reader.failure == .timeout) error.Timeout else error.StreamFailed,
+                else => |other| other,
+            };
+        }
         const length = client.reader.readSliceShort(response) catch
             return classify(&reader, &writer, error.ConnectionFailed);
         if (length == response.len) {
@@ -314,7 +352,7 @@ const TestFetch = struct {
 
     fn run(self: *TestFetch, name: []const u8, port: u16) FetchError!u32 {
         const deadline = socket.nowNs() + @as(u64, self.fetcher.timeouts.request_ms) * std.time.ns_per_ms;
-        return self.fetcher.fetchFrom(name, "login.eveonline.com", port, "GET / HTTP/1.1\r\n\r\n", &self.response, deadline);
+        return self.fetcher.fetchFrom(name, "login.eveonline.com", port, "GET / HTTP/1.1\r\n\r\n", .{ .buffer = &self.response }, deadline);
     }
 };
 
