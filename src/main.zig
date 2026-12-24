@@ -608,8 +608,8 @@ const Migrating = struct {
         std.log.err("Postgres: the schema and grants weren't done within {d} s, at the {t} step (connect failures {d}, " ++
             "login failures {d}, timeouts {d}, lost {d}): {t}", .{
             cc.constants.postgres_migration_wait_ns / std.time.ns_per_s, self.phase,
-            counts.connect_failures,                                   counts.login_failures,
-            counts.timeouts,                                           counts.lost,
+            counts.connect_failures,                                     counts.login_failures,
+            counts.timeouts,                                             counts.lost,
             err,
         });
         return err;
@@ -1342,10 +1342,10 @@ fn Serving(comptime IO: type) type {
             assert(self.schema_check.found != .ready);
             std.log.err("Postgres: the schema didn't reach version {d} within {d} s, last seen at {d} (connect failures {d}, " ++
                 "login failures {d}, timeouts {d}, lost {d}): {t}", .{
-                Migrator.version_latest, cc.constants.postgres_migration_wait_ns / std.time.ns_per_s,
+                Migrator.version_latest,   cc.constants.postgres_migration_wait_ns / std.time.ns_per_s,
                 self.schema_check.version, counts.connect_failures,
-                counts.login_failures,   counts.timeouts,
-                counts.lost,             err,
+                counts.login_failures,     counts.timeouts,
+                counts.lost,               err,
             });
             return err;
         }
