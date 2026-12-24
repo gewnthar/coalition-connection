@@ -213,6 +213,20 @@ pub const login_accounts_max: u32 = 16;
 /// they come to under 384 bytes; src/live/login.zig checks it at compile time.
 pub const login_account_size_max: u32 = 384;
 
+/// Setup checklist reads the login routes hold at once (src/live/login.zig): one per home
+/// page or account page being read from Postgres, or account page being written. Reason:
+/// like the account jobs, a read takes one statement, milliseconds; every logged-in home
+/// page runs one, so 16, as many as the account jobs, cover the pilots who open either page
+/// in the same instant, and one past them goes without the checklist on the home page and
+/// is answered 503 on the account page.
+pub const login_setups_max: u32 = 16;
+
+/// The login routes' copy of one setup checklist read: for each of the 62 features a table
+/// may name, two counts and the 10 characters named at their longest (62 * 656 bytes, under
+/// 40 KiB), with the query's state. Reason: they come to under 48 KiB;
+/// src/live/login_setup.zig checks it at compile time for the table as it stands.
+pub const login_setup_size_max: u32 = 48 * 1024;
+
 /// Contact email jobs the login routes hold at once (src/live/login.zig): one per account
 /// page reading its contact email, contact form being saved or confirmation being checked.
 /// Reason: like the account jobs, a job takes one statement, milliseconds; 8 covers the
@@ -1377,6 +1391,11 @@ pub const memory_table = [_]MemoryRow{
         .size = login_mine_size_max,
     },
     .{
+        .name = "Login routes' copy of a setup checklist read, one per read held",
+        .count = login_setups_max,
+        .size = login_setup_size_max,
+    },
+    .{
         .name = "Login routes' copy of a contact email job, one per job held",
         .count = login_contacts_max,
         .size = login_contact_size_max,
@@ -1590,7 +1609,7 @@ comptime {
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
     assert(login_lists_max > 0 and login_choices_max > 0 and login_accounts_max > 0 and login_groups_max > 0);
     assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max + admin_views_max + login_groups_max +
-        login_contacts_max + login_mines_max <= postgres_jobs_max);
+        login_contacts_max + login_mines_max + login_setups_max <= postgres_jobs_max);
     assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
@@ -1846,6 +1865,7 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, login_groups_max) * login_group_size_max +
         @as(u64, login_mines_max) * login_mine_size_max +
         @as(u64, login_contacts_max) * login_contact_size_max +
+        @as(u64, login_setups_max) * login_setup_size_max +
         login_characters_page_size_max +
         @as(u64, sso_exchanges_max) * (sso_exchange_request_size_max + sso_token_reply_size_max) +
         sso_keys_reply_size_max +
@@ -1857,6 +1877,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 35), rows);
+    try std.testing.expectEqual(@as(u32, 36), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

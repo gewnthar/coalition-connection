@@ -78,6 +78,8 @@ pub const contact = @import("contact.zig");
 pub const contact_choices = @import("contact_choices.zig");
 /// Features, the scopes each reads with, and each person's choices (migration 15).
 pub const features = @import("features.zig");
+/// The setup checklist: what a pilot has set up, read in one statement.
+pub const setup = @import("setup.zig");
 
 /// A user's ID, as the users table numbers them from 1.
 pub const UserId = u64;
@@ -587,6 +589,7 @@ test {
     _ = contact;
     _ = contact_choices;
     _ = features;
+    _ = setup;
 }
 
 const testing = std.testing;

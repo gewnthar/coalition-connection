@@ -36,6 +36,7 @@ const login = @import("login.zig");
 const login_admin = @import("login_admin.zig");
 const login_characters = @import("login_characters.zig");
 const login_contact = @import("login_contact.zig");
+const login_setup = @import("login_setup.zig");
 
 const Wait = login.Wait;
 const account_path = login.account_path;
@@ -156,7 +157,8 @@ pub fn onAccounted(self: anytype, slot: usize, now: u64) void {
         .settings => |*settings| onSettings(self, index, settings, result, now),
         .leave => |*leave| onLeave(self, index, leave, result, now),
     }
-    assert(wait.step == .accounting or wait.step == .auditing or wait.step == .contacting or wait.step == .answered);
+    assert(wait.step == .accounting or wait.step == .auditing or wait.step == .contacting or wait.step == .checking or
+        wait.step == .answered);
 }
 
 /// A settings job's end: the account page goes on to read the leave, a settings save
@@ -207,9 +209,8 @@ pub fn onLeave(self: anytype, index: u32, job: *const leave_type.Job, result: pg
     if (job.action == .save) return self.finish(index, .see_account);
     wait.leave = if (unreadable) null else job.leave;
     wait.unix_now = self.unixNow(now);
-    // With email on, the page shows the contact email too: one more read.
-    if (self.settings.mail_daily_max > 0) return login_contact.submitContact(self, index, .read, null, now);
-    self.finish(index, .account_page);
+    // The setup checklist next, then, with email on, the contact email (login_setup.zig).
+    login_setup.submitSetup(self, index, now);
 }
 
 /// Renders the account page for the wait from the settings it holds, with its headers,
@@ -230,7 +231,10 @@ pub fn accountPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
         login_contact.contactView(self, &self.contacts[slot].job, wait.user, &confirmed, &pending, &view);
         break :shown &view;
     } else null;
-    const written = account_page.render(self.characters_buffer, &wait.account, set, shown, wait.unix_now) catch unreachable;
+    // The checklist's slot is held until the page is written (login_setup.zig).
+    const checklist = login_setup.checklistOf(self, wait.setup_slot.?);
+    const email_on = self.settings.mail_daily_max > 0;
+    const written = account_page.render(self.characters_buffer, checklist, email_on, &wait.account, set, shown, wait.unix_now) catch unreachable;
     assert(written.len > 0 and written.ptr == self.characters_buffer.ptr);
     if (shown != null) self.secret_len = @intCast(written.len);
     return written;

@@ -140,7 +140,9 @@ test "server with login: a client logs in through the loop, and a stop ends the 
     run.world.arrive(page, false);
     const named = try run.response(1, false);
     try testing.expect(std.mem.startsWith(u8, named, "HTTP/1.1 200 OK\r\n"));
+    // Nothing is set up yet: the setup line counts the three items, none done.
     try testing.expect(std.mem.endsWith(u8, named, "<strong>Gewnthar Test</strong>.</p>\n" ++
+        "<p><a href=\"/account\">Setup: 0 of 3 done</a></p>\n" ++
         "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Log out</button></form>\n" ++
         "<p><a href=\"/characters\">Your characters</a></p>\n" ++
         "<p><a href=\"/my-characters\">My characters: skills, places, ships and wallets</a></p>\n" ++

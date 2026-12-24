@@ -126,6 +126,7 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .list_characters => "\x00\x06character_id" ++ column ++ int8 ++ "name" ++ column ++ text ++
             "coalesce" ++ column ++ "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01" ++
             "label" ++ column ++ text ++ "coalesce" ++ column ++ int8 ++ "features" ++ column ++ int8,
+        .read_setup => comptime describe(setup_types),
         .read_account => "\x00\x02timezone" ++ column ++ text ++ "availability" ++ column ++ text,
         .save_account, .save_leave => "\x00\x01id" ++ column ++ int8,
         .read_leave => "\x00\x03leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++
@@ -154,6 +155,7 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .set_features => try setFeatures(self, store, out),
         .remove_access => try removeAccess(self, store, out),
         .read_account => try stand_in_account.readAccount(self, store, out),
+        .read_setup => try stand_in_account.readSetup(self, store, out),
         .save_account => try stand_in_account.saveAccount(self, store, out),
         .read_leave => try stand_in_account.readLeave(self, store, out),
         .save_leave => try stand_in_account.saveLeave(self, store, out),
@@ -407,6 +409,9 @@ fn featuresAudit(store: *Users, user: i64, action: []const u8, count: u32) void 
 /// stand-in is built on its own, so it can't import them.
 pub const my_list_types = "8tt8t8t88t2888t8tb8tt88bt" ++ "88b" ++ "88b" ++ "88b" ++ "88b" ++ "88b";
 pub const my_detail_types = "28t22888";
+/// The column types of the setup checklist's read (src/users/setup.zig, whose tests check
+/// these against it).
+pub const setup_types = "tbb8t8";
 /// The feature whose tick lets every part be read (src/esi/character_store.zig).
 pub const my_feature_id: u6 = 1;
 
