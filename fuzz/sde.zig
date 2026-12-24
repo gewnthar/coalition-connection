@@ -299,7 +299,7 @@ fn stepStream(random: std.Random, state: *State, counts: *Counts) Error!void {
     const broken = random.uintLessThan(u8, 3) != 0 and whole.len > head_len + 1;
     var text = whole;
     if (broken) {
-        // Past the body's first byte: an empty body is a whole, empty table.
+        // Past the body's first byte: an empty body is an empty table, refused unbroken too.
         const at = head_len + 1 + random.uintLessThan(usize, whole.len - head_len - 1);
         if (random.boolean()) text = whole[0..at] else state.reply[at] ^= @as(u8, 1) << random.int(u3);
     }
@@ -318,12 +318,15 @@ fn runStream(state: *State, text: []const u8, expected: []const u32, broken: boo
         // Whole, or broken where nothing checks it (gzip's header) or a plain body's text
         // still parsed: every record that reached the loop is one the model wrote.
         if (Taker.lasts != 1 or Taker.count != records_read) return error.Mismatch;
+        if (records_read == 0) return error.Mismatch;
         if (!broken or gzip) {
             if (!std.mem.eql(u32, Taker.ids[0..Taker.count], expected)) return error.Mismatch;
         }
         counts.streams_passed += 1;
-    } else |_| {
-        if (!broken or Taker.lasts != 0) return error.Mismatch;
+    } else |err| {
+        // A table with no records is refused though nothing broke it.
+        const empty = expected.len == 0 and err == error.TableEmpty;
+        if ((!broken and !empty) or Taker.lasts != 0) return error.Mismatch;
         counts.streams_failed += 1;
     }
 }

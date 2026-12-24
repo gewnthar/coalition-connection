@@ -71,6 +71,9 @@ pub const Error = records.Error || error{
     IndexTooLarge,
     /// The table has more than `records_max` records.
     RecordsTooMany,
+    /// The table ended cleanly with no records. Stored, it would delete every row the
+    /// app holds, and its version would keep the table from being read again.
+    TableEmpty,
     /// The connection failed or ended without close_notify.
     ConnectionFailed,
     /// The stream ran past its deadline.
@@ -230,6 +233,7 @@ pub const Stream = struct {
             if (stream.rows_len == batch_rows_max) try stream.hand(false);
         } else return error.RecordsTooMany;
         try check.verify();
+        if (stream.records == 0) return error.TableEmpty;
         try stream.hand(true);
         assert(stream.rows_len == 0);
         return stream.records;
@@ -668,6 +672,8 @@ test "stream: each bad reply gives its named error" {
         .{ .text = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", .err = error.HeadInvalid },
         .{ .text = "HTTP/1.1 200 OK\r\n\r\n{\"_key\":1}\n{\"name\":\"x\"}\n", .err = error.KeyInvalid },
         .{ .text = "HTTP/1.1 200 OK\r\n\r\n\x1f\x8bnot gzip", .err = error.GzipInvalid },
+        .{ .text = "HTTP/1.1 200 OK\r\n\r\n", .err = error.TableEmpty },
+        .{ .text = "HTTP/1.1 200 OK\r\n\r\n\n\n", .err = error.TableEmpty },
     };
     for (cases) |case| {
         stream.begin(.table, .categories, 1);
