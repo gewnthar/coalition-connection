@@ -1014,7 +1014,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             const wait = &self.waits[index];
             assert(step != .free and step != .exchanging and step != .linking and step != .listing);
             assert(step != .choosing and step != .accounting and step != .answered and step != .grouping);
-            assert(step != .contacting and step != .mining);
+            assert(step != .contacting and step != .mining and step != .checking);
             assert(wait.step != .answered and wait.tag == 0);
             // Stopped: anything that needs Valkey is answered at once.
             if (self.driver_stopped) return self.settle(wait, .unavailable);
@@ -1195,7 +1195,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.step != .exchanging and wait.step != .linking and wait.step != .listing);
             assert(wait.step != .choosing and wait.step != .accounting and wait.exchange == null);
             assert(wait.step != .auditing and wait.step != .viewing and wait.step != .grouping);
-            assert(wait.step != .contacting and wait.step != .mining);
+            assert(wait.step != .contacting and wait.step != .mining and wait.step != .checking);
             wait.tag = 0;
             // Valkey down, slow or refusing: any step may work on a retry.
             const result = done.result catch return self.finish(index, .unavailable);

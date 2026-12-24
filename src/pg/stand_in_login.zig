@@ -411,7 +411,7 @@ pub const my_list_types = "8tt8t8t88t2888t8tb8tt88bt" ++ "88b" ++ "88b" ++ "88b"
 pub const my_detail_types = "28t22888";
 /// The column types of the setup checklist's read (src/users/setup.zig, whose tests check
 /// these against it).
-pub const setup_types = "bbb8t8";
+pub const setup_types = "tbb8t8";
 /// The feature whose tick lets every part be read (src/esi/character_store.zig).
 pub const my_feature_id: u6 = 1;
 

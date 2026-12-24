@@ -21,6 +21,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const users = @import("root.zig");
 const features = @import("features.zig");
+const account = @import("account.zig");
 const wire = @import("../pg/wire.zig");
 const query = @import("../pg/query.zig");
 const driver = @import("../pg/driver.zig");
@@ -38,21 +39,22 @@ pub const fixed_items: u8 = 3;
 /// Items at most: the fixed ones, the email, and one per feature.
 pub const items_max: u8 = fixed_items + 1 + features.all.len;
 
-/// Person `$1`'s setup: whether their timezone, their availability and a confirmed contact
-/// email are set, and their ticked features as a set, the same on every row; then each of
+/// Person `$1`'s setup: their timezone (checked by the app, which reads one no longer built
+/// in as none, as the account page does), whether their availability and a confirmed
+/// contact email are set, and their ticked features as a set, the same on every row; then each of
 /// their characters' name with its token's scopes (0 with none), by name byte for byte
 /// (the "C" collation) and then by ID. A person with no character gets one row whose name
 /// is NULL; a person Postgres doesn't hold gets none. One row past the per-person limit is
 /// asked for, so a person over it is told apart from one at it.
 pub const ReadSetup = query.Statement(std.fmt.comptimePrint(
-    "SELECT u.timezone IS NOT NULL, u.availability IS NOT NULL, " ++
+    "SELECT u.timezone, u.availability IS NOT NULL, " ++
         "EXISTS (SELECT 1 FROM contact_addresses a WHERE a.user_id = u.id AND a.confirmed_version IS NOT NULL), " ++
         "(SELECT coalesce(bit_or(1::int8 << f.feature), 0) FROM user_features f WHERE f.user_id = u.id), " ++
         "c.name, coalesce(t.scopes, 0) " ++
         "FROM users u LEFT JOIN characters c ON c.user_id = u.id LEFT JOIN esi_tokens t ON t.character_id = c.character_id " ++
         "WHERE u.id = $1 ORDER BY c.name COLLATE \"C\", c.character_id LIMIT {d}",
     .{characters_per_user_max + 1},
-), &.{.int8}, &.{ .bool, .bool, .bool, .int8, .text, .int8 });
+), &.{.int8}, &.{ .text, .bool, .bool, .int8, .text, .int8 });
 
 /// A character's name, as read.
 pub const Name = struct {
@@ -61,8 +63,10 @@ pub const Name = struct {
 
     pub fn slice(name: *const Name) []const u8 {
         assert(name.len > 0 and name.len <= name_size_max);
-        assert(name.len <= name.bytes.len);
-        return name.bytes[0..name.len];
+        const text = name.bytes[0..name.len];
+        // Only names EVE allows are kept (`users.decodeName`).
+        assert(text[0] != ' ' and text[text.len - 1] != ' ');
+        return text;
     }
 };
 
@@ -110,7 +114,7 @@ pub const Checklist = struct {
     pub fn total(checklist: *const Checklist, email_on: bool) u8 {
         assert(checklist.ticked & ~features.known == 0);
         const result: u8 = fixed_items + @intFromBool(email_on) + @as(u8, @popCount(checklist.ticked));
-        assert(result >= fixed_items and result <= items_max);
+        assert(result <= items_max);
         return result;
     }
 
@@ -160,6 +164,8 @@ pub const Checklist = struct {
 pub const Error = error{
     /// A flag read back that is null or not a binary bool.
     SetupFlagInvalid,
+    /// A timezone read back that isn't one a save could store.
+    SetupTimezoneInvalid,
     /// A row whose person's facts differ from the first row's, or a row beside the one a
     /// person with no character gets.
     SetupRowInvalid,
@@ -190,9 +196,9 @@ pub const Job = struct {
     /// Readies the job in place: it is too large to return by value.
     pub fn initIn(self: *Job, user: users.UserId) void {
         assert(user > 0 and user <= std.math.maxInt(i64));
+        // A reused slot: nothing the last person's read left may carry over.
         self.* = .{ .user = user };
-        assert(self.rows == 0 and self.checklist.characters == 0);
-        assert(!self.done and self.failure == null);
+        for (&self.checklist.counts) |*count| assert(count.shown == 0 and count.without == 0);
     }
 
     /// The job to submit. `self` must stay put until the driver ends it.
@@ -258,7 +264,8 @@ pub const Job = struct {
         assert(self.rows <= characters_per_user_max);
         if (self.empty) return error.SetupRowInvalid;
         if (self.rows == characters_per_user_max) return error.RowsTooMany;
-        const timezone_set = try decodeFlag(fields[0]);
+        const zone = account.decodeTimezone(fields[0]) catch return error.SetupTimezoneInvalid;
+        const timezone_set = zone.len > 0;
         const play_set = try decodeFlag(fields[1]);
         const email_confirmed = try decodeFlag(fields[2]);
         const ticked = try users.decodeFeatures(fields[3]);
@@ -295,10 +302,7 @@ pub const Job = struct {
 
 fn decodeFlag(field: ?[]const u8) Error!bool {
     const bytes = field orelse return error.SetupFlagInvalid;
-    const flag = query.decodeBool(bytes) catch return error.SetupFlagInvalid;
-    assert(bytes.len == 1);
-    assert(flag == (bytes[0] == 1));
-    return flag;
+    return query.decodeBool(bytes) catch return error.SetupFlagInvalid;
 }
 
 comptime {
@@ -483,13 +487,16 @@ test "setup job: a person Postgres doesn't hold is not found, and a refusal keep
 
 /// A row's fields for `take`, pointing into the given bytes.
 fn testFields(
-    flags: *const [3][1]u8,
+    flags: *const Flags,
     set: *const [8]u8,
     name: ?[]const u8,
     held: *const [8]u8,
 ) [ReadSetup.column_types.len]?[]const u8 {
-    return .{ &flags[0], &flags[1], &flags[2], set, name, held };
+    return .{ flags.zone, &flags.bits[0], &flags.bits[1], set, name, held };
 }
+
+/// A row's timezone and its two flags.
+const Flags = struct { zone: ?[]const u8, bits: [2][1]u8 };
 
 fn int8Bytes(value: i64) [8]u8 {
     var bytes: [8]u8 = undefined;
@@ -500,7 +507,7 @@ fn int8Bytes(value: i64) [8]u8 {
 test "setup job: 256 characters are counted, ten named, and one more is refused" {
     var job: Job = undefined;
     job.initIn(1);
-    const flags: [3][1]u8 = .{ .{1}, .{1}, .{0} };
+    const flags: Flags = .{ .zone = "UTC", .bits = .{ .{1}, .{0} } };
     const set = int8Bytes(mine_bit);
     const none = int8Bytes(0);
     const all_scopes = int8Bytes(@intCast(features.scopes.known));
@@ -523,9 +530,11 @@ test "setup job: 256 characters are counted, ten named, and one more is refused"
 }
 
 test "setup job: a row that disagrees with the first, or sits beside the empty row, is refused" {
-    const flags: [3][1]u8 = .{ .{1}, .{0}, .{0} };
-    const other: [3][1]u8 = .{ .{1}, .{1}, .{0} };
-    const bad: [3][1]u8 = .{ .{2}, .{0}, .{0} };
+    const flags: Flags = .{ .zone = "UTC", .bits = .{ .{0}, .{0} } };
+    const other: Flags = .{ .zone = "UTC", .bits = .{ .{1}, .{0} } };
+    const unzoned: Flags = .{ .zone = null, .bits = .{ .{0}, .{0} } };
+    const bad: Flags = .{ .zone = "UTC", .bits = .{ .{2}, .{0} } };
+    const garbled: Flags = .{ .zone = "Europe/Berlin;", .bits = .{ .{0}, .{0} } };
     const set = int8Bytes(mine_bit);
     const unknown = int8Bytes(@as(i64, 1) << 62);
     const none = int8Bytes(0);
@@ -533,6 +542,7 @@ test "setup job: a row that disagrees with the first, or sits beside the empty r
     job.initIn(1);
     try job.take(&testFields(&flags, &set, "Ana", &none));
     try testing.expectError(error.SetupRowInvalid, job.take(&testFields(&other, &set, "Bea", &none)));
+    try testing.expectError(error.SetupRowInvalid, job.take(&testFields(&unzoned, &set, "Bea", &none)));
     try testing.expectError(error.SetupRowInvalid, job.take(&testFields(&flags, &none, "Bea", &none)));
     // The empty row only alone, and with no scopes.
     try testing.expectError(error.SetupRowInvalid, job.take(&testFields(&flags, &set, null, &none)));
@@ -543,6 +553,20 @@ test "setup job: a row that disagrees with the first, or sits beside the empty r
     try testing.expectError(error.SetupRowInvalid, job.take(&testFields(&flags, &set, "Ana", &none)));
     job.initIn(1);
     try testing.expectError(error.SetupFlagInvalid, job.take(&testFields(&bad, &set, "Ana", &none)));
+    try testing.expectError(error.SetupTimezoneInvalid, job.take(&testFields(&garbled, &set, "Ana", &none)));
     try testing.expectError(error.FeaturesInvalid, job.take(&testFields(&flags, &unknown, "Ana", &none)));
     try testing.expectError(error.NameInvalid, job.take(&testFields(&flags, &set, "", &none)));
+}
+
+test "setup job: a well-formed zone no longer built in counts as not set, as the account page shows it" {
+    const gone: Flags = .{ .zone = "Mars/Olympus_Mons", .bits = .{ .{0}, .{0} } };
+    const kept: Flags = .{ .zone = "Europe/Berlin", .bits = .{ .{0}, .{0} } };
+    const none = int8Bytes(0);
+    var job: Job = undefined;
+    job.initIn(1);
+    try job.take(&testFields(&gone, &none, "Ana", &none));
+    try testing.expect(!job.checklist.timezone_set);
+    job.initIn(1);
+    try job.take(&testFields(&kept, &none, "Ana", &none));
+    try testing.expect(job.checklist.timezone_set);
 }

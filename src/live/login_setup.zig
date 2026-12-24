@@ -87,6 +87,9 @@ pub fn onSetup(self: anytype, slot: usize, now: u64) void {
             const email_on = self.settings.mail_daily_max > 0;
             wait.setup_done = job.checklist.done(email_on);
             wait.setup_total = job.checklist.total(email_on);
+        } else {
+            // A session whose user Postgres no longer holds: the page, without the line.
+            self.counts.setups_dropped += 1;
         }
         freeSetup(self, slot);
         return homeNext(self, index, now);

@@ -35,6 +35,7 @@ const leave = @import("../users/leave.zig");
 const contact_page = @import("contact_page.zig");
 const setup = @import("../users/setup.zig");
 const features = @import("../users/features.zig");
+const users = @import("../users/root.zig");
 const setup_section = @import("setup_section.zig");
 
 const Settings = account.Settings;
@@ -845,7 +846,7 @@ test "account page: the longest page fits its bound" {
     }
     const page = try render(&buffer, &checklist, true, &longest, &set, &contact, 1_773_230_400);
     try testing.expect(page.len <= page_size_max);
-    try testing.expectEqual(@as(usize, features.all.len * setup.names_shown_max * 64), std.mem.count(u8, page, "&#39;"));
+    try testing.expectEqual(@as(usize, features.all.len * setup.names_shown_max * users.name_size_max), std.mem.count(u8, page, "&#39;"));
     try testing.expect(std.mem.find(u8, page, " and 246 more.</li>") != null);
     try testing.expectEqual(@as(usize, leave.note_size_max), std.mem.count(u8, page, "&quot;"));
     try testing.expectEqual(@as(usize, 2 * 254), std.mem.count(u8, page, "&amp;"));

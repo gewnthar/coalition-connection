@@ -648,6 +648,11 @@ test "login: the home page counts the setup, leaves the line out once all is don
     try testing.expectEqual(@as(u64, 1), f.login.counts.setups_dropped);
     try testing.expectEqual(http_response.Status.ok, try f.ask(2, page));
     try testing.expect(std.mem.find(u8, body(&f), "<p><a href=\"/account\">Setup: 3 of 4 done</a></p>\n") != null);
+    // A session whose user Postgres no longer holds: the page, without the line.
+    row.* = .{};
+    try testing.expectEqual(http_response.Status.ok, try f.ask(3, page));
+    try testing.expect(std.mem.find(u8, body(&f), "Setup: ") == null);
+    try testing.expectEqual(@as(u64, 2), f.login.counts.setups_dropped);
     try testing.expectEqual(@as(u32, 0), f.login.activeCount());
 }
 

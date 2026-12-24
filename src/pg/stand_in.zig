@@ -265,7 +265,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "UPDATE users u SET main_character_id = c.character_id FROM characters c", .kind = .choose_main },
         .{ .start = "WITH owner AS (SELECT main_character_id FROM users WHERE id = $1 FOR NO KEY UPDATE) DELETE", .kind = .remove_character },
         .{ .start = "SELECT timezone, availability FROM users WHERE id = $1", .kind = .read_account },
-        .{ .start = "SELECT u.timezone IS NOT NULL, u.availability IS NOT NULL, EXISTS (SELECT 1 FROM contact_addresses", .kind = .read_setup },
+        .{ .start = "SELECT u.timezone, u.availability IS NOT NULL, EXISTS (SELECT 1 FROM contact_addresses", .kind = .read_setup },
         .{ .start = "UPDATE users SET timezone = $2, availability = $3 WHERE id = $1 RETURNING id", .kind = .save_account },
         .{ .start = "SELECT extract(epoch FROM leave_start)::int8 AS leave_start, extract(epoch FROM leave_end)::int8 AS leave_end, leave_note FROM users WHERE id = $1", .kind = .read_leave },
         .{ .start = "UPDATE users SET leave_start = to_timestamp($2), leave_end = to_timestamp($3), leave_note = $4 WHERE id = $1 RETURNING id", .kind = .save_leave },

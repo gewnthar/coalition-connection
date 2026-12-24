@@ -35,7 +35,7 @@ pub fn readAccount(self: anytype, store: *Users, out: *Output) Error!?*const [5]
     return null;
 }
 
-/// `ReadSetup`: user $1's three flags and features on every row, then each character's
+/// `ReadSetup`: user $1's timezone, two flags and features on every row, then each character's
 /// name and token scopes, by name byte for byte and then by ID; one row with a NULL name
 /// for a user with no character, and none for a user it doesn't hold.
 pub fn readSetup(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
@@ -58,7 +58,8 @@ pub fn readSetup(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8
         picked[at] = row;
         count += 1;
     }
-    assert(count <= Users.characters_max);
+    // Sorted: each picked row comes after the one before it.
+    if (count > 1) for (1..count) |at| assert(!setupBefore(picked[at], picked[at - 1]));
     if (count == 0) try setupRow(out, user, confirmed, null, 0);
     for (picked[0..count]) |row| {
         const scopes: i64 = if (store.tokenRowConst(row.id)) |held| held.scopes else 0;
@@ -69,6 +70,7 @@ pub fn readSetup(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8
 
 fn setupBefore(a: *const Users.Character, b: *const Users.Character) bool {
     assert(a.id > 0 and b.id > 0);
+    assert(a.user == b.user);
     const order = std.mem.order(u8, a.nameSlice(), b.nameSlice());
     return order == .lt or (order == .eq and a.id < b.id);
 }
@@ -79,7 +81,11 @@ fn setupRow(out: *Output, user: *const Users.User, confirmed: bool, character: ?
     assert(character != null or scopes == 0);
     try out.begin('D');
     try out.int(i16, 6);
-    for ([_]bool{ user.timezone_len != null, user.availability_len != null, confirmed }) |flag| {
+    if (user.timezoneSlice()) |zone| {
+        try out.int(i32, @intCast(zone.len));
+        try out.bytes(zone);
+    } else try out.int(i32, -1);
+    for ([_]bool{ user.availability_len != null, confirmed }) |flag| {
         try out.int(i32, 1);
         try out.bytes(&.{@intFromBool(flag)});
     }
