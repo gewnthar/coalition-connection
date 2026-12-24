@@ -512,7 +512,7 @@ fn finishJobs(wl: *Workload) void {
                 w.counts.stored += 1;
             },
         }
-        w.fold(@as(u64, rows) << 8 | index);
+        w.fold((@as(u64, rows) << 8) | index);
         wl.jobs.onStored(@intCast(index), rows, w.now(), w.wall());
     }
 }
