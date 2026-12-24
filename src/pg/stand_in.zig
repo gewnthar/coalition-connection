@@ -225,6 +225,8 @@ const Extended = enum(u8) {
     turn_off_alerts,
     /// The affiliation sweep's read of due characters (src/esi/affiliation.zig).
     due_affiliations,
+    /// The name sweep's read of IDs with no name (src/esi/names.zig).
+    due_names,
     /// The server's check of its role and the schema's version (src/pg/roles.zig).
     role_check,
     unknown,
@@ -242,6 +244,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "SELECT user_id, confirmed_version, confirmed_key_id, confirmed_nonce, confirmed_tag, confirmed_ciphertext FROM contact_addresses", .kind = .sweep_batch },
         .{ .start = "SELECT user_id, pending_version, pending_key_id, pending_nonce, pending_tag, pending_ciphertext FROM contact_addresses", .kind = .sweep_batch },
         .{ .start = "SELECT character_id FROM characters WHERE affiliation_due_at <= now()", .kind = .due_affiliations },
+        .{ .start = "SELECT u.id FROM (SELECT skill_id AS id FROM character_skills", .kind = .due_names },
         .{ .start = "SELECT user_id, owner_hash FROM characters WHERE character_id = $1", .kind = .find_character },
         .{ .start = "WITH created AS (INSERT INTO users", .kind = .create_user },
         .{ .start = "WITH linked AS (INSERT INTO characters", .kind = .link_alt },
@@ -937,7 +940,7 @@ pub const StandIn = struct {
                 return switch (self.extended) {
                     .migration_read => self.read(out),
                     .role_check => self.roleCheck(out),
-                    .keys_in_use, .checks, .insert_check, .sweep_batch, .due_affiliations => self.tokens(out),
+                    .keys_in_use, .checks, .insert_check, .sweep_batch, .due_affiliations, .due_names => self.tokens(out),
                     .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_availability => stand_in_login.login(self, out),
                     .store_token => stand_in_login.storeToken(self, out),
                     .group_change => stand_in_groups.groupChange(self, out),
@@ -1072,6 +1075,7 @@ pub const StandIn = struct {
             .checks => try out.message('T', "\x00\x05" ++ sealed),
             .sweep_batch => try out.message('T', "\x00\x06character_id" ++ column ++ int8 ++ sealed),
             .due_affiliations => try out.message('T', "\x00\x01character_id" ++ column ++ int8),
+            .due_names => try out.message('T', "\x00\x01id" ++ column ++ int8),
             .insert_check => {
                 try out.message('T', "\x00\x01key_id" ++ column ++ int2);
                 try out.begin('D');

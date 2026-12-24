@@ -123,12 +123,14 @@ pub fn parse(body: []const u8, asked: []const u32, seen: []bool, out: []Name) Pa
     while (answered <= asked.len) : (answered += 1) {
         const more = reader.element(answered == 0) catch return error.AnswerSyntax;
         if (!more) break;
-        const name = &out[count];
-        const kept = try parseObject(&reader, name);
+        // Read aside: an answer longer than `asked` is refused only once its ID is checked.
+        var name: Name = undefined;
+        const kept = try parseObject(&reader, &name);
         const at = std.sort.binarySearch(u32, asked, name.id, orderId) orelse return error.IdNotAsked;
         if (seen[at]) return error.IdRepeated;
         seen[at] = true;
         if (kept) {
+            out[count] = name;
             count += 1;
         } else {
             left_out[left_out_len] = @intCast(at);
@@ -366,11 +368,13 @@ test "names: an unknown category or a name that can't be kept leaves only that I
 }
 
 test "names: an ID not asked about, or twice, refuses the whole answer" {
-    var out: [3]Name = undefined;
+    var out: [2]Name = undefined;
     const one = "{\"category\": \"station\", \"id\": 5, \"name\": \"a\"}";
     const left_out = "{\"category\": \"planet\", \"id\": 5, \"name\": \"a\"}";
     try testing.expectError(error.IdNotAsked, parseFor("[" ++ one ++ "]", &.{ 4, 6 }, &out));
     try testing.expectError(error.IdRepeated, parseFor("[" ++ one ++ "," ++ one ++ "]", &.{ 5, 6 }, &out));
+    // Every asked ID kept, then one more: refused, with `out` exactly as long as `asked`.
+    try testing.expectError(error.IdRepeated, parseFor("[" ++ one ++ "," ++ one ++ "]", &.{5}, out[0..1]));
     // A repeat is caught when the first copy was left out, too.
     try testing.expectError(error.IdRepeated, parseFor("[" ++ left_out ++ "," ++ one ++ "]", &.{ 5, 6 }, &out));
     try testing.expectError(error.IdRepeated, parseFor("[" ++ one ++ "," ++ left_out ++ "]", &.{ 5, 6 }, &out));

@@ -46,6 +46,7 @@ comptime {
 pub const ids_max = Kind.ids_max;
 pub const interval_ns = Kind.interval_ns;
 pub const failure_wait_ns = Kind.failure_wait_ns;
+pub const requests_max = Kind.requests_max;
 pub const Job = id_sweep.JobOf(names.Name, ids_max);
 pub const Answer = id_sweep.AnswerOf(names.Name);
 pub const StoreError = id_sweep.StoreError;

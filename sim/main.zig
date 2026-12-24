@@ -61,6 +61,7 @@ const esi_queue_workload = @import("esi_queue.zig");
 const esi_limits_workload = @import("esi_limits.zig");
 const esi_pages_workload = @import("esi_pages.zig");
 const affiliation_workload = @import("affiliation.zig");
+const names_workload = @import("names.zig");
 const contact_keys_workload = @import("contact_keys.zig");
 const grants_workload = @import("grants.zig");
 const character_reads_workload = @import("character_reads.zig");
@@ -131,10 +132,11 @@ const pinned = struct {
     const login: Pin = .{ .trace = 0x78c1c0a3e1600bdd, .counts = 0xb074f8076a24c066 };
     /// Added with the Postgres loop workload.
     const pg_loop: Pin = .{ .trace = 0x2d9cd44758b52031, .counts = 0x6c81265bbaa3fae7 };
-    /// The ESI queue workload (sim/esi_queue.zig).
-    const esi_queue: Pin = .{ .trace = 0x020411f1518282d7, .counts = 0x01cea7ee5b2e96c4 };
-    /// The ESI rate-limit workload (sim/esi_limits.zig).
-    const esi_limits: Pin = .{ .trace = 0x35a50cec2e8943c4, .counts = 0x974d86fb6ffbe637 };
+    /// The ESI queue workload (sim/esi_queue.zig); moved when POST /universe/names joined
+    /// the routes it draws from.
+    const esi_queue: Pin = .{ .trace = 0x10edfc7b3a2171f0, .counts = 0x738469d6c2124ad0 };
+    /// The ESI rate-limit workload (sim/esi_limits.zig); moved with the queue's.
+    const esi_limits: Pin = .{ .trace = 0x2ab17e922d0c2cf3, .counts = 0x4801e33a31cc1a85 };
     /// The ESI paged-read workload (sim/esi_pages.zig).
     const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
     /// The affiliation sweep workload (sim/affiliation.zig).
@@ -143,6 +145,8 @@ const pinned = struct {
     const contact_keys: Pin = .{ .trace = 0x2f1aec51a81e5aea, .counts = 0xddc80424db85ee40 };
     /// The scope-grant workload (sim/grants.zig).
     const grants: Pin = .{ .trace = 0x2033390562de193a, .counts = 0x37fab2bff994f1f2 };
+    /// The name sweep workload (sim/names.zig).
+    const names: Pin = .{ .trace = 0xb8016f98b6c5bad5, .counts = 0x514342493cdbaca7 };
     /// The character read workload (sim/character_reads.zig).
     const character_reads: Pin = .{ .trace = 0x883fc385b0fa9850, .counts = 0xe34417534cfd7577 };
 };
@@ -375,6 +379,7 @@ pub fn main() SimError!void {
     try runEsiLimits(seed);
     try runEsiPages(seed);
     try runAffiliation(seed);
+    try runNames(seed);
     try runContactKeys(seed);
     try runGrants(seed);
     try runCharacterReads(seed);
@@ -676,6 +681,24 @@ fn runAffiliation(seed: u64) SimError!void {
     try checkPinned(seed, "affiliation", "trace", a.trace, pinned.affiliation.trace);
     try checkPinned(seed, "affiliation", "counts", digest(a), pinned.affiliation.counts);
     std.debug.print("sim: affiliation trace={x:0>16} ok\n", .{a.trace});
+}
+
+/// Runs the name sweep workload (sim/names.zig) and prints what it did.
+fn runNames(seed: u64) SimError!void {
+    const n = names_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the name workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: names uses={d} unuses={d} renames={d} requests={d} 200={d} refused={d} 503={d} lost={d}\n", .{ n.uses, n.unuses, n.renames, n.requests, n.answered_200, n.refused, n.unavailable, n.lost });
+    std.debug.print("sim: names stored={d} postponed={d} rereads={d} skips={d} cut short={d} failures={d} store failures={d} restarts={d} committed={d} calms={d} calm due max={d}\n", .{ n.stored, n.postponed, n.rereads, n.skips, n.cut_short, n.failures, n.store_failures, n.restarts, n.restarts_committed, n.calms_checked, n.calm_due_max });
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ n.unuses, n.renames, n.refused, n.unavailable, n.lost, n.postponed, n.store_failures, n.restarts, n.restarts_committed, n.calms_checked, n.rereads };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "names", "trace", n.trace, pinned.names.trace);
+    try checkPinned(seed, "names", "counts", digest(n), pinned.names.counts);
+    std.debug.print("sim: names trace={x:0>16} ok\n", .{n.trace});
 }
 
 /// Runs the key-rotation workload (sim/contact_keys.zig) and prints what it did.
