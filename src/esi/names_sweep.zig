@@ -3,7 +3,8 @@
 //!
 //! Job:
 //!   Every `names_sweep_interval_ns`, while no batch is out, read up to `names_ids_max`
-//!   used IDs that have no name yet or were read `names_due_s` ago, and ask ESI about all
+//!   due IDs from eve_names, longest due first (an ID is added there, due at once, by the
+//!   statement that stores the row using it; read again `names_due_s` on), and ask ESI about all
 //!   of them in one background request. A good answer is stored in one statement. An ID
 //!   left out of it, or found bad by halving a refused batch, keeps any name stored and is
 //!   asked about again in `names_retry_s`. The batching and halving are
