@@ -462,7 +462,9 @@ const privacy_page = html.markup(
     \\esi-location.read_ship_type.v1 and esi-wallet.read_character_wallet.v1). A part is read only while you have
     \\the feature ticked and the character's token holds that part's scope, and no sooner than a minute (where it
     \\is, what ship) or five minutes (the rest) after it was last read. A read starts when you open My characters
-    \\or one of its characters' pages and a part is due.</li>
+    \\or one of its characters' pages and a part is due. Last time in game reads when each character was last in
+    \\the game (the scope esi-location.read_online.v1), once a day for each character whose token holds that
+    \\scope, while you have the feature ticked.</li>
     \\<li>For each character read for My characters: its total and unallocated skill points; each skill with its
     \\trained and active level and skill points; its skill queue, each entry's skill, level and start and finish
     \\times; the solar system it is in, and the station or structure if it is docked; its ship's type and name; and
@@ -470,6 +472,12 @@ const privacy_page = html.markup(
     \\tag for it, and when EVE last refused it. A read trades the kept refresh token at EVE for a new one, which
     \\replaces it; the short-lived access token EVE gives with it stays in the server's memory only while the read
     \\runs, and is wiped when it ends.</li>
+    \\<li>For each character read for Last time in game: one time, the moment of the read if the character was in
+    \\the game then, otherwise the later of its last login and last logout as EVE gives them, or none when EVE
+    \\gives neither; and with it, as above, when it was last read, when EVE says it may be read again, EVE's version
+    \\tag for it, and when EVE last refused it. A day's read that can't start because the server is busy, or that
+    \\fails, waits for the next day.</li>
+    \\<li>When you last logged in here, noted at each login.</li>
     \\<li>The names EVE gives the skills, ship types, solar systems and stations those reads store, and the
     \\corporations and alliances of linked characters, looked up at EVE's public list of names with no token, and
     \\when each was looked up; each is looked up again after 30 days. They name no pilot of this site, and are kept
@@ -489,8 +497,8 @@ const privacy_page = html.markup(
     \\is dropped unsent. Removing your address turns both off.</li>
     \\<li>While you are logged in: a session, holding your account's number and your main's name, which ends
     \\7 days after you log in or when you log out.</li>
-    \\<li>An audit log: an entry each time an admin opens your page, the do-not-kick list or the availability
-    \\overview; each time you join or leave a group, a request of yours is approved or refused, or an admin adds
+    \\<li>An audit log: an entry each time an admin opens your page, the do-not-kick list, the availability
+    \\overview or the list of who hasn't been seen (naming the days and the page it shows); each time you join or leave a group, a request of yours is approved or refused, or an admin adds
     \\you, removes you or changes whether you lead; each time your contact address is confirmed, changed or
     \\removed; each time you turn one of your email choices on or off, on your account page or by its link,
     \\naming which (removing your address turns both off under its own entry); each time you tick or untick a
@@ -509,8 +517,13 @@ const privacy_page = html.markup(
     \\<li>You see your characters, your account settings, your groups and your contact address on your pages.</li>
     \\<li>Leaders of a group see the requests to join it: your main's name and your note.</li>
     \\<li>Admins, by the permissions they hold, see people's characters, groups, requests, availability and leave of
-    \\absence. Opening one person's page, the do-not-kick list or the availability overview is written in the audit
-    \\log; opening the list of people or a groups page is not.</li>
+    \\absence. Opening one person's page, the do-not-kick list, the availability overview or the list of who
+    \\hasn't been seen is written in the audit log; opening the list of people or a groups page is not.</li>
+    \\<li>Admins with the inactivity permission see, for each person not seen here or in the game for at least 14
+    \\days: their main, its corporation, when they last logged in here, the latest time in game of all their
+    \\characters, a leave of absence that hasn't ended, and when leadership last sent them a check-in. The time in
+    \\game shows only while you have Last time in game ticked; otherwise the list says "not shared". It is the one
+    \\feature whose reads anyone but you sees.</li>
     \\<li>No page shows your contact address to anyone but you.</li>
     \\<li>The people who run this site's server can read its database and its logs. Your tokens and your contact
     \\address are encrypted there, but the server holds the key.</li>
@@ -526,8 +539,8 @@ const privacy_page = html.markup(
     \\alliance and faction, and clear a label.</li>
     \\<li>On your characters page you can untick a feature, which stops its reads for every character at once
     \\though a kept token still holds its scopes, and remove a character's access, which deletes its token here.
-    \\Unticking My characters, removing a character's access or removing the character deletes everything read for
-    \\it at once. Once you revoke this app at EVE, the next read finds EVE refusing the token and deletes the token
+    \\Unticking a feature deletes everything read for it at once, and removing a character's access or removing the
+    \\character deletes everything read for that character. Once you revoke this app at EVE, the next read finds EVE refusing the token and deletes the token
     \\and everything read for the character.
     \\To take access back at EVE too, revoke this app under third-party applications in your EVE Online account
     \\management.</li>
@@ -707,7 +720,10 @@ test "contact page: the privacy page is whole and fits a response" {
     try testing.expect(std.mem.find(u8, page, "corporation, alliance and faction, and when they were first known or\nlast changed, checked about once an hour") != null);
     // The character reads (src/esi/character_store.zig): what is kept, and when it goes.
     try testing.expect(std.mem.find(u8, page, "its ship's type and name") != null);
-    try testing.expect(std.mem.find(u8, page, "deletes everything read for\nit at once") != null);
+    try testing.expect(std.mem.find(u8, page, "Unticking a feature deletes everything read for it at once") != null);
+    // Last time in game and the last login (src/esi/online.zig): what is kept, and who sees it.
+    try testing.expect(std.mem.find(u8, page, "When you last logged in here, noted at each login.") != null);
+    try testing.expect(std.mem.find(u8, page, "otherwise the list says \"not shared\"") != null);
     try testing.expect(std.mem.find(u8, page, "reads with a token") == null);
     // The names (src/esi/names.zig): looked up with no token, and kept.
     try testing.expect(std.mem.find(u8, page, "public list of names with no token") != null);
