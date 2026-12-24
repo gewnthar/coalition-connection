@@ -19,8 +19,10 @@
 //!   Each statement answers one row: whether the group was found, whether the person was
 //!   allowed, and how many changes it made (for create, the new group's ID). Approving a
 //!   request that was cancelled meanwhile is allowed and changes nothing, and says so.
-//!   Joining an open group clears the person's own waiting request, making a group hidden
-//!   deletes its waiting requests, and a leader who leaves is no longer a leader.
+//!   A person is in a group or asking for it, never both (migration 14): a new membership,
+//!   by joining, an add or an approval, deletes their waiting request for it, and asking
+//!   while a member changes nothing, even when the two race. Making a group hidden deletes
+//!   its waiting requests, and a leader who leaves is no longer a leader.
 //!
 //!   Limits, enforced in Postgres like the character cap (src/users/root.zig): at most
 //!   `groups_max` groups, and at most `places_per_user_max` memberships plus waiting
@@ -144,6 +146,39 @@ pub const schema_sql = std.fmt.comptimePrint(
     places_per_user_max, places_per_user_max,  places_full_sqlstate,
 });
 
+/// Migration 14: a person is in a group or asking for it, never both. The places trigger
+/// already locks the person's row before it counts; under that lock it now also keeps the
+/// two apart. A request for a group the person is in isn't inserted (the trigger answers
+/// null, so the statement changes nothing), and a new membership deletes the person's
+/// request for the same group. So an ask racing a join, an add or an approval leaves one
+/// row, whichever commits first. Join and add don't delete the request themselves:
+/// Postgres refuses a statement's delete of a row a trigger it fired has deleted already.
+/// Approve deletes the request it takes before its insert, so the trigger finds no row
+/// left. Then the requests of people already members are deleted.
+pub const exclusive_sql = std.fmt.comptimePrint(
+    \\CREATE OR REPLACE FUNCTION group_places_check() RETURNS trigger LANGUAGE plpgsql AS $check$
+    \\BEGIN
+    \\    IF current_setting('transaction_isolation') <> 'read committed' THEN
+    \\        RAISE EXCEPTION 'the groups caps need read committed' USING ERRCODE = '{s}';
+    \\    END IF;
+    \\    PERFORM 1 FROM users WHERE id = NEW.user_id FOR NO KEY UPDATE;
+    \\    IF TG_TABLE_NAME = 'group_requests' THEN
+    \\        IF EXISTS (SELECT 1 FROM group_members WHERE group_id = NEW.group_id AND user_id = NEW.user_id) THEN
+    \\            RETURN NULL;
+    \\        END IF;
+    \\    ELSE
+    \\        DELETE FROM group_requests WHERE group_id = NEW.group_id AND user_id = NEW.user_id;
+    \\    END IF;
+    \\    IF (SELECT count(*) FROM group_members WHERE user_id = NEW.user_id AND group_id <> NEW.group_id)
+    \\        + (SELECT count(*) FROM group_requests WHERE user_id = NEW.user_id AND group_id <> NEW.group_id) >= {d} THEN
+    \\        RAISE EXCEPTION 'user % holds {d} groups and requests already', NEW.user_id USING ERRCODE = '{s}';
+    \\    END IF;
+    \\    RETURN NEW;
+    \\END
+    \\$check$;
+    \\DELETE FROM group_requests r USING group_members m WHERE r.group_id = m.group_id AND r.user_id = m.user_id
+, .{ isolation_sqlstate, places_per_user_max, places_per_user_max, places_full_sqlstate });
+
 /// What a change does.
 pub const Action = enum(u8) {
     create,
@@ -232,7 +267,6 @@ const sql = struct {
         "gone AS (DELETE FROM groups d USING ok WHERE d.id = ok.id RETURNING d.id, d.name), " ++
         logged("delete", "gone", "NULL", named) ++ answer("group_delete", "logged");
     const join = "WITH group_join AS (SELECT id, kind FROM groups WHERE id = $2 AND " ++ visible(false) ++ " FOR SHARE), ok AS (SELECT id FROM group_join WHERE kind = 'open'), " ++
-        "cleared AS (DELETE FROM group_requests r USING ok WHERE r.group_id = ok.id AND r.user_id = $1), " ++
         "joined AS (INSERT INTO group_members (group_id, user_id) SELECT id, $1 FROM ok WHERE NOT EXISTS " ++
         "(SELECT 1 FROM group_members m WHERE m.group_id = ok.id AND m.user_id = $1) ON CONFLICT DO NOTHING RETURNING group_id, user_id), " ++
         logged("join", "joined", "user_id", per_group) ++ answer("group_join", "logged");
@@ -258,7 +292,6 @@ const sql = struct {
         "gone AS (DELETE FROM group_requests r USING ok WHERE r.group_id = ok.id AND r.user_id = $4 RETURNING r.group_id, r.user_id), " ++
         logged("refuse", "gone", "user_id", per_group) ++ answer("group_refuse", "logged");
     const add = "WITH group_add AS (SELECT id FROM groups WHERE id = $3 AND " ++ visible(true) ++ "), ok AS (SELECT id FROM group_add WHERE $2), " ++
-        "cleared AS (DELETE FROM group_requests r USING ok WHERE r.group_id = ok.id AND r.user_id = $4), " ++
         "added AS (INSERT INTO group_members (group_id, user_id) SELECT id, $4 FROM ok WHERE NOT EXISTS " ++
         "(SELECT 1 FROM group_members m WHERE m.group_id = ok.id AND m.user_id = $4) ON CONFLICT DO NOTHING RETURNING group_id, user_id), " ++
         logged("add", "added", "user_id", per_group) ++ answer("group_add", "logged");
@@ -813,6 +846,77 @@ test "groups job: joining an open group clears the person's own request" {
     try testing.expectEqual(@as(u32, 1), world.groups.counts()[1]);
 }
 
+test "groups: migration 14 keeps a person out of asking for a group they are in" {
+    const function = "CREATE OR REPLACE FUNCTION group_places_check() RETURNS trigger LANGUAGE plpgsql AS $check$\n";
+    try testing.expect(std.mem.startsWith(u8, exclusive_sql, function));
+    // Under the person's lock, before the count: a member's request isn't inserted, and a
+    // new membership deletes the request for the same group.
+    const lock = std.mem.find(u8, exclusive_sql, "FOR NO KEY UPDATE;\n").?;
+    const skip = std.mem.find(u8, exclusive_sql, "IF TG_TABLE_NAME = 'group_requests' THEN\n        IF EXISTS (SELECT 1 FROM group_members " ++
+        "WHERE group_id = NEW.group_id AND user_id = NEW.user_id) THEN\n            RETURN NULL;\n        END IF;\n    ELSE\n").?;
+    const drop = std.mem.find(u8, exclusive_sql, "DELETE FROM group_requests WHERE group_id = NEW.group_id AND user_id = NEW.user_id;\n").?;
+    const count = std.mem.find(u8, exclusive_sql, "AND group_id <> NEW.group_id) >= 256 THEN\n").?;
+    try testing.expect(lock < skip and skip < drop and drop < count);
+    try testing.expect(std.mem.find(u8, exclusive_sql, "USING ERRCODE = 'UG003'") != null);
+    try testing.expect(std.mem.find(u8, exclusive_sql, "USING ERRCODE = 'UG002'") != null);
+    try testing.expect(std.mem.endsWith(u8, exclusive_sql, "DELETE FROM group_requests r USING group_members m " ++
+        "WHERE r.group_id = m.group_id AND r.user_id = m.user_id"));
+    // Migration 8's function is replaced whole, its triggers kept.
+    try testing.expect(std.mem.find(u8, exclusive_sql, "CREATE TRIGGER") == null);
+    // A statement that inserts a member never deletes the request the trigger deletes,
+    // which Postgres would refuse; approve's own delete comes first, so the trigger finds
+    // nothing left to delete.
+    try testing.expect(std.mem.find(u8, StatementOf(.join).text, "group_requests") == null);
+    try testing.expect(std.mem.find(u8, StatementOf(.add).text, "group_requests") == null);
+    const approve = StatementOf(.approve).text;
+    try testing.expect(std.mem.find(u8, approve, "taken AS (DELETE FROM group_requests").? <
+        std.mem.find(u8, approve, "joined AS (INSERT INTO group_members").?);
+    try testing.expect(std.mem.find(u8, approve, "FROM taken t WHERE") != null);
+}
+
+test "groups job: an add or an approval takes the request's place, and a full one keeps it" {
+    var world: World = .{};
+    const admin = world.user(90000001);
+    const pilot = world.user(90000002);
+    const other = world.user(90000003);
+    const group = try world.create(admin, "Haulers", .request);
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initAsk(pilot, group, &.{})));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initPerson(.add, admin, true, group, pilot)));
+    try testing.expect(world.groups.requestRow(@intCast(group), @intCast(pilot)) == null);
+    try testing.expect(world.groups.memberRow(@intCast(group), @intCast(pilot)) != null);
+    // Asking while a member changes nothing.
+    try testing.expectEqual(Outcome.refused, try world.outcome(&.initAsk(pilot, group, &.{})));
+    try testing.expectEqual([3]u32{ 1, 1, 0 }, world.groups.counts());
+    // At the cap, an approval is refused whole: the request stays.
+    const spare = try world.create(admin, "Spare", .request);
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initAsk(other, group, &.{})));
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initAsk(other, spare, &.{})));
+    world.groups.places_per_user = 1;
+    try testing.expectEqual(Refusal.places_full, try refusedWith(&world, &.initPerson(.approve, admin, true, group, other)));
+    try testing.expect(world.groups.requestRow(@intCast(group), @intCast(other)) != null);
+    world.groups.places_per_user = places_per_user_max;
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initPerson(.approve, admin, true, group, other)));
+    try testing.expect(world.groups.requestRow(@intCast(group), @intCast(other)) == null);
+    try testing.expectEqual([3]u32{ 2, 2, 1 }, world.groups.counts());
+}
+
+test "groups stand-in: a member's request isn't inserted, as the places trigger skips it" {
+    var world: World = .{};
+    const admin = world.user(90000001);
+    const pilot = world.user(90000002);
+    const group = try world.create(admin, "Scouts", .request);
+    try testing.expectEqual(Outcome.done, try world.outcome(&.initPerson(.add, admin, true, group, pilot)));
+    // Past the statement's own check, as an ask that raced the add reaches the trigger.
+    const skipped = world.groups.ask(&world.store, @intCast(group), @intCast(pilot), "");
+    try testing.expect(skipped == .skipped);
+    try testing.expect(world.groups.requestRow(@intCast(group), @intCast(pilot)) == null);
+    // A skipped insert isn't refused, even at the cap.
+    world.groups.places_per_user = 0;
+    try testing.expect(world.groups.ask(&world.store, @intCast(group), @intCast(pilot), "") == .skipped);
+    try testing.expect(world.groups.ask(&world.store, @intCast(group), @intCast(admin), "") == .refused);
+    try testing.expectEqual([3]u32{ 1, 1, 0 }, world.groups.counts());
+}
+
 /// Runs `change` and returns the refusal Postgres answered, checking nothing changed.
 fn refusedWith(world: *World, change: *const Change) !Refusal {
     const counts = world.groups.counts();
@@ -1016,6 +1120,8 @@ fn expectSame(world: *World, model: *const Model) !void {
         for (model.standing[id], 1..) |standing, person| {
             const member = world.groups.memberRow(@intCast(id), @intCast(person));
             const request = world.groups.requestRow(@intCast(id), @intCast(person));
+            // In the group or asking for it, never both (migration 14).
+            try testing.expect(member == null or request == null);
             const seen: rules.Standing = if (member) |held| (if (held.leader) .leader else .member) else if (request != null) .asking else .outsider;
             try testing.expectEqual(standing, seen);
             members += @intFromBool(member != null);

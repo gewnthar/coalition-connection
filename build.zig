@@ -252,7 +252,8 @@ const Runner = struct {
     description: []const u8,
 };
 
-/// The seeded fuzz and simulation runs. Test harnesses: built and run by their own steps,
+/// The seeded fuzz and simulation runs, and the print of the SQL tools/groups_race.sh runs.
+/// Test harnesses: built and run by their own steps,
 /// never installed with the program.
 fn addRunners(
     b: *std.Build,
@@ -264,6 +265,7 @@ fn addRunners(
     const runners = [_]Runner{
         .{ .name = "fuzz", .path = "fuzz/main.zig", .description = "Run the seeded fuzzer" },
         .{ .name = "sim", .path = "sim/main.zig", .description = "Run a seeded simulation" },
+        .{ .name = "groups-sql", .path = "tools/groups_sql.zig", .description = "Print the schema and the raced group statements for tools/groups_race.sh" },
     };
     const steps_before = b.top_level_steps.count();
     assert(root.root_source_file != null);
