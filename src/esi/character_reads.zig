@@ -1,0 +1,541 @@
+//! Read jobs for a pilot's own characters (roadmap core 59): each job reads one
+//! character's due parts with its own token.
+//!
+//! Job:
+//!   A job is for one character and the person it belongs to. In order: plan (read the
+//!   token, its scopes, the person's tick and each part's esi_reads row); refresh the token
+//!   at EVE; store the new refresh token; ask ESI for each part that is wanted and due, in
+//!   the live lane; store each answer as it comes; wipe the access token. A job with
+//!   nothing due ends after its plan, without a refresh.
+//!
+//!   The access token lives only in the job's slot, and is wiped when the job ends: never
+//!   in Postgres, a log or a later job. A refused refresh deletes the token row, so the
+//!   character needs a new grant; a failed one changes nothing and ends the job with a
+//!   named outcome. A 401 or 403 marks the part refused until a new grant; a 304 moves its
+//!   times; any other failure keeps what was stored. A store that writes nothing means the
+//!   character, its token or its tick went while the job ran: the job ends there.
+//!
+//!   `running_max` jobs run at once and `waiting_max` wait, at most one per character
+//!   whether waiting or running. A full queue is refused at once. Nothing is held across a
+//!   restart: what was due stays due.
+//!
+//! Generic over the store (`submit(*Store, slot: u8, Job, now: u64) error{Busy}!void`, its
+//! result handed back through `onStored`), the refresher (src/tokens/refresh.zig's
+//! `start`, `finish`, `result` and `release`, its pool results handed back through
+//! `onFetched`) and the ESI queue (src/esi/queue.zig, its answers under `esiTag` handed
+//! back through `onAnswer`), so the simulator drives the same code.
+//!
+//! Inputs:
+//!   Requests (character, person); the monotonic and wall clocks; store results; refresh
+//!   results; ESI answers (untrusted, parsed with named errors).
+//!
+//! Outputs:
+//!   Store jobs; refreshes; ESI requests; `counts`.
+//!
+//! Limits (src/constants.zig):
+//!   character_reads_running_max, character_reads_waiting_max.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const constants = @import("../constants.zig");
+const tls = @import("../net/tls.zig");
+const seal = @import("../tokens/seal.zig");
+const refresh = @import("../tokens/refresh.zig");
+const route = @import("route.zig");
+const queue = @import("queue.zig");
+const answer_reader = @import("answer.zig");
+const cache = @import("cache.zig");
+const parts = @import("character_parts.zig");
+const store = @import("character_store.zig");
+
+pub const running_max = constants.character_reads_running_max;
+pub const waiting_max = constants.character_reads_waiting_max;
+
+const Part = parts.Part;
+const Planned = store.Planned;
+
+/// The ESI requests' tags: this base plus the slot.
+const esi_tag_base: u64 = 0xc4a0_0000;
+/// The refreshes' tags in the outgoing pool: this base plus the slot.
+const refresh_tag_base: u64 = 0xc4f0_0000;
+
+comptime {
+    assert(running_max <= std.math.maxInt(u8));
+    assert(waiting_max <= std.math.maxInt(u16));
+    assert((esi_tag_base & queue.tag_marker) == 0 and (refresh_tag_base & queue.tag_marker) == 0);
+    assert(esi_tag_base + running_max <= refresh_tag_base);
+}
+
+pub fn esiTag(slot: u8) u64 {
+    assert(slot < running_max);
+    return esi_tag_base + slot;
+}
+
+pub fn refreshTag(slot: u8) u64 {
+    assert(slot < running_max);
+    return refresh_tag_base + slot;
+}
+
+/// Whether `tag` is one of the jobs' refreshes.
+pub fn isRefreshTag(tag: u64) bool {
+    const result = tag >= refresh_tag_base and tag < refresh_tag_base + running_max;
+    assert(!result or tag & queue.tag_marker == 0);
+    return result;
+}
+
+pub const Meta = struct { character_id: u32, etag: ?[]const u8, expires: i64 };
+
+/// What the store is asked to do. Every result is a row count: 0 means nothing was found
+/// or written.
+pub const Job = union(enum) {
+    /// Decode the plan's row into `out`.
+    plan: struct { character_id: u32, user_id: u64, out: *Planned },
+    refreshed: struct { character_id: u32, sealed: *const seal.Sealed, stored_at_us: i64 },
+    forget: struct { character_id: u32, stored_at_us: i64 },
+    skills: struct { meta: Meta, summary: parts.Skills, list: []const parts.Skill },
+    queue: struct { meta: Meta, list: []const parts.QueueEntry },
+    location: struct { meta: Meta, location: parts.Location },
+    ship: struct { meta: Meta, ship: *const parts.Ship },
+    wallet: struct { meta: Meta, cents: i64 },
+    unchanged: struct { character_id: u32, part: Part, expires: i64 },
+    refused: struct { character_id: u32, part: Part },
+};
+
+pub const StoreError = error{StoreFailed};
+
+/// How a job ended.
+pub const Outcome = enum(u8) {
+    /// Every due part was asked for.
+    done,
+    /// Nothing was wanted and due: no refresh, no request.
+    nothing_due,
+    /// The character isn't the person's, has no token, or went while the job ran.
+    gone,
+    /// EVE refused the refresh: the token row is deleted.
+    grant_refused,
+    /// The refresh failed: nothing changed.
+    refresh_failed,
+    /// The stored token didn't open.
+    token_unreadable,
+    /// A login stored a new token while the job ran: the refreshed one wasn't kept.
+    token_changed,
+    /// Refreshed, but the access token couldn't be checked: nothing was asked for.
+    access_unverifiable,
+    /// A store failed before any part was asked for.
+    store_failed,
+};
+
+pub const Counts = struct {
+    requested: u64 = 0,
+    already: u64 = 0,
+    refused_full: u64 = 0,
+    started: u64 = 0,
+    ended: [@typeInfo(Outcome).@"enum".field_names.len]u64 = @splat(0),
+    asked: [parts.all.len]u64 = @splat(0),
+    stored: [parts.all.len]u64 = @splat(0),
+    unchanged: [parts.all.len]u64 = @splat(0),
+    refused: [parts.all.len]u64 = @splat(0),
+    /// No answer, an unexpected status, an unreadable answer or a failed store: what was
+    /// stored stays.
+    failed: [parts.all.len]u64 = @splat(0),
+};
+
+pub const Requested = enum(u8) { queued, already };
+
+const Phase = enum(u8) { free, plan, refresh, save_token, forget, ask, store_part };
+
+const Data = union {
+    skills: [parts.skills_max]parts.Skill,
+    queue: [parts.queue_max]parts.QueueEntry,
+    ship: parts.Ship,
+};
+
+const Slot = struct {
+    phase: Phase = .free,
+    /// The phase's action is out: its result is awaited.
+    submitted: bool = false,
+    character_id: u32 = 0,
+    user_id: u64 = 0,
+    /// Parts wanted and due, one bit per part, as planned.
+    due: u8 = 0,
+    /// The part asked for or being stored.
+    part: Part = .skills,
+    planned: Planned = .{},
+    sealed: seal.Sealed = undefined,
+    access_len: u32 = 0,
+    access: [refresh.access_size_max]u8 = @splat(0),
+    ticket: queue.Ticket = .{ .index = 0, .generation = 0 },
+    /// The answer, parsed, until its store ends.
+    job: Job = undefined,
+    etag_len: u8 = 0,
+    etag: [route.etag_size_max]u8 = undefined,
+    data: Data = undefined,
+};
+
+const Waiting = struct { character_id: u32, user_id: u64 };
+
+pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) type {
+    return struct {
+        const Self = @This();
+
+        store: *Store,
+        refresher: *Refresh,
+        esi: *Esi,
+        slots: [running_max]Slot,
+        waiting: [waiting_max]Waiting,
+        waiting_head: u16,
+        waiting_len: u16,
+        counts: Counts,
+
+        pub fn init(self: *Self, the_store: *Store, refresher: *Refresh, esi: *Esi) void {
+            self.store = the_store;
+            self.refresher = refresher;
+            self.esi = esi;
+            for (&self.slots) |*slot| slot.* = .{};
+            self.waiting_head = 0;
+            self.waiting_len = 0;
+            self.counts = .{};
+            assert(self.running() == 0);
+            assert(self.waiting_len == 0);
+        }
+
+        /// Queues a job for `character_id` of person `user_id`, unless one is waiting or
+        /// running for it already. A full queue is refused at once.
+        pub fn request(self: *Self, character_id: u32, user_id: u64) error{ QueueFull, CharacterIdInvalid }!Requested {
+            assert(user_id > 0);
+            if (character_id == 0 or character_id > route.id_max) return error.CharacterIdInvalid;
+            self.counts.requested += 1;
+            if (self.holds(character_id)) {
+                self.counts.already += 1;
+                return .already;
+            }
+            if (self.waiting_len == waiting_max) {
+                self.counts.refused_full += 1;
+                return error.QueueFull;
+            }
+            const at = (@as(u32, self.waiting_head) + self.waiting_len) % waiting_max;
+            self.waiting[at] = .{ .character_id = character_id, .user_id = user_id };
+            self.waiting_len += 1;
+            assert(self.holds(character_id));
+            return .queued;
+        }
+
+        /// Whether a job for the character is waiting or running.
+        pub fn holds(self: *const Self, character_id: u32) bool {
+            assert(character_id > 0);
+            for (&self.slots) |*slot| if (slot.phase != .free and slot.character_id == character_id) return true;
+            for (0..self.waiting_len) |offset| {
+                if (self.waiting[(self.waiting_head + offset) % waiting_max].character_id == character_id) return true;
+            }
+            return false;
+        }
+
+        /// Whether one of the person's jobs is waiting or running.
+        pub fn busy(self: *const Self, user_id: u64) bool {
+            assert(user_id > 0);
+            for (&self.slots) |*slot| if (slot.phase != .free and slot.user_id == user_id) return true;
+            for (0..self.waiting_len) |offset| {
+                if (self.waiting[(self.waiting_head + offset) % waiting_max].user_id == user_id) return true;
+            }
+            return false;
+        }
+
+        pub fn running(self: *const Self) u32 {
+            var count: u32 = 0;
+            for (&self.slots) |*slot| count += @intFromBool(slot.phase != .free);
+            assert(count <= running_max);
+            return count;
+        }
+
+        /// Starts waiting jobs in free slots, and tries again each action that couldn't go.
+        pub fn tick(self: *Self, now: u64, wall: i64) void {
+            assert(self.waiting_len <= waiting_max);
+            for (&self.slots, 0..) |*slot, index| {
+                if (slot.phase == .free and self.waiting_len > 0) {
+                    const next = self.waiting[self.waiting_head];
+                    self.waiting_head = @intCast((@as(u32, self.waiting_head) + 1) % waiting_max);
+                    self.waiting_len -= 1;
+                    slot.* = .{ .phase = .plan, .character_id = next.character_id, .user_id = next.user_id };
+                    self.counts.started += 1;
+                }
+                if (slot.phase != .free and !slot.submitted) self.advance(@intCast(index), now, wall);
+            }
+            assert(self.running() <= running_max);
+        }
+
+        /// Sends the slot's action; one that can't go now stays for the next tick.
+        fn advance(self: *Self, index: u8, now: u64, wall: i64) void {
+            const slot = &self.slots[index];
+            assert(slot.phase != .free and !slot.submitted);
+            switch (slot.phase) {
+                .free => unreachable,
+                .plan => self.submit(index, .{ .plan = .{ .character_id = slot.character_id, .user_id = slot.user_id, .out = &slot.planned } }, now),
+                .refresh => self.startRefresh(index),
+                .save_token => self.submit(index, .{ .refreshed = .{
+                    .character_id = slot.character_id,
+                    .sealed = &slot.sealed,
+                    .stored_at_us = slot.planned.stored_at_us,
+                } }, now),
+                .forget => self.submit(index, .{ .forget = .{ .character_id = slot.character_id, .stored_at_us = slot.planned.stored_at_us } }, now),
+                .ask => self.ask(index, now, wall),
+                .store_part => self.submit(index, slot.job, now),
+            }
+        }
+
+        fn submit(self: *Self, index: u8, job: Job, now: u64) void {
+            const slot = &self.slots[index];
+            assert(!slot.submitted);
+            self.store.submit(index, job, now) catch |err| switch (err) {
+                error.Busy => return,
+            };
+            slot.submitted = true;
+            assert(slot.phase != .free);
+        }
+
+        fn startRefresh(self: *Self, index: u8) void {
+            const slot = &self.slots[index];
+            assert(slot.phase == .refresh and slot.access_len == 0);
+            _ = self.refresher.start(refreshTag(index), slot.character_id, slot.planned.stored(), slot.planned.stored_at_us) catch |err| switch (err) {
+                error.Busy, error.PoolFull, error.InFlight => return,
+                else => return self.end(index, .token_unreadable),
+            };
+            slot.submitted = true;
+            // The sealed token went into the request; the slot needs only its time now.
+            slot.planned.wipe();
+        }
+
+        /// A store job ended: its row count, or a failure.
+        pub fn onStored(self: *Self, index: u8, result: StoreError!u32, now: u64, wall: i64) void {
+            assert(index < running_max);
+            const slot = &self.slots[index];
+            assert(slot.phase != .free and slot.submitted);
+            slot.submitted = false;
+            const rows = result catch {
+                switch (slot.phase) {
+                    .store_part => {
+                        self.counts.failed[@backingInt(slot.part)] += 1;
+                        return self.nextPart(index, now, wall);
+                    },
+                    else => return self.end(index, .store_failed),
+                }
+            };
+            switch (slot.phase) {
+                .plan => if (rows == 0) self.end(index, .gone) else self.planned(index, wall),
+                .save_token => {
+                    if (rows == 0) return self.end(index, .token_changed);
+                    if (slot.access_len == 0) return self.end(index, .access_unverifiable);
+                    slot.phase = .ask;
+                    slot.part = .skills;
+                    self.ask(index, now, wall);
+                },
+                .forget => self.end(index, .grant_refused),
+                .store_part => {
+                    if (rows == 0) return self.end(index, .gone);
+                    self.countStored(slot);
+                    self.nextPart(index, now, wall);
+                },
+                .free, .refresh, .ask => unreachable,
+            }
+        }
+
+        fn countStored(self: *Self, slot: *const Slot) void {
+            assert(slot.phase == .store_part);
+            const at = @backingInt(slot.part);
+            switch (slot.job) {
+                .unchanged => self.counts.unchanged[at] += 1,
+                .refused => self.counts.refused[at] += 1,
+                else => self.counts.stored[at] += 1,
+            }
+        }
+
+        /// The plan is in: which parts are wanted and due decides whether to refresh.
+        fn planned(self: *Self, index: u8, wall: i64) void {
+            const slot = &self.slots[index];
+            assert(slot.phase == .plan);
+            var due: u8 = 0;
+            for (parts.all) |part| {
+                const row = &slot.planned.parts[@backingInt(part)];
+                if (parts.wanted(part, slot.planned.ticked, slot.planned.scopes) and parts.due(part, row.stored, wall)) {
+                    due |= @as(u8, 1) << @intCast(@backingInt(part));
+                }
+            }
+            slot.due = due;
+            if (due == 0) return self.end(index, .nothing_due);
+            slot.phase = .refresh;
+            self.startRefresh(index);
+        }
+
+        /// The outgoing pool ended a request under `tag`; returns false when it isn't one of
+        /// the jobs' refreshes.
+        pub fn onFetched(self: *Self, tag: u64, fetched: tls.FetchError!u32, now: u64, wall: i64) bool {
+            if (!isRefreshTag(tag)) return false;
+            const at = self.refresher.finish(tag, fetched, wall) orelse return false;
+            const index: u8 = @intCast(tag - refresh_tag_base);
+            const slot = &self.slots[index];
+            assert(slot.phase == .refresh and slot.submitted);
+            slot.submitted = false;
+            const result = self.refresher.result(at);
+            assert(result.character_id == slot.character_id);
+            switch (result.outcome) {
+                .refreshed => {
+                    slot.sealed = result.sealed.?.*;
+                    @memcpy(slot.access[0..result.access.len], result.access);
+                    slot.access_len = @intCast(result.access.len);
+                    slot.phase = .save_token;
+                },
+                .refused => slot.phase = .forget,
+                .failed => {},
+            }
+            self.refresher.release(at);
+            if (result.outcome == .failed) {
+                self.end(index, .refresh_failed);
+            } else {
+                self.advance(index, now, wall);
+            }
+            return true;
+        }
+
+        /// Asks for the slot's part, or the next due one; ends the job when none is left.
+        fn ask(self: *Self, index: u8, now: u64, wall: i64) void {
+            const slot = &self.slots[index];
+            assert(slot.phase == .ask and slot.access_len > 0);
+            var at: u8 = @backingInt(slot.part);
+            while (at < parts.all.len and slot.due & (@as(u8, 1) << @intCast(at)) == 0) at += 1;
+            if (at == parts.all.len) return self.end(index, .done);
+            const part: Part = @fromBackingInt(@intCast(at));
+            slot.part = part;
+            const row = &slot.planned.parts[at];
+            const esi_request: queue.Request = .{
+                .tag = esiTag(index),
+                .lane = .live,
+                .params = .{ .route = part.routeOf(), .subject = slot.character_id, .token = slot.access[0..slot.access_len], .etag = row.etagSlice() },
+                .stored = .{ .expires = if (row.stored.read_at == null) 0 else row.stored.expires_at, .wall = wall },
+            };
+            slot.ticket = self.esi.enqueue(esi_request, now) catch |err| switch (err) {
+                error.QueueFull => return,
+                else => {
+                    self.counts.failed[at] += 1;
+                    return self.nextPart(index, now, wall);
+                },
+            };
+            slot.submitted = true;
+            self.counts.asked[at] += 1;
+        }
+
+        fn nextPart(self: *Self, index: u8, now: u64, wall: i64) void {
+            const slot = &self.slots[index];
+            assert(!slot.submitted);
+            const at = @backingInt(slot.part) + 1;
+            slot.phase = .ask;
+            if (at == parts.all.len) return self.end(index, .done);
+            slot.part = @fromBackingInt(@intCast(at));
+            self.ask(index, now, wall);
+        }
+
+        /// An ESI answer under one of the jobs' tags.
+        pub fn onAnswer(self: *Self, answer: queue.Answer, now: u64, wall: i64) void {
+            assert(answer.tag >= esi_tag_base and answer.tag < esi_tag_base + running_max);
+            const index: u8 = @intCast(answer.tag - esi_tag_base);
+            const slot = &self.slots[index];
+            assert(slot.phase == .ask and slot.submitted);
+            assert(std.meta.eql(slot.ticket, answer.ticket));
+            slot.submitted = false;
+            const response = answer.result catch {
+                self.counts.failed[@backingInt(slot.part)] += 1;
+                return self.nextPart(index, now, wall);
+            };
+            const job = self.read(slot, response, wall);
+            // The body is parsed into the slot: the queue's buffer can go.
+            self.esi.release(answer.ticket);
+            slot.job = job orelse {
+                self.counts.failed[@backingInt(slot.part)] += 1;
+                return self.nextPart(index, now, wall);
+            };
+            slot.phase = .store_part;
+            self.advance(index, now, wall);
+        }
+
+        /// The store job for an answer, or null when it keeps what was stored.
+        fn read(self: *Self, slot: *Slot, response: answer_reader.Response, wall: i64) ?Job {
+            _ = self;
+            assert(slot.phase == .ask);
+            const id = slot.character_id;
+            const part = slot.part;
+            const expires = cache.expiresAt(response.headers.expires, wall);
+            switch (response.status) {
+                200 => {},
+                304 => return .{ .unchanged = .{ .character_id = id, .part = part, .expires = expires } },
+                401, 403 => return .{ .refused = .{ .character_id = id, .part = part } },
+                else => return null,
+            }
+            slot.etag_len = 0;
+            if (response.headers.etag) |etag| {
+                // An ETag the client couldn't send back isn't kept.
+                if (route.check(.{ .route = part.routeOf(), .subject = id, .token = "t", .etag = etag })) |_| {
+                    @memcpy(slot.etag[0..etag.len], etag);
+                    slot.etag_len = @intCast(etag.len);
+                } else |_| {}
+            }
+            const meta: Meta = .{ .character_id = id, .etag = if (slot.etag_len == 0) null else slot.etag[0..slot.etag_len], .expires = expires };
+            return parse(slot, part, meta, response.body) catch null;
+        }
+
+        fn parse(slot: *Slot, part: Part, meta: Meta, body: []const u8) parts.ParseError!Job {
+            assert(meta.character_id == slot.character_id);
+            assert(slot.phase == .ask);
+            switch (part) {
+                .skills => {
+                    slot.data = .{ .skills = undefined };
+                    const summary = try parts.parseSkills(body, &slot.data.skills);
+                    return .{ .skills = .{ .meta = meta, .summary = summary, .list = slot.data.skills[0..summary.count] } };
+                },
+                .skillqueue => {
+                    slot.data = .{ .queue = undefined };
+                    const count = try parts.parseQueue(body, &slot.data.queue);
+                    return .{ .queue = .{ .meta = meta, .list = slot.data.queue[0..count] } };
+                },
+                .location => return .{ .location = .{ .meta = meta, .location = try parts.parseLocation(body) } },
+                .ship => {
+                    slot.data = .{ .ship = undefined };
+                    try parts.parseShip(body, &slot.data.ship);
+                    return .{ .ship = .{ .meta = meta, .ship = &slot.data.ship } };
+                },
+                .wallet => return .{ .wallet = .{ .meta = meta, .cents = try parts.parseWallet(body) } },
+            }
+        }
+
+        /// Ends the slot's job: wipes every secret it held and frees it.
+        fn end(self: *Self, index: u8, outcome: Outcome) void {
+            const slot = &self.slots[index];
+            assert(slot.phase != .free and !slot.submitted);
+            self.counts.ended[@backingInt(outcome)] += 1;
+            std.crypto.secureZero(u8, &slot.access);
+            std.crypto.secureZero(u8, std.mem.asBytes(&slot.sealed));
+            slot.planned.wipe();
+            slot.access_len = 0;
+            slot.phase = .free;
+            slot.character_id = 0;
+            slot.user_id = 0;
+            assert(std.mem.allEqual(u8, &slot.access, 0));
+        }
+
+        /// Checks every slot and count. Tests and the simulator call it.
+        pub fn checkInvariants(self: *const Self) void {
+            var ended: u64 = 0;
+            for (self.counts.ended) |count| ended += count;
+            assert(ended + self.running() == self.counts.started);
+            assert(self.counts.started + self.waiting_len + self.counts.already + self.counts.refused_full == self.counts.requested);
+            for (&self.slots, 0..) |*slot, at| {
+                if (slot.phase == .free) {
+                    assert(slot.access_len == 0 and !slot.submitted);
+                    assert(std.mem.allEqual(u8, &slot.access, 0));
+                    continue;
+                }
+                // One job a character.
+                for (self.slots[at + 1 ..]) |*other| assert(other.phase == .free or other.character_id != slot.character_id);
+                if (slot.phase == .ask or slot.phase == .store_part) assert(slot.access_len > 0);
+                if (slot.phase == .plan or slot.phase == .refresh) assert(slot.access_len == 0);
+            }
+        }
+    };
+}

@@ -1,0 +1,376 @@
+//! The character read jobs' store on Postgres (roadmap core 59): runs each job a read job
+//! (src/esi/character_reads.zig) gives it as one statement on the driver.
+//!
+//! Job:
+//!   One exchange per job slot, under `job_tag_base` plus the slot, so every running job
+//!   may have a statement out at once. A plan runs `Plan` and decodes its row into the
+//!   job's `Planned`; a token's refresh and a refused grant run tokens/store.zig's
+//!   `Refreshed` and `Forget`; each part runs its store statement with its lists written as
+//!   text. Every statement returns at most one row; the result is the row count. A job the
+//!   driver can't take now is refused with `error.Busy`, and the job tries again later.
+//!
+//! Inputs:
+//!   The jobs; the driver's frames; rows read back (untrusted, decoded with named errors).
+//!
+//! Outputs:
+//!   Driver jobs; each job's result, through `onDone`.
+//!
+//! Limits (src/constants.zig):
+//!   character_reads_running_max exchanges.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const wire = @import("../pg/wire.zig");
+const query = @import("../pg/query.zig");
+const driver = @import("../pg/driver.zig");
+const token_store = @import("../tokens/store.zig");
+const store = @import("character_store.zig");
+const reads = @import("character_reads.zig");
+
+const slots_max = reads.running_max;
+
+/// The jobs' tags: this base plus the slot, below 16 bits, so never one of the login's,
+/// and none of the other sweeps'.
+pub const job_tag_base: u64 = 0xc400;
+
+comptime {
+    assert(job_tag_base + slots_max < 1 << 16);
+    for (.{ @import("../tokens/sweep.zig").job_tag, @import("../mail/sender.zig").job_tag, @import("affiliation_store.zig").job_tag }) |tag| {
+        assert(tag < job_tag_base or tag >= job_tag_base + slots_max);
+    }
+}
+
+/// Whether `tag` is one of this store's.
+pub fn isJobTag(tag: u64) bool {
+    const result = tag >= job_tag_base and tag < job_tag_base + slots_max;
+    assert(!result or tag < 1 << 16);
+    return result;
+}
+
+pub const Error = query.Error || store.RowError || error{
+    /// A statement returned more than one row.
+    RowsTooMany,
+    /// Postgres refused the statement (its SQLSTATE in `sqlstate`).
+    QueryRefused,
+};
+
+const Exchange = struct {
+    job: ?reads.Job = null,
+    query: query.Query = undefined,
+    rows: u32 = 0,
+    failure: ?Error = null,
+    sqlstate: ?[5]u8 = null,
+    lists: store.Lists = undefined,
+    times: store.List = .{},
+};
+
+/// Generic over `Storage`: the driver, or a test's stand-in with its `stopping` and
+/// `submit`.
+pub fn Store(comptime Storage: type) type {
+    return struct {
+        const Self = @This();
+
+        storage: *Storage,
+        exchanges: [slots_max]Exchange,
+        failed_total: u64,
+
+        pub fn init(self: *Self, storage: *Storage) void {
+            self.storage = storage;
+            for (&self.exchanges) |*exchange| exchange.* = .{};
+            self.failed_total = 0;
+            assert(!storage.stopping);
+            assert(self.exchanges[0].job == null);
+        }
+
+        /// Hands slot `slot`'s job to the driver, or refuses it while the driver can't take
+        /// it.
+        pub fn submit(self: *Self, slot: u8, job: reads.Job, now: u64) error{Busy}!void {
+            assert(slot < slots_max);
+            const exchange = &self.exchanges[slot];
+            assert(exchange.job == null);
+            if (self.storage.stopping) return error.Busy;
+            exchange.* = .{ .job = job };
+            self.storage.submit(job_tag_base + slot, .{ .context = exchange, .start = start, .receive = receive }, now) catch {
+                exchange.job = null;
+                return error.Busy;
+            };
+            assert(exchange.job != null);
+        }
+
+        /// The driver ended a job under one of the store's tags: the slot, and its row
+        /// count or why it failed.
+        pub fn onDone(self: *Self, done: driver.Done) struct { slot: u8, result: reads.StoreError!u32 } {
+            assert(isJobTag(done.tag));
+            const slot: u8 = @intCast(done.tag - job_tag_base);
+            const exchange = &self.exchanges[slot];
+            assert(exchange.job != null);
+            exchange.job = null;
+            done.result catch |err| {
+                self.failed_total += 1;
+                if (err == error.ExchangeFailed) {
+                    if (exchange.sqlstate) |state| {
+                        std.log.warn("character reads store: refused, SQLSTATE {s}", .{&state});
+                    } else std.log.warn("character reads store: {t}", .{exchange.failure.?});
+                }
+                return .{ .slot = slot, .result = error.StoreFailed };
+            };
+            assert(exchange.failure == null);
+            return .{ .slot = slot, .result = exchange.rows };
+        }
+
+        fn start(context: *anyopaque, writer: *wire.Writer) error{ExchangeFailed}!void {
+            const exchange: *Exchange = @ptrCast(@alignCast(context));
+            assert(exchange.rows == 0);
+            exchange.query = startQuery(exchange, writer) catch |err| return fail(exchange, err);
+            assert(writer.written().len > 0);
+        }
+
+        fn receive(context: *anyopaque, frame: wire.Frame, writer: *wire.Writer) error{ExchangeFailed}!driver.Exchange.Step {
+            const exchange: *Exchange = @ptrCast(@alignCast(context));
+            assert(exchange.job != null);
+            // Each job is one statement: nothing more is written after `start`.
+            _ = writer;
+            const step = exchange.query.receive(frame) catch |err| return fail(exchange, err);
+            switch (step) {
+                .pending => return .pending,
+                .row => |row| {
+                    var fields = row;
+                    takeRow(exchange, &fields) catch |err| return fail(exchange, err);
+                    return .pending;
+                },
+                .done => |outcome| {
+                    if (outcome.sqlstate) |state| {
+                        exchange.sqlstate = state;
+                        return fail(exchange, error.QueryRefused);
+                    }
+                    return .{ .done = outcome.status };
+                },
+            }
+        }
+    };
+}
+
+fn startQuery(exchange: *Exchange, writer: *wire.Writer) Error!query.Query {
+    const job = exchange.job.?;
+    assert(exchange.failure == null);
+    switch (job) {
+        .plan => |plan| return query.startExtended(writer, store.Plan, &.{ .{ .int8 = plan.character_id }, .{ .int8 = @intCast(plan.user_id) } }),
+        .refreshed => |r| return query.startExtended(writer, token_store.Refreshed, &token_store.refreshedParameters(r.character_id, r.sealed, r.stored_at_us)),
+        .forget => |f| return query.startExtended(writer, token_store.Forget, &token_store.forgetParameters(f.character_id, f.stored_at_us)),
+        .skills => |s| return query.startExtended(writer, store.StoreSkills, &store.skillsParameters(s.meta.character_id, s.meta.etag, s.meta.expires, s.summary, s.list, &exchange.lists)),
+        .queue => |q| return query.startExtended(writer, store.StoreQueue, &store.queueParameters(q.meta.character_id, q.meta.etag, q.meta.expires, q.list, &exchange.lists, &exchange.times)),
+        .location => |l| return query.startExtended(writer, store.StoreLocation, &store.locationParameters(l.meta.character_id, l.meta.etag, l.meta.expires, l.location)),
+        .ship => |s| return query.startExtended(writer, store.StoreShip, &store.shipParameters(s.meta.character_id, s.meta.etag, s.meta.expires, s.ship)),
+        .wallet => |w| return query.startExtended(writer, store.StoreWallet, &store.walletParameters(w.meta.character_id, w.meta.etag, w.meta.expires, w.cents)),
+        .unchanged => |u| return query.startExtended(writer, store.Unchanged, &store.unchangedParameters(u.character_id, u.part, u.expires)),
+        .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.character_id, r.part)),
+    }
+}
+
+fn takeRow(exchange: *Exchange, row: *query.Row) Error!void {
+    assert(exchange.job != null);
+    if (exchange.rows == 1) return error.RowsTooMany;
+    switch (exchange.job.?) {
+        .plan => |plan| {
+            assert(row.columns == store.Plan.column_types.len);
+            var fields: [store.Plan.column_types.len]?[]const u8 = undefined;
+            for (&fields) |*field| field.* = try row.field();
+            try store.decodePlan(&fields, plan.out);
+        },
+        // Every other statement returns the character's ID, which is all a row says.
+        else => assert(row.columns == 1),
+    }
+    exchange.rows += 1;
+    assert(exchange.rows == 1);
+}
+
+fn fail(exchange: *Exchange, err: Error) error{ExchangeFailed} {
+    assert(exchange.failure == null);
+    assert(exchange.job != null);
+    exchange.failure = err;
+    return error.ExchangeFailed;
+}
+
+// ---- Tests -------------------------------------------------------------------------------
+
+const testing = std.testing;
+const Backend = @import("../tokens/test_backend.zig").Backend;
+const seal = @import("../tokens/seal.zig");
+const parts = @import("character_parts.zig");
+const scopes = @import("../sso/scopes.zig");
+
+const TestStorage = struct {
+    stopping: bool = false,
+    full: bool = false,
+    tag: u64 = 0,
+    exchange: ?driver.Exchange = null,
+
+    pub fn submit(self: *TestStorage, tag: u64, exchange: driver.Exchange, now: u64) driver.SubmitError!void {
+        assert(isJobTag(tag) and now > 0);
+        if (self.full) return error.QueueFull;
+        self.tag = tag;
+        self.exchange = exchange;
+    }
+};
+
+const Run = struct {
+    storage: TestStorage = .{},
+    store: Store(TestStorage) = undefined,
+    buffer: [64 * 1024]u8 = undefined,
+    writer: wire.Writer = undefined,
+
+    fn begin(run: *Run, slot: u8, job: reads.Job) !void {
+        try run.store.submit(slot, job, 1);
+        const exchange = run.storage.exchange.?;
+        run.writer = .init(&run.buffer);
+        try exchange.start(exchange.context, &run.writer);
+    }
+
+    fn feed(run: *Run, backend: *const Backend) error{ExchangeFailed}!driver.Exchange.Step {
+        const exchange = run.storage.exchange.?;
+        return backend.feed(exchange.context, exchange.receive, &run.writer);
+    }
+
+    fn done(run: *Run, result: driver.JobError!void) reads.StoreError!u32 {
+        run.storage.exchange = null;
+        const ended = run.store.onDone(.{ .tag = run.storage.tag, .result = result });
+        assert(ended.slot == run.storage.tag - job_tag_base);
+        return ended.result;
+    }
+
+    fn written(run: *const Run, text: []const u8) bool {
+        return std.mem.find(u8, run.writer.written(), text) != null;
+    }
+};
+
+/// A RowDescription of binary columns of `types`.
+fn describe(backend: *Backend, types: []const query.Type) void {
+    var body: [2 + 32 * 19]u8 = undefined;
+    assert(types.len <= 32);
+    std.mem.writeInt(i16, body[0..2], @intCast(types.len), .big);
+    var at: u32 = 2;
+    for (types) |kind| {
+        const column = "c\x00" ++ "\x00\x00\x00\x00" ++ "\x00\x00";
+        @memcpy(body[at..][0..column.len], column);
+        at += column.len;
+        std.mem.writeInt(i32, body[at..][0..4], @backingInt(kind), .big);
+        @memcpy(body[at + 4 ..][0..8], "\xff\xff" ++ "\xff\xff\xff\xff" ++ "\x00\x01");
+        at += 12;
+    }
+    backend.message('1', "");
+    backend.message('2', "");
+    backend.message('T', body[0..at]);
+}
+
+fn dataRow(backend: *Backend, fields: []const ?[]const u8) void {
+    var body: [2048]u8 = undefined;
+    std.mem.writeInt(i16, body[0..2], @intCast(fields.len), .big);
+    var at: u32 = 2;
+    for (fields) |field| {
+        if (field) |bytes| {
+            std.mem.writeInt(i32, body[at..][0..4], @intCast(bytes.len), .big);
+            @memcpy(body[at + 4 ..][0..bytes.len], bytes);
+            at += @intCast(4 + bytes.len);
+        } else {
+            std.mem.writeInt(i32, body[at..][0..4], -1, .big);
+            at += 4;
+        }
+    }
+    backend.message('D', body[0..at]);
+}
+
+test "character reads store: a plan decodes its row into the job's plan" {
+    const static = struct {
+        var run: Run = .{};
+        var planned: store.Planned = .{};
+    };
+    const run = &static.run;
+    run.store.init(&run.storage);
+    try run.begin(3, .{ .plan = .{ .character_id = 90000001, .user_id = 4, .out = &static.planned } });
+    try testing.expect(run.written("LEFT JOIN esi_reads r0"));
+    try testing.expectEqual(job_tag_base + 3, run.storage.tag);
+    var backend: Backend = .{};
+    describe(&backend, store.Plan.column_types);
+    var fields: [store.Plan.column_types.len]?[]const u8 = @splat(null);
+    var numbers: [3][8]u8 = undefined;
+    std.mem.writeInt(i64, &numbers[0], 77, .big);
+    std.mem.writeInt(i64, &numbers[1], @intCast(scopes.known), .big);
+    fields[0] = "\x00\x01";
+    fields[1] = "\x00\x02";
+    fields[2] = &@as([seal.nonce_length]u8, @splat(1));
+    fields[3] = &@as([seal.tag_length]u8, @splat(2));
+    fields[4] = "ct";
+    fields[5] = &numbers[0];
+    fields[6] = &numbers[1];
+    fields[7] = "\x00";
+    for (0..parts.all.len) |index| fields[10 + 4 * index] = "\x00";
+    dataRow(&backend, &fields);
+    backend.end("SELECT 1\x00");
+    try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try run.feed(&backend));
+    try testing.expectEqual(@as(u32, 1), try run.done({}));
+    try testing.expectEqual(@as(i64, 77), static.planned.stored_at_us);
+    try testing.expect(!static.planned.ticked);
+    try testing.expectEqualStrings("ct", static.planned.stored().ciphertext);
+}
+
+test "character reads store: each part's statement goes with its lists, and a second row fails" {
+    const static = struct {
+        var run: Run = .{};
+        var ship: parts.Ship = undefined;
+        var sealed: seal.Sealed = std.mem.zeroes(seal.Sealed);
+    };
+    const run = &static.run;
+    run.store.init(&run.storage);
+    static.ship.type_id = 670;
+    static.ship.name_len = 4;
+    @memcpy(static.ship.name[0..4], "Moa!");
+    static.sealed.version = seal.version;
+    static.sealed.len = 3;
+    const meta: reads.Meta = .{ .character_id = 9, .etag = "\"e\"", .expires = 100 };
+    const skills = [_]parts.Skill{ .{ .skill_id = 3300, .trained_level = 5, .active_level = 4, .points = 256000 }, .{ .skill_id = 3301, .trained_level = 1, .active_level = 1, .points = 250 } };
+    const entries = [_]parts.QueueEntry{.{ .position = 0, .skill_id = 3300, .level = 5, .start = null, .finish = 99 }};
+    const jobs = [_]struct { job: reads.Job, text: []const u8 }{
+        .{ .job = .{ .skills = .{ .meta = meta, .summary = .{ .total_sp = 1, .unallocated_sp = 0, .count = 2 }, .list = &skills } }, .text = "256000,250" },
+        .{ .job = .{ .queue = .{ .meta = meta, .list = &entries } }, .text = "INSERT INTO character_queue" },
+        .{ .job = .{ .location = .{ .meta = meta, .location = .{ .system_id = 30000142 } } }, .text = "structure_id = EXCLUDED.structure_id" },
+        .{ .job = .{ .ship = .{ .meta = meta, .ship = &static.ship } }, .text = "Moa!" },
+        .{ .job = .{ .wallet = .{ .meta = meta, .cents = -5 } }, .text = "wallet_cents" },
+        .{ .job = .{ .unchanged = .{ .character_id = 9, .part = .ship, .expires = 5 } }, .text = "refused_at IS NULL" },
+        .{ .job = .{ .refused = .{ .character_id = 9, .part = .ship } }, .text = "refused_at = now()" },
+        .{ .job = .{ .refreshed = .{ .character_id = 9, .sealed = &static.sealed, .stored_at_us = 8 } }, .text = "UPDATE esi_tokens" },
+        .{ .job = .{ .forget = .{ .character_id = 9, .stored_at_us = 8 } }, .text = "DELETE FROM esi_tokens" },
+    };
+    for (jobs) |case| {
+        try run.begin(0, case.job);
+        try testing.expect(run.written(case.text));
+        var backend: Backend = .{};
+        backend.head(&.{@backingInt(query.Type.int8)});
+        backend.idRow(9);
+        backend.end("INSERT 0 1\x00");
+        try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try run.feed(&backend));
+        try testing.expectEqual(@as(u32, 1), try run.done({}));
+    }
+    try run.begin(1, jobs[4].job);
+    var backend: Backend = .{};
+    backend.head(&.{@backingInt(query.Type.int8)});
+    backend.idRow(9);
+    backend.idRow(9);
+    try testing.expectError(error.ExchangeFailed, run.feed(&backend));
+    try testing.expectError(error.StoreFailed, run.done(error.ExchangeFailed));
+    try testing.expectEqual(@as(u64, 1), run.store.failed_total);
+}
+
+test "character reads store: busy while stopping or with the line full" {
+    const static = struct {
+        var run: Run = .{};
+    };
+    const run = &static.run;
+    run.store.init(&run.storage);
+    run.storage.full = true;
+    const job: reads.Job = .{ .wallet = .{ .meta = .{ .character_id = 1, .etag = null, .expires = 1 }, .cents = 0 } };
+    try testing.expectError(error.Busy, run.store.submit(2, job, 1));
+    try testing.expect(run.store.exchanges[2].job == null);
+    run.storage.full = false;
+    run.storage.stopping = true;
+    try testing.expectError(error.Busy, run.store.submit(2, job, 1));
+}

@@ -1,0 +1,335 @@
+//! Tests for character_reads.zig: each step of a job against a scripted store, refresher
+//! and ESI queue.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const testing = std.testing;
+const tls = @import("../net/tls.zig");
+const seal = @import("../tokens/seal.zig");
+const refresh = @import("../tokens/refresh.zig");
+const scopes = @import("../sso/scopes.zig");
+const queue = @import("queue.zig");
+const answer = @import("answer.zig");
+const parts = @import("character_parts.zig");
+const store = @import("character_store.zig");
+const reads = @import("character_reads.zig");
+
+const FakeStore = struct {
+    busy: bool = false,
+    jobs: [reads.running_max]?reads.Job = @splat(null),
+    submitted: u32 = 0,
+
+    pub fn submit(self: *FakeStore, slot: u8, job: reads.Job, now: u64) error{Busy}!void {
+        assert(now > 0);
+        if (self.busy) return error.Busy;
+        assert(self.jobs[slot] == null);
+        self.jobs[slot] = job;
+        self.submitted += 1;
+    }
+
+    fn take(self: *FakeStore, slot: u8) reads.Job {
+        const job = self.jobs[slot].?;
+        self.jobs[slot] = null;
+        return job;
+    }
+};
+
+const FakeRefresh = struct {
+    busy: bool = false,
+    started: u32 = 0,
+    outcome: refresh.Outcome = .refreshed,
+    access: []const u8 = "access.token",
+    tag: ?u64 = null,
+    character_id: u64 = 0,
+    sealed: seal.Sealed = std.mem.zeroes(seal.Sealed),
+    released: u32 = 0,
+
+    pub fn start(self: *FakeRefresh, tag: u64, character_id: u64, stored: seal.Stored, stored_at_us: i64) refresh.StartError!u32 {
+        assert(stored_at_us != 0);
+        if (self.busy) return error.Busy;
+        if (stored.ciphertext.len == 0) return error.CiphertextLengthWrong;
+        assert(self.tag == null);
+        self.tag = tag;
+        self.character_id = character_id;
+        self.started += 1;
+        return 0;
+    }
+
+    pub fn finish(self: *FakeRefresh, tag: u64, fetched: tls.FetchError!u32, now_unix: i64) ?u32 {
+        _ = fetched catch {};
+        assert(now_unix > 0);
+        if (self.tag != tag) return null;
+        return 0;
+    }
+
+    pub fn result(self: *FakeRefresh, index: u32) refresh.Result {
+        assert(index == 0);
+        self.sealed.len = 1;
+        return .{
+            .character_id = self.character_id,
+            .outcome = self.outcome,
+            .stored_at_us = 1,
+            .sealed = if (self.outcome == .refreshed) &self.sealed else null,
+            .access = if (self.outcome == .refreshed) self.access else "",
+        };
+    }
+
+    pub fn release(self: *FakeRefresh, index: u32) void {
+        assert(index == 0 and self.tag != null);
+        self.tag = null;
+        self.released += 1;
+    }
+};
+
+const FakeEsi = struct {
+    full: bool = false,
+    last: ?queue.Request = null,
+    token: [64]u8 = undefined,
+    token_len: u32 = 0,
+    generation: queue.Generation = 0,
+    released: u32 = 0,
+
+    pub fn enqueue(self: *FakeEsi, request: queue.Request, now: u64) queue.EnqueueError!queue.Ticket {
+        assert(now > 0);
+        if (self.full) return error.QueueFull;
+        const token = request.params.token.?;
+        @memcpy(self.token[0..token.len], token);
+        self.token_len = @intCast(token.len);
+        self.last = request;
+        self.generation += 1;
+        return .{ .index = 0, .generation = self.generation };
+    }
+
+    pub fn release(self: *FakeEsi, ticket: queue.Ticket) void {
+        assert(ticket.generation == self.generation);
+        self.released += 1;
+    }
+
+    fn reply(self: *FakeEsi, status: u16, body: []const u8, etag: ?[]const u8) queue.Answer {
+        const request = self.last.?;
+        return .{ .tag = request.tag, .ticket = .{ .index = 0, .generation = self.generation }, .result = answer.Response{
+            .status = status,
+            .body = body,
+            .headers = .{ .etag = etag, .expires = "Thu, 24 Dec 2026 12:00:00 GMT" },
+        } };
+    }
+};
+
+const Reads = reads.Reads(FakeStore, FakeRefresh, FakeEsi);
+
+const wall: i64 = 1_798_000_000;
+const user: u64 = 7;
+const character: u32 = 90000001;
+
+const Run = struct {
+    store: FakeStore = .{},
+    refresher: FakeRefresh = .{},
+    esi: FakeEsi = .{},
+    reads: Reads = undefined,
+
+    fn init(run: *Run) void {
+        run.reads.init(&run.store, &run.refresher, &run.esi);
+    }
+
+    /// Answers slot 0's plan with a token, the scopes held, the tick and stored rows.
+    fn plan(run: *Run, held: scopes.Mask, ticked: bool, rows: []const parts.Stored) void {
+        const job = run.store.take(0);
+        const out = job.plan.out;
+        out.* = .{ .version = 1, .ciphertext_len = 1, .stored_at_us = 5, .scopes = held, .ticked = ticked };
+        out.ciphertext[0] = 9;
+        for (rows, 0..) |row, index| out.parts[index].stored = row;
+        run.done(1);
+    }
+
+    /// Ends slot 0's store job with `rows`.
+    fn done(run: *Run, rows: u32) void {
+        run.store.jobs[0] = null;
+        run.reads.onStored(0, rows, 1, wall);
+    }
+
+    fn check(run: *Run) void {
+        run.reads.checkInvariants();
+    }
+};
+
+test "character reads: nothing due ends after the plan, with no refresh" {
+    var run: Run = .{};
+    run.init();
+    try testing.expectEqual(reads.Requested.queued, try run.reads.request(character, user));
+    try testing.expectEqual(reads.Requested.already, try run.reads.request(character, user));
+    try testing.expect(run.reads.busy(user));
+    run.reads.tick(1, wall);
+    const fresh: parts.Stored = .{ .read_at = wall - 10, .expires_at = wall + 50 };
+    run.plan(scopes.known, true, &.{ fresh, fresh, fresh, fresh, fresh });
+    try testing.expectEqual(@as(u32, 0), run.refresher.started);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.nothing_due)]);
+    try testing.expect(!run.reads.busy(user));
+    run.check();
+}
+
+test "character reads: unticked or ungranted parts are never asked for" {
+    var run: Run = .{};
+    run.init();
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    run.plan(scopes.known, false, &.{});
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.nothing_due)]);
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    // Only the wallet's scope: only the wallet is asked for.
+    run.plan(parts.Part.wallet.scope(), true, &.{});
+    try testing.expectEqual(@as(u32, 1), run.refresher.started);
+    try testing.expect(run.reads.onFetched(reads.refreshTag(0), 100, 1, wall));
+    const token = run.store.take(0);
+    try testing.expectEqual(@as(u64, character), token.refreshed.character_id);
+    try testing.expectEqual(@as(i64, 5), token.refreshed.stored_at_us);
+    run.done(1);
+    try testing.expectEqual(parts.Part.wallet.routeOf(), run.esi.last.?.params.route);
+    try testing.expectEqualStrings("access.token", run.esi.token[0..run.esi.token_len]);
+    run.reads.onAnswer(run.esi.reply(200, "1.5", "\"w1\""), 1, wall);
+    const wallet = run.store.take(0);
+    try testing.expectEqual(@as(i64, 150), wallet.wallet.cents);
+    try testing.expectEqualStrings("\"w1\"", wallet.wallet.meta.etag.?);
+    run.done(1);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.done)]);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.asked[@backingInt(parts.Part.wallet)]);
+    try testing.expectEqual(@as(u64, 0), run.reads.counts.asked[@backingInt(parts.Part.skills)]);
+    run.check();
+}
+
+test "character reads: a full job asks each part, keeping on after failures" {
+    var run: Run = .{};
+    run.init();
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    const etagged: parts.Stored = .{ .read_at = wall - 600, .expires_at = wall - 1 };
+    run.plan(scopes.known, true, &.{ .{}, .{}, etagged, .{}, .{} });
+    _ = run.reads.onFetched(reads.refreshTag(0), 100, 1, wall);
+    run.done(1);
+    // Skills: answered and stored.
+    run.reads.onAnswer(run.esi.reply(200, "{\"skills\":[],\"total_sp\":5}", null), 1, wall);
+    try testing.expectEqual(@as(i64, 5), run.store.take(0).skills.summary.total_sp);
+    run.done(1);
+    // Queue: an unreadable answer keeps what was stored.
+    try testing.expectEqual(parts.Part.skillqueue.routeOf(), run.esi.last.?.params.route);
+    run.reads.onAnswer(run.esi.reply(200, "{", null), 1, wall);
+    try testing.expectEqual(@as(?reads.Job, null), run.store.jobs[0]);
+    // Location: a 304 moves only the times.
+    try testing.expectEqual(wall - 1, run.esi.last.?.stored.expires);
+    run.reads.onAnswer(run.esi.reply(304, "", null), 1, wall);
+    try testing.expectEqual(parts.Part.location, run.store.take(0).unchanged.part);
+    run.done(1);
+    // Ship: a 403 marks it refused.
+    run.reads.onAnswer(run.esi.reply(403, "", null), 1, wall);
+    try testing.expectEqual(parts.Part.ship, run.store.take(0).refused.part);
+    run.done(1);
+    // Wallet: no answer at all keeps what was stored, and the job ends.
+    run.reads.onAnswer(.{ .tag = reads.esiTag(0), .ticket = .{ .index = 0, .generation = run.esi.generation }, .result = error.DeadlinePassed }, 1, wall);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.done)]);
+    try testing.expectEqual(@as(u32, 4), run.esi.released);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.failed[@backingInt(parts.Part.skillqueue)]);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.failed[@backingInt(parts.Part.wallet)]);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.unchanged[@backingInt(parts.Part.location)]);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.refused[@backingInt(parts.Part.ship)]);
+    try testing.expect(std.mem.allEqual(u8, &run.reads.slots[0].access, 0));
+    run.check();
+}
+
+test "character reads: a refused refresh forgets the token, a failed one changes nothing" {
+    var run: Run = .{};
+    run.init();
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    run.plan(scopes.known, true, &.{});
+    run.refresher.outcome = .refused;
+    _ = run.reads.onFetched(reads.refreshTag(0), 100, 1, wall);
+    const forget = run.store.take(0);
+    try testing.expectEqual(@as(i64, 5), forget.forget.stored_at_us);
+    run.done(1);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.grant_refused)]);
+
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    run.plan(scopes.known, true, &.{});
+    run.refresher.outcome = .failed;
+    _ = run.reads.onFetched(reads.refreshTag(0), error.ConnectFailed, 1, wall);
+    try testing.expectEqual(@as(?reads.Job, null), run.store.jobs[0]);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.refresh_failed)]);
+    try testing.expectEqual(@as(u32, 2), run.refresher.released);
+    // Another component's pool result isn't taken.
+    try testing.expect(!run.reads.onFetched(0x1234, 100, 1, wall));
+    run.check();
+}
+
+test "character reads: a character gone mid-job ends it, and a token stored meanwhile wins" {
+    var run: Run = .{};
+    run.init();
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    // No row: not this person's character, or no token.
+    run.done(0);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.gone)]);
+
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    run.plan(scopes.known, true, &.{});
+    _ = run.reads.onFetched(reads.refreshTag(0), 100, 1, wall);
+    run.done(0);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.token_changed)]);
+    try testing.expectEqual(@as(?queue.Request, null), run.esi.last);
+
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    run.plan(scopes.known, true, &.{});
+    _ = run.reads.onFetched(reads.refreshTag(0), 100, 1, wall);
+    run.done(1);
+    run.reads.onAnswer(run.esi.reply(200, "{\"skills\":[],\"total_sp\":5}", null), 1, wall);
+    _ = run.store.take(0);
+    // The guard found no token or tick: nothing more is asked for.
+    run.done(0);
+    try testing.expectEqual(@as(u64, 2), run.reads.counts.ended[@backingInt(reads.Outcome.gone)]);
+    try testing.expectEqual(parts.Part.skills.routeOf(), run.esi.last.?.params.route);
+    run.check();
+}
+
+test "character reads: busy parts wait for the next tick, and an unchecked access token reads nothing" {
+    var run: Run = .{};
+    run.init();
+    run.store.busy = true;
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    try testing.expectEqual(@as(u32, 0), run.store.submitted);
+    run.store.busy = false;
+    run.reads.tick(2, wall);
+    run.refresher.busy = true;
+    run.plan(scopes.known, true, &.{});
+    try testing.expectEqual(@as(u32, 0), run.refresher.started);
+    run.refresher.busy = false;
+    run.reads.tick(3, wall);
+    try testing.expectEqual(@as(u32, 1), run.refresher.started);
+    run.refresher.access = "";
+    _ = run.reads.onFetched(reads.refreshTag(0), 100, 1, wall);
+    // The new refresh token is still stored.
+    _ = run.store.take(0).refreshed;
+    run.done(1);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.access_unverifiable)]);
+    try testing.expectEqual(@as(?queue.Request, null), run.esi.last);
+    run.check();
+}
+
+test "character reads: the waiting line holds 256 and refuses the next at once" {
+    const static = struct {
+        var run: Run = .{};
+    };
+    static.run.init();
+    for (0..reads.waiting_max) |index| {
+        try testing.expectEqual(reads.Requested.queued, try static.run.reads.request(@intCast(index + 1), user));
+    }
+    try testing.expectError(error.QueueFull, static.run.reads.request(reads.waiting_max + 1, user));
+    try testing.expectError(error.CharacterIdInvalid, static.run.reads.request(0, user));
+    static.run.reads.tick(1, wall);
+    try testing.expectEqual(reads.running_max, static.run.reads.running());
+    try testing.expectEqual(@as(u32, reads.running_max), static.run.store.submitted);
+    try testing.expectEqual(reads.Requested.queued, try static.run.reads.request(reads.waiting_max + 1, user));
+    static.run.check();
+}
