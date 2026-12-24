@@ -9,9 +9,9 @@
 //! Each page gets two runs: 64 kept-alive connections flat out give requests a second; then
 //! half that rate on a fixed clock gives p50, p99 and the slowest, counted from when each
 //! request was due. One more run holds 4,000 connections open at a low rate. After each run
-//! the server's memory and open files are read from /proc: memory grown by more than 2% in
-//! the run's second half, any failed request, or an open file still held once the load's
-//! connections are closed fails the run. So does a page three times worse than the baseline
+//! the server's memory and the connections it holds are read from /proc: memory grown by more
+//! than 2% in the run's second half, any failed request, or a connection still held once the
+//! load closed it fails the run. So does a page three times worse than the baseline
 //! (tools/speed_baseline.zon). The numbers are printed as a Markdown table and written as
 //! JSON. `long` runs the pages' mix at half its flat-out rate for as long as it is told,
 //! while the caller restarts Postgres and Valkey; each page must work again within 30
@@ -423,36 +423,6 @@ fn residentKib(pid: linux.pid_t) SpeedError!u64 {
     return kib;
 }
 
-/// The server's open files: the entries of /proc/<pid>/fd.
-fn openFiles(pid: linux.pid_t) SpeedError!u32 {
-    assert(pid > 0);
-    var path: [64]u8 = undefined;
-    const name = std.fmt.bufPrintSentinel(&path, "/proc/{d}/fd", .{pid}, 0) catch unreachable;
-    const rc = linux.open(name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
-    if (linux.errno(rc) != .SUCCESS) return error.ServerFailed;
-    const dir: linux.fd_t = @intCast(rc);
-    defer _ = linux.close(dir);
-    var count: u32 = 0;
-    var buffer: [16 * 1024]u8 align(8) = undefined;
-    var calls: u32 = 0;
-    // Bound: 16 KiB holds over 500 entries a call; the server has at most a few thousand.
-    while (calls < 1024) : (calls += 1) {
-        const got = linux.getdents64(dir, &buffer, buffer.len);
-        if (linux.errno(got) != .SUCCESS) return error.ServerFailed;
-        if (got == 0) break;
-        var at: usize = 0;
-        while (at < got) {
-            const entry: *align(1) const linux.dirent64 = @ptrCast(&buffer[at]);
-            // Every entry but . and .. is an open file.
-            if (buffer[at + @offsetOf(linux.dirent64, "name")] != '.') count += 1;
-            if (entry.reclen == 0) return error.ServerFailed;
-            at += entry.reclen;
-        }
-    }
-    assert(calls < 1024);
-    return count;
-}
-
 fn readFile(path: [*:0]const u8, buffer: []u8) SpeedError!u32 {
     assert(path[0] != 0);
     assert(buffer.len > 0);
@@ -474,110 +444,55 @@ fn readFile(path: [*:0]const u8, buffer: []u8) SpeedError!u32 {
     return error.SetupFailed; // Too large, or never ended.
 }
 
-/// The server's sockets for the load's connections: its open files that are sockets bound
-/// to the listening path in /proc/<pid>/net/unix, less the listening socket itself. The
-/// server's other files (its pools, its outgoing connections, its logs) come and go on
-/// their own, so only these show a connection the load ended that the server still holds.
-fn heldConnections(pid: linux.pid_t, socket_path: []const u8) SpeedError!u32 {
-    assert(pid > 0);
+/// The server's sockets for the load's connections: the unix sockets bound to the listening
+/// path, less the listening socket itself. A connection's socket on the server's side takes
+/// the path it was accepted on. The system's own table shows them to every user, while the
+/// server's /proc/<pid>/fd opens only for root, since the server clears PR_SET_DUMPABLE
+/// (src/tokens/root.zig). The server's other files (its pools, its outgoing connections, its
+/// logs) come and go on their own, so only these show a connection the load ended that the
+/// server still holds.
+fn heldConnections(socket_path: []const u8) SpeedError!u32 {
     assert(socket_path.len > 0 and socket_path[0] == '/');
-    const inodes = try socketInodes(pid, socket_path);
-    var path: [64]u8 = undefined;
-    const name = std.fmt.bufPrintSentinel(&path, "/proc/{d}/fd", .{pid}, 0) catch unreachable;
-    const rc = linux.open(name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
-    if (linux.errno(rc) != .SUCCESS) return error.ServerFailed;
-    const dir: linux.fd_t = @intCast(rc);
-    defer _ = linux.close(dir);
-    var held: u32 = 0;
-    var buffer: [16 * 1024]u8 align(8) = undefined;
-    var calls: u32 = 0;
-    // Bound: 16 KiB holds over 500 entries a call; the server has at most a few thousand.
-    while (calls < 1024) : (calls += 1) {
-        const got = linux.getdents64(dir, &buffer, buffer.len);
-        if (linux.errno(got) != .SUCCESS) return error.ServerFailed;
-        if (got == 0) break;
-        var at: usize = 0;
-        while (at < got) {
-            const entry: *align(1) const linux.dirent64 = @ptrCast(&buffer[at]);
-            if (entry.reclen == 0) return error.ServerFailed;
-            const entry_name: [*:0]const u8 = @ptrCast(&buffer[at + @offsetOf(linux.dirent64, "name")]);
-            if (entry_name[0] != '.' and isListed(inodes, socketInode(dir, entry_name))) held += 1;
-            at += entry.reclen;
-        }
-    }
-    assert(calls < 1024);
-    // The listening socket is bound to the path too, and always held.
-    if (held == 0) return error.ServerFailed;
-    return held - 1;
-}
-
-/// The inode of the socket an fd entry links to ("socket:[N]"), or 0 for any other file.
-fn socketInode(dir: linux.fd_t, entry: [*:0]const u8) u64 {
-    assert(dir >= 0);
-    assert(entry[0] != 0);
-    var target: [64]u8 = undefined;
-    const rc = linux.readlinkat(dir, entry, &target, target.len);
-    if (linux.errno(rc) != .SUCCESS) return 0; // Closed meanwhile.
-    const link = target[0..rc];
-    if (!std.mem.startsWith(u8, link, "socket:[") or !std.mem.endsWith(u8, link, "]")) return 0;
-    return std.fmt.parseInt(u64, link["socket:[".len .. link.len - 1], 10) catch 0;
-}
-
-fn isListed(inodes: []const u64, inode: u64) bool {
-    assert(inodes.len <= inodes_max);
-    if (inode == 0) return false;
-    for (inodes) |listed| {
-        if (listed == inode) return true;
-    }
-    return false;
-}
-
-/// The most sockets bound to the path. Reason: the held run's connections and the
-/// listening socket, with room.
-const inodes_max: u32 = 2 * load_type.connections_max;
-
-/// The inodes of the unix sockets bound to `socket_path`, from /proc/<pid>/net/unix: each
-/// line is "Num RefCount Protocol Flags Type St Inode Path".
-fn socketInodes(pid: linux.pid_t, socket_path: []const u8) SpeedError![]const u64 {
-    assert(pid > 0);
-    assert(socket_path.len > 0);
     const Static = struct {
         // Each line is under 200 bytes; the load's and the server's sockets fit.
         var text: [4 * 1024 * 1024]u8 = undefined;
-        var inodes: [inodes_max]u64 = undefined;
     };
-    var path: [64]u8 = undefined;
-    const name = std.fmt.bufPrintSentinel(&path, "/proc/{d}/net/unix", .{pid}, 0) catch unreachable;
-    const len = try readFile(name, &Static.text);
+    const len = try readFile("/proc/net/unix", &Static.text);
+    const bound = countBound(Static.text[0..len], socket_path) orelse return error.ServerFailed;
+    // The listening socket is bound to the path too, and always held.
+    if (bound == 0) return error.ServerFailed;
+    return bound - 1;
+}
+
+/// How many sockets `text` shows bound to `socket_path`, or null for a line that can't be
+/// read. Its lines are /proc/net/unix's: "Num RefCount Protocol Flags Type St Inode Path". A
+/// connection still waiting to be accepted has inode 0 and isn't the server's yet.
+fn countBound(text: []const u8, socket_path: []const u8) ?u32 {
+    assert(socket_path.len > 0);
     var count: u32 = 0;
-    var lines = std.mem.splitScalar(u8, Static.text[0..len], '\n');
-    var seen: u32 = 0;
+    var seen: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| : (seen += 1) {
-        if (seen > len) break; // Bound: no more lines than bytes.
+        assert(seen <= text.len); // Bound: no more lines than bytes.
         if (!std.mem.endsWith(u8, line, socket_path)) continue;
+        if (line.len == socket_path.len or line[line.len - socket_path.len - 1] != ' ') continue;
         var fields = std.mem.tokenizeScalar(u8, line, ' ');
-        var field: u32 = 0;
         // The inode is the seventh field.
-        while (field < 6) : (field += 1) _ = fields.next() orelse return error.ServerFailed;
-        const inode = std.fmt.parseInt(u64, fields.next() orelse return error.ServerFailed, 10) catch
-            return error.ServerFailed;
-        if (count == inodes_max) return error.ServerFailed;
-        Static.inodes[count] = inode;
-        count += 1;
+        for (0..6) |_| _ = fields.next() orelse return null;
+        const inode = std.fmt.parseInt(u64, fields.next() orelse return null, 10) catch return null;
+        if (inode != 0) count += 1;
     }
-    assert(count <= inodes_max);
-    return Static.inodes[0..count];
+    return count;
 }
 
 /// Waits up to 5 seconds for the server to let go of every connection the load closed;
 /// the number it still holds when it gave up otherwise.
-fn settledConnections(pid: linux.pid_t, socket_path: []const u8) SpeedError!u32 {
-    assert(pid > 0);
+fn settledConnections(socket_path: []const u8) SpeedError!u32 {
     assert(socket_path.len > 0);
     var tries: u32 = 0;
     var held: u32 = 0;
     while (tries < 50) : (tries += 1) {
-        held = try heldConnections(pid, socket_path);
+        held = try heldConnections(socket_path);
         if (held == 0) return 0;
         const pause: linux.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
         _ = linux.nanosleep(&pause, null);
@@ -588,7 +503,7 @@ fn settledConnections(pid: linux.pid_t, socket_path: []const u8) SpeedError!u32 
 // ---- Runs ---------------------------------------------------------------------------------
 
 /// One line of the report: a page's flat-out rate, its fixed-rate run's latencies, the
-/// failures in both, the server's memory and open files after, and why it failed, if it did.
+/// failures in both, the server's memory after, and why it failed, if it did.
 const Row = struct {
     name: []const u8 = "",
     requests_per_second: u32 = 0,
@@ -597,7 +512,6 @@ const Row = struct {
     slowest_us: u64 = 0,
     failed: u64 = 0,
     resident_kib: u64 = 0,
-    open_files: u32 = 0,
     problem: [192]u8 = @splat(0),
     problem_len: u32 = 0,
 
@@ -741,9 +655,8 @@ fn fill(context: *const Context, row: *Row, result: *const load_type.Result) Spe
             row.complain("memory grew from {d} to {d} KiB in the run's second half", .{ middle, row.resident_kib });
         }
     }
-    const held = try settledConnections(probe.pid, context.socket);
+    const held = try settledConnections(context.socket);
     if (held > 0) row.complain("the server still holds {d} connections after the load", .{held});
-    row.open_files = try openFiles(probe.pid);
 }
 
 /// Notes each page three times worse than the baseline, or missing from it.
@@ -857,16 +770,16 @@ fn report(setup: *const Setup, rows: []const Row, print_baseline: bool) SpeedErr
 fn table(out: *Out, rows: []const Row) SpeedError!void {
     assert(rows.len > 0);
     assert(out.len == 0);
-    try out.append("| Run | Requests/s | p50 ms | p99 ms | Slowest ms | Failed | Memory MiB | Open files | |\n");
-    try out.append("|---|--:|--:|--:|--:|--:|--:|--:|---|\n");
+    try out.append("| Run | Requests/s | p50 ms | p99 ms | Slowest ms | Failed | Memory MiB | |\n");
+    try out.append("|---|--:|--:|--:|--:|--:|--:|---|\n");
     for (rows) |*row| {
-        try out.print("| {s} | {d} | {d}.{d:0>3} | {d}.{d:0>3} | {d}.{d:0>3} | {d} | {d} | {d} | {s} |\n", .{
-            row.name,              row.requests_per_second,
-            row.p50_us / 1000,     row.p50_us % 1000,
-            row.p99_us / 1000,     row.p99_us % 1000,
-            row.slowest_us / 1000, row.slowest_us % 1000,
-            row.failed,            row.resident_kib / 1024,
-            row.open_files,        if (row.problem_len == 0) "ok" else "FAILED",
+        try out.print("| {s} | {d} | {d}.{d:0>3} | {d}.{d:0>3} | {d}.{d:0>3} | {d} | {d} | {s} |\n", .{
+            row.name,                                     row.requests_per_second,
+            row.p50_us / 1000,                            row.p50_us % 1000,
+            row.p99_us / 1000,                            row.p99_us % 1000,
+            row.slowest_us / 1000,                        row.slowest_us % 1000,
+            row.failed,                                   row.resident_kib / 1024,
+            if (row.problem_len == 0) "ok" else "FAILED",
         });
     }
 }
@@ -891,10 +804,9 @@ fn json(out: *Out, rows: []const Row) SpeedError!void {
     for (rows, 0..) |*row, index| {
         if (index > 0) try out.append(",");
         try out.print("{{\"name\":\"{s}\",\"requests_per_second\":{d},\"p50_us\":{d},\"p99_us\":{d}," ++
-            "\"slowest_us\":{d},\"failed\":{d},\"resident_kib\":{d},\"open_files\":{d},\"ok\":{}}}", .{
-            row.name,             row.requests_per_second, row.p50_us,       row.p99_us,
-            row.slowest_us,       row.failed,              row.resident_kib, row.open_files,
-            row.problem_len == 0,
+            "\"slowest_us\":{d},\"failed\":{d},\"resident_kib\":{d},\"ok\":{}}}", .{
+            row.name,       row.requests_per_second, row.p50_us,       row.p99_us,
+            row.slowest_us, row.failed,              row.resident_kib, row.problem_len == 0,
         });
     }
     try out.append("]}\n");
@@ -997,15 +909,15 @@ test "requests carry the session's cookie, and the form is one the account page 
 
 test "the table and the baseline show every row, and a failed one says so" {
     var rows: [2]Row = .{
-        .{ .name = "home", .requests_per_second = 3000, .p50_us = 1234, .p99_us = 56_789, .slowest_us = 100_000, .resident_kib = 20480, .open_files = 30 },
+        .{ .name = "home", .requests_per_second = 3000, .p50_us = 1234, .p99_us = 56_789, .slowest_us = 100_000, .resident_kib = 20480 },
         .{ .name = "account", .requests_per_second = 900, .p50_us = 5, .p99_us = 9 },
     };
     rows[1].complain("{d} failed", .{3});
     var out: Out = .{};
     try table(&out, &rows);
     const text = out.bytes[0..out.len];
-    try testing.expect(std.mem.find(u8, text, "| home | 3000 | 1.234 | 56.789 | 100.000 | 0 | 20 | 30 | ok |") != null);
-    try testing.expect(std.mem.find(u8, text, "| account | 900 | 0.005 | 0.009 | 0.000 | 0 | 0 | 0 | FAILED |") != null);
+    try testing.expect(std.mem.find(u8, text, "| home | 3000 | 1.234 | 56.789 | 100.000 | 0 | 20 | ok |") != null);
+    try testing.expect(std.mem.find(u8, text, "| account | 900 | 0.005 | 0.009 | 0.000 | 0 | 0 | FAILED |") != null);
     out.len = 0;
     try baselineText(&out, &rows);
     // What it prints parses as a baseline again.
@@ -1015,6 +927,21 @@ test "the table and the baseline show every row, and a failed one says so" {
     var scratch: [stats.baseline_scratch_size]u8 = undefined;
     const baseline = try stats.parseBaseline(source[0..out.len :0], &scratch);
     try testing.expectEqual(@as(u64, 56_789), stats.find(baseline, "home").?.p99_us);
+}
+
+test "the server's connections are the accepted sockets on its path" {
+    const path = "/tmp/w/app.sock";
+    const text = "Num       RefCount Protocol Flags    Type St Inode Path\n" ++
+        "0000000000000000: 00000002 00000000 00010000 0001 01  1001 " ++ path ++ "\n" ++
+        "0000000000000000: 00000003 00000000 00000000 0001 03  1002 " ++ path ++ "\n" ++
+        "0000000000000000: 00000003 00000000 00000000 0001 03  1003 " ++ path ++ "\n" ++
+        // Not accepted yet, a client's end, and another server whose path ends the same.
+        "0000000000000000: 00000002 00000000 00000000 0001 02     0 " ++ path ++ "\n" ++
+        "0000000000000000: 00000003 00000000 00000000 0001 03  1004\n" ++
+        "0000000000000000: 00000002 00000000 00010000 0001 01  1005 /other" ++ path ++ "\n";
+    try testing.expectEqual(@as(?u32, 3), countBound(text, path));
+    try testing.expectEqual(@as(?u32, 0), countBound(text, "/tmp/none.sock"));
+    try testing.expectEqual(@as(?u32, null), countBound("0: 2 0 1 1 1 x " ++ path ++ "\n", path));
 }
 
 test "a page missing from the baseline, or three times worse, fails its row" {
