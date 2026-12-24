@@ -10,6 +10,7 @@ const http_request = @import("http_request.zig");
 const http_response = @import("http_response.zig");
 const login_type = @import("login.zig");
 const world_type = @import("login_world.zig");
+const features = @import("../users/features.zig");
 const keys = @import("../sso/keys.zig");
 const authorize = @import("../sso/authorize.zig");
 const scopes = @import("../sso/scopes.zig");
@@ -572,6 +573,8 @@ pub fn body(f: *const Fixture) []const u8 {
 }
 
 const logged_in_line = "<p>Logged in as <strong>" ++ world_type.character_name ++ "</strong>.</p>\n";
+/// The home page's setup line for a pilot with nothing set up and email off.
+const setup_none_line = "<p><a href=\"/account\">Setup: 0 of 3 done</a></p>\n";
 pub const logout_form = "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Log out</button></form>\n";
 const login_line = "<p><a href=\"/login\">Log in with EVE Online</a></p>\n";
 
@@ -591,7 +594,8 @@ test "login: the page offers the login button with no session, and names the cha
     var buffer: [256]u8 = undefined;
     const page = try std.fmt.bufPrint(&buffer, "GET /?x=1 HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{line});
     try testing.expectEqual(http_response.Status.ok, try f.ask(2, page));
-    try testing.expect(std.mem.find(u8, body(&f), logged_in_line ++ logout_form) != null);
+    // Nothing is set up yet: the setup line sits between the name and the logout button.
+    try testing.expect(std.mem.find(u8, body(&f), logged_in_line ++ setup_none_line ++ logout_form) != null);
     try testing.expect(std.mem.find(u8, body(&f), login_line) == null);
     try testing.expect(std.mem.endsWith(u8, body(&f), "</body>\n</html>\n"));
     try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
@@ -604,6 +608,46 @@ test "login: the page offers the login button with no session, and names the cha
     try testing.expectEqual(@as(usize, 0), body(&f).len);
     try testing.expectEqualStrings(length, f.field("Content-Length: ").?);
     try testing.expectEqual(@as(u64, 3), f.login.counts.pages);
+    try testing.expectEqual(@as(u32, 0), f.login.activeCount());
+}
+
+test "login: the home page counts the setup, leaves the line out once all is done, and without it on a failed read" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    try testing.expectEqual(http_response.Status.found, try f.logIn(0, "c"));
+    var cookie: [128]u8 = undefined;
+    const line = try sessionCookie(&f, &cookie);
+    var buffer: [256]u8 = undefined;
+    const page = try std.fmt.bufPrint(&buffer, "GET / HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{line});
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, page));
+    try testing.expect(std.mem.find(u8, body(&f), setup_none_line) != null);
+    // Two of four: the timezone and a ticked feature its one character lacks.
+    const store = &f.world.users;
+    const user = store.characterRow(world_type.character_id).?.user;
+    const row = store.userRow(user).?;
+    @memcpy(row.timezone[0..3], "UTC");
+    row.timezone_len = 3;
+    row.features = @as(i64, 1) << features.all[0].id;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, page));
+    try testing.expect(std.mem.find(u8, body(&f), "<p><a href=\"/account\">Setup: 2 of 4 done</a></p>\n") != null);
+    // All done: no line.
+    @memcpy(row.availability[0..11], "d 1800-2300");
+    row.availability_len = 11;
+    if (store.tokenRow(world_type.character_id) == null) store.plantToken(world_type.character_id);
+    store.tokenRow(world_type.character_id).?.scopes = @intCast(features.all[0].scopes);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(3, page));
+    try testing.expect(std.mem.find(u8, body(&f), "Setup: ") == null);
+    try testing.expect(std.mem.find(u8, body(&f), logged_in_line ++ logout_form) != null);
+    // A read Postgres refuses leaves the line out, not the page.
+    row.timezone_len = null;
+    store.refuse_setup = true;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, page));
+    try testing.expect(std.mem.find(u8, body(&f), "Setup: ") == null);
+    try testing.expect(std.mem.find(u8, body(&f), logged_in_line) != null);
+    try testing.expectEqual(@as(u64, 1), f.login.counts.setups_dropped);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, page));
+    try testing.expect(std.mem.find(u8, body(&f), "<p><a href=\"/account\">Setup: 3 of 4 done</a></p>\n") != null);
     try testing.expectEqual(@as(u32, 0), f.login.activeCount());
 }
 

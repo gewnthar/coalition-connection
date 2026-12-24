@@ -78,6 +78,7 @@ const privacy_path = contact_page.privacy_path;
 const exchange_head = token_endpoint.head;
 const exchange_fields = token_endpoint.fields;
 const login = @import("login.zig");
+const login_setup = @import("login_setup.zig");
 
 const Answer = login.Answer;
 const Wait = login.Wait;
@@ -325,9 +326,10 @@ pub fn startLogout(self: anytype, index: u32, request: *const http_request.Reque
 }
 
 /// The page for the session the lookup found; with none, or a stored value that
-/// can't be a session, the page without one, clearing the cookie. When the config
-/// names first admins, the user's characters are read first, so the page links the
-/// admin space only for a person who may open it.
+/// can't be a session, the page without one, clearing the cookie. With a session, the
+/// setup checklist is read first (login_setup.zig); then, when the config names first
+/// admins, the user's characters, so the page links the admin space only for a person
+/// who may open it.
 pub fn onLookup(self: anytype, index: u32, result: commands.Result, now: u64) void {
     const wait = &self.waits[index];
     assert(wait.step == .looking_up and wait.tag == 0);
@@ -344,9 +346,8 @@ pub fn onLookup(self: anytype, index: u32, result: commands.Result, now: u64) vo
     @memcpy(wait.name[0..name.len], name);
     wait.name_len = holder.name_len;
     assert(!wait.clear_session and wait.name_len > 0);
-    if (self.settings.first_admins.count == 0) return self.finish(index, .page);
     wait.user = holder.user;
-    self.startListing(index, now);
+    login_setup.submitSetup(self, index, now);
 }
 
 pub fn claimAnswer(err: login_wait.ClaimError) Answer {
@@ -573,8 +574,14 @@ pub fn page(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     }
     const name: ?[]const u8 = if (wait.name_len > 0) wait.name[0..wait.name_len] else null;
     const admin_link = name != null and admin.mayEnter(wait.permissions);
+    // The setup line only while something is missing, and only with a session.
+    assert(wait.setup_done <= wait.setup_total);
+    const missing: ?Setup = if (name != null and wait.setup_done < wait.setup_total)
+        .{ .done = wait.setup_done, .total = wait.setup_total }
+    else
+        null;
     // The page's fixed parts and the longest name, escaped, fit (`page_size_max`).
-    const written = renderPage(&self.page_buffer, name, admin_link) catch unreachable;
+    const written = renderPage(&self.page_buffer, name, missing, admin_link) catch unreachable;
     assert(written.len > 0 and written.ptr == &self.page_buffer);
     return written;
 }
@@ -624,8 +631,8 @@ const page_logged_out = html.markup(
     \\
 );
 const page_name_start = html.markup("<p>Logged in as <strong>");
-const page_name_end = html.markup(
-    \\</strong>.</p>
+const page_name_end = html.markup("</strong>.</p>\n");
+const page_links = html.markup(
     \\<form method="post" action="/logout"><button type="submit">Log out</button></form>
     \\<p><a href="/characters">Your characters</a></p>
     \\<p><a href="/my-characters">My characters: skills, places, ships and wallets</a></p>
@@ -633,6 +640,11 @@ const page_name_end = html.markup(
     \\<p><a href="/groups">Your groups</a></p>
     \\
 );
+const page_setup_start = html.markup("<p><a href=\"/account\">Setup: ");
+const page_setup_of = html.markup(" of ");
+const page_setup_end = html.markup(" done</a></p>\n");
+/// Digits of the setup line's counts at their longest.
+const setup_digits_max: u32 = 3;
 const page_admin_link = html.markup(
     \\<p><a href="/admin/">Admin</a></p>
     \\
@@ -645,26 +657,42 @@ const page_end = html.markup(
 /// The longest page: its fixed parts with the logged-in lines, and the longest name with
 /// every byte escaped at its longest.
 pub const page_size_max: u32 = page_start.trusted_bytes.len + page_name_start.trusted_bytes.len +
-    session.name_size_max * html.render.escape_expansion_max + page_name_end.trusted_bytes.len +
-    page_admin_link.trusted_bytes.len + page_end.trusted_bytes.len;
+    session.name_size_max * html.render.escape_expansion_max + page_name_end.trusted_bytes.len + page_links.trusted_bytes.len +
+    page_setup_start.trusted_bytes.len + page_setup_of.trusted_bytes.len + page_setup_end.trusted_bytes.len +
+    2 * setup_digits_max + page_admin_link.trusted_bytes.len + page_end.trusted_bytes.len;
+
+/// The home page's setup line: items done of those in all, while some are missing.
+pub const Setup = struct { done: u8, total: u8 };
 
 comptime {
-    assert(page_logged_out.trusted_bytes.len <= page_name_start.trusted_bytes.len + page_name_end.trusted_bytes.len);
+    assert(page_logged_out.trusted_bytes.len <= page_name_start.trusted_bytes.len + page_name_end.trusted_bytes.len +
+        page_links.trusted_bytes.len);
     // The page and its head fit one response buffer.
     assert(page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
 }
 
-/// Writes the page into `buffer`: who `name` is, escaped, with the logout button and, when
-/// `admin_link`, a link to the admin space; or with no name the login button.
-fn renderPage(buffer: *[page_size_max]u8, name: ?[]const u8, admin_link: bool) html.render.Error![]const u8 {
+/// Writes the page into `buffer`: who `name` is, escaped, with the logout button, the setup
+/// line when `setup` says something is missing and, when `admin_link`, a link to the admin
+/// space; or with no name the login button.
+fn renderPage(buffer: *[page_size_max]u8, name: ?[]const u8, setup: ?Setup, admin_link: bool) html.render.Error![]const u8 {
     assert(name == null or (name.?.len > 0 and name.?.len <= session.name_size_max));
     assert(!admin_link or name != null);
+    assert(setup == null or (name != null and setup.?.done < setup.?.total));
     var writer: html.Writer = .init(buffer);
     try writer.raw(page_start);
     if (name) |text| {
         try writer.raw(page_name_start);
         try writer.text(text);
         try writer.raw(page_name_end);
+        if (setup) |counts| {
+            var digits: [setup_digits_max]u8 = undefined;
+            try writer.raw(page_setup_start);
+            try writer.text(std.fmt.bufPrint(&digits, "{d}", .{counts.done}) catch unreachable);
+            try writer.raw(page_setup_of);
+            try writer.text(std.fmt.bufPrint(&digits, "{d}", .{counts.total}) catch unreachable);
+            try writer.raw(page_setup_end);
+        }
+        try writer.raw(page_links);
         if (admin_link) try writer.raw(page_admin_link);
     } else {
         try writer.raw(page_logged_out);

@@ -125,6 +125,8 @@ const page_size_max = login_callback.page_size_max;
 const Choice = login_characters.Choice;
 const characters_page_size_max = login_characters.characters_page_size_max;
 const ContactHeld = login_contact.ContactHeld;
+const login_setup = @import("login_setup.zig");
+const SetupHeld = login_setup.SetupHeld;
 const GroupHeld = login_groups.GroupHeld;
 const MineHeld = login_my_characters.MineHeld;
 pub const ReadsHook = login_my_characters.ReadsHook;
@@ -144,6 +146,7 @@ pub const views_max = constants.admin_views_max;
 pub const groupings_max = constants.login_groups_max;
 pub const mines_max = constants.login_mines_max;
 pub const contacts_max = constants.login_contacts_max;
+pub const setups_max = constants.login_setups_max;
 /// How long a link job may run on its connection: every statement it may send, each
 /// within the query timeout, capped at the longest deadline the driver takes for one job.
 /// Only a job of six or seven statements, each near its own timeout, can reach the cap;
@@ -307,6 +310,8 @@ pub const Step = enum(u8) {
     contacting,
     /// `/my-characters`: its read in Postgres.
     mining,
+    /// `/` and `/account`: the setup checklist's read in Postgres.
+    checking,
     /// The answer is set; the server writes it, then releases the wait.
     answered,
 };
@@ -441,6 +446,13 @@ pub const Wait = struct {
     grouping: ?u8 = null,
     /// The account page: the contact slot it holds once its read ended, until released.
     contact_slot: ?u8 = null,
+    /// The account page: the setup checklist's slot it holds once its read ended, until
+    /// released.
+    setup_slot: ?u8 = null,
+    /// The home page: the setup checklist's items done and in all; 0 in all when it
+    /// couldn't be read.
+    setup_done: u8 = 0,
+    setup_total: u8 = 0,
     /// A contact email form: the address it sets, once read.
     contact_address: contact_type.Address = .{},
     /// A confirmation, and the page its link opens: the token, once read.
@@ -554,6 +566,8 @@ pub const Counts = struct {
     privacies: u64 = 0,
     /// Home pages sent without their admin link: the user's characters couldn't be read.
     admin_links_dropped: u64 = 0,
+    /// Home pages sent without their setup line: the checklist couldn't be read.
+    setups_dropped: u64 = 0,
     sessions: u64 = 0,
     refused: u64 = 0,
     unavailable: u64 = 0,
@@ -590,6 +604,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         groupings: []GroupHeld,
         mines: []MineHeld,
         contacts: []ContactHeld,
+        setups: []SetupHeld,
         /// The characters page, and the account page, written by `response`: valid until its next call.
         characters_buffer: []u8,
         /// The Postgres driver, once `attachStorage` ran.
@@ -662,6 +677,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             errdefer gpa.free(mines);
             const contacts = try gpa.alloc(ContactHeld, contacts_max);
             errdefer gpa.free(contacts);
+            const setups = try gpa.alloc(SetupHeld, setups_max);
+            errdefer gpa.free(setups);
             const characters_buffer = try gpa.alloc(u8, pages_buffer_size);
             errdefer gpa.free(characters_buffer);
             const sent = try gpa.alloc(Sent, driver_type.commands_max);
@@ -677,6 +694,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             @memset(groupings, .{});
             @memset(mines, .{});
             @memset(contacts, .{});
+            @memset(setups, .{});
             // Zeroed, so a buffer never used holds nothing either.
             for (exchanges) |*exchange| exchange.* = .{};
             var result: Self = .{
@@ -697,6 +715,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .groupings = groupings,
                 .mines = mines,
                 .contacts = contacts,
+                .setups = setups,
                 .characters_buffer = characters_buffer,
                 .sent = sent,
                 .answered = answered,
@@ -731,10 +750,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.groupings) |*held| assert(held.free());
             for (self.mines) |*held| assert(held.free());
             for (self.contacts) |*held| assert(held.free());
+            for (self.setups) |*held| assert(held.free());
             gpa.free(self.answered);
             gpa.free(self.sent);
             gpa.free(self.characters_buffer);
             gpa.free(self.contacts);
+            gpa.free(self.setups);
             gpa.free(self.groupings);
             gpa.free(self.mines);
             gpa.free(self.views);
@@ -804,6 +825,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.contacts) |held| {
                 if (held.tag == tag) return held.ended == null;
             }
+            for (self.setups) |held| {
+                if (held.tag == tag) return held.ended == null;
+            }
             return false;
         }
 
@@ -847,6 +871,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 return;
             }
             for (self.contacts) |*held| {
+                if (held.tag != done.tag) continue;
+                assert(held.ended == null);
+                held.ended = done.result;
+                return;
+            }
+            for (self.setups) |*held| {
                 if (held.tag != done.tag) continue;
                 assert(held.ended == null);
                 held.ended = done.result;
@@ -1083,6 +1113,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.contacts, 0..) |*held, slot| {
                 if (held.ended != null) login_contact.onContacted(self, slot, now);
             }
+            for (self.setups, 0..) |*held, slot| {
+                if (held.ended != null) login_setup.onSetup(self, slot, now);
+            }
             // Strings in the driver's results stay valid until its next tick.
             var taken: u32 = 0;
             while (self.driver.nextDone()) |done| : (taken += 1) {
@@ -1211,7 +1244,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     _ = session.loggedOut(result) catch return self.finish(index, .unavailable);
                     self.finish(index, .redirect_out);
                 },
-                .free, .exchanging, .linking, .listing, .choosing, .accounting, .auditing, .viewing, .grouping, .contacting, .mining, .answered => unreachable, // `waitOf` and the asserts above.
+                .free, .exchanging, .linking, .listing, .choosing, .accounting, .auditing, .viewing, .grouping, .contacting, .mining, .checking, .answered => unreachable, // `waitOf` and the asserts above.
             }
         }
 
@@ -1275,7 +1308,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         /// the admin space, or the home page's admin link.
         pub fn startListing(self: *Self, index: u32, now: u64) void {
             const wait = &self.waits[index];
-            assert(wait.step == .looking_up and wait.tag == 0);
+            // The home page reads its setup checklist first.
+            assert(wait.step == .looking_up or (wait.step == .checking and wait.route == .home));
+            assert(wait.tag == 0);
             assert(wait.user != 0);
             const storage = self.storage orelse return self.failList(index);
             if (storage.stopping) return self.failList(index);
@@ -1469,6 +1504,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.grouping == null or wait.answer == .groups_page);
             assert(wait.mine == null or wait.answer == .mine_page);
             assert(wait.contact_slot == null or wait.answer == .account_page);
+            // A contact read that failed after the checklist was read still frees its slot.
+            assert(wait.setup_slot == null or wait.route == .account);
             // The page just written held an address or a token: it goes with its wait.
             if (self.secret_len > 0) {
                 std.crypto.secureZero(u8, self.characters_buffer[0..self.secret_len]);
@@ -1498,6 +1535,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 assert(self.mines[slot].owned);
                 self.mines[slot].owned = false;
                 login_my_characters.freeMine(self, slot);
+            }
+            if (wait.setup_slot) |slot| {
+                assert(self.setups[slot].owned);
+                self.setups[slot].owned = false;
+                login_setup.freeSetup(self, slot);
             }
             std.crypto.secureZero(u8, std.mem.asBytes(wait));
             wait.* = .{};
@@ -1536,6 +1578,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.groupings) |held| if (held.tag != null) return false;
             for (self.mines) |*held| if (held.tag != null) return false;
             for (self.contacts) |held| if (held.tag != null) return false;
+            for (self.setups) |held| if (held.tag != null) return false;
             // A signing key fetch still out writes into the cache's buffer.
             if (self.cache.fetching) return false;
             return self.driver.finished();

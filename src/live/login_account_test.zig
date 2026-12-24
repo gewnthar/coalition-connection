@@ -302,3 +302,35 @@ test "login: an account wait abandoned with its job out drops the job's end, and
 }
 
 // ---- The admin space -----------------------------------------------------------------------
+
+fn setupsFree(f: *const Fixture) bool {
+    for (f.login.setups) |*held| if (!held.free()) return false;
+    return true;
+}
+
+test "login: the account page opens with the setup checklist, and a refused read answers 503 with every slot free" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, account_text));
+    const page = body(&f);
+    const setup_at = std.mem.find(u8, page, "<h2>Setup</h2>\n<p>None of this is required").?;
+    try testing.expect(setup_at < std.mem.find(u8, page, "<h2>Saved</h2>").?);
+    try testing.expect(std.mem.find(u8, page, "<li>Not yet: <a href=\"#timezone\">set your timezone</a>.</li>") != null);
+    try testing.expect(std.mem.find(u8, page, "<li>Not yet: <a href=\"#play\">say when you usually play</a>.</li>") != null);
+    try testing.expect(std.mem.find(u8, page, "<fieldset id=\"play\">") != null);
+    // Email is off in this config: no email line.
+    try testing.expect(std.mem.find(u8, page, "contact email") == null);
+    try testing.expect(setupsFree(&f));
+    // A ticked feature that the one character lacks names it.
+    f.world.users.userRow(user).?.features = @as(i64, 1) << 1;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, account_text));
+    try testing.expect(std.mem.find(u8, body(&f), "<li>Done: you ticked a feature for the app to read.</li>") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "<li>Not yet: My characters: 0 of 1 characters have it. <a href=\"/characters\">Grant it</a> to Ann Bee.</li>") != null);
+    try testing.expect(setupsFree(&f));
+    f.world.users.refuse_setup = true;
+    try testing.expectEqual(http_response.Status.service_unavailable, try f.ask(0, account_text));
+    try testing.expect(setupsFree(&f) and accountsFree(&f));
+    try testing.expectEqual(@as(u32, 0), f.login.activeCount());
+}

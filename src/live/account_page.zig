@@ -33,6 +33,9 @@ const form = @import("form.zig");
 const leave_form = @import("leave_form.zig");
 const leave = @import("../users/leave.zig");
 const contact_page = @import("contact_page.zig");
+const setup = @import("../users/setup.zig");
+const features = @import("../users/features.zig");
+const setup_section = @import("setup_section.zig");
 
 const Settings = account.Settings;
 const Availability = account.Availability;
@@ -219,6 +222,9 @@ const page_start = html.markup(
     \\</head>
     \\<body>
     \\<h1>Your account</h1>
+    \\
+);
+const saved_start = html.markup(
     \\<h2>Saved</h2>
     \\<p>Timezone: <strong>
 );
@@ -261,7 +267,7 @@ const selected = html.markup(" selected");
 const checked = html.markup(" checked");
 const play_start = html.markup(
     \\</select></p>
-    \\<fieldset>
+    \\<fieldset id="play">
     \\<legend>When you usually play</legend>
     \\<p>Times are in your timezone. A window that ends before it starts runs past midnight into the next day. For a whole day, enter 00:00 to 23:59, the longest window kept: it leaves out the last minute.</p>
     \\<p><label><input type="radio" name="mode" value="none"
@@ -366,7 +372,8 @@ const day_rows_size_max: u32 = sized: {
 
 /// The longest page: every fixed part, the longest zone named in the saved section, the
 /// longer availability, the week's table full, and the form with every value at its longest.
-pub const page_size_max: u32 = page_start.trusted_bytes.len + account.timezone_size_max +
+pub const page_size_max: u32 = page_start.trusted_bytes.len + setup_section.section_size_max +
+    saved_start.trusted_bytes.len + account.timezone_size_max +
     saved_play.trusted_bytes.len + saved_weekday.trusted_bytes.len + days_per_week * saved_day_size_max +
     saved_weekday_end.trusted_bytes.len + week_start.trusted_bytes.len + week_table.trusted_bytes.len +
     days_per_week * week_row_size_max + week_end.trusted_bytes.len + form_start.trusted_bytes.len +
@@ -397,9 +404,12 @@ comptime {
 /// Writes the page into `buffer`, which holds `page_size_max` bytes: `settings` as saved,
 /// this week in EVE time as of Unix second `now`, the form holding `settings`, and the
 /// leave of absence, `set` or none, with its own form, and the contact email's section when
-/// email is on (`contact` not null).
+/// email is on (`contact` not null), all below the setup checklist, whose email line is
+/// shown only when `email_on`.
 pub fn render(
     buffer: []u8,
+    checklist: *const setup.Checklist,
+    email_on: bool,
     settings: *const Settings,
     set: ?*const leave.Leave,
     contact: ?*const contact_page.View,
@@ -407,8 +417,12 @@ pub fn render(
 ) html.render.Error![]const u8 {
     assert(buffer.len >= page_size_max);
     assert(settings.timezone.len <= account.timezone_size_max);
+    // The checklist's email line goes with the email section.
+    assert(contact == null or email_on);
     var writer: html.Writer = .init(buffer[0..page_size_max]);
     try writer.raw(page_start);
+    try setup_section.render(&writer, checklist, email_on);
+    try writer.raw(saved_start);
     try renderSaved(&writer, settings);
     try writer.raw(week_start);
     try renderWeek(&writer, settings, now);
@@ -736,14 +750,14 @@ test "account page: a window the clocks skip says so in the week's table" {
         .timezone = try account.parseTimezone("Europe/London"),
         .availability = .{ .every_day = testWindow(60 + 10, 60 + 50) },
     };
-    const page = try render(&buffer, &skipped, null, null, 1_774_785_600);
+    const page = try render(&buffer, &.{}, false, &skipped, null, null, 1_774_785_600);
     try testing.expect(std.mem.find(u8, page, "<tr><th>Sunday 2026-03-29</th><td>01:10 to 01:50</td><td>Not this week: the clocks skip it</td></tr>") != null);
     try testing.expect(std.mem.find(u8, page, "<tr><th>Monday 2026-03-30</th><td>01:10 to 01:50</td><td>Mon 2026-03-30 00:10 to Mon 2026-03-30 00:50</td></tr>") != null);
 }
 
 /// A rendered page in a buffer of `page_size_max`.
 fn renderTest(buffer: *[page_size_max]u8, settings: *const Settings, now: i64) ![]const u8 {
-    const page = try render(buffer, settings, null, null, now);
+    const page = try render(buffer, &.{}, false, settings, null, null, now);
     try testing.expect(std.mem.startsWith(u8, page, "<!doctype html>"));
     try testing.expect(std.mem.find(u8, page, "<p>You have no leave set.</p>") != null);
     return page;
@@ -820,8 +834,19 @@ test "account page: the longest page fits its bound" {
     // Both contact addresses at their longest, every byte escaped.
     const ampersands: [254]u8 = @splat('&');
     const contact: contact_page.View = .{ .confirmed = &ampersands, .pending = &ampersands, .pending_ends = 1_773_230_400, .removable = true, .choices = .{ .leadership = true, .alerts = true } };
-    const page = try render(&buffer, &longest, &set, &contact, 1_773_230_400);
+    // Every feature ticked and lacked by 256 characters, ten named with every byte escaped.
+    var checklist: setup.Checklist = .{ .ticked = features.known, .characters = 256 };
+    for (&checklist.counts) |*count| {
+        count.* = .{ .without = 256, .shown = setup.names_shown_max };
+        for (&count.names) |*name| {
+            @memset(&name.bytes, '\'');
+            name.len = @intCast(name.bytes.len);
+        }
+    }
+    const page = try render(&buffer, &checklist, true, &longest, &set, &contact, 1_773_230_400);
     try testing.expect(page.len <= page_size_max);
+    try testing.expectEqual(@as(usize, features.all.len * setup.names_shown_max * 64), std.mem.count(u8, page, "&#39;"));
+    try testing.expect(std.mem.find(u8, page, " and 246 more.</li>") != null);
     try testing.expectEqual(@as(usize, leave.note_size_max), std.mem.count(u8, page, "&quot;"));
     try testing.expectEqual(@as(usize, 2 * 254), std.mem.count(u8, page, "&amp;"));
     try testing.expect(std.mem.find(u8, page, "<a href=\"/privacy\">") != null);
