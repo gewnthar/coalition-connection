@@ -65,7 +65,7 @@ jobs:
 
       # An ask raced against a join, an add and an approval, in both orders, on the
       # Postgres the app runs on: one row is left each time. Then the inventory reads and
-      # page, through their own statements.
+      # page, and the alerts, through their own statements.
       - name: Group statements race on a real Postgres
         run: |
           set -euo pipefail
@@ -87,6 +87,11 @@ jobs:
           docker exec groups-race createdb -h 127.0.0.1 -U postgres --template=template0 --locale=C.UTF-8 inventory
           PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d inventory" \
             sh tools/inventory_check.sh "$RUNNER_TEMP/groups.sql"
+          # The alerts statements, in a database of their own.
+          shellcheck tools/alerts_check.sh
+          docker exec groups-race createdb -h 127.0.0.1 -U postgres alerts
+          PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d alerts" \
+            sh tools/alerts_check.sh "$RUNNER_TEMP/groups.sql"
 
       - name: The app's image starts as its unit runs it, on epoll under the default seccomp
         run: |
@@ -216,9 +221,9 @@ jobs:
       - name: zig ast-check on every tracked .zig and .zon file
         run: |
           set -euo pipefail
-          # The repository holds a few dozen such files; far more means something like a
+          # The repository holds a few hundred such files; far more means something like a
           # vendored tree was committed by mistake, which this job shouldn't read through.
-          files_max=256
+          files_max=512
           git ls-files -z -- '*.zig' '*.zon' > "$RUNNER_TEMP/files"
           count=$(tr -cd '\0' < "$RUNNER_TEMP/files" | wc -c)
           if [ "$count" -eq 0 ] || [ "$count" -gt "$files_max" ]; then

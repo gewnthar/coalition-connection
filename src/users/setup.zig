@@ -50,11 +50,17 @@ pub const ReadSetup = query.Statement(std.fmt.comptimePrint(
     "SELECT u.timezone, u.availability IS NOT NULL, " ++
         "EXISTS (SELECT 1 FROM contact_addresses a WHERE a.user_id = u.id AND a.confirmed_version IS NOT NULL), " ++
         "(SELECT coalesce(bit_or(1::int8 << f.feature), 0) FROM user_features f WHERE f.user_id = u.id), " ++
-        "c.name, coalesce(t.scopes, 0) " ++
+        "c.name, coalesce(t.scopes, 0), " ++
+        std.fmt.comptimePrint("(SELECT count(*) FROM (SELECT 1 FROM alerts a WHERE a.user_id = $1 AND a.id > " ++
+            "(SELECT s.alerts_seen_id FROM users s WHERE s.id = $1) LIMIT {d}) n) ", .{@as(u32, alerts_new_max) + 1}) ++
         "FROM users u LEFT JOIN characters c ON c.user_id = u.id LEFT JOIN esi_tokens t ON t.character_id = c.character_id " ++
         "WHERE u.id = $1 ORDER BY c.name COLLATE \"C\", c.character_id LIMIT {d}",
     .{characters_per_user_max + 1},
-), &.{.int8}, &.{ .text, .bool, .bool, .int8, .text, .int8 });
+), &.{.int8}, &.{ .text, .bool, .bool, .int8, .text, .int8, .int8 });
+
+/// New alerts the home page counts; past it, it says "more than". The read counts one more,
+/// once for the person rather than for each of their characters.
+pub const alerts_new_max: u8 = 100;
 
 /// A character's name, as read.
 pub const Name = struct {
@@ -93,6 +99,8 @@ pub const Checklist = struct {
     /// The ticked features.
     ticked: features.Set = 0,
     characters: u16 = 0,
+    /// Alerts newer than the person's read mark, at most `alerts_new_max` + 1 (more than it).
+    alerts_new: u8 = 0,
     /// By index into `features.all`; only ticked ones are counted.
     counts: [features.all.len]FeatureCount = @splat(.{}),
 
@@ -269,14 +277,18 @@ pub const Job = struct {
         const play_set = try decodeFlag(fields[1]);
         const email_confirmed = try decodeFlag(fields[2]);
         const ticked = try users.decodeFeatures(fields[3]);
+        const new_bytes = fields[6] orelse return error.SetupRowInvalid;
+        const alerts_new = query.decodeInt(i64, new_bytes) catch return error.SetupRowInvalid;
+        if (alerts_new < 0 or alerts_new > @as(i64, alerts_new_max) + 1) return error.SetupRowInvalid;
         const list = &self.checklist;
         if (self.rows == 0) {
             list.timezone_set = timezone_set;
             list.play_set = play_set;
             list.email_confirmed = email_confirmed;
             list.ticked = ticked;
+            list.alerts_new = @intCast(alerts_new);
         } else if (list.timezone_set != timezone_set or list.play_set != play_set or
-            list.email_confirmed != email_confirmed or list.ticked != ticked)
+            list.email_confirmed != email_confirmed or list.ticked != ticked or list.alerts_new != alerts_new)
         {
             return error.SetupRowInvalid;
         }
@@ -494,7 +506,10 @@ fn testFields(
     name: ?[]const u8,
     held: *const [8]u8,
 ) [ReadSetup.column_types.len]?[]const u8 {
-    return .{ flags.zone, &flags.bits[0], &flags.bits[1], set, name, held };
+    const none_new = struct {
+        const bytes: [8]u8 = @splat(0);
+    };
+    return .{ flags.zone, &flags.bits[0], &flags.bits[1], set, name, held, &none_new.bytes };
 }
 
 /// A row's timezone and its two flags.

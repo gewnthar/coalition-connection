@@ -1093,6 +1093,9 @@ test {
     _ = @import("login_inventory.zig");
     _ = @import("login_inventory_test.zig");
     _ = @import("inventory_page.zig");
+    _ = @import("login_notifications.zig");
+    _ = @import("login_notifications_test.zig");
+    _ = @import("notifications_page.zig");
     _ = @import("login_contact_test.zig");
     _ = @import("login_choices_test.zig");
 }

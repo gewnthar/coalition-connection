@@ -43,6 +43,9 @@ const plain = blk: {
     const t = app.tokens.store;
     const m = app.mail.queue;
     break :blk [_]Entry{
+        entry("src/alerts/watch.zig Claim", "alerts.watch.Claim", app.alerts.watch.Claim),
+        entry("src/alerts/watch.zig SetChoices", "alerts.watch.SetChoices", app.alerts.watch.SetChoices),
+        entry("src/alerts/watch.zig MarkSeen", "alerts.watch.MarkSeen", app.alerts.watch.MarkSeen),
         entry("src/admin/availability.zig ListAvailability", "admin.availability.ListAvailability", a.availability.ListAvailability),
         entry("src/admin/checkin.zig Candidates", "admin.checkin.Candidates", a.checkin.Candidates),
         entry("src/admin/checkin.zig Queue", "admin.checkin.Queue", a.checkin.Queue),
@@ -125,6 +128,7 @@ const plain = blk: {
         entry("src/users/my_characters.zig Detail", "users.my_characters.Detail", u.my_characters.Detail),
         entry("src/users/inventory.zig WhoList", "users.inventory.WhoList", u.inventory.WhoList),
         entry("src/users/inventory.zig Rows", "users.inventory.Rows", u.inventory.Rows),
+        entry("src/users/notifications.zig Read", "users.notifications.Read", u.notifications.Read),
         entry("src/users/root.zig Find", "users.Find", u.Find),
         entry("src/users/root.zig CreateUser", "users.CreateUser", u.CreateUser),
         entry("src/users/root.zig LinkAlt", "users.LinkAlt", u.LinkAlt),

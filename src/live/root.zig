@@ -53,6 +53,8 @@ pub const group_list = @import("group_list.zig");
 pub const groups_page = @import("groups_page.zig");
 /// The inventory page: its query and its words.
 pub const inventory_page = @import("inventory_page.zig");
+/// The notifications page: its words and forms.
+pub const notifications_page = @import("notifications_page.zig");
 /// The scripted Valkey and SSO the login's tests and simulation run against.
 pub const login_world = @import("login_world.zig");
 pub const outgoing = @import("outgoing.zig");

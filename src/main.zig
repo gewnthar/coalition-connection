@@ -1109,8 +1109,10 @@ fn Serving(comptime IO: type) type {
         const Refresher = cc.tokens.refresh.Refresher(IO, Outgoing);
         const ReadsStore = cc.esi.character_reads_store.Store(Server.Storage);
         const Reads = cc.esi.character_reads.Reads(ReadsStore, Refresher, Esi);
-        const OnlineStore = cc.esi.online_sweep.Store(Server.Storage);
+        const OnlineStore = cc.esi.online_sweep.Store(Server.Storage, cc.esi.online_sweep.online_spec);
         const OnlineSweep = cc.esi.online_sweep.Sweep(OnlineStore, Reads);
+        const AlertsStore = cc.esi.online_sweep.Store(Server.Storage, cc.esi.online_sweep.alerts_spec);
+        const AlertsSweep = cc.esi.online_sweep.Sweep(AlertsStore, Reads);
         const SdeStore = cc.sde.store.Store(Server.Storage);
         const SdeLoader = cc.sde.loader.Loader(Outgoing, SdeStore);
         const name = if (IO == Real) "io_uring ring" else "epoll";
@@ -1155,6 +1157,9 @@ fn Serving(comptime IO: type) type {
         /// The daily sweep of last times in game, which starts read jobs of its own.
         online_store: OnlineStore,
         online: OnlineSweep,
+        /// The alerts' sweep, which judges watched skill queues and starts their reads.
+        alerts_store: AlertsStore,
+        alerts: AlertsSweep,
         /// EVE's static data: the loader, its store, and the one stream it reads on the
         /// outgoing pool.
         sde_store: SdeStore,
@@ -1208,6 +1213,8 @@ fn Serving(comptime IO: type) type {
             self.reads.init(&self.reads_store, &self.refresher, outbound.esi);
             self.online_store.init(&self.storage);
             self.online.init(&self.online_store, &self.reads, self.io.now());
+            self.alerts_store.init(&self.storage);
+            self.alerts.init(&self.alerts_store, &self.reads, self.io.now());
             self.sde_store.init(&self.storage);
             self.sde_stream.init();
             self.sde.init(&outbound.outgoing, &self.sde_store, &self.sde_stream, self.io.now());
@@ -1292,6 +1299,7 @@ fn Serving(comptime IO: type) type {
             }
             self.reads.tick(now, self.login.unixNow(now));
             self.online.tick(now);
+            self.alerts.tick(now);
             self.sde.tick(now);
         }
 
@@ -1300,6 +1308,7 @@ fn Serving(comptime IO: type) type {
             assert(done.tag == cc.tokens.sweep.job_tag or done.tag == cc.mail.sender.job_tag or
                 done.tag == cc.esi.affiliation_store.job_tag or done.tag == cc.esi.names_store.job_tag or
                 done.tag == cc.esi.online_sweep.job_tag or cc.esi.character_reads_store.isJobTag(done.tag) or
+                done.tag == cc.esi.online_sweep.alerts_spec.job_tag or
                 done.tag == cc.sde.store.job_tag);
             if (cc.esi.character_reads_store.isJobTag(done.tag)) {
                 const ended = self.reads_store.onDone(done);
@@ -1312,6 +1321,8 @@ fn Serving(comptime IO: type) type {
                 self.names.onStored(self.names_store.onDone(done), now);
             } else if (done.tag == cc.esi.online_sweep.job_tag) {
                 self.online.onClaimed(self.online_store.onDone(done), now, self.login.unixNow(now));
+            } else if (done.tag == cc.esi.online_sweep.alerts_spec.job_tag) {
+                self.alerts.onClaimed(self.alerts_store.onDone(done), now, self.login.unixNow(now));
             } else if (done.tag == cc.sde.store.job_tag) {
                 self.sde.onStored(self.sde_store.onDone(done), now);
             } else {

@@ -310,6 +310,7 @@ const Store = struct {
 
 /// Plays the claim's store: the same calls as src/esi/online_sweep.zig's `Store`.
 const OnlineStore = struct {
+    pub const sweep_spec = esi.online_sweep.online_spec;
     world: *World,
     out: ?*[esi.online_sweep.claim_max]esi.online.Claimed = null,
     limit: u8 = 0,
@@ -993,7 +994,7 @@ fn finishClaim(wl: *Workload) void {
         w.claimed_at[index] = w.wall();
     }
     w.fold(0xc1a1 +% @as(u64, rows));
-    wl.sweep.onClaimed(rows, w.now(), w.wall());
+    wl.sweep.onClaimed(.{ .rows = rows, .full = rows == limit }, w.now(), w.wall());
 }
 
 fn requestReads(wl: *Workload, every: bool) void {

@@ -491,6 +491,16 @@ const privacy_page = html.markup(
     \\is also kept as the inventory page lists it: for each container or ship that holds others, the place it is
     \\finally in; and the stacks alike in item, name, place and holder summed into one row, with the static
     \\data's names of their types, groups and solar systems as they were at the read. These go with the read.</li>
+    \\<li>The kinds of alert you turn on on your notifications page (all are off at first), each change noted in the
+    \\audit log. With Skill queues on, for each character whose token holds esi-skills.read_skillqueue.v1 while you
+    \\have My characters ticked, its skill queue is also read in the background about once a day, whether or not you
+    \\are on the site (more often, at most once an hour, as the queue nears its end, and every three hours while
+    \\reading it fails), and kept as My characters keeps it; with it is
+    \\kept what the queue was last found to be (running, ending within a day, or stopped) and when it is next looked
+    \\at. Each alert keeps the character, what happened, the time it is about and when it was made, and is deleted
+    \\after 30 days; the newest alert you marked as read is kept too. A character's alerts and what is kept for
+    \\watching it go at once when you turn the kind off, untick My characters, or its token loses that scope or
+    \\goes, and with the character.</li>
     \\<li>When you last logged in here, noted at each login.</li>
     \\<li>The names EVE gives the skills, ship types, solar systems and stations those reads store, and the
     \\corporations and alliances of linked characters, looked up at EVE's public list of names with no token, and
@@ -752,5 +762,8 @@ test "contact page: the privacy page is whole and fits a response" {
     try testing.expect(std.mem.find(u8, page, "esi-assets.read_assets.v1 and\nesi-characters.read_blueprints.v1") != null);
     try testing.expect(std.mem.find(u8, page, "no sooner than an hour after the last read") != null);
     try testing.expect(std.mem.find(u8, page, "A new read replaces the shown one\nonly once it is whole") != null);
+    // Alerts (src/alerts/watch.zig): the choice, the background reads, and how long alerts stay.
+    try testing.expect(std.mem.find(u8, page, "its skill queue is also read in the background about once a day") != null);
+    try testing.expect(std.mem.find(u8, page, "deleted\nafter 30 days") != null);
     try testing.expect(privacy_page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
 }

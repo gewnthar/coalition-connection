@@ -35,7 +35,9 @@
 //! (sim/esi_pages.zig). The scope-grant workload runs pilots' feature choices, grants,
 //! racing logins, removals and revoked tokens against the stand-in (sim/grants.zig). The
 //! character read workload runs pilots' read jobs through the ESI queue, a scripted SSO and
-//! a model of Postgres, with ticks, grants and removals racing them (sim/character_reads.zig). As
+//! a model of Postgres, with ticks, grants and removals racing them (sim/character_reads.zig).
+//! The alerts workload runs the alerts sweep over a model of its claim, with choices,
+//! ticks, tokens and queues changing between a read and its judgment (sim/alerts.zig). As
 //! components land, each one joins this loop as a real workload (logins, ESI polling, live
 //! updates). A failing seed replays exactly. On seed 1, the seed CI runs, each workload's
 //! trace and counts must also equal the values pinned below, so a change in what a run
@@ -62,6 +64,7 @@ const esi_limits_workload = @import("esi_limits.zig");
 const esi_pages_workload = @import("esi_pages.zig");
 const affiliation_workload = @import("affiliation.zig");
 const names_workload = @import("names.zig");
+const alerts_workload = @import("alerts.zig");
 const sde_workload = @import("sde.zig");
 const contact_keys_workload = @import("contact_keys.zig");
 const grants_workload = @import("grants.zig");
@@ -147,13 +150,15 @@ const pinned = struct {
     const contact_keys: Pin = .{ .trace = 0x2f1aec51a81e5aea, .counts = 0xddc80424db85ee40 };
     /// The scope-grant workload (sim/grants.zig); moved when Inventory added two scopes.
     const grants: Pin = .{ .trace = 0xb9a8fd360788dd03, .counts = 0x51377061ef1ef849 };
+    /// The alerts sweep workload (sim/alerts.zig).
+    const alerts: Pin = .{ .trace = 0xbb16e76a2619fb8b, .counts = 0xe8c82d4bb2516dd1 };
     /// The name sweep workload (sim/names.zig).
     const names: Pin = .{ .trace = 0x1f2c1eac6f3da38f, .counts = 0xaaf7b16a0297ad42 };
     /// The static data workload (sim/sde.zig).
     const sde: Pin = .{ .trace = 0x3fe39b95f322e71b, .counts = 0xfef7a0454bbd6d34 };
-    /// The character read workload (sim/character_reads.zig); moved when inventory reads
-    /// joined it.
-    const character_reads: Pin = .{ .trace = 0x805c8ce94b9c44db, .counts = 0xea9ec8f604da0d96 };
+    /// The character read workload (sim/character_reads.zig); moved when a full claim of
+    /// the sweep came to send the next one at once.
+    const character_reads: Pin = .{ .trace = 0xd20ac8165a98a3f6, .counts = 0x7a4475a06f186d59 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -389,6 +394,7 @@ pub fn main() SimError!void {
     try runContactKeys(seed);
     try runGrants(seed);
     try runCharacterReads(seed);
+    try runAlerts(seed);
 }
 
 /// Runs the placeholder send workload above on its own table and prints what it did.
@@ -705,6 +711,24 @@ fn runNames(seed: u64) SimError!void {
     try checkPinned(seed, "names", "trace", n.trace, pinned.names.trace);
     try checkPinned(seed, "names", "counts", digest(n), pinned.names.counts);
     std.debug.print("sim: names trace={x:0>16} ok\n", .{n.trace});
+}
+
+/// Runs the alerts sweep workload (sim/alerts.zig) and prints what it did.
+fn runAlerts(seed: u64) SimError!void {
+    const a = alerts_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the alerts workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: alerts claims={d} failed={d} claimed={d} judged={d} stale={d} stored={d} read failures={d} refused={d} dropped={d}\n", .{ a.claims, a.claim_failures, a.claimed, a.judged, a.stale, a.reads_stored, a.reads_failed, a.reads_refused, a.reads_dropped });
+    std.debug.print("sim: alerts ending={d} stopped={d} forgotten={d} changes={d} queues={d} restarts={d} committed={d} calms={d}\n", .{ a.told_ending, a.told_stopped, a.forgotten, a.changes, a.queue_changes, a.restarts, a.restarts_committed, a.calms_checked });
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ a.claim_failures, a.stale, a.reads_failed, a.reads_refused, a.reads_dropped, a.told_ending, a.told_stopped, a.forgotten, a.restarts, a.restarts_committed, a.calms_checked, a.online_started };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "alerts", "trace", a.trace, pinned.alerts.trace);
+    try checkPinned(seed, "alerts", "counts", digest(a), pinned.alerts.counts);
+    std.debug.print("sim: alerts trace={x:0>16} ok\n", .{a.trace});
 }
 
 /// Runs the static data workload (sim/sde.zig) and prints what it did.
