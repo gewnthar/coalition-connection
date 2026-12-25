@@ -3,7 +3,8 @@
 //!
 //! The export has a release and a version per table; a table's records follow from its
 //! version alone, so the set a version names is always known. Each step the export may
-//! move to a new release, changing some tables and keeping others; and each download may
+//! move to a new release, changing some tables and keeping others (now and then blueprints
+//! alone, whose batches are smaller); and each download may
 //! find the host down, come cut short, hold a bad record, or come whole. A table's address
 //! mostly redirects to its file, as CCP's does, and now and then answers itself. The store keeps
 //! each table's rows with the release that wrote them, applies a batch only when its job
@@ -30,6 +31,7 @@ pub const Error = error{ InvariantBroken, OutOfBounds };
 pub const Counts = struct {
     steps: u64 = 0,
     releases: u64 = 0,
+    blueprints_alone: u64 = 0,
     looks: u64 = 0,
     unchanged: u64 = 0,
     tables_loaded: u64 = 0,
@@ -48,7 +50,8 @@ const steps_max: u32 = 3000;
 /// The most records a table holds here: past one batch, so every load takes several.
 const records_max: u32 = 400;
 const id_space: u32 = 4096;
-const body_size_max: u32 = records_max * 48 + 1024;
+/// A record at its longest: a blueprint with one activity, some 240 bytes.
+const body_size_max: u32 = records_max * 256 + 1024;
 const second_ns: u64 = std.time.ns_per_s;
 
 fn mix(trace: *u64, value: u64) void {
@@ -76,13 +79,19 @@ const Export = struct {
     versions: [table_count]u32 = @splat(1),
     previous: [table_count]u32 = @splat(1),
 
-    fn newRelease(self: *Export, random: std.Random) void {
+    /// Moves to a new release; returns whether it changed blueprints alone.
+    fn newRelease(self: *Export, random: std.Random) bool {
         self.previous = self.versions;
         self.release += 1;
+        if (random.uintLessThan(u8, 4) == 0) {
+            self.versions[@backingInt(Table.blueprints)] += 1;
+            return true;
+        }
         for (&self.versions) |*version| {
             if (random.boolean()) version.* += 1;
         }
         assert(self.release > 1);
+        return false;
     }
 
     fn versionAt(self: *const Export, release: u32, table: Table) ?u32 {
@@ -351,7 +360,15 @@ fn tableFor(w: *Workload, release: u32, table: Table, fate: Fate, writer: *std.I
     const bad_at = if (fate == .bad_record) w.random.uintLessThan(u32, count) else count;
     for (0..count) |at| {
         if (at == bad_at) body.writeAll("{\"name\":\"no key\"}\n") catch return error.OutOfBounds;
-        body.print("{{\"_key\":{d},\"name\":\"t{d}\"}}\n", .{ recordId(version, @intCast(at)), at }) catch return error.OutOfBounds;
+        const id = recordId(version, @intCast(at));
+        if (table == .blueprints) {
+            // A blueprint as CCP writes one: what it makes from what, and with which skill.
+            body.print("{{\"_key\":{d},\"activities\":{{\"manufacturing\":{{\"materials\":[{{\"quantity\":{d},\"typeID\":34}}]," ++
+                "\"products\":[{{\"quantity\":1,\"typeID\":{d}}}],\"skills\":[{{\"level\":1,\"typeID\":3380}}],\"time\":600}}}}," ++
+                "\"maxProductionLimit\":10}}\n", .{ id, version, id + 1 }) catch return error.OutOfBounds;
+        } else {
+            body.print("{{\"_key\":{d},\"name\":\"t{d}\"}}\n", .{ id, at }) catch return error.OutOfBounds;
+        }
     }
     if (fate == .bad_record) w.counts.bad_record += 1;
     writer.writeAll("HTTP/1.1 200 OK\r\n\r\n") catch return error.OutOfBounds;
@@ -406,7 +423,7 @@ fn step(w: *Workload) Error!void {
     w.counts.steps += 1;
     switch (if (w.faults) w.random.uintLessThan(u8, 100) else 99) {
         0...1 => {
-            w.exported.newRelease(w.random);
+            if (w.exported.newRelease(w.random)) w.counts.blueprints_alone += 1;
             w.counts.releases += 1;
             mix(&w.counts.trace, w.exported.release);
         },
