@@ -103,6 +103,8 @@ const Model = struct {
     rows_answer: [industry.kind_count]u64 = @splat(0),
     rows_len: [industry.kind_count]u32 = @splat(0),
     max_answer: [industry.kind_count]u64 = @splat(0),
+    /// A batch Postgres would refuse: under an older answer's number, or repeating an ID.
+    broken: bool = false,
 };
 
 const Pending = struct { job: industry_store.Job };
@@ -159,6 +161,9 @@ const Store = struct {
         const k = @backingInt(batch.kind);
         const m = self.model;
         assert(batch.fetch >= 1 and batch.rows.len >= 1);
+        // A new answer's number is above every stored one: rows are only ever inserted.
+        if (batch.fetch < m.max_answer[k]) m.broken = true;
+        if (batch.fetch == m.max_answer[k] and m.rows_answer[k] != batch.fetch) m.broken = true;
         m.max_answer[k] = @max(m.max_answer[k], batch.fetch);
         if (m.rows_answer[k] != batch.fetch) {
             m.rows_answer[k] = batch.fetch;
@@ -167,6 +172,10 @@ const Store = struct {
         const at = m.rows_len[k];
         @memcpy(m.rows[k][at..][0..batch.rows.len], batch.rows);
         m.rows_len[k] += @intCast(batch.rows.len);
+        // The key (answer, ID): IDs within an answer never repeat, so they ascend.
+        for (m.rows[k][@max(at, 1)..m.rows_len[k]], @max(at, 1)..) |row, n| {
+            if (m.rows[k][n - 1].id >= row.id) m.broken = true;
+        }
         if (!batch.last) return;
         // The last batch: the answer becomes the one read, under its ETag's version.
         const etag = self.etag[0..self.etag_len];
@@ -271,6 +280,10 @@ fn serve(w: *Workload) Error!void {
 
 fn check(w: *Workload) Error!void {
     w.counts.checks += 1;
+    if (w.model.broken) {
+        std.debug.print("sim industry: a batch reused an answer's number or repeated an ID\n", .{});
+        return error.InvariantBroken;
+    }
     for (std.enums.values(Kind)) |kind| {
         const pointer = w.model.pointer[@backingInt(kind)];
         if (pointer.answer == 0) continue;

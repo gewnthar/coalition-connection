@@ -221,7 +221,7 @@ fn readId(reader: *json.Reader) ParseError!u32 {
     assert(reader.at > 0);
     const value = reader.integer() catch return error.FieldInvalid;
     if (value < 1 or value > id_max) return error.FieldInvalid;
-    assert(value <= std.math.maxInt(u32));
+    assert(reader.at <= reader.text.len);
     return @intCast(value);
 }
 
@@ -230,7 +230,7 @@ fn readValue(reader: *json.Reader) ParseError!f64 {
     assert(reader.at > 0);
     const value = reader.float() catch return error.FieldInvalid;
     if (value < 0) return error.FieldInvalid;
-    assert(std.math.isFinite(value));
+    assert(reader.at <= reader.text.len);
     return value;
 }
 
@@ -243,7 +243,7 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\    name text PRIMARY KEY CHECK (name IN ('prices', 'systems')),
     \\    answer_id int8 NOT NULL CHECK (answer_id > 0),
     \\    etag text CHECK (octet_length(etag) BETWEEN 1 AND {[etag]d}),
-    \\    rows int4 NOT NULL CHECK (rows > 0),
+    \\    row_count int4 NOT NULL CHECK (row_count > 0),
     \\    read_at timestamptz NOT NULL
     \\);
     \\CREATE TABLE eve_prices (
@@ -279,9 +279,9 @@ fn storeSql(comptime table: []const u8, comptime id: []const u8, comptime first:
     return "WITH b AS (SELECT * FROM unnest(" ++ arrays ++ ") AS u (" ++ id ++ ", " ++ first ++ ", " ++ second ++ ")), " ++
         "up AS (INSERT INTO " ++ table ++ " (answer_id, " ++ id ++ ", " ++ first ++ ", " ++ second ++ ") " ++
         "SELECT $4, " ++ id ++ ", " ++ first ++ ", " ++ second ++ " FROM b RETURNING 1), " ++
-        "noted AS (INSERT INTO industry_reads (name, answer_id, etag, rows, read_at) " ++
+        "noted AS (INSERT INTO industry_reads (name, answer_id, etag, row_count, read_at) " ++
         "SELECT '" ++ kind.name() ++ "', $4, $5, $6, now() WHERE $7 " ++
-        "ON CONFLICT (name) DO UPDATE SET answer_id = EXCLUDED.answer_id, etag = EXCLUDED.etag, rows = EXCLUDED.rows, " ++
+        "ON CONFLICT (name) DO UPDATE SET answer_id = EXCLUDED.answer_id, etag = EXCLUDED.etag, row_count = EXCLUDED.row_count, " ++
         "read_at = EXCLUDED.read_at RETURNING 1), " ++
         "gone AS (DELETE FROM " ++ table ++ " WHERE $7 AND answer_id <> $4 RETURNING 1) " ++
         "SELECT (SELECT count(*) FROM up), (SELECT count(*) FROM gone), (SELECT count(*) FROM noted)";

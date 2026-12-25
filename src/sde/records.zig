@@ -169,6 +169,8 @@ fn member(table: Table, reader: *json.Reader, text: []const u8, row: *Row, seen:
     }
     for (table.fields()) |field| {
         if (!tables.among(field.names(), text)) continue;
+        // A blueprint's activities twice would merge two records' worth into one row.
+        if (field == .activities and seen.contains(.activities)) return error.FieldInvalid;
         try readField(field, reader, row);
         seen.insert(field);
         return;
@@ -653,6 +655,7 @@ test "records: each bad blueprint gives its named error" {
     try expectRefused(.blueprints, "{\"_key\":1,\"activities\":{\"copying\":{\"skills\":[{\"typeID\":3,\"level\":6}]}}}", error.FieldInvalid);
     try expectRefused(.blueprints, "{\"_key\":1,\"activities\":{\"copying\":{\"skills\":[{\"typeID\":3}]}}}", error.FieldInvalid);
     try expectRefused(.blueprints, "{\"_key\":1,\"maxProductionLimit\":-1}", error.FieldInvalid);
+    try expectRefused(.blueprints, "{\"_key\":1,\"activities\":{\"x\":{}},\"activities\":{}}", error.FieldInvalid);
     // A material's chance is no field of it: skipped, as any other member.
     const row = try expectRow(.blueprints, "{\"_key\":1,\"activities\":{\"copying\":{\"materials\":[{\"typeID\":3,\"quantity\":1,\"probability\":9}]}}}");
     try testing.expectEqual(@as(?f32, null), row.activities[@backingInt(Activity.copying)].materials[0].probability);

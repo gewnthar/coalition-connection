@@ -222,6 +222,8 @@ fn takeState(states: *[industry.kind_count]Stored, at: u32, row: *query.Row) Err
     const name = (try row.field()) orelse return error.RowInvalid;
     const kind = std.meta.stringToEnum(Kind, name) orelse return error.RowInvalid;
     const stored = &states[@backingInt(kind)];
+    // The read resets every kind before the job: a kind read twice is refused.
+    if (stored.next_fetch != 0) return error.RowInvalid;
     stored.etag_len = 0;
     if (try row.field()) |etag| {
         if (!route.etagValid(etag)) return error.RowInvalid;
@@ -359,6 +361,7 @@ test "price store: the state gives each kind its ETag and next fetch, and refuse
         .{ .name = "prices", .etag = null, .fetch = 0 },
     };
     for (bad) |case| {
+        states = @splat(.{});
         try run.begin(.{ .state = &states });
         backend = .{};
         backend.head(&state_head);

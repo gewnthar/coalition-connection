@@ -150,7 +150,7 @@ const Store = struct {
         switch (job) {
             .versions => |versions| self.pending = .{ .job = .versions, .versions = versions },
             .batch => |batch| {
-                assert(batch.rows.len <= sde.store.batch_rows_max);
+                assert(batch.rows.len <= batch.table.batchRows());
                 var pending: Pending = .{ .job = .batch, .table = batch.table, .count = @intCast(batch.rows.len), .last = batch.last };
                 pending.release = parseNumber(batch.release);
                 pending.version = parseNumber(batch.version);
@@ -180,7 +180,7 @@ const Store = struct {
 
     fn apply(self: *Store, pending: *const Pending) void {
         assert(pending.job == .batch);
-        assert(pending.count <= sde.store.batch_rows_max);
+        assert(pending.count <= pending.table.batchRows());
         const t = @backingInt(pending.table);
         var in_batch: [id_space]bool = @splat(false);
         for (pending.ids[0..pending.count]) |id| {

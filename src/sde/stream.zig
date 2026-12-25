@@ -48,6 +48,8 @@ const chunk_buffer_size: u32 = 64 * 1024;
 const trailers_max: u32 = 64;
 /// How long the worker sleeps between looks at a batch it handed over.
 const wait_step_ns: u64 = std.time.ns_per_ms;
+/// Distinct unknown blueprint activities a load names. Reason: CCP adds one in years.
+pub const unknown_activities_max: u32 = 4;
 
 comptime {
     assert(batch_rows_max > 0);
@@ -107,9 +109,11 @@ pub const Stream = struct {
     last: bool = false,
     records: u32 = 0,
     seen: records.Seen = .empty,
-    /// The first blueprint activity of the table the app doesn't know, to be logged once.
-    unknown_activity: [tables.member_name_size_max]u8 = undefined,
-    unknown_activity_len: u32 = 0,
+    /// The blueprint activities of the table the app doesn't know, each named once, to be
+    /// logged: the first `unknown_activities_max` distinct ones.
+    unknown_activities: [unknown_activities_max][tables.member_name_size_max]u8 = undefined,
+    unknown_activity_lens: [unknown_activities_max]u32 = @splat(0),
+    unknown_activities_len: u32 = 0,
     failure: ?Error = null,
     state: std.atomic.Value(State) = .init(.filling),
     line: [line_size_max]u8 = undefined,
@@ -130,7 +134,7 @@ pub const Stream = struct {
         stream.last = false;
         stream.records = 0;
         stream.seen = .empty;
-        stream.unknown_activity_len = 0;
+        stream.unknown_activities_len = 0;
         stream.failure = null;
         stream.state = .init(.filling);
         stream.handoff = waitTaken;
@@ -152,7 +156,7 @@ pub const Stream = struct {
         stream.last = false;
         stream.records = 0;
         stream.seen = .empty;
-        stream.unknown_activity_len = 0;
+        stream.unknown_activities_len = 0;
         stream.failure = null;
         stream.state.store(.filling, .release);
     }
@@ -238,10 +242,7 @@ pub const Stream = struct {
             if (row.id == 0) continue;
             stream.rows_len += 1;
             stream.records += 1;
-            if (row.unknown_activity_len > 0 and stream.unknown_activity_len == 0) {
-                @memcpy(stream.unknown_activity[0..row.unknown_activity_len], row.unknown_activity[0..row.unknown_activity_len]);
-                stream.unknown_activity_len = row.unknown_activity_len;
-            }
+            if (row.unknown_activity_len > 0) stream.noteUnknown(row.unknown_activity[0..row.unknown_activity_len]);
             if (stream.rows_len == stream.table.batchRows()) try stream.hand(false);
         } else return error.RecordsTooMany;
         try check.verify();
@@ -249,6 +250,26 @@ pub const Stream = struct {
         try stream.hand(true);
         assert(stream.rows_len == 0);
         return stream.records;
+    }
+
+    /// Keeps an unknown activity's name, unless kept already or the list is full.
+    fn noteUnknown(stream: *Stream, name: []const u8) void {
+        assert(name.len > 0 and name.len <= tables.member_name_size_max);
+        assert(stream.unknown_activities_len <= unknown_activities_max);
+        for (0..stream.unknown_activities_len) |at| {
+            if (std.mem.eql(u8, stream.unknownActivity(@intCast(at)), name)) return;
+        }
+        if (stream.unknown_activities_len == unknown_activities_max) return;
+        const at = stream.unknown_activities_len;
+        @memcpy(stream.unknown_activities[at][0..name.len], name);
+        stream.unknown_activity_lens[at] = @intCast(name.len);
+        stream.unknown_activities_len += 1;
+    }
+
+    pub fn unknownActivity(stream: *const Stream, at: u32) []const u8 {
+        assert(at < stream.unknown_activities_len);
+        assert(stream.unknown_activity_lens[at] <= tables.member_name_size_max);
+        return stream.unknown_activities[at][0..stream.unknown_activity_lens[at]];
     }
 
     fn hand(stream: *Stream, last: bool) Error!void {

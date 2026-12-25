@@ -108,6 +108,8 @@ pub fn Sweep(comptime Store: type, comptime Esi: type) type {
             assert((self.phase == .asking) == (self.ticket != null));
             assert(self.rows_at <= self.rows_len);
             if (self.phase != .idle or now < self.next_at) return;
+            // Nothing of the last round's state carries over.
+            self.stored = @splat(.{});
             self.store.submit(.{ .state = &self.stored }, now) catch |err| {
                 assert(err == error.Busy);
                 self.next_at = now + busy_wait_ns;
