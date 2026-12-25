@@ -115,7 +115,7 @@ pub const Pick = query.Statement(std.fmt.comptimePrint(
         "SELECT 0::int2, w.id, w.timezone, w.alert_marks, (SELECT count(*) FROM marked), (SELECT coalesce(max(id), 0) FROM marked), " ++
         "c.confirmed_version, c.confirmed_key_id, c.confirmed_nonce, c.confirmed_tag, c.confirmed_ciphertext FROM who w " ++
         "LEFT JOIN contact_addresses c ON c.user_id = w.id AND c.alerts AND c.confirmed_version IS NOT NULL " ++
-        "UNION ALL (SELECT 1, m.id, ch.name, m.character_id, extract(epoch FROM m.about_at)::int8, extract(epoch FROM m.made_at)::int8, " ++
+        "UNION ALL (SELECT 1::int2, m.id, ch.name, m.character_id, extract(epoch FROM m.about_at)::int8, extract(epoch FROM m.made_at)::int8, " ++
         "m.kind, m.event, NULL, NULL, NULL FROM marked m JOIN characters ch ON ch.character_id = m.character_id ORDER BY m.id LIMIT {[listed]d})",
     .{ .stale = stale_s, .unmark = constants.alert_mail_unmark_max, .where = marked_where, .listed = listed_max },
 ), &.{}, &.{ .int2, .int8, .text, .int8, .int8, .int8, .int2, .int2, .bytea, .bytea, .bytea });
@@ -363,6 +363,9 @@ test "alert mail: the statements read only what is due, and check what was read 
     try testing.expect(contains(Pick.text, "WHERE alert_mail_due <= now() ORDER BY alert_mail_due, id LIMIT 1)"));
     try testing.expect(contains(Pick.text, "WHERE mailing AND made_at < now() - interval '86400 seconds' ORDER BY made_at LIMIT 1000"));
     try testing.expect(contains(Pick.text, "ORDER BY m.id LIMIT 20)"));
+    // Postgres types a bare 1 as int4, and a UNION takes the wider type: the first column
+    // would no longer be the int2 the statement declares.
+    try testing.expect(contains(Pick.text, "UNION ALL (SELECT 1::int2, m.id"));
     try testing.expect(contains(Pick.text, "c.alerts AND c.confirmed_version IS NOT NULL"));
     try testing.expect(contains(Queue.text, "c.confirmed_nonce = $12"));
     try testing.expect(contains(Queue.text, "a.id <= $9 AND a.mailing AND a.made_at >= now() - interval '86400 seconds' AND EXISTS"));

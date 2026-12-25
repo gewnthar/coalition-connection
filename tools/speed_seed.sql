@@ -241,6 +241,11 @@ INSERT INTO alerts (user_id, character_id, kind, event, about_at, made_at)
 SELECT c.user_id, w.character_id, 1, 1 + n % 2, now() - n * interval '1 day', now() - n * interval '2 days'
 FROM alert_watches w JOIN characters c ON c.character_id = w.character_id, generate_series(1, 10) AS n;
 UPDATE users SET alerts_seen_id = id * 10 WHERE id % 3 = 0;
+-- Alerts by email for half of them, one alert in fifty marked, and a turn to come for one
+-- person in six, spread over an hour.
+UPDATE alert_choices SET email = true WHERE user_id % 2 = 0;
+UPDATE alerts SET mailing = true WHERE id % 50 = 0 AND user_id % 2 = 0;
+UPDATE users SET alert_marks = 1, alert_mail_due = now() + (id % 3600) * interval '1 second' WHERE id % 6 = 0;
 
 COMMIT;
 

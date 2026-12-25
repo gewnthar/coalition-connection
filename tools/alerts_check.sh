@@ -103,6 +103,9 @@ VALUES (:ann, 1, 1, decode(repeat('01', 24), 'hex'), decode(repeat('02', 16), 'h
 EXECUTE alerts_choose(:ann, 2, 2);
 EXECUTE alerts_choose(:bob, 2, 2);
 EXECUTE alerts_choose(:bob, 2, 2);
+SELECT '-- the page''s read and the sweep''s, each column of the type the app declares';
+EXECUTE notes_read(:ann) \gdesc
+EXECUTE alert_mail_pick \gdesc
 SELECT '-- the page reads the boxes and whether an email can reach each';
 EXECUTE notes_read(:ann);
 EXECUTE notes_read(:bob);
@@ -252,6 +255,29 @@ alert.dropped | Skill queues
 2
 2
 0
+-- the page's read and the sweep's, each column of the type the app declares
+int2 | smallint
+timezone | text
+alerts_seen_id | bigint
+coalesce | bigint
+coalesce | bigint
+coalesce | bigint
+text | text
+coalesce | smallint
+int2 | smallint
+int8 | bigint
+int8 | bigint
+int2 | smallint
+id | bigint
+timezone | text
+alert_marks | bigint
+count | bigint
+coalesce | bigint
+confirmed_version | smallint
+confirmed_key_id | smallint
+confirmed_nonce | bytea
+confirmed_tag | bytea
+confirmed_ciphertext | bytea
 -- the page reads the boxes and whether an email can reach each
 0 |  | 5 | 2 | 2 | 2 |  | 2 |  |  | 
 0 |  | 0 | 2 | 2 | 2 |  | 0 |  |  | 

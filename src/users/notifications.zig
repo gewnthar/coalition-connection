@@ -49,7 +49,7 @@ pub const Read = query.Statement(std.fmt.comptimePrint(
         "(SELECT coalesce(bit_or(1::int8 << a.kind), 0) FROM alert_choices a WHERE a.user_id = u.id AND a.email), NULL::text, " ++
         "coalesce((SELECT CASE WHEN c.confirmed_version IS NULL THEN 0 WHEN NOT c.alerts THEN 1 ELSE 2 END::int2 " ++
         "FROM contact_addresses c WHERE c.user_id = u.id), 0::int2), NULL::int2, NULL::int8, NULL::int8 FROM users u WHERE u.id = $1 " ++
-        "UNION ALL (SELECT 1, NULL, a.id, NULL, NULL, a.character_id, c.name, a.kind, a.event, " ++
+        "UNION ALL (SELECT 1::int2, NULL, a.id, NULL, NULL, a.character_id, c.name, a.kind, a.event, " ++
         "extract(epoch FROM a.about_at)::int8, extract(epoch FROM a.made_at)::int8 " ++
         "FROM alerts a JOIN characters c ON c.character_id = a.character_id WHERE a.user_id = $1 ORDER BY a.id DESC LIMIT {d})",
     .{shown_max},
@@ -264,6 +264,8 @@ test "notifications: the read filters on the person and shows the newest first, 
     try testing.expect(std.mem.find(u8, Read.text, "WHERE a.user_id = $1 ORDER BY a.id DESC LIMIT 200)") != null);
     try testing.expect(std.mem.find(u8, Read.text, "WHERE a.user_id = u.id") != null);
     try testing.expect(std.mem.find(u8, Read.text, "WHERE a.user_id = u.id AND a.email)") != null);
+    // A bare 1 is int4 to Postgres, which would widen the UNION's first column past int2.
+    try testing.expect(std.mem.find(u8, Read.text, "UNION ALL (SELECT 1::int2, NULL, a.id") != null);
     try testing.expect(std.mem.find(u8, Read.text, "WHEN NOT c.alerts THEN 1 ELSE 2 END::int2") != null);
 }
 
