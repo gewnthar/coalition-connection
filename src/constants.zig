@@ -560,6 +560,33 @@ pub const alerts_expire_max: u32 = 1000;
 /// Alerts the notifications page shows, newest first.
 pub const alerts_shown_max: u32 = 200;
 
+/// Seconds between looks of the alert email sweep (src/alerts/mail_sweep.zig). Reason:
+/// a person's turn is minutes away at the soonest, so a minute late is within the wait.
+pub const alert_mail_interval_ns: u64 = 60 * std.time.ns_per_s;
+
+/// Seconds after a person's oldest alert marked for email before their email goes.
+/// Reason: one check's alerts, made within a few minutes, then go together.
+pub const alert_mail_gather_s: u32 = 300;
+
+/// Seconds after a person's last alert email, or a refused one, before the next.
+/// Reason: at most one an hour keeps the per-person daily cap for other emails.
+pub const alert_mail_gap_s: u32 = 3_600;
+
+/// Alerts one email lists at most, oldest first; it says how many more there are.
+pub const alert_mail_listed_max: u32 = 20;
+
+/// Seconds an alert stays marked for email. Reason: one held back longer by the caps is
+/// old news; it is still on the page.
+pub const alert_mail_stale_s: u32 = 86_400;
+
+/// Stale marks one sweep job clears at most, oldest first. Reason: bounds the statement;
+/// at one a minute it outpaces any rate alerts can be made at.
+pub const alert_mail_unmark_max: u32 = 1000;
+
+/// People one sweep job emails at most. Reason: each is three statements and a seal, so
+/// one job stays short; at one job a minute it is more than the site's daily cap.
+pub const alert_mail_people_max: u8 = 8;
+
 /// Pages one inventory read may take, of a character's assets and of its blueprints each.
 /// Reason: ESI pages 1,000 rows, so 100,000 items a character; a bigger hoard is a named
 /// error the inventory page tells.

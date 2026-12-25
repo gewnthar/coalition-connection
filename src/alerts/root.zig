@@ -6,13 +6,16 @@
 //!   from data a scheduled background read keeps fresh (src/esi/online_sweep.zig's sweep,
 //!   with src/alerts/watch.zig's claim), and each alert is a row the page words.
 //!
-//! Status: one kind, skill queues, shown on /notifications. Email is a later slice.
+//! Status: one kind, skill queues, shown on /notifications and, for those who ask, by
+//! email (src/alerts/mail.zig, src/alerts/mail_sweep.zig).
 
 const std = @import("std");
 const assert = std.debug.assert;
 
 pub const kinds = @import("kinds.zig");
 pub const watch = @import("watch.zig");
+pub const mail = @import("mail.zig");
+pub const mail_sweep = @import("mail_sweep.zig");
 
 comptime {
     assert(kinds.all.len > 0);
@@ -22,4 +25,6 @@ comptime {
 test {
     _ = kinds;
     _ = watch;
+    _ = mail;
+    _ = mail_sweep;
 }

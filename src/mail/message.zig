@@ -46,11 +46,14 @@ pub const Kind = enum(u8) {
     contact_confirm = 1,
     /// Leadership checking in on a pilot who hasn't been seen (src/admin/checkin.zig).
     checkin = 2,
+    /// A person's new alerts (src/alerts/mail.zig).
+    alerts = 3,
 
     pub fn sealKind(kind: Kind) seal.Kind {
         const sealed: seal.Kind = switch (kind) {
             .contact_confirm => .mail_contact_confirm,
             .checkin => .mail_checkin,
+            .alerts => .mail_alerts,
         };
         assert(@backingInt(sealed) >= 16);
         return sealed;
@@ -394,7 +397,8 @@ test "message: kinds read back from a row" {
     try testing.expectEqual(@as(?Kind, .contact_confirm), Kind.fromInt(1));
     try testing.expectEqual(@as(?Kind, null), Kind.fromInt(0));
     try testing.expectEqual(@as(?Kind, .checkin), Kind.fromInt(2));
-    try testing.expectEqual(@as(?Kind, null), Kind.fromInt(3));
+    try testing.expectEqual(@as(?Kind, .alerts), Kind.fromInt(3));
+    try testing.expectEqual(@as(?Kind, null), Kind.fromInt(4));
     try testing.expectEqual(@as(?Kind, null), Kind.fromInt(-1));
     try testing.expectEqual(@as(?Kind, null), Kind.fromInt(300));
     try testing.expectEqual(seal.Kind.mail_contact_confirm, Kind.contact_confirm.sealKind());

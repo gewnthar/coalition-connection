@@ -62,6 +62,8 @@ pub const Kind = enum(u8) {
     mail_contact_confirm = 16,
     /// A queued check-in email from leadership (src/admin/checkin.zig).
     mail_checkin = 17,
+    /// A queued email of a person's alerts (src/alerts/mail.zig).
+    mail_alerts = 18,
 };
 
 /// A token sealed under one key: what a row stores.

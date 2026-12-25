@@ -188,7 +188,8 @@ const choices_start = html.markup(
 const leadership_box = html.markup("<p><label><input type=\"checkbox\" name=\"leadership\" value=\"on\"");
 const leadership_label = html.markup("> Messages from leadership</label></p>\n");
 const alerts_box = html.markup("<p><label><input type=\"checkbox\" name=\"alerts\" value=\"on\"");
-const alerts_label = html.markup("> Alerts</label></p>\n");
+const alerts_label = html.markup("> Alerts: the kinds you choose by email on <a href=\"/notifications\">your notifications page</a>, " ++
+    "at most one email an hour</label></p>\n");
 const box_checked = html.markup(" checked");
 const choices_end = html.markup(
     \\<p><button type="submit">Save choices</button> Every such email has a link to stop them.</p>
@@ -525,6 +526,15 @@ const privacy_page = html.markup(
     \\the list says only whether you can be emailed. At most one every 14 days, none while a leave of yours hasn't
     \\ended, and at most 100 a day from one admin. Each one is written in the audit log with who sent it and to
     \\whom, and the time is kept as your last check-in.</li>
+    \\<li>If this site sends email and you tick "also by email" for a kind of alert on your notifications page
+    \\(off at first; ticking it turns the kind on too, and each change is noted in the audit log): each alert of
+    \\that kind made while it is ticked is marked to be emailed, and when your next alert email may go and when
+    \\the last went are kept. They go only while you have a confirmed address and the Alerts choice on your
+    \\account page is on: one about five minutes after your oldest marked alert, at most one an hour, and like
+    \\every email at most 10 a day. Each lists up to 20 of your alerts, oldest first, with when each was made, the
+    \\character's name and what happened, in your timezone, says how many more there are, and links to your
+    \\notifications page and to stop alert emails. A mark goes when its email is queued, when you untick the box
+    \\or the kind, when an email can't reach you, or unsent after a day; the alert stays on your page.</li>
     \\<li>While you are logged in: a session, holding your account's number and your main's name, which ends
     \\7 days after you log in or when you log out.</li>
     \\<li>An audit log: an entry each time an admin opens your page, the do-not-kick list, the availability

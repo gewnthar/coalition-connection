@@ -266,6 +266,31 @@ const Slot = struct {
 
 const Waiting = struct { character_id: u32, user_id: u64 };
 
+/// One bit for each of My characters' parts, as in `Slot.due`.
+const mine_bits: u8 = bits: {
+    var bits: u8 = 0;
+    for (parts.mine) |part| bits |= @as(u8, 1) << @backingInt(part);
+    break :bits bits;
+};
+
+comptime {
+    assert(mine_bits != 0 and (mine_bits & (@as(u8, 1) << @backingInt(Part.inventory))) == 0);
+}
+
+/// Whether the job in `slot` may still read one of My characters' parts: it isn't planned
+/// yet, or such a part at or after the one it is on is due. Parts go in order, so once it
+/// is on a later part the earlier ones are done.
+fn readsMine(slot: *const Slot) bool {
+    assert(slot.due >> @intCast(parts.all.len) == 0);
+    if (slot.phase == .free) return false;
+    if (slot.phase == .plan) return true;
+    const from: u3 = @intCast(@backingInt(slot.part));
+    const ahead: u8 = @as(u8, 0xff) << from;
+    const result = (slot.due & mine_bits & ahead) != 0;
+    assert(!result or slot.part != .inventory);
+    return result;
+}
+
 pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) type {
     return struct {
         const Self = @This();
@@ -389,10 +414,11 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             return false;
         }
 
-        /// Whether one of the person's jobs is waiting or running.
+        /// Whether one of the person's jobs waits, or runs with one of My characters' parts
+        /// still to read (`readsMine`): a job reading only the inventory doesn't count.
         pub fn busy(self: *const Self, user_id: u64) bool {
             assert(user_id > 0);
-            for (&self.slots) |*slot| if (slot.phase != .free and slot.user_id == user_id) return true;
+            for (&self.slots) |*slot| if (slot.user_id == user_id and readsMine(slot)) return true;
             for (0..self.waiting_len) |offset| {
                 if (self.waiting[(self.waiting_head + offset) % waiting_max].user_id == user_id) return true;
             }

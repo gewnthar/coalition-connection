@@ -53,6 +53,14 @@ pub const all = [_]Kind{
 /// Kind 1's number, which the judging statement knows.
 pub const skill_queues: u6 = 1;
 
+/// What a skill queue alert says, on the notifications page and in its emails alike: the
+/// queue ends within a day, at a time; or it has stopped, ended at a time when it has one.
+pub const queue_ending = "Skill queue ends within a day, at ";
+pub const queue_ending_unknown = "an unknown time";
+pub const queue_stopped = "Skill queue has stopped";
+pub const queue_stopped_at = " (it ended ";
+pub const queue_stopped_at_end = ")";
+
 /// Every kind's bit.
 pub const known: Set = set: {
     var bits: Set = 0;

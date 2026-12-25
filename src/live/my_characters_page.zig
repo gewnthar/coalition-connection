@@ -217,16 +217,8 @@ pub fn isk(out: *[64]u8, cents: i128) []const u8 {
 
 /// "YYYY-MM-DD HH:MM" at Unix second `time` in `zone`, or UTC without one.
 pub fn timeText(out: *[32]u8, zone: ?*const tz.Zone, time: i64) []const u8 {
-    const clamped = std.math.clamp(time, tz.civil.time_min + 86_400, tz.civil.time_max - 86_400);
-    const offset: i64 = if (zone) |z| (if (tz.convert.localType(z, clamped)) |local| local.utoff else |_| 0) else 0;
-    const local = clamped + offset;
-    const days = @divFloor(local, tz.civil.seconds_per_day);
-    const date = tz.civil.civilFromDays(days);
-    const second = local - days * tz.civil.seconds_per_day;
-    assert(second >= 0 and second < tz.civil.seconds_per_day);
-    const written = std.fmt.bufPrint(out, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
-        @as(u32, @intCast(date.year)), date.month, date.day, @as(u32, @intCast(@divFloor(second, 3600))), @as(u32, @intCast(@divFloor(@mod(second, 3600), 60))),
-    }) catch unreachable;
+    const written = tz.minuteText(out, zone, time);
+    assert(written.len > 0 and written.len <= out.len);
     return written;
 }
 

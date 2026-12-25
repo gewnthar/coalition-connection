@@ -233,6 +233,8 @@ test "character reads: a full job asks each part, keeping on after failures" {
     run.reads.onAnswer(run.esi.reply(403, "", null), 1, wall);
     try testing.expectEqual(parts.Part.ship, run.store.take(0).refused.part);
     run.done(1);
+    // On the last of My characters' parts the job still counts as the page's.
+    try testing.expect(run.reads.busy(user));
     // Wallet: no answer at all keeps what was stored, and the job ends.
     run.reads.onAnswer(.{ .tag = reads.esiTag(0), .ticket = .{ .index = 0, .generation = run.esi.generation }, .result = error.DeadlinePassed }, 1, wall);
     try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.done)]);
@@ -461,7 +463,11 @@ test "character reads: an inventory read walks its pages under one read number, 
     _ = try run.reads.request(character, user);
     run.reads.tick(1, wall);
     // Only Inventory ticked and granted: no other part is asked for.
+    try testing.expect(run.reads.busy(user));
     run.planTicked(parts.Part.inventory.scope(), 0b1000);
+    // Only the inventory is due: My characters has nothing of its own waiting.
+    try testing.expect(!run.reads.busy(user));
+    try testing.expect(run.reads.holds(character));
     _ = run.reads.onFetched(reads.refreshTag(0), 100, 1, wall);
     // The store is busy for the first step: it goes again on the next tick.
     run.store.jobs[0] = null;

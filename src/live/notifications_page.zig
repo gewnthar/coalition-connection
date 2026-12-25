@@ -6,8 +6,12 @@
 //!   page says which), with the ones newer than the pilot's read mark marked new. A button
 //!   marks as read everything up to the newest alert the page showed, never one that came
 //!   since. Below, the kinds as checkboxes with one save button; a kind whose feature isn't
-//!   ticked says so and links to /characters. Opening the page changes nothing. Character
-//!   names are escaped as any other text.
+//!   ticked says so and links to /characters. When the site sends email, each kind has a
+//!   second box, "also by email", off at first, and ticking it turns the kind on too; when
+//!   an email can't reach the pilot, the page says why (no confirmed address, or the Alerts
+//!   choice on the account page off) and links to the account page, never changing that
+//!   choice itself. A site that sends none shows no such boxes, and says so. Opening the
+//!   page changes nothing. Character names are escaped as any other text.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -54,10 +58,10 @@ const cell = html.markup("</td><td>");
 const link_end = html.markup("</a>");
 const new_mark = html.markup("</td><td>New</td></tr>\n");
 const row_end = html.markup("</td><td></td></tr>\n");
-const ending_text = html.markup("Skill queue ends within a day, at ");
-const stopped_text = html.markup("Skill queue has stopped");
-const stopped_at = html.markup(" (it ended ");
-const stopped_at_end = html.markup(")");
+const ending_text = html.markup(kinds.queue_ending);
+const stopped_text = html.markup(kinds.queue_stopped);
+const stopped_at = html.markup(kinds.queue_stopped_at);
+const stopped_at_end = html.markup(kinds.queue_stopped_at_end);
 const kinds_start = html.markup("<h2>Alerts to keep</h2>\n<form method=\"post\" action=\"" ++ kinds_path ++ "\">\n");
 const kinds_end = html.markup("<p><button type=\"submit\">Save</button></p>\n</form>\n</body>\n</html>\n");
 const too_long = html.markup("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Notifications - Coalition Connection</title>\n</head>\n<body>\n<p>This page is too long to show.</p>\n</body>\n</html>\n");
@@ -82,12 +86,33 @@ const kind_needs: [kinds.all.len]html.Markup = needs: {
 };
 const kind_end = html.markup("</p>\n");
 
+/// Each kind's second box, by email, checked or not.
+const email_boxes: [kinds.all.len][2]html.Markup = boxes: {
+    var boxes: [kinds.all.len][2]html.Markup = undefined;
+    for (kinds.all, 0..) |kind, index| {
+        const input = std.fmt.comptimePrint("<p><label><input type=\"checkbox\" name=\"email\" value=\"{d}\"", .{kind.id});
+        const rest = "> also by email</label></p>\n";
+        boxes[index] = .{ html.markup(input ++ rest), html.markup(input ++ " checked" ++ rest) };
+    }
+    break :boxes boxes;
+};
+const no_email = html.markup("<p>This site sends no emails, so alerts are shown only here.</p>\n");
+const no_address = html.markup("<p>Alert emails can't go to you yet: you have no confirmed address. " ++
+    "Set one on <a href=\"/account\">your account page</a>.</p>\n");
+const alerts_off = html.markup("<p>Alert emails can't go to you while the Alerts choice on " ++
+    "<a href=\"/account\">your account page</a> is off.</p>\n");
+const emails_note = html.markup("<p>Emails gather a few minutes of alerts, at most one an hour, " ++
+    "and each lists up to 20, with a link to stop them.</p>\n");
+
 /// The longest page: its fixed parts and every alert at its longest.
 pub const page_size_max: u32 = size: {
     var fixed: u32 = head.trusted_bytes.len + times_utc.trusted_bytes.len + seen_start.trusted_bytes.len + 40 +
         seen_end.trusted_bytes.len + table_start.trusted_bytes.len + table_end.trusted_bytes.len +
         kinds_start.trusted_bytes.len + kinds_end.trusted_bytes.len + 64;
-    for (kind_boxes[0..], kind_needs[0..]) |boxes, needs| fixed += boxes[1].trusted_bytes.len + needs.trusted_bytes.len + kind_end.trusted_bytes.len;
+    for (kind_boxes[0..], kind_needs[0..], email_boxes[0..]) |boxes, needs, email| {
+        fixed += boxes[1].trusted_bytes.len + needs.trusted_bytes.len + kind_end.trusted_bytes.len + email[1].trusted_bytes.len;
+    }
+    fixed += @max(no_email.trusted_bytes.len, no_address.trusted_bytes.len, alerts_off.trusted_bytes.len) + emails_note.trusted_bytes.len;
     const row: u32 = row_start.trusted_bytes.len + 32 + cell.trusted_bytes.len + 40 + users.name_size_max * html.render.escape_expansion_max +
         link_end.trusted_bytes.len + cell.trusted_bytes.len + stopped_text.trusted_bytes.len + stopped_at.trusted_bytes.len + 32 +
         stopped_at_end.trusted_bytes.len + ending_text.trusted_bytes.len + new_mark.trusted_bytes.len;
@@ -99,14 +124,14 @@ comptime {
     assert(std.mem.startsWith(u8, seen_path, path ++ "/") and std.mem.startsWith(u8, kinds_path, path ++ "/"));
 }
 
-/// Writes the page for `job` into `buffer`; a page that doesn't fit is a short one that
-/// says so, never cut.
-pub fn render(buffer: []u8, job: *const Job) []const u8 {
+/// Writes the page for `job` into `buffer`, with the email boxes when the site sends email
+/// (`mail_on`); a page that doesn't fit is a short one that says so, never cut.
+pub fn render(buffer: []u8, job: *const Job, mail_on: bool) []const u8 {
     assert(buffer.len >= too_long.trusted_bytes.len);
     assert(job.done and job.failure == null);
     var zone: tz.Zone = undefined;
     const zoned = job.timezone.len > 0 and (if (tz.load(job.timezone.slice(), &zone)) |_| true else |_| false);
-    const written = write(buffer, job, if (zoned) &zone else null) catch {
+    const written = write(buffer, job, if (zoned) &zone else null, mail_on) catch {
         @memcpy(buffer[0..too_long.trusted_bytes.len], too_long.trusted_bytes);
         return buffer[0..too_long.trusted_bytes.len];
     };
@@ -114,7 +139,7 @@ pub fn render(buffer: []u8, job: *const Job) []const u8 {
     return written;
 }
 
-fn write(buffer: []u8, job: *const Job, zone: ?*const tz.Zone) html.render.Error![]const u8 {
+fn write(buffer: []u8, job: *const Job, zone: ?*const tz.Zone, mail_on: bool) html.render.Error![]const u8 {
     assert(job.done and job.count <= notes.shown_max);
     var writer: html.Writer = .init(buffer);
     try writer.raw(head);
@@ -134,7 +159,7 @@ fn write(buffer: []u8, job: *const Job, zone: ?*const tz.Zone) html.render.Error
         for (alerts) |*alert| try writeAlert(&writer, alert, job.seen_id, zone);
         try writer.raw(table_end);
     }
-    try writeKinds(&writer, job);
+    try writeKinds(&writer, job, mail_on);
     assert(writer.written().len > head.trusted_bytes.len);
     return writer.written();
 }
@@ -153,7 +178,7 @@ fn writeAlert(writer: *html.Writer, alert: *const Alert, seen_id: i64, zone: ?*c
     switch (alert.event) {
         .ending => {
             try writer.raw(ending_text);
-            try writer.text(if (alert.about) |about| mine_page.timeText(&time, zone, about) else "an unknown time");
+            try writer.text(if (alert.about) |about| mine_page.timeText(&time, zone, about) else kinds.queue_ending_unknown);
         },
         .stopped => {
             try writer.raw(stopped_text);
@@ -167,42 +192,58 @@ fn writeAlert(writer: *html.Writer, alert: *const Alert, seen_id: i64, zone: ?*c
     if (alert.id > seen_id) try writer.raw(new_mark) else try writer.raw(row_end);
 }
 
-fn writeKinds(writer: *html.Writer, job: *const Job) html.render.Error!void {
-    assert(job.chosen & ~kinds.known == 0);
+fn writeKinds(writer: *html.Writer, job: *const Job, mail_on: bool) html.render.Error!void {
+    assert(job.chosen & ~kinds.known == 0 and job.emailed & ~job.chosen == 0);
     assert(job.ticked & ~features.known == 0);
     try writer.raw(kinds_start);
+    if (!mail_on) try writer.raw(no_email) else switch (job.reach) {
+        .no_address => try writer.raw(no_address),
+        .alerts_off => try writer.raw(alerts_off),
+        .reachable => {},
+    }
     inline for (kinds.all, 0..) |kind, index| {
-        const chosen = (job.chosen & (@as(kinds.Set, 1) << kind.id)) != 0;
-        if (chosen) try writer.raw(kind_boxes[index][1]) else try writer.raw(kind_boxes[index][0]);
+        const bit = @as(kinds.Set, 1) << kind.id;
+        if ((job.chosen & bit) != 0) try writer.raw(kind_boxes[index][1]) else try writer.raw(kind_boxes[index][0]);
         if ((job.ticked & (@as(features.Set, 1) << kind.feature)) == 0) try writer.raw(kind_needs[index]);
         try writer.raw(kind_end);
+        if (mail_on) {
+            if ((job.emailed & bit) != 0) try writer.raw(email_boxes[index][1]) else try writer.raw(email_boxes[index][0]);
+        }
     }
+    if (mail_on) try writer.raw(emails_note);
     try writer.raw(kinds_end);
 }
 
-/// The kinds form's body as a set: every field is "kind=<number>" naming a kind the table
-/// has, each at most once; none ticked sends an empty body. Null for any other body.
-pub fn kindsOfForm(body: []const u8) ?kinds.Set {
-    var set: kinds.Set = 0;
-    if (body.len == 0) return set;
+/// What the kinds form chose: the kinds, and those also by email.
+pub const Choice = struct { set: kinds.Set = 0, emailed: kinds.Set = 0 };
+
+/// The kinds form's body: every field is "kind=<number>" or "email=<number>" naming a kind
+/// the table has, each at most once; a kind by email is chosen too; none ticked sends an
+/// empty body. Null for any other body.
+pub fn kindsOfForm(body: []const u8) ?Choice {
+    var choice: Choice = .{};
+    if (body.len == 0) return choice;
     var fields = std.mem.splitScalar(u8, body, '&');
     var count: u32 = 0;
     while (fields.next()) |field| : (count += 1) {
         assert(count <= body.len);
-        const prefix = "kind=";
-        if (!std.mem.startsWith(u8, field, prefix)) return null;
-        const digits = field[prefix.len..];
+        const by_email = std.mem.startsWith(u8, field, "email=");
+        if (!by_email and !std.mem.startsWith(u8, field, "kind=")) return null;
+        const digits = field[if (by_email) "email=".len else "kind=".len..];
         if (digits.len == 0 or digits.len > 2) return null;
         for (digits) |byte| if (!std.ascii.isDigit(byte)) return null;
         const id = std.fmt.parseUnsigned(u8, digits, 10) catch return null;
         const kind = kinds.byId(id) catch return null;
         const bit = @as(kinds.Set, 1) << kind.id;
-        if ((set & bit) != 0) return null;
-        set |= bit;
+        const into = if (by_email) &choice.emailed else &choice.set;
+        if ((into.* & bit) != 0) return null;
+        into.* |= bit;
     }
-    assert(set & ~kinds.known == 0);
-    assert(@popCount(set) == count);
-    return set;
+    // Ticking "also by email" turns the kind on too.
+    choice.set |= choice.emailed;
+    assert(choice.set & ~kinds.known == 0 and choice.emailed & ~choice.set == 0);
+    assert(@popCount(choice.set) + @popCount(choice.emailed) >= count);
+    return choice;
 }
 
 /// The read form's body: exactly "up_to=<digits>", a positive alert ID. Null otherwise.
@@ -238,7 +279,7 @@ test "notifications page: alerts newest first, new ones marked, names escaped, t
         var buffer: [page_size_max]u8 = undefined;
     };
     const job = &static.job;
-    job.init(5, .read, 0, 0);
+    job.init(5, .read, 0, 0, 0);
     job.done = true;
     job.seen_id = 7;
     job.chosen = 2;
@@ -247,8 +288,10 @@ test "notifications page: alerts newest first, new ones marked, names escaped, t
     testAlert(&job.alerts[1], 8, "Ann Bee", .ending, 1_800_003_600);
     testAlert(&job.alerts[2], 7, "Bob Sea", .stopped, 1_799_999_000);
     job.count = 3;
-    const page = render(&static.buffer, job);
+    const page = render(&static.buffer, job, false);
     try testing.expect(contains(page, "<input type=\"hidden\" name=\"up_to\" value=\"9\">"));
+    try testing.expect(contains(page, "This site sends no emails"));
+    try testing.expect(!contains(page, "name=\"email\""));
     try testing.expect(contains(page, "Ann &lt;b&gt;</a></td><td>Skill queue has stopped</td><td>New</td></tr>"));
     try testing.expect(contains(page, "Skill queue ends within a day, at 2027-01-15 09:00</td><td>New</td></tr>"));
     try testing.expect(contains(page, "Bob Sea</a></td><td>Skill queue has stopped (it ended 2027-01-15 07:43)</td><td></td></tr>"));
@@ -260,7 +303,7 @@ test "notifications page: alerts newest first, new ones marked, names escaped, t
     job.ticked = 2;
     job.chosen = 0;
     job.count = 0;
-    const empty = render(&static.buffer, job);
+    const empty = render(&static.buffer, job, false);
     try testing.expect(contains(empty, "<p>No alerts yet.</p>"));
     try testing.expect(!contains(empty, "up_to"));
     try testing.expect(contains(empty, "value=\"1\"> Skill queues</label>"));
@@ -268,16 +311,48 @@ test "notifications page: alerts newest first, new ones marked, names escaped, t
     // A buffer too small gets the short page.
     var small: [512]u8 = undefined;
     job.count = 3;
-    try testing.expect(contains(render(&small, job), "too long to show"));
+    try testing.expect(contains(render(&small, job, false), "too long to show"));
+}
+
+test "notifications page: email boxes only when the site sends email, and why one can't go" {
+    const static = struct {
+        var job: Job = undefined;
+        var buffer: [page_size_max]u8 = undefined;
+    };
+    const job = &static.job;
+    job.init(5, .read, 0, 0, 0);
+    job.done = true;
+    job.chosen = 2;
+    job.emailed = 2;
+    job.ticked = 2;
+    job.reach = .no_address;
+    const unaddressed = render(&static.buffer, job, true);
+    try testing.expect(contains(unaddressed, "you have no confirmed address. Set one on <a href=\"/account\">"));
+    try testing.expect(contains(unaddressed, "<input type=\"checkbox\" name=\"email\" value=\"1\" checked> also by email</label>"));
+    try testing.expect(!contains(unaddressed, "This site sends no emails"));
+    job.reach = .alerts_off;
+    job.emailed = 0;
+    const off = render(&static.buffer, job, true);
+    try testing.expect(contains(off, "while the Alerts choice on <a href=\"/account\">your account page</a> is off"));
+    try testing.expect(contains(off, "name=\"email\" value=\"1\"> also by email"));
+    job.reach = .reachable;
+    const reachable = render(&static.buffer, job, true);
+    try testing.expect(!contains(reachable, "can't go"));
+    try testing.expect(contains(reachable, "at most one an hour"));
 }
 
 test "notifications page: forms parse only what the page sends" {
-    try testing.expectEqual(@as(?kinds.Set, 0), kindsOfForm(""));
-    try testing.expectEqual(@as(?kinds.Set, 2), kindsOfForm("kind=1"));
-    try testing.expectEqual(@as(?kinds.Set, null), kindsOfForm("kind=1&kind=1"));
-    try testing.expectEqual(@as(?kinds.Set, null), kindsOfForm("kind=2"));
-    try testing.expectEqual(@as(?kinds.Set, null), kindsOfForm("kind="));
-    try testing.expectEqual(@as(?kinds.Set, null), kindsOfForm("other=1"));
+    try testing.expectEqual(@as(?Choice, .{}), kindsOfForm(""));
+    try testing.expectEqual(@as(?Choice, .{ .set = 2 }), kindsOfForm("kind=1"));
+    try testing.expectEqual(@as(?Choice, .{ .set = 2, .emailed = 2 }), kindsOfForm("kind=1&email=1"));
+    // By email alone turns the kind on too.
+    try testing.expectEqual(@as(?Choice, .{ .set = 2, .emailed = 2 }), kindsOfForm("email=1"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind=1&kind=1"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("email=1&email=1"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind=2"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("email=2"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind="));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("other=1"));
     try testing.expectEqual(@as(?i64, 42), upToOfForm("up_to=42"));
     try testing.expectEqual(@as(?i64, null), upToOfForm("up_to=0"));
     try testing.expectEqual(@as(?i64, null), upToOfForm("up_to="));
