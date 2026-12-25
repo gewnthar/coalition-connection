@@ -5,12 +5,14 @@
 //!   book.zig     what the pages need of the game's data, in memory at a fixed size
 //!   fill.zig     the Postgres job that fills a book
 //!   shelf.zig    the book's two copies: pages read one while the other fills
+//!   mine.zig     the Postgres job that reads what one person has for the page
 
 pub const by_hand = @import("by_hand.zig");
 pub const cost = @import("cost.zig");
 pub const book = @import("book.zig");
 pub const fill = @import("fill.zig");
 pub const shelf = @import("shelf.zig");
+pub const mine = @import("mine.zig");
 
 test {
     _ = by_hand;
@@ -18,4 +20,5 @@ test {
     _ = book;
     _ = fill;
     _ = shelf;
+    _ = mine;
 }

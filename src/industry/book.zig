@@ -34,7 +34,7 @@ pub const groups_max = constants.industry_groups_max;
 pub const found_max = constants.industry_found_max;
 pub const name_size_max = constants.sde_name_size_max;
 /// Most inputs one recipe takes: a blueprint's materials or a schematic's inputs.
-pub const recipe_inputs_max = @max(constants.sde_activity_materials_max, constants.sde_schematic_types_max);
+pub const recipe_inputs_max: u32 = @max(constants.sde_activity_materials_max, constants.sde_schematic_types_max);
 pub const recipe_skills_max = constants.sde_activity_skills_max;
 /// Highest type, blueprint or schematic ID: Postgres keeps them as int4.
 pub const id_max: u32 = std.math.maxInt(i32);

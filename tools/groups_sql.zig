@@ -57,6 +57,11 @@ pub fn main() void {
         .{ "hook_gone", app.alerts.hook.Gone },
         .{ "hook_drop", app.alerts.hook.Drop },
         .{ "hook_hold", app.alerts.hook.Hold },
+        .{ "build_who", app.industry.mine.Who },
+        .{ "build_best", app.industry.mine.Best },
+        .{ "build_held", app.industry.mine.Held },
+        .{ "build_skills", app.industry.mine.Skills },
+        .{ "build_system", app.industry.mine.System },
     };
     inline for (checked) |pair| {
         comptime assert(std.mem.findScalar(u8, pair[1].text, '\n') == null);
