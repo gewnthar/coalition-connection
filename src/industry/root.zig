@@ -3,13 +3,19 @@
 //!   by_hand.zig  facts the static data export doesn't carry, each with its date
 //!   cost.zig     whole-number arithmetic: amounts after savings, the fee, sums, trips
 //!   book.zig     what the pages need of the game's data, in memory at a fixed size
+//!   fill.zig     the Postgres job that fills a book
+//!   shelf.zig    the book's two copies: pages read one while the other fills
 
 pub const by_hand = @import("by_hand.zig");
 pub const cost = @import("cost.zig");
 pub const book = @import("book.zig");
+pub const fill = @import("fill.zig");
+pub const shelf = @import("shelf.zig");
 
 test {
     _ = by_hand;
     _ = cost;
     _ = book;
+    _ = fill;
+    _ = shelf;
 }
