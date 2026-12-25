@@ -12,7 +12,7 @@ SRP 8, so a slice label can't be mistaken for a version.
 | Release | What it adds | Slices |
 | --- | --- | --- |
 | 0.1 | A page served through Cloudflare and nginx under SELinux | core 1 to 6, core 8, core 47 to 54 |
-| 0.2 | EVE login and characters, and each pilot's own account: a contact email, timezone and availability, leave of absence, special-interest groups, a setup checklist, inventory, planetary industry with its planners, alerts (contracts, corporation projects, mercenary dens, planetary industry, skills and industry jobs) by email or Discord webhook, and leadership's first pages | core 7, core 9 to 14, core 16 to 26, core 28, core 31, core 36, core 38, core 56 to 59, core 62 to 78, core 81, core 82 |
+| 0.2 | EVE login and characters, and each pilot's own account: a contact email, timezone and availability, leave of absence, special-interest groups, a setup checklist, inventory, what a pilot can build and what it costs, planetary industry with its planners, alerts (contracts, corporation projects, mercenary dens, planetary industry, skills and industry jobs) by email or Discord webhook, and leadership's first pages | core 7, core 9 to 14, core 16 to 26, core 28, core 31, core 36, core 38, core 56 to 59, core 62 to 78, core 81 to 85 |
 | 0.3 | States and permissions with their admin pages, automatic groups, in-game corporation roles, revocation on leaving, and the upgrade test | core 27, core 29, core 30, core 60, core 79, core 80; roles and revocation have no slices yet |
 | 0.4 | Live pages, leave alerts, account recovery, signing out everywhere, downloading or deleting your own data, and the record kept after a member leaves | core 15, core 32 to 35, core 37; recovery, signing out everywhere, your data and that record have no slices yet |
 | 0.5 | Mumble on its own voice server, XMPP and Discord | core 43 to 46, core 61; the voice server's setup and Discord have no slices yet |
@@ -22,18 +22,20 @@ SRP 8, so a slice label can't be mistaken for a version.
 | 0.9 | SRP | the SRP milestone |
 | 0.10 | Fleet activity tracking | the fleet activity tracking milestone (no slices yet) |
 | 0.11 | The shadow run and the coalition's cutover | the cutover milestone |
-| 0.12 | Fleet schedule, calendar and timers | no slices yet |
-| 0.13 | Structures and moons | no slices yet |
-| 0.14 | Pings and announcements | no slices yet |
-| 0.15 | Standings | no slices yet |
-| 0.16 | Forum | no slices yet |
-| 0.17 | Wiki | no slices yet |
+| 0.12 | Fleet schedule with sign-ups by character and ship, calendar and timers | no slices yet |
+| 0.13 | Building together: a group's shared builds, with members signed up for the parts | no slices yet |
+| 0.14 | Structures and moons | no slices yet |
+| 0.15 | Pings and announcements | no slices yet |
+| 0.16 | Standings | no slices yet |
+| 0.17 | Forum | no slices yet |
+| 0.18 | Wiki | no slices yet |
 | 1.0 | All of the above built and working | - |
 
 Taxes come before audits because their rules are exact and easy to check against the old
 app; audits come before SRP because SRP's skill checks need the audits' skill history.
 Fleet activity tracking comes before the cutover because coalitions track fleet
-participation. Any release can be split further if it grows.
+participation. Building together follows the fleet schedule because both use the same
+sign-ups. Any release can be split further if it grows.
 
 Each slice ships in the first release that uses it. 0.2 is the pilot's own release: what one
 person needs for their own characters, and leadership's first pages, so the ESI client
@@ -167,15 +169,18 @@ wherever it is shown, and every Discord webhook post turns mentions off.
 | core 67 | Scope grants: the pilot picks once which features they use, and from then on adding a character, or a character's grant button, asks EVE for those features' scopes, so each character needs one login. Tokens are sealed (core 38) and refreshed before use (needs core 18) | unit; simulation with a refused grant, a revoked token and a failed refresh |
 | core 68 | Setup checklist on the account page: for each character, each feature (my characters, inventory, planetary industry, contracts, mercenary dens, skills and industry) and whether its scopes are granted, with a button to grant them, and whether the contact email and timezone are set; later releases add the voice and chat registrations (needs core 62, core 66, core 67) | unit |
 | core 69 | Inactivity list for leadership: each person's last login here and, where a character grants it, last time in game, with members on leave marked. Leadership can send a check-in email from a template to members who opted in to messages from leadership, without seeing their address. Sends are capped, and each view and send goes to the audit log (needs core 22 to 26, core 56, core 63, core 66, core 67). Later slices add their own last dates to the list: forum views and posts, ratting, mining and voice time, each in the slice that first stores it | unit; simulation with ESI down |
-| core 70 | Built 2026-12-24 for types, groups, categories, planet schematics and solar systems; planet resources and storage sizes wait for core 75. Static data loader: CCP's static data export from its own host, added to the outgoing list on purpose, read one record at a time into Postgres: item names, groups and categories, and the planetary industry schematics, planet resources and storage sizes; read again when CCP publishes a new build. SRP 3 later adds ships, modules and skills to the same loader. Station and structure names come through ESI's names and structures routes (needs core 22 to 26) | unit; fuzz the loader; simulation with the export's host down |
+| core 70 | Built 2026-12-24. Static data loader: CCP's static data export from its own host, added to the outgoing list on purpose, read one record at a time into Postgres: items with their sizes and capacities, groups, categories, solar systems and the planetary industry schematics; read again when CCP publishes a new build. Its planet resources are what planets give sovereignty hubs, so planetary industry doesn't use them. SRP 3 later adds ships, modules and skills to the same loader. Station and structure names come through ESI's names and structures routes (needs core 22 to 26) | unit; fuzz the loader; simulation with the export's host down |
 | core 71 | Inventory: the assets and blueprints of all of the user's characters in one table, with item and location names, containers opened, blueprint originals and copies marked with their runs and efficiencies, a search box, and a plain page the browser's find works on (needs core 67, core 70) | unit; simulation with ESI paging and errors |
 | core 72 | Alerts: per-user subscriptions by kind and channel, found by scheduled reads through the ESI client and each sent once, to an in-app notifications page and, for pilots who opted in, to the confirmed email; alerts from one check go out together, under a daily cap. Discord direct messages come with 0.5's Discord (needs core 22 to 26, core 66, core 67) | unit; simulation |
 | core 73 | Discord webhooks for alerts: the pilot pastes a webhook for a channel of theirs. Only discord.com's webhook address shape is accepted, its host is added to the outgoing list on purpose, the webhook is sealed at rest, and a test button sends one post (needs core 72) | unit; fuzz the webhook address check |
 | core 74 | Contract and corporation project alerts, for pilots who run buyback or corporation projects: the pilot's and their corporation's contracts that are new, accepted, finished or about to expire, and projects that progress or finish (needs core 72) | unit; simulation |
 | core 75 | Planetary industry page: each character's colonies, with extractors and when they stop, storage and idle factories, as of the last time the pilot opened the colony in game, which the page says; alerts when an extractor stops or is about to (needs core 70, core 72) | unit; simulation |
-| core 76 | Planetary industry planners: a chain planner, from a product down to raw materials and the planet types that give them, with the factories it takes; and a product planner, for what a set of planets can make (needs core 70) | unit against known chains |
+| core 76 | Planetary industry planners: a chain planner, from a product down to raw materials and the planet types that give them, with the factories it takes; and a product planner, for what a set of planets can make. The export has no table of the raw materials each planet type gives, so that short list is in the code (needs core 70, core 85) | unit against known chains |
 | core 77 | Mercenary dens: a page of the pilot's dens with their status and active operation from ESI's mercenary den routes, and alerts when those change, including attacks where ESI's notifications carry them (needs core 72) | unit; simulation |
 | core 78 | Skill and industry alerts: a skill queue that is empty or about to run out, and finished industry jobs (needs core 72) | unit |
+| core 83 | Industry data: the export's blueprints and reaction formulas through the same loader (what each job takes, what it makes and with what chance, its skills and its time) and each item's packaged size; and, through the ESI client, EVE's average and adjusted price for every item and each solar system's cost index, which are public and the same for everyone (needs core 22 to 26, core 70) | unit; fuzz the loader; simulation with ESI down |
+| core 84 | "Can I build it?" page: the pilot picks anything with a blueprint or a reaction, from a frigate to a titan or a Keepstar, and a number of runs, and sees the materials at their own blueprint's efficiency, what their characters already hold and where, what is missing, what the missing part and the whole cost with the job's fee, which of their characters has the skills, what kind of structure it has to be built in, and the volume to haul in and out, with the trips it takes for a cargo size they type (needs core 67, core 71, core 83) | unit against known blueprints; simulation |
+| core 85 | The whole chain on that page: the pilot chooses for each part whether to buy it, build it, react it or make it on planets, down to one list of what to get, with its cost, and the volume to haul at each step, since parts are hauled again to where they are put together. One planner holds the rules for blueprints, reactions and planets, with limits that fit the longest chains, a titan's and a Keepstar's, and core 76 builds on it (needs core 84) | unit against known chains, a titan's and a Keepstar's among them |
 
 ### Importer
 
@@ -305,24 +310,36 @@ kept ready.
 
 ## Fleet schedule, calendar and timers
 
-Release 0.12. No slices yet.
+Release 0.12. No slices yet. Planned with them: a pilot signs up for a fleet with one of
+their characters and the ship it will fly. The fleet's page counts the ships, and shows
+which sign-ups fit its doctrine (SRP 4) and, where the pilot shares their skills, who can
+fly the ship.
+
+## Building together
+
+Release 0.13. No slices yet. Planned: a group (core 28) has a page for each thing its
+members build together. The page splits the build into parts with core 85's planner:
+mining, planets, reactions, building and hauling. Members sign up one of their characters
+for a part, and the page shows what is covered, what is still missing and how much there
+is to haul. What a member owns stays private unless they share it. It comes after 0.3, so
+that a member who leaves the corporation loses the page without anyone removing them.
 
 ## Structures and moons
 
-Release 0.13. No slices yet.
+Release 0.14. No slices yet.
 
 ## Pings and announcements
 
-Release 0.14. No slices yet.
+Release 0.15. No slices yet.
 
 ## Standings
 
-Release 0.15. No slices yet.
+Release 0.16. No slices yet.
 
 ## Forum
 
-Release 0.16. No slices yet.
+Release 0.17. No slices yet.
 
 ## Wiki
 
-Release 0.17. No slices yet.
+Release 0.18. No slices yet.
