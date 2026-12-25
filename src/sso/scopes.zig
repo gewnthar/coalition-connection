@@ -39,6 +39,7 @@ pub const all = [_]Scope{
     .{ .bit = 5, .name = "esi-location.read_online.v1" },
     .{ .bit = 6, .name = "esi-assets.read_assets.v1" },
     .{ .bit = 7, .name = "esi-characters.read_blueprints.v1" },
+    .{ .bit = 8, .name = "esi-universe.read_structures.v1" },
 };
 
 /// Every known scope's bit.

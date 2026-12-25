@@ -435,15 +435,16 @@ pub fn writePlace(writer: *html.Writer, row: *const Row) html.render.Error!void 
     var digits: [24]u8 = undefined;
     const id = std.fmt.bufPrint(&digits, "{d}", .{row.place_id}) catch unreachable;
     switch (row.place) {
-        .station, .system => if (row.place_name.len > 0) try writer.text(row.place_name.slice()) else {
-            try writer.text(if (row.place == .station) inv.words.station else inv.words.system);
+        // A structure's name is one of the person's own characters was given, if any.
+        .station, .system, .structure => if (row.place_name.len > 0) try writer.text(row.place_name.slice()) else {
+            try writer.text(switch (row.place) {
+                .station => inv.words.station,
+                .system => inv.words.system,
+                else => inv.words.structure,
+            });
             try writer.text(id);
         },
         .asset_safety => try writer.text(inv.words.asset_safety),
-        .structure => {
-            try writer.text(inv.words.structure);
-            try writer.text(id);
-        },
         .flying => try writer.text(inv.words.flying),
         .other => {
             try writer.text(inv.words.other);
@@ -645,6 +646,17 @@ test "inventory page: each place in words, the holder after it, and blueprints" 
         try writePlace(&writer, &row);
         try testing.expectEqualStrings(case[2], writer.written());
     }
+    // A structure a character of the person was given the name of shows it, escaped.
+    row.place = .structure;
+    row.place_id = 1035466617946;
+    @memcpy(row.place_name.bytes[0..9], "Fort <&> ");
+    row.place_name.len = 9;
+    var named: html.Writer = .init(&buffer);
+    try writePlace(&named, &row);
+    try testing.expectEqualStrings("Fort &lt;&amp;&gt; ", named.written());
+    row.place_name.len = 0;
+    row.place = .system;
+    row.place_id = 30000142;
     row.holder_type = 3465;
     row.deeper = true;
     @memcpy(row.holder_name.bytes[0..4], "Ore<");

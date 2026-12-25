@@ -609,6 +609,19 @@ pub const inventory_flag_size_max: u32 = 40;
 /// their longest must fit `postgres_send_size_max`.
 pub const inventory_name_size_max: u32 = 192;
 
+/// Player structures whose names one inventory read asks for at most, one at a time.
+/// Reason: each is a request in the background lane, and a 403 costs the error limit; the
+/// rest wait for the next read.
+pub const structure_names_per_read_max: u8 = 20;
+
+/// Seconds a structure's name is kept before a read asks for it again. Reason: owners
+/// rename them seldom.
+pub const structure_name_kept_s: u32 = 30 * 86_400;
+
+/// Seconds a refused structure is kept before a read asks for it again. Reason: docking
+/// access changes now and then, and each 403 costs the error limit.
+pub const structure_refusal_kept_s: u32 = 7 * 86_400;
+
 /// Seconds between two inventory reads of a character, at the soonest. Reason: ESI caches
 /// assets and blueprints for an hour.
 pub const inventory_read_gap_s: u32 = 3_600;

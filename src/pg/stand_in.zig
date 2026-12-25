@@ -273,7 +273,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "SELECT c.character_id, c.name, c.label, c.corporation_id, nc.name", .kind = .my_characters },
         .{ .start = "SELECT 1::int2, k.skill_id, n.name", .kind = .my_detail },
         .{ .start = "SELECT c.character_id, c.name, tok.scopes, EXISTS", .kind = .inventory_who },
-        .{ .start = "WITH n AS (SELECT r.*, c.name AS who", .kind = .inventory_rows },
+        .{ .start = "WITH sn AS (SELECT DISTINCT ON (k.structure_id) k.structure_id, k.name", .kind = .inventory_rows },
         .{ .start = "SELECT 0::int2, u.timezone, u.alerts_seen_id", .kind = .notes_read },
         .{ .start = "WITH before AS (SELECT kind, email FROM alert_choices WHERE user_id = $1", .kind = .alerts_choose },
         .{ .start = "UPDATE users SET alerts_seen_id = greatest(alerts_seen_id, $2)", .kind = .alerts_seen },

@@ -156,10 +156,10 @@ VALUES ('types', 'v1', '1', now()), ('groups', 'v1', '1', now()), ('categories',
     ('planetSchematics', 'v1', '1', now()), ('mapSolarSystems', 'v1', '1', now());
 
 -- Inventory for 2,500 characters (people 21 to 2,520), 200 items each, a tenth of them
--- blueprints: one read shown, its rows and names, and the token's two scopes.
+-- blueprints: one read shown, its rows and names, and the token's three scopes.
 INSERT INTO user_features (user_id, feature)
 SELECT DISTINCT user_id, 3 FROM characters WHERE character_id BETWEEN 90001001 AND 90003500;
-UPDATE esi_tokens SET scopes = 255 WHERE character_id BETWEEN 90001001 AND 90003500;
+UPDATE esi_tokens SET scopes = 511 WHERE character_id BETWEEN 90001001 AND 90003500;
 INSERT INTO character_inventory (character_id, shown, latest, shown_at)
 SELECT 90000000 + c, 1, 1, now() - (c % 60) * interval '1 minute' FROM generate_series(1001, 3500) AS c;
 INSERT INTO character_items (character_id, read, item_id, type_id, quantity, location_id, flag, singleton)
@@ -177,7 +177,10 @@ SELECT 90000000 + c, 1, 1000000000000 + c * 1000 + i, 'Box ' || i
 FROM generate_series(1001, 3500) AS c, generate_series(10, 180, 10) AS i;
 INSERT INTO esi_reads (route, subject, page, expires_at, read_at)
 SELECT 9, 90000000 + c, 0, now() + (c % 3600) * interval '1 second', now() FROM generate_series(1001, 3500) AS c;
--- The places of the items that hold others: their boxes, in a station's hangar.
+-- The places of the items that hold others: their boxes, in a station's hangar. Only the
+-- rows below are built from them, so they stay in a table of this session.
+CREATE TEMPORARY TABLE character_item_places (character_id int8, read int8, item_id int8, place_id int8, flag text, steps int2,
+    PRIMARY KEY (character_id, read, item_id));
 INSERT INTO character_item_places (character_id, read, item_id, place_id, flag, steps)
 SELECT 90000000 + c, 1, 1000000000000 + c * 1000 + i, 60000000 + c % 400, 'Hangar', 1
 FROM generate_series(1001, 3500) AS c, generate_series(10, 180, 10) AS i;
@@ -186,7 +189,7 @@ FROM generate_series(1001, 3500) AS c, generate_series(10, 180, 10) AS i;
 -- tenth of them blueprints. A box in a station's hangar every 100 items holds 9 boxes, and
 -- each box holds 9 items.
 INSERT INTO user_features (user_id, feature) VALUES (1, 3);
-UPDATE esi_tokens SET scopes = 255 WHERE character_id BETWEEN 90000001 AND 90000020;
+UPDATE esi_tokens SET scopes = 511 WHERE character_id BETWEEN 90000001 AND 90000020;
 INSERT INTO character_inventory (character_id, shown, latest, shown_at)
 SELECT 90000000 + c, 1, 1, now() - c * interval '1 minute' FROM generate_series(1, 20) AS c;
 INSERT INTO character_items (character_id, read, item_id, type_id, quantity, location_id, flag, singleton)
@@ -231,6 +234,13 @@ LEFT JOIN character_item_names hn ON hn.character_id = it.character_id AND hn.re
 LEFT JOIN character_item_places p ON p.character_id = it.character_id AND p.read = 1 AND p.item_id = it.location_id
 LEFT JOIN character_blueprints b ON b.character_id = it.character_id AND b.read = 1 AND b.item_id = it.item_id
 WHERE it.read = 1 AND (h.item_id IS NOT NULL OR it.location_id BETWEEN 60000000 AND 63999999);
+
+-- Player structures' names: each character with an inventory was answered about two, one
+-- in five of them refused, asked over the last 40 days.
+INSERT INTO character_structures (character_id, structure_id, name, system_id, asked_at)
+SELECT 90000000 + c, 1035000000000 + (c * 2 + s) % 1000, CASE WHEN (c + s) % 5 <> 0 THEN 'Structure ' || (c * 2 + s) % 1000 END,
+    CASE WHEN (c + s) % 5 <> 0 THEN 30000000 + c % 5000 END, now() - ((c + s) % 40) * interval '1 day'
+FROM (SELECT generate_series(1, 20) UNION ALL SELECT generate_series(1001, 3500)) AS v(c), generate_series(0, 1) AS s;
 
 -- Skill queue alerts turned on by one person in three (their watches come by the triggers),
 -- spread over a day at both steps, and ten alerts for every watched character.

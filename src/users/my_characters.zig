@@ -39,6 +39,7 @@ const query = @import("../pg/query.zig");
 const driver = @import("../pg/driver.zig");
 const parts = @import("../esi/character_parts.zig");
 const store = @import("../esi/character_store.zig");
+const structures_store = @import("../esi/structures_store.zig");
 const names = @import("../esi/names.zig");
 
 pub const rows_max = users.characters_per_user_max;
@@ -97,6 +98,8 @@ pub const Mine = struct {
     system_id: u32,
     system: EveName,
     station_id: u32,
+    /// The station's name; or, docked in a structure, the structure's name that one of the
+    /// person's own characters was given (src/esi/structures_store.zig), if any.
     station: EveName,
     in_structure: bool,
     ship_type_id: u32,
@@ -147,7 +150,7 @@ pub const List = query.Statement(
             "s.total_sp, t.skill_id, nt.name, t.level, extract(epoch FROM t.finishes_at)::int8, " ++
             "(SELECT extract(epoch FROM max(q.finishes_at))::int8 FROM character_queue q " ++
             "WHERE q.character_id = c.character_id AND q.finishes_at > now()), " ++
-            "s.system_id, nsy.name, s.station_id, nst.name, coalesce(s.structure_id IS NOT NULL, false), " ++
+            "s.system_id, nsy.name, s.station_id, coalesce(nst.name, nsk.name), coalesce(s.structure_id IS NOT NULL, false), " ++
             "s.ship_type_id, nsh.name, s.ship_name, s.wallet_cents, tok.scopes, " ++
             std.fmt.comptimePrint("EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = c.user_id AND f.feature = {d}), ", .{store.feature_id}) ++
             "u.timezone";
@@ -159,7 +162,8 @@ pub const List = query.Statement(
             "LEFT JOIN esi_tokens tok ON tok.character_id = c.character_id " ++
             "LEFT JOIN eve_names nc ON nc.id = c.corporation_id LEFT JOIN eve_names na ON na.id = c.alliance_id " ++
             "LEFT JOIN sde_types nt ON nt.id = t.skill_id LEFT JOIN sde_systems nsy ON nsy.id = s.system_id " ++
-            "LEFT JOIN eve_names nst ON nst.id = s.station_id LEFT JOIN sde_types nsh ON nsh.id = s.ship_type_id";
+            "LEFT JOIN eve_names nst ON nst.id = s.station_id LEFT JOIN sde_types nsh ON nsh.id = s.ship_type_id " ++
+            "LEFT JOIN " ++ structures_store.personName("c.user_id", "s.structure_id", "s.structure_id IS NOT NULL") ++ " nsk ON true";
         for (parts.mine) |part| {
             columns = columns ++ partColumns(part);
             joins = joins ++ partJoin(part);

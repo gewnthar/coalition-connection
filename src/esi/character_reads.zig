@@ -740,7 +740,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                         slot.ticket = self.esi.enqueue(.{
                             .tag = esiTag(index),
                             .lane = walk_ask.lane,
-                            .params = .{ .route = walk_ask.route, .subject = slot.character_id, .page = walk_ask.page, .items = walk_ask.items, .token = slot.access[0..slot.access_len] },
+                            .params = .{ .route = walk_ask.route, .subject = slot.character_id, .structure = walk_ask.structure, .page = walk_ask.page, .items = walk_ask.items, .token = slot.access[0..slot.access_len] },
                             .stored = .{ .expires = 0, .wall = wall },
                         }, now) catch |err| switch (err) {
                             error.QueueFull => return,

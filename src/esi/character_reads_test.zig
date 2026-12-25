@@ -504,10 +504,25 @@ test "character reads: an inventory read walks its pages under one read number, 
     try testing.expectEqual(@as(i64, 4), run.store.take(0).inventory.switch_read.read);
     run.check();
     run.done(1);
+    // Then one structure to name, asked with the character's token in the background lane.
+    const wanted = run.store.take(0).inventory.structures;
+    try testing.expectEqual(@as(i64, 4), wanted.read);
+    wanted.out[0] = 1035466617946;
+    run.done(1);
+    const structure = run.esi.last.?;
+    try testing.expectEqual(@import("route.zig").Route.structure, structure.params.route);
+    try testing.expectEqual(@as(u64, 1035466617946), structure.params.structure);
+    try testing.expectEqual(character, structure.params.subject);
+    try testing.expectEqual(queue.Lane.background, structure.lane);
+    run.reads.onAnswer(inventoryReply(&run.esi, 403, "{}", null), 1, wall);
+    const kept = run.store.take(0).inventory.structure;
+    try testing.expectEqualStrings("", kept.name);
+    try testing.expectEqual(@as(u64, 1035466617946), kept.structure_id);
+    run.done(1);
     try testing.expectEqual(@as(u64, 1), run.reads.counts.stored[@backingInt(parts.Part.inventory)]);
-    try testing.expectEqual(@as(u64, 2), run.reads.counts.asked[@backingInt(parts.Part.inventory)]);
+    try testing.expectEqual(@as(u64, 3), run.reads.counts.asked[@backingInt(parts.Part.inventory)]);
     try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.done)]);
-    try testing.expectEqual(@as(u32, 2), run.esi.released);
+    try testing.expectEqual(@as(u32, 3), run.esi.released);
     try testing.expect(std.mem.allEqual(u8, &run.reads.slots[0].access, 0));
     run.check();
 }

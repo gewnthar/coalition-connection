@@ -335,14 +335,14 @@ test "postgres driver: the server's role check waits for its version and refuses
     try testing.expectEqual(@as(?roles.Error, error.SchemaNewer), (try roleCheck(latest + 1, .owned)).failure);
 }
 
-test "postgres driver: a schema one step behind, as the alerts left it, runs only the last-seen step" {
+test "postgres driver: a schema one step behind, as alerts by email left it, runs only the last-seen step" {
     const Migrator = migrate.Migrator(&migrate.schema);
-    // The newest step adds alerts by email, on top of 24, which added the alerts.
+    // The newest step adds structures' names, on top of 25, which added alerts by email.
     const newest = migrate.schema[migrate.schema.len - 1];
-    try testing.expectEqual(@as(u32, 25), newest.version);
-    try testing.expectEqualStrings(@import("../alerts/mail.zig").schema_sql, newest.sql);
+    try testing.expectEqual(@as(u32, 26), newest.version);
+    try testing.expectEqualStrings(@import("../esi/structures_store.zig").schema_sql, newest.sql);
     const before = migrate.schema[migrate.schema.len - 2].sql;
-    try testing.expectEqualStrings(@import("../alerts/watch.zig").schema_sql, before);
+    try testing.expectEqualStrings(@import("../alerts/mail.zig").schema_sql, before);
     var f: Fixture = undefined;
     try f.setUp(1);
     defer f.tearDown();

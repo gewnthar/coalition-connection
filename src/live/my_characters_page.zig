@@ -481,8 +481,14 @@ fn writePlace(writer: *html.Writer, mine: *const Mine) html.render.Error!void {
         try writeEveName(writer, &mine.station, mine.station_id);
         return;
     }
-    // A player's structure has no public name.
-    if (mine.in_structure) try writer.text("a player structure in ");
+    // A player's structure has no public name: it shows one only a character of the
+    // person was given.
+    if (mine.in_structure) {
+        if (mine.station.len > 0) {
+            try writer.text(mine.station.slice());
+            try writer.text(" in ");
+        } else try writer.text("a player structure in ");
+    }
     try writeEveName(writer, &mine.system, mine.system_id);
 }
 
@@ -774,4 +780,32 @@ test "my characters page: the detail page lists skills by name, then those not n
     try testing.expect(archer < gunnery and gunnery < unnamed);
     try testing.expect(std.mem.find(u8, page, "256,000") != null);
     try testing.expect(std.mem.find(u8, page, "Read 1 min ago") != null);
+}
+
+test "my characters page: a structure shows the name a character of the person was given, or none" {
+    const place = struct {
+        var mine: Mine = undefined;
+        var buffer: [256]u8 = undefined;
+    };
+    const mine = &place.mine;
+    mine.system_id = 30000142;
+    mine.system = .{};
+    @memcpy(mine.system.bytes[0..4], "Jita");
+    mine.system.len = 4;
+    mine.station_id = 0;
+    mine.station = .{};
+    mine.in_structure = true;
+    var writer: html.Writer = .init(&place.buffer);
+    try writePlace(&writer, mine);
+    try testing.expectEqualStrings("a player structure in Jita", writer.written());
+    @memcpy(mine.station.bytes[0..8], "Fort <1>");
+    mine.station.len = 8;
+    writer = .init(&place.buffer);
+    try writePlace(&writer, mine);
+    try testing.expectEqualStrings("Fort &lt;1&gt; in Jita", writer.written());
+    mine.in_structure = false;
+    mine.station_id = 60003760;
+    writer = .init(&place.buffer);
+    try writePlace(&writer, mine);
+    try testing.expectEqualStrings("Fort &lt;1&gt;", writer.written());
 }

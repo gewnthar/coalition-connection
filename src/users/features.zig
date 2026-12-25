@@ -67,8 +67,8 @@ pub const all = [_]Feature{
     .{
         .id = 3,
         .name = "Inventory",
-        .reads = "Everything each character owns and where it is, and each blueprint's runs and efficiencies.",
-        .scopes = scopeBits(&.{ "esi-assets.read_assets.v1", "esi-characters.read_blueprints.v1" }),
+        .reads = "Everything each character owns and where it is, each blueprint's runs and efficiencies, and the names of the player structures its items are in.",
+        .scopes = scopeBits(&.{ "esi-assets.read_assets.v1", "esi-characters.read_blueprints.v1", "esi-universe.read_structures.v1" }),
     },
 };
 
@@ -260,7 +260,7 @@ test "features: the table maps numbers to scopes, and unknown numbers are refuse
     try testing.expectEqual(@as(scopes.Mask, 32), online.scopes);
     const inventory = try byId(3);
     try testing.expectEqualStrings("Inventory", inventory.name);
-    try testing.expectEqual(@as(scopes.Mask, 0b1100_0000), inventory.scopes);
+    try testing.expectEqual(@as(scopes.Mask, 0b1_1100_0000), inventory.scopes);
     try testing.expectEqual(scopes.known, mine.scopes | online.scopes | inventory.scopes);
     try testing.expectError(error.FeatureUnknown, byId(0));
     try testing.expectError(error.FeatureUnknown, byId(all.len + 1));
@@ -278,7 +278,7 @@ test "features: the statements log each change, and a set's parameters are check
     try testing.expect(std.mem.find(u8, SetFeatures.text, "'feature.chosen'") != null);
     try testing.expect(std.mem.find(u8, SetFeatures.text, "'feature.dropped'") != null);
     try testing.expect(std.mem.find(u8, RemoveAccess.text, "'access.removed'") != null);
-    try testing.expect(std.mem.find(u8, RemoveAccess.text, "CASE WHEN scopes & 31 = 31 THEN 'My characters' END, CASE WHEN scopes & 32 = 32 THEN 'Last time in game' END, CASE WHEN scopes & 192 = 192 THEN 'Inventory' END") != null);
+    try testing.expect(std.mem.find(u8, RemoveAccess.text, "CASE WHEN scopes & 31 = 31 THEN 'My characters' END, CASE WHEN scopes & 32 = 32 THEN 'Last time in game' END, CASE WHEN scopes & 448 = 448 THEN 'Inventory' END") != null);
     try testing.expect(std.mem.find(u8, SetFeatures.text, "ELSE 'feature ' || feature END") != null);
     const parameters = try setParameters(4, known);
     try testing.expectEqual(@as(i64, 4), parameters[0].?.int8);
