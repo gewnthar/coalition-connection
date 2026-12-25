@@ -194,7 +194,7 @@ pub const WhoList = query.Statement(
         "LEFT JOIN esi_tokens tok ON tok.character_id = c.character_id " ++
         "LEFT JOIN esi_reads r ON r.route = {[route]d} AND r.subject = c.character_id AND r.page = 0 " ++
         "LEFT JOIN character_inventory i ON i.character_id = c.character_id " ++
-        "WHERE c.user_id = $1 ORDER BY c.name, c.character_id LIMIT {[limit]d}", .{
+        "WHERE c.user_id = $1 ORDER BY c.name COLLATE \"C\", c.character_id LIMIT {[limit]d}", .{
         .feature = store.feature_id,
         .route = store.route_number,
         .limit = who_max + 1,
@@ -234,8 +234,9 @@ pub const Rows = query.Statement(
         std.fmt.comptimePrint("SELECT type_id::int8, type_name, group_name, own_name, character_id, place, place_id, " ++
             "CASE place WHEN {d} THEN station_name WHEN {d} THEN system_name END, coalesce(holder_type, 0)::int8, holder_type_name, " ++
             "holder_name, deeper, runs::int8, material_efficiency, time_efficiency, in_job, quantity, stacks::int8, matched FROM m " ++
-            "ORDER BY CASE WHEN $9 = 1 THEN who END, CASE WHEN $9 = 2 THEN spot END, type_name, own_name NULLS FIRST, who, spot, " ++
-            "holder_type_name, holder_name, runs, first_id LIMIT {d} OFFSET $10", .{ @backingInt(Place.station), @backingInt(Place.system), rows_max }),
+            "ORDER BY CASE WHEN $9 = 1 THEN who END COLLATE \"C\", CASE WHEN $9 = 2 THEN spot END COLLATE \"C\", " ++
+            "type_name COLLATE \"C\", own_name COLLATE \"C\" NULLS FIRST, who COLLATE \"C\", spot COLLATE \"C\", " ++
+            "holder_type_name COLLATE \"C\", holder_name COLLATE \"C\", runs, first_id LIMIT {d} OFFSET $10", .{ @backingInt(Place.station), @backingInt(Place.system), rows_max }),
     &.{ .int8, .int8, .text, .text, .text, .text, .text, .int2, .int2, .int8 },
     &row_columns,
 );
