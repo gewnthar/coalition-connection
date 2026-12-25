@@ -13,15 +13,5 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: Ask as the app does
-        run: |
-          set -uo pipefail
-          agent=$(grep -oE 'esi_user_agent[^"]*"[^"]+"' src/constants.zig | sed 's/.*"\(.*\)"/\1/')
-          ask() { curl -sS --http1.1 -D - -o "$1" -w '-> %{http_code}, %{size_download} bytes\n' -A "$agent" -H 'Accept-Encoding: gzip' -H 'Connection: close' "$2"; }
-          echo "agent: $agent"
-          echo "== latest/"; ask /tmp/latest https://sde.evetech.net/tranquility/latest/
-          release=$(curl -sS -A "$agent" -o /dev/null -w '%{redirect_url}' https://sde.evetech.net/tranquility/latest/)
-          echo "== the release's index: ${release:-latest answers itself}"; ask /tmp/index "${release:-https://sde.evetech.net/tranquility/latest/}"
-          url=$( (gunzip -c /tmp/index 2> /dev/null || cat /tmp/index) | python3 -c 'import json,sys; print(json.load(sys.stdin)["tables"]["categories"]["jsonl"]["url"])')
-          echo "== categories: $url"; ask /tmp/categories "$url"
-          head -c 300 /tmp/categories | od -c | head -12
+      - name: Scan the lists once
+        run: python3 -I look.py
