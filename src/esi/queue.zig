@@ -85,6 +85,13 @@ pub const Lane = rate.Lane;
 /// ticket or tag held across reuses never names the new request.
 pub const Generation = u47;
 
+/// An entry's body: the 32-bit IDs or the item IDs it sends, in the same memory.
+const Body = extern union { ids: [route.ids_max]u32, items: [route.items_max]u64 };
+
+comptime {
+    assert(@sizeOf(Body) == @max(route.ids_max * 4, route.items_max * 8));
+}
+
 pub const Ticket = struct { index: u16, generation: Generation };
 
 pub const EnqueueError = route.ParamError || error{
@@ -187,7 +194,7 @@ pub fn Queue(comptime Outgoing: type) type {
         entries: [entries_max]Entry,
         tokens: [entries_max][route.token_size_max]u8,
         etags: [entries_max][route.etag_size_max]u8,
-        ids: [entries_max][route.ids_max]u32,
+        ids: [entries_max]Body,
         free: [entries_max]u16,
         free_len: u32,
         lanes: [2]List,
@@ -249,8 +256,10 @@ pub fn Queue(comptime Outgoing: type) type {
             const entry = &self.entries[index];
             assert(!entry.used);
             const params = request.params;
-            const ids = self.ids[index][0..params.ids.len];
+            const ids = self.ids[index].ids[0..params.ids.len];
             @memcpy(ids, params.ids);
+            const items = self.ids[index].items[0..params.items.len];
+            @memcpy(items, params.items);
             const token_len: u16 = if (params.token) |token| @intCast(token.len) else 0;
             if (params.token) |token| @memcpy(self.tokens[index][0..token_len], token);
             const etag_len: u8 = if (params.etag) |etag| @intCast(etag.len) else 0;
@@ -262,7 +271,7 @@ pub fn Queue(comptime Outgoing: type) type {
                 .alive = true,
                 .counted = true,
                 .lane = request.lane,
-                .params = .{ .route = params.route, .subject = params.subject, .page = params.page, .ids = ids },
+                .params = .{ .route = params.route, .subject = params.subject, .page = params.page, .ids = ids, .items = items },
                 .tag = request.tag,
                 .deadline = now + if (request.lane == .live) live_deadline_ns else background_deadline_ns,
                 .token_len = token_len,

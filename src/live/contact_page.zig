@@ -464,7 +464,10 @@ const privacy_page = html.markup(
     \\is, what ship) or five minutes (the rest) after it was last read. A read starts when you open My characters
     \\or one of its characters' pages and a part is due. Last time in game reads when each character was last in
     \\the game (the scope esi-location.read_online.v1), once a day for each character whose token holds that
-    \\scope, while you have the feature ticked.</li>
+    \\scope, while you have the feature ticked. Inventory reads everything each character owns and where it is,
+    \\and each blueprint's runs and efficiencies (the scopes esi-assets.read_assets.v1 and
+    \\esi-characters.read_blueprints.v1), only while you have it ticked and the character's token holds both, and
+    \\no sooner than an hour after the last read; it starts as My characters' reads do.</li>
     \\<li>For each character read for My characters: its total and unallocated skill points; each skill with its
     \\trained and active level and skill points; its skill queue, each entry's skill, level and start and finish
     \\times; the solar system it is in, and the station or structure if it is docked; its ship's type and name; and
@@ -477,6 +480,14 @@ const privacy_page = html.markup(
     \\gives neither; and with it, as above, when it was last read, when EVE says it may be read again, EVE's version
     \\tag for it, and when EVE last refused it. A day's read that can't start because the server is busy, or that
     \\fails, waits for the next day.</li>
+    \\<li>For each character read for Inventory: each item it owns, with its type, quantity, location flag, where
+    \\it is (a station, a solar system, a structure, or the ship or container that holds it) and whether it is a
+    \\single unpacked item; each blueprint, with its type, where it is, its location flag, its runs (an original,
+    \\or a copy's runs left) and its material and time efficiencies; and the names you gave its unpacked ships and
+    \\containers, as EVE gives them for the character's token. With them: when the shown read was made, why the
+    \\last read was given up if it was (too many pages, EVE's data changing while it was read, or a page that
+    \\failed), when it was last read, when EVE says it may be read again, and when EVE last refused it. A new read replaces the shown one
+    \\only once it is whole; what a read that didn't finish stored is deleted when the next one starts.</li>
     \\<li>When you last logged in here, noted at each login.</li>
     \\<li>The names EVE gives the skills, ship types, solar systems and stations those reads store, and the
     \\corporations and alliances of linked characters, looked up at EVE's public list of names with no token, and
@@ -734,5 +745,9 @@ test "contact page: the privacy page is whole and fits a response" {
     // The names (src/esi/names.zig): looked up with no token, and kept.
     try testing.expect(std.mem.find(u8, page, "public list of names with no token") != null);
     try testing.expect(std.mem.find(u8, page, "No page asks for a read yet") == null);
+    // Inventory (src/esi/inventory_store.zig): both scopes, the hourly gap, and what is kept.
+    try testing.expect(std.mem.find(u8, page, "esi-assets.read_assets.v1 and\nesi-characters.read_blueprints.v1") != null);
+    try testing.expect(std.mem.find(u8, page, "no sooner than an hour after the last read") != null);
+    try testing.expect(std.mem.find(u8, page, "A new read replaces the shown one\nonly once it is whole") != null);
     try testing.expect(privacy_page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
 }

@@ -118,6 +118,10 @@
 //!                  back exactly; named faults give their errors, and a cut or a changed
 //!                  byte gives an error or a result inside every bound (see
 //!                  fuzz/character_parts.zig).
+//!   inventory      pages of assets and blueprints and assets/names answers drawn from a
+//!                  model, item IDs up to 2^63 - 1, read back exactly; named faults give
+//!                  their errors, and a cut or a changed byte gives an error or a result
+//!                  inside every bound (see fuzz/inventory.zig).
 //!   names          POST /universe/names answers drawn from a model, kept or left out by
 //!                  category and name, read back exactly; named faults give their errors,
 //!                  and a cut or a changed byte gives an error or a result inside every
@@ -161,6 +165,7 @@ const group_text_fuzz = @import("group_text.zig");
 const user_query_fuzz = @import("user_query.zig");
 const user_rows_fuzz = @import("user_rows.zig");
 const character_parts_fuzz = @import("character_parts.zig");
+const inventory_fuzz = @import("inventory.zig");
 const names_fuzz = @import("names.zig");
 const sde_fuzz = @import("sde.zig");
 const my_rows_fuzz = @import("my_rows.zig");
@@ -1233,6 +1238,7 @@ pub fn main() FuzzError!void {
     try user_query_fuzz.run(seed);
     try user_rows_fuzz.run(seed);
     try character_parts_fuzz.run(seed);
+    try inventory_fuzz.run(seed);
     try names_fuzz.run(seed);
     try sde_fuzz.run(seed);
     try my_rows_fuzz.run(seed);

@@ -21,6 +21,13 @@
 //! queue and the refresher start over; a store job out may or may not have been
 //! committed). A calm has none of these, and no pilot changes anything.
 //!
+//! Inventory runs as one more part of a pilot's job (src/esi/inventory_walk.zig): ESI's
+//! assets and blueprints each have a version that changes now and then in a storm, with
+//! one to three pages (an asset version now and then has 101, too many), and a names
+//! answer for the items asked about; in a storm a page now and then can't be read. The model keeps every stored row under its read
+//! number, as migration 22 does, and the triggers delete them all when the character, its
+//! token or its tick of Inventory goes, also while a read runs.
+//!
 //! Checked as the run goes:
 //!   - every request is for a part its job's plan found ticked, granted and due, under
 //!     that character's own access token; a sweep's job asks only for last time in game,
@@ -33,7 +40,10 @@
 //!   - in a calm, a character the sweep claimed while its last time in game was wanted
 //!     and due has it read by the calm's end (two people tick the feature as each calm
 //!     starts, since a character read once is not due again for 20 hours);
-//!   - the jobs' and the queue's own counts agree every tick.
+//!   - the jobs' and the queue's own counts agree every tick;
+//!   - a read is switched to only when it holds every page of one version of the assets
+//!     and of the blueprints: nobody is ever shown half a set, or a mix of two; the shown
+//!     read stays whole, and no inventory row outlives the token or the tick.
 //!
 //! Each event folds into a trace hash, and the workload runs twice per seed: both runs
 //! must match, count for count.
@@ -47,6 +57,8 @@ const esi = cc.esi;
 const queue = esi.queue;
 const parts = esi.character_parts;
 const reads = esi.character_reads;
+const walk = esi.inventory_walk;
+const scopes = cc.sso.scopes;
 const seal = cc.tokens.seal;
 const refresh = cc.tokens.refresh;
 
@@ -71,9 +83,14 @@ const reply_ticks_max: u32 = 3;
 const store_ticks_max: u32 = 2;
 const lost_ticks: u32 = queue.live_deadline_ns / tick_ns + 5;
 const parts_count: u32 = parts.all.len;
-const all_scopes: u8 = (1 << parts_count) - 1;
+const all_scopes: u8 = scopes.known;
 /// Last time in game's index among the parts.
 const online_part: u32 = @backingInt(parts.Part.online);
+/// Inventory's index among the parts: the last.
+const inventory_part: u32 = @backingInt(parts.Part.inventory);
+/// Rows of every read one character's model keeps at most: two reads of at most three
+/// pages of two items and three blueprints, and three names, with room.
+const inventory_rows_max: u32 = 48;
 /// A calm's claims are checked this long after it began. Reason: the pilots' reads end
 /// within `calm_check_ticks`, then a claim a minute takes up to four characters.
 const calm_online_ticks: u32 = calm_ticks - calm_settle_ticks - 1;
@@ -83,7 +100,8 @@ comptime {
     assert(calm_settle_ticks > lost_ticks + 10 * (reply_ticks_max + store_ticks_max + 2));
     assert(id_base + characters_max <= parts.id_max);
     assert(characters_max % users_max == 0);
-    assert(online_part == parts_count - 1);
+    assert(online_part == parts_count - 2 and inventory_part == parts_count - 1);
+    assert(scopes.known <= std.math.maxInt(u8));
     assert(calm_check_ticks < calm_online_ticks);
 }
 
@@ -118,11 +136,58 @@ pub const Counts = struct {
     claimed: u64 = 0,
     online_stored: u64 = 0,
     online_checked: u64 = 0,
+    inventory_switched: u64 = 0,
+    inventory_stopped: u64 = 0,
+    inventory_names: u64 = 0,
+    inventory_unticks: u64 = 0,
     trace: u64 = fnv_offset,
 };
 
 const Row = struct { read_at: i64, expires_at: i64, refused: bool, etag: u32 };
 
+const StoredKind = enum(u8) { item, blueprint, name };
+/// One stored row of an inventory read. An item's ID says its version and page:
+/// version * 10,000 + page * 10 + k for items (k 0, an unpacked ship, or 1), and version *
+/// 10,000 + 5,000 + page for blueprints.
+const Stored = struct { read: u32, kind: StoredKind, item_id: u64 };
+
+/// What migration 22 keeps for one character.
+const Inventory = struct {
+    shown: u32 = 0,
+    latest: u32 = 0,
+    len: u32 = 0,
+    rows: [inventory_rows_max]Stored = undefined,
+
+    /// Deletes the rows of every read but `keep`.
+    fn dropOthers(inv: *Inventory, keep: u32) void {
+        var kept: u32 = 0;
+        for (inv.rows[0..inv.len]) |row| {
+            if (row.read != keep) continue;
+            inv.rows[kept] = row;
+            kept += 1;
+        }
+        assert(kept <= inv.len);
+        inv.len = kept;
+    }
+
+    fn has(inv: *const Inventory, read: u32, kind: StoredKind, item_id: u64) bool {
+        for (inv.rows[0..inv.len]) |row| {
+            if (row.read == read and row.kind == kind and row.item_id == item_id) return true;
+        }
+        return false;
+    }
+};
+
+/// Pages one version of the assets has: now and then 101, too many.
+fn assetPages(version: u32) u32 {
+    assert(version >= 1);
+    return if (version % 7 == 3) 101 else 1 + version % 3;
+}
+
+fn blueprintPages(version: u32) u32 {
+    assert(version >= 1);
+    return 1 + version % 2;
+}
 const Character = struct {
     linked: bool = true,
     token: bool = false,
@@ -131,8 +196,11 @@ const Character = struct {
     revoked: bool = false,
     rows: [parts_count]?Row = @splat(null),
     data: [parts_count]bool = @splat(false),
-    /// ESI's current version of each part; its ETag is "v<version>".
+    /// ESI's current version of each part; its ETag is "v<version>". Inventory's is the
+    /// assets'.
     version: [parts_count]u32 = @splat(1),
+    blueprint_version: u32 = 1,
+    inventory: Inventory = .{},
 };
 
 /// What a job's plan found, kept by slot for the checks.
@@ -251,6 +319,8 @@ const World = struct {
     ticked: [users_max]bool,
     /// Each person's tick of Last time in game.
     ticked_online: [users_max]bool,
+    /// Each person's tick of Inventory.
+    ticked_inventory: [users_max]bool,
     /// Each character's character_online row: when it is due, or null with none.
     due_at: [characters_max]?i64,
     /// Who started each character's job, and whether its last time in game was wanted and
@@ -304,22 +374,26 @@ const World = struct {
         const c = &w.characters[index];
         c.rows = @splat(null);
         c.data = @splat(false);
+        c.inventory = .{};
         w.due_at[index] = null;
     }
 
-    /// What an untick deletes: My characters' rows, or last time in game and its due row.
-    fn forgetFeature(w: *World, index: u32, online: bool) void {
+    /// What an untick of `feature` deletes: My characters' rows, last time in game and its
+    /// due row, or everything read for Inventory.
+    fn forgetFeature(w: *World, index: u32, feature: u6) void {
         const c = &w.characters[index];
-        for (0..parts_count) |p| {
-            if ((p == online_part) != online) continue;
+        for (parts.all, 0..) |part, p| {
+            if (part.feature() != feature) continue;
             c.rows[p] = null;
             c.data[p] = false;
         }
-        if (online) w.due_at[index] = null;
+        if (feature == parts.Part.online.feature()) w.due_at[index] = null;
+        if (feature == parts.Part.inventory.feature()) c.inventory = .{};
     }
 
     fn tickedFor(w: *const World, index: u32, p: usize) bool {
         const user = userOf(index) - 1;
+        if (p == inventory_part) return w.ticked_inventory[user];
         return if (p == online_part) w.ticked_online[user] else w.ticked[user];
     }
 
@@ -337,8 +411,8 @@ const World = struct {
         var due: u8 = 0;
         for (0..parts_count) |p| {
             if ((p == online_part) != (kind == .sweep) or !w.tickedFor(index, p)) continue;
-            if (c.scopes & (@as(u8, 1) << @intCast(p)) == 0) continue;
-            const gap: i64 = if (p == online_part) 72_000 else if (p == 2 or p == 3) 60 else 300;
+            if (!grants(c.scopes, p)) continue;
+            const gap: i64 = if (p == inventory_part) 3_600 else if (p == online_part) 72_000 else if (p == 2 or p == 3) 60 else 300;
             const ok = if (c.rows[p]) |row| !row.refused and at >= row.expires_at and at >= row.read_at + gap else true;
             if (ok) due |= @as(u8, 1) << @intCast(p);
         }
@@ -360,19 +434,50 @@ const World = struct {
         w.fold(id *% 31 +% part);
     }
 
+    /// A read switched to, or shown, must hold every page of one version of the assets and
+    /// of the blueprints, and nothing else.
+    fn checkWhole(w: *World, index: u32, read: u32) void {
+        const inv = &w.characters[index].inventory;
+        assert(read >= 1 and read <= inv.latest);
+        var counts: [2]u32 = .{ 0, 0 };
+        var versions: [2]u64 = .{ 0, 0 };
+        var mixed = false;
+        for (inv.rows[0..inv.len]) |row| {
+            if (row.read != read or row.kind == .name) continue;
+            const at: u32 = @backingInt(row.kind);
+            const version = row.item_id / 10_000;
+            if (versions[at] == 0) versions[at] = version;
+            mixed = mixed or versions[at] != version;
+            counts[at] += 1;
+        }
+        const whole = !mixed and versions[0] >= 1 and versions[1] >= 1 and
+            counts[0] == 2 * assetPages(@intCast(versions[0])) and counts[1] == blueprintPages(@intCast(versions[1]));
+        if (!whole) w.fail("{d}: read {d} shown with half a set or a mix of two", .{ id_base + index, read });
+    }
+
     fn checkRows(w: *World) void {
         for (&w.characters, 0..) |*c, index| {
             for (0..parts_count) |p| {
                 const row = c.rows[p] orelse continue;
                 if (row.etag != 0 and !c.data[p]) w.fail("{d} part {d}: an ETag without rows", .{ id_base + index, p });
                 if (c.data[p] and !w.guard(@intCast(index), p)) w.fail("{d} part {d}: rows without token or tick", .{ id_base + index, p });
-                if (c.data[p] and c.scopes & (@as(u8, 1) << @intCast(p)) == 0) w.fail("{d} part {d}: rows its token doesn't grant", .{ id_base + index, p });
+                if (c.data[p] and !grants(c.scopes, p)) w.fail("{d} part {d}: rows its token doesn't grant", .{ id_base + index, p });
             }
+            const inv = &c.inventory;
+            if (inv.latest > 0 and !w.guard(@intCast(index), inventory_part)) w.fail("{d}: inventory rows without token or tick", .{id_base + index});
+            if (inv.shown > 0) w.checkWhole(@intCast(index), inv.shown);
             // A due row only while the token and the tick are there.
             if (w.due_at[index] != null and !w.guard(@intCast(index), online_part)) w.fail("{d}: a due row without token or tick", .{id_base + index});
         }
     }
 };
+
+/// Whether a token holding `held` grants every scope part `p` needs.
+fn grants(held: u8, p: usize) bool {
+    const need = parts.all[p].scope();
+    assert(need != 0);
+    return held & need == need;
+}
 
 fn between(bytes: []const u8, before: []const u8, after: []const u8) []const u8 {
     const from = std.mem.find(u8, bytes, before).? + before.len;
@@ -382,6 +487,7 @@ fn between(bytes: []const u8, before: []const u8, after: []const u8) []const u8 
 
 fn partOf(bytes: []const u8) u32 {
     const head = bytes[0..std.mem.find(u8, bytes, " HTTP/1.1").?];
+    if (std.mem.find(u8, head, "/assets") != null or std.mem.find(u8, head, "/blueprints") != null) return inventory_part;
     for (parts.all, 0..) |part, index| {
         const info = part.routeOf().info();
         if (std.mem.endsWith(u8, head, info.after)) return @intCast(index);
@@ -407,6 +513,8 @@ fn start(wl: *Workload) void {
     wl.store = .{ .world = &wl.world };
     wl.q.init(&wl.pool, &wl.buffers);
     for (parts.all) |part| wl.q.limits.assumeNoBucket(part.routeOf());
+    wl.q.limits.assumeNoBucket(.blueprints);
+    wl.q.limits.assumeNoBucket(.asset_names);
     wl.jobs.init(&wl.store, &wl.refresher, &wl.q);
     wl.online_store = .{ .world = &wl.world };
     wl.sweep.init(&wl.online_store, &wl.jobs, wl.world.now());
@@ -438,9 +546,59 @@ fn bodyOf(part: u32, version: u32, out: []u8) []const u8 {
     } catch unreachable;
 }
 
+/// ESI's answer to an inventory request: a page of assets or blueprints of the current
+/// version, with its count and Last-Modified, or names for the items asked about.
+fn inventoryReply(w: *World, index: u32, bytes: []const u8, out: []u8) u32 {
+    const c = &w.characters[index];
+    var date: [29]u8 = undefined;
+    httpDate(w.wall() + w.draw(400), &date);
+    if (w.chance(3)) {
+        w.counts.answered_403 += 1;
+        return @intCast((std.fmt.bufPrint(out, "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{{}}", .{}) catch unreachable).len);
+    }
+    w.counts.answered_200 += 1;
+    var body: [512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&body);
+    var head_extra: [96]u8 = undefined;
+    var extra: []const u8 = "";
+    if (std.mem.find(u8, bytes, "/assets/names") != null) {
+        const list = between(bytes, "\r\n\r\n[", "]");
+        var ids = std.mem.splitScalar(u8, list, ',');
+        writer.writeByte('[') catch unreachable;
+        var first = true;
+        while (ids.next()) |id| : (first = false) writer.print("{s}{{\"item_id\":{s},\"name\":\"N{s}\"}}", .{ if (first) "" else ",", id, id }) catch unreachable;
+        writer.writeByte(']') catch unreachable;
+    } else {
+        const assets = std.mem.find(u8, bytes, "/assets?") != null;
+        const version = if (assets) c.version[inventory_part] else c.blueprint_version;
+        const pages = if (assets) assetPages(version) else blueprintPages(version);
+        const page = std.fmt.parseInt(u32, between(bytes, "?page=", " "), 10) catch unreachable;
+        var modified: [29]u8 = undefined;
+        httpDate(wall_base - 100_000 + version, &modified);
+        extra = std.fmt.bufPrint(&head_extra, "X-Pages: {d}\r\nLast-Modified: {s}\r\n", .{ pages, &modified }) catch unreachable;
+        const base: u64 = @as(u64, version) * 10_000;
+        writer.writeByte('[') catch unreachable;
+        // Now and then in a storm, a page that can't be read: the read stops, noted.
+        if (w.phase == .storm and w.chance(3)) writer.writeAll("{\"item_id\":0}") catch unreachable;
+        if (page <= pages and assets) {
+            for (0..2) |k| writer.print("{s}{{\"item_id\":{d},\"location_flag\":\"Hangar\",\"location_id\":60003760,\"is_singleton\":{},\"quantity\":1,\"type_id\":587}}", .{
+                if (k == 0) "" else ",", base + page * 10 + k, k == 0,
+            }) catch unreachable;
+        } else if (page <= pages) {
+            writer.print("{{\"item_id\":{d},\"location_flag\":\"Hangar\",\"location_id\":60003760,\"runs\":-1,\"material_efficiency\":10,\"time_efficiency\":20,\"type_id\":691}}", .{base + 5_000 + page}) catch unreachable;
+        }
+        writer.writeByte(']') catch unreachable;
+    }
+    const text = writer.buffered();
+    const head = std.fmt.bufPrint(out, "HTTP/1.1 200 OK\r\nExpires: {s}\r\n{s}Content-Length: {d}\r\n\r\n", .{ &date, extra, text.len }) catch unreachable;
+    @memcpy(out[head.len..][0..text.len], text);
+    return @intCast(head.len + text.len);
+}
+
 fn replyTo(w: *World, bytes: []const u8, out: []u8) u32 {
     const index = (std.fmt.parseInt(u32, between(bytes, "/characters/", "/"), 10) catch unreachable) - id_base;
     const part = partOf(bytes);
+    if (part == inventory_part) return inventoryReply(w, index, bytes, out);
     const c = &w.characters[index];
     var date: [29]u8 = undefined;
     httpDate(w.wall() + w.draw(400), &date);
@@ -511,6 +669,16 @@ fn deliver(wl: *Workload) void {
     }
 }
 
+/// A 401 or 403: part `p` of the character is refused until a new grant, by the guard.
+fn applyRefused(w: *World, character_id: u32, user_id: u64, p: u32) u32 {
+    const index = character_id - id_base;
+    const c = &w.characters[index];
+    if (!w.guard(index, p) or World.userOf(index) != user_id) return 0;
+    if (!grants(c.scopes, p)) return 0;
+    if (c.rows[p]) |*row| row.refused = true else c.rows[p] = .{ .read_at = w.wall(), .expires_at = w.wall(), .refused = true, .etag = 0 };
+    return 1;
+}
+
 /// Runs a store job as Postgres would, now; returns its row count.
 fn apply(w: *World, job: reads.Job) u32 {
     switch (job) {
@@ -519,7 +687,8 @@ fn apply(w: *World, job: reads.Job) u32 {
             const c = &w.characters[index];
             if (!c.linked or !c.token or World.userOf(index) != plan.user_id) return 0;
             const user = World.userOf(index) - 1;
-            const ticked: u64 = (@as(u64, @intFromBool(w.ticked[user])) << 1) | (@as(u64, @intFromBool(w.ticked_online[user])) << 2);
+            const ticked: u64 = (@as(u64, @intFromBool(w.ticked[user])) << 1) | (@as(u64, @intFromBool(w.ticked_online[user])) << 2) |
+                (@as(u64, @intFromBool(w.ticked_inventory[user])) << 3);
             plan.out.* = .{ .version = 1, .ciphertext_len = 1, .stored_at_us = c.stamp, .scopes = c.scopes, .ticked = ticked };
             for (0..parts_count) |p| {
                 const row = c.rows[p] orelse continue;
@@ -550,14 +719,7 @@ fn apply(w: *World, job: reads.Job) u32 {
             row.read_at = w.wall();
             return 1;
         },
-        .refused => |r| {
-            const c = &w.characters[r.character_id - id_base];
-            const p = @backingInt(r.part);
-            if (!w.guard(r.character_id - id_base, p) or World.userOf(r.character_id - id_base) != r.user_id) return 0;
-            if (c.scopes & (@as(u8, 1) << @intCast(p)) == 0) return 0;
-            if (c.rows[p]) |*row| row.refused = true else c.rows[p] = .{ .read_at = w.wall(), .expires_at = w.wall(), .refused = true, .etag = 0 };
-            return 1;
-        },
+        .refused => |r| return applyRefused(w, r.character_id, r.user_id, @backingInt(r.part)),
         inline .skills, .queue, .location, .ship, .wallet, .online => |stored, tag| {
             const meta = stored.meta;
             const index = meta.character_id - id_base;
@@ -565,12 +727,96 @@ fn apply(w: *World, job: reads.Job) u32 {
             // The guard: token, tick, the same person, and the part's scope still granted.
             if (!w.guard(index, p) or World.userOf(index) != meta.user_id) return 0;
             if (tag == .online) w.counts.online_stored += 1;
-            if (w.characters[index].scopes & (@as(u8, 1) << @intCast(p)) == 0) return 0;
+            if (!grants(w.characters[index].scopes, p)) return 0;
             const etag: u32 = if (meta.etag) |text| std.fmt.parseInt(u32, text[2 .. text.len - 1], 10) catch unreachable else 0;
             w.characters[index].rows[p] = .{ .read_at = w.wall(), .expires_at = meta.expires, .refused = false, .etag = etag };
             w.characters[index].data[p] = true;
             return 1;
         },
+        .inventory => |inventory_step| return applyInventory(w, inventory_step),
+    }
+}
+
+/// The inventory statements' guard: the token holding both scopes, the tick, the person.
+fn inventoryGuard(w: *const World, index: u32, user: u64) bool {
+    assert(index < characters_max);
+    assert(user >= 1);
+    return w.guard(index, inventory_part) and World.userOf(index) == user and grants(w.characters[index].scopes, inventory_part);
+}
+
+fn addRows(w: *World, index: u32, read: u32, kind: StoredKind, ids: anytype) void {
+    const inv = &w.characters[index].inventory;
+    assert(read == inv.latest);
+    for (ids) |*row| {
+        if (inv.has(read, kind, row.item_id)) continue;
+        if (inv.len == inventory_rows_max) return w.fail("{d}: more inventory rows than the model holds", .{id_base + index});
+        inv.rows[inv.len] = .{ .read = read, .kind = kind, .item_id = row.item_id };
+        inv.len += 1;
+    }
+}
+
+/// The items of `read` past `after` a pilot can name, in order: the model's unpacked ships.
+fn wanted(inv: *const Inventory, read: u32, after: u64, out: *[walk.names_max]u64) u32 {
+    var count: u32 = 0;
+    var last = after;
+    while (count < walk.names_max) : (count += 1) {
+        var best: ?u64 = null;
+        for (inv.rows[0..inv.len]) |row| {
+            if (row.read != read or row.kind != .item or row.item_id % 10 != 0 or row.item_id <= last) continue;
+            if (best == null or row.item_id < best.?) best = row.item_id;
+        }
+        out[count] = best orelse break;
+        last = out[count];
+    }
+    return count;
+}
+
+/// Runs one inventory statement as Postgres would, by migration 22's rules.
+fn applyInventory(w: *World, job: walk.Job) u32 {
+    switch (job) {
+        .begin => |b| {
+            const index = b.character_id - id_base;
+            if (!inventoryGuard(w, index, b.user_id)) return 0;
+            const inv = &w.characters[index].inventory;
+            inv.latest += 1;
+            inv.dropOthers(inv.shown);
+            b.out.* = inv.latest;
+            return 1;
+        },
+        inline .items, .blueprints, .names => |page, tag| {
+            const index = page.character_id - id_base;
+            if (!inventoryGuard(w, index, page.user_id) or w.characters[index].inventory.latest != page.read) return 0;
+            const kind: StoredKind = switch (tag) {
+                .items => .item,
+                .blueprints => .blueprint,
+                else => .name,
+            };
+            if (kind == .name) w.counts.inventory_names += page.rows.len;
+            addRows(w, index, @intCast(page.read), kind, page.rows);
+            return 1;
+        },
+        .wanted => |q| return wanted(&w.characters[q.character_id - id_base].inventory, @intCast(q.read), q.after, q.out),
+        .switch_read => |done| {
+            const index = done.character_id - id_base;
+            const c = &w.characters[index];
+            if (!inventoryGuard(w, index, done.user_id) or c.inventory.latest != done.read) return 0;
+            w.checkWhole(index, @intCast(done.read));
+            c.inventory.shown = @intCast(done.read);
+            c.inventory.dropOthers(c.inventory.shown);
+            c.rows[inventory_part] = .{ .read_at = w.wall(), .expires_at = done.expires, .refused = false, .etag = 0 };
+            c.data[inventory_part] = true;
+            w.counts.inventory_switched += 1;
+            return 1;
+        },
+        .stop => |stop| {
+            const index = stop.character_id - id_base;
+            const c = &w.characters[index];
+            if (!inventoryGuard(w, index, stop.user_id) or c.inventory.latest != stop.read) return 0;
+            c.rows[inventory_part] = .{ .read_at = w.wall(), .expires_at = stop.expires, .refused = false, .etag = 0 };
+            w.counts.inventory_stopped += 1;
+            return 1;
+        },
+        .refused => |r| return applyRefused(w, r.character_id, r.user_id, inventory_part),
     }
 }
 
@@ -614,9 +860,17 @@ fn worldEvents(wl: *Workload) void {
             const user = w.draw(users_max);
             if (w.ticked[user]) {
                 w.counts.unticks += 1;
-                for (0..characters_max) |i| if (World.userOf(@intCast(i)) == user + 1) w.forgetFeature(@intCast(i), false);
+                for (0..characters_max) |i| if (World.userOf(@intCast(i)) == user + 1) w.forgetFeature(@intCast(i), parts.Part.skills.feature());
             }
             w.ticked[user] = !w.ticked[user];
+        },
+        6 => {
+            const user = w.draw(users_max);
+            if (w.ticked_inventory[user]) {
+                w.counts.inventory_unticks += 1;
+                for (0..characters_max) |i| if (World.userOf(@intCast(i)) == user + 1) w.forgetFeature(@intCast(i), parts.Part.inventory.feature());
+            }
+            w.ticked_inventory[user] = !w.ticked_inventory[user];
         },
         5 => tickOnline(w, w.draw(users_max)),
         1 => if (c.linked) {
@@ -625,7 +879,7 @@ fn worldEvents(wl: *Workload) void {
             c.token = false;
             w.forget(index);
         } else {
-            c.* = .{ .version = c.version };
+            c.* = .{ .version = c.version, .blueprint_version = c.blueprint_version };
         },
         2, 3 => if (c.linked) grant(w, index),
         4 => if (c.token) {
@@ -635,18 +889,19 @@ fn worldEvents(wl: *Workload) void {
         else => {},
     }
     c.version[w.draw(parts_count)] += @intFromBool(w.chance(20));
+    c.blueprint_version += @intFromBool(w.chance(3));
     w.fold(index);
 }
 
 /// A login stores a token: a new row, or one that replaces a row whose scopes it covers.
 fn grant(w: *World, index: u32) void {
     const c = &w.characters[index];
-    const scopes: u8 = if (w.chance(70)) all_scopes else @intCast(1 + w.draw(all_scopes));
-    if (c.token and c.scopes & scopes != c.scopes) return;
+    const held: u8 = if (w.chance(70)) all_scopes else @intCast(1 + w.draw(all_scopes));
+    if (c.token and c.scopes & held != c.scopes) return;
     w.counts.grants += 1;
-    if (scopes != all_scopes) w.counts.partial_grants += 1;
+    if (held != all_scopes) w.counts.partial_grants += 1;
     w.stamps += 1;
-    c.* = .{ .token = true, .scopes = scopes, .stamp = w.stamps, .rows = c.rows, .data = c.data, .version = c.version };
+    c.* = .{ .token = true, .scopes = held, .stamp = w.stamps, .rows = c.rows, .data = c.data, .version = c.version, .blueprint_version = c.blueprint_version, .inventory = c.inventory };
     // A new grant clears refused marks, and makes the due row due at once.
     for (&c.rows) |*row| if (row.*) |*r| {
         r.refused = false;
@@ -664,7 +919,7 @@ fn tickOnline(w: *World, user: u32) void {
         const index: u32 = @intCast(i);
         if (World.userOf(index) != user + 1) continue;
         if (!on) {
-            w.forgetFeature(index, true);
+            w.forgetFeature(index, parts.Part.online.feature());
         } else if (w.characters[index].linked and w.characters[index].token and w.due_at[index] == null) {
             w.due_at[index] = w.wall();
         }
@@ -828,6 +1083,7 @@ fn runOnce(seed: u64, wl: *Workload) Error!Counts {
     for (&w.characters) |*c| c.* = .{};
     for (&w.ticked, 0..) |*ticked, user| ticked.* = user % 4 != 0;
     w.ticked_online = @splat(false);
+    for (&w.ticked_inventory, 0..) |*ticked, user| ticked.* = user % 3 != 1;
     w.due_at = @splat(null);
     w.kind = @splat(.pilot);
     w.claim_due = @splat(false);
@@ -840,6 +1096,7 @@ fn runOnce(seed: u64, wl: *Workload) Error!Counts {
     if (c.calms_checked == 0 or c.answered_304 == 0 or c.answered_403 == 0 or c.guard_stopped == 0) return error.InvariantBroken;
     if (c.refresh_refused == 0 or c.partial_grants == 0 or c.restarts == 0) return error.InvariantBroken;
     if (c.online_stored == 0 or c.online_unticks == 0 or c.online_checked == 0 or c.claims == 0) return error.InvariantBroken;
+    if (c.inventory_switched == 0 or c.inventory_stopped == 0 or c.inventory_names == 0 or c.inventory_unticks == 0) return error.InvariantBroken;
     return c;
 }
 

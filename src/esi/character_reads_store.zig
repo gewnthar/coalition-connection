@@ -26,6 +26,8 @@ const driver = @import("../pg/driver.zig");
 const token_store = @import("../tokens/store.zig");
 const store = @import("character_store.zig");
 const reads = @import("character_reads.zig");
+const inventory_store = @import("inventory_store.zig");
+const walk = @import("inventory_walk.zig");
 
 const slots_max = reads.running_max;
 
@@ -47,7 +49,7 @@ pub fn isJobTag(tag: u64) bool {
     return result;
 }
 
-pub const Error = query.Error || store.RowError || error{
+pub const Error = query.Error || store.RowError || inventory_store.RowError || error{
     /// A statement returned more than one row.
     RowsTooMany,
     /// Postgres refused the statement (its SQLSTATE in `sqlstate`).
@@ -62,6 +64,7 @@ const Exchange = struct {
     sqlstate: ?[5]u8 = null,
     lists: store.Lists = @splat(.{}),
     times: store.List = .{},
+    texts: inventory_store.Texts = .{},
 };
 
 /// Generic over `Storage`: the driver, or a test's stand-in with its `stopping` and
@@ -169,18 +172,48 @@ fn startQuery(exchange: *Exchange, writer: *wire.Writer) Error!query.Query {
         .online => |o| return query.startExtended(writer, store.StoreOnline, &store.onlineParameters(o.meta.character_id, o.meta.user_id, o.meta.etag, o.meta.expires, o.seen)),
         .unchanged => |u| return query.startExtended(writer, store.Unchanged, &store.unchangedParameters(u.character_id, u.part, u.expires)),
         .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.character_id, r.user_id, r.part)),
+        .inventory => |step| return startInventory(exchange, step, writer),
+    }
+}
+
+fn startInventory(exchange: *Exchange, step: walk.Job, writer: *wire.Writer) Error!query.Query {
+    assert(exchange.job.? == .inventory);
+    assert(exchange.rows == 0);
+    const texts = &exchange.texts;
+    switch (step) {
+        .begin => |b| return query.startExtended(writer, inventory_store.Begin, &inventory_store.beginParameters(b.character_id, b.user_id)),
+        .items => |i| return query.startExtended(writer, inventory_store.StoreItems, &inventory_store.itemsParameters(i.character_id, i.user_id, i.read, i.rows, texts)),
+        .blueprints => |b| return query.startExtended(writer, inventory_store.StoreBlueprints, &inventory_store.blueprintsParameters(b.character_id, b.user_id, b.read, b.rows, texts)),
+        .wanted => |w| return query.startExtended(writer, inventory_store.NamesWanted, &inventory_store.wantedParameters(w.character_id, w.read, w.after)),
+        .names => |n| return query.startExtended(writer, inventory_store.StoreNames, &inventory_store.namesParameters(n.character_id, n.user_id, n.read, n.rows, texts)),
+        .switch_read => |w| return query.startExtended(writer, inventory_store.Switch, &inventory_store.switchParameters(w.character_id, w.user_id, w.read, w.expires)),
+        .stop => |w| return query.startExtended(writer, inventory_store.Stop, &inventory_store.stopParameters(w.character_id, w.user_id, w.read, w.failure, w.expires)),
+        .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.character_id, r.user_id, .inventory)),
     }
 }
 
 fn takeRow(exchange: *Exchange, row: *query.Row) Error!void {
     assert(exchange.job != null);
-    if (exchange.rows == 1) return error.RowsTooMany;
+    const rows_max: u32 = switch (exchange.job.?) {
+        .inventory => |step| if (step == .wanted) inventory_store.wanted_max else 1,
+        else => 1,
+    };
+    if (exchange.rows == rows_max) return error.RowsTooMany;
     switch (exchange.job.?) {
         .plan => |plan| {
             assert(row.columns == store.Plan.column_types.len);
             var fields: [store.Plan.column_types.len]?[]const u8 = undefined;
             for (&fields) |*field| field.* = try row.field();
             try store.decodePlan(&fields, plan.out);
+        },
+        .inventory => |step| {
+            assert(row.columns == 1);
+            switch (step) {
+                .begin => |b| b.out.* = try inventory_store.decodePositive(try row.field()),
+                .wanted => |w| w.out[exchange.rows] = try inventory_store.decodePositive(try row.field()),
+                // Every other step returns the character's ID, which is all a row says.
+                else => {},
+            }
         },
         // Every other statement returns the character's ID, which is all a row says.
         else => assert(row.columns == 1),
@@ -379,4 +412,74 @@ test "character reads store: busy while stopping or with the line full" {
     run.storage.full = false;
     run.storage.stopping = true;
     try testing.expectError(error.Busy, run.store.submit(2, job, 1));
+}
+
+/// Feeds a head and `count` rows of item IDs from 100 on, in backends of 300 rows.
+fn feedRows(run: *Run, first: u32, count: u32) error{ExchangeFailed}!driver.Exchange.Step {
+    var step: driver.Exchange.Step = .pending;
+    var at: u32 = first;
+    while (at < count) {
+        var backend: Backend = .{};
+        if (at == 0) backend.head(&.{@backingInt(query.Type.int8)});
+        const end = @min(count, at + 300);
+        while (at < end) : (at += 1) backend.idRow(100 + at);
+        step = try run.feed(&backend);
+    }
+    return step;
+}
+
+test "character reads store: inventory steps go with their lists, a read number and a batch of items read back" {
+    const static = struct {
+        var run: Run = .{};
+        var read: u64 = 0;
+        var wanted: [inventory_store.wanted_max]u64 = undefined;
+    };
+    const run = &static.run;
+    run.store.init(&run.storage);
+    var item: @import("inventory.zig").Item = .{ .item_id = 5, .location_id = 60003760, .type_id = 587, .quantity = 3, .singleton = true, .flag = .{} };
+    @memcpy(item.flag.bytes[0..6], "Hangar");
+    item.flag.len = 6;
+    const steps = [_]struct { job: walk.Job, text: []const u8 }{
+        .{ .job = .{ .items = .{ .character_id = 9, .user_id = 4, .read = 2, .rows = &.{item} } }, .text = "Hangar" },
+        .{ .job = .{ .switch_read = .{ .character_id = 9, .user_id = 4, .read = 2, .expires = 100 } }, .text = "SET shown = $3" },
+        .{ .job = .{ .stop = .{ .character_id = 9, .user_id = 4, .read = 2, .failure = .changed, .expires = 100 } }, .text = "SET failure = $3" },
+        .{ .job = .{ .refused = .{ .character_id = 9, .user_id = 4 } }, .text = "refused_at = now()" },
+    };
+    for (steps) |case| {
+        try run.begin(0, .{ .inventory = case.job });
+        try testing.expect(run.written(case.text));
+        var backend: Backend = .{};
+        backend.head(&.{@backingInt(query.Type.int8)});
+        backend.idRow(9);
+        backend.end("INSERT 0 1\x00");
+        try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try run.feed(&backend));
+        try testing.expectEqual(@as(u32, 1), try run.done({}));
+    }
+    try run.begin(1, .{ .inventory = .{ .begin = .{ .character_id = 9, .user_id = 4, .out = &static.read } } });
+    var backend: Backend = .{};
+    backend.head(&.{@backingInt(query.Type.int8)});
+    backend.idRow(12);
+    backend.end("SELECT 1\x00");
+    _ = try run.feed(&backend);
+    try testing.expectEqual(@as(u32, 1), try run.done({}));
+    try testing.expectEqual(@as(u64, 12), static.read);
+    // A batch of wanted items: every row is read back, one past the batch fails.
+    const wanted_job: reads.Job = .{ .inventory = .{ .wanted = .{ .character_id = 9, .read = 2, .after = 0, .out = &static.wanted } } };
+    try run.begin(1, wanted_job);
+    try testing.expectEqual(driver.Exchange.Step.pending, try feedRows(run, 0, inventory_store.wanted_max));
+    backend = .{};
+    backend.end("SELECT 500\x00");
+    _ = try run.feed(&backend);
+    try testing.expectEqual(inventory_store.wanted_max, try run.done({}));
+    try testing.expectEqual(@as(u64, 100 + inventory_store.wanted_max - 1), static.wanted[inventory_store.wanted_max - 1]);
+    try run.begin(1, wanted_job);
+    try testing.expectError(error.ExchangeFailed, feedRows(run, 0, inventory_store.wanted_max + 1));
+    try testing.expectError(error.StoreFailed, run.done(error.ExchangeFailed));
+    // A begin whose read number isn't positive fails.
+    try run.begin(1, .{ .inventory = .{ .begin = .{ .character_id = 9, .user_id = 4, .out = &static.read } } });
+    backend = .{};
+    backend.head(&.{@backingInt(query.Type.int8)});
+    backend.idRow(0);
+    try testing.expectError(error.ExchangeFailed, run.feed(&backend));
+    try testing.expectError(error.StoreFailed, run.done(error.ExchangeFailed));
 }

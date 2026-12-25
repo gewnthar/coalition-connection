@@ -20,9 +20,12 @@ pub const token_size_max = constants.esi_access_token_size_max;
 pub const ids_max = constants.esi_affiliation_ids_max;
 pub const pages_max = constants.esi_pages_max;
 pub const etag_size_max = constants.esi_etag_size_max;
+pub const items_max = constants.inventory_names_ids_max;
 
 /// The largest ID ESI takes: its IDs are 32-bit signed.
 pub const id_max: u32 = std.math.maxInt(i32);
+/// The largest item ID: items' IDs are 64-bit signed.
+pub const item_id_max: u64 = std.math.maxInt(i64);
 
 pub const Method = enum(u8) { get, post };
 
@@ -42,6 +45,8 @@ pub const Info = struct {
     paged: bool,
     /// The route takes a body of IDs.
     body: bool,
+    /// The body holds item IDs (`Params.items`), not 32-bit IDs.
+    items: bool = false,
 };
 
 pub const Route = enum(u8) {
@@ -54,6 +59,9 @@ pub const Route = enum(u8) {
     wallet_journal,
     names,
     online,
+    assets,
+    blueprints,
+    asset_names,
 
     pub fn info(route: Route) Info {
         return switch (route) {
@@ -66,6 +74,9 @@ pub const Route = enum(u8) {
             .wallet_journal => character("/wallet/journal", true),
             .names => .{ .method = .post, .before = "/universe/names", .after = "", .subject = .none, .token = false, .paged = false, .body = true },
             .online => character("/online", false),
+            .assets => character("/assets", true),
+            .blueprints => character("/blueprints", true),
+            .asset_names => .{ .method = .post, .before = "/characters/", .after = "/assets/names", .subject = .character, .token = true, .paged = false, .body = true, .items = true },
         };
     }
 };
@@ -86,7 +97,7 @@ pub const ParamError = error{
     /// The page is out of range, or given to a route that isn't paged.
     PageInvalid,
     /// The body's IDs are missing, too many or out of range, or given to a route without
-    /// a body.
+    /// a body, or of the other kind than the route's.
     IdsInvalid,
     /// The stored ETag is empty, too long, or holds a byte outside visible ASCII, or is
     /// given to a route with a body.
@@ -99,6 +110,8 @@ pub const Params = struct {
     subject: u32 = 0,
     page: u16 = 0,
     ids: []const u32 = &.{},
+    /// Item IDs, for a route whose body holds them.
+    items: []const u64 = &.{},
     token: ?[]const u8 = null,
     /// The ETag the caller stored from its last read, sent as If-None-Match.
     etag: ?[]const u8 = null,
@@ -110,6 +123,7 @@ pub fn check(params: Params) ParamError!void {
     const row = params.route.info();
     assert(row.before.len > 0);
     assert(!(row.body and row.paged));
+    assert(row.body or !row.items);
     if (params.token) |token| {
         if (!row.token) return error.TokenUnexpected;
         if (!tokenValid(token)) return error.TokenInvalid;
@@ -117,9 +131,13 @@ pub fn check(params: Params) ParamError!void {
     const wants_subject = row.subject != .none;
     if (wants_subject != (params.subject != 0) or params.subject > id_max) return error.SubjectInvalid;
     if (row.paged != (params.page != 0) or params.page > pages_max) return error.PageInvalid;
-    if (row.body != (params.ids.len != 0) or params.ids.len > ids_max) return error.IdsInvalid;
+    if ((row.body and !row.items) != (params.ids.len != 0) or params.ids.len > ids_max) return error.IdsInvalid;
+    if ((row.body and row.items) != (params.items.len != 0) or params.items.len > items_max) return error.IdsInvalid;
     for (params.ids) |id| {
         if (id == 0 or id > id_max) return error.IdsInvalid;
+    }
+    for (params.items) |item| {
+        if (item == 0 or item > item_id_max) return error.IdsInvalid;
     }
     if (params.etag) |etag| {
         if (row.body or !etagValid(etag)) return error.EtagInvalid;
@@ -161,6 +179,8 @@ const closing = "Connection: close\r\n\r\n";
 const page_prefix = "?page=";
 /// Ten digits hold any ID up to `id_max`.
 const id_digits_max: u32 = 10;
+/// Nineteen digits hold any item ID up to `item_id_max`.
+const item_digits_max: u32 = 19;
 
 /// The longest request any route can make, worked out from the table.
 const worst_case: u32 = blk: {
@@ -173,7 +193,7 @@ const worst_case: u32 = blk: {
     const line = "POST ".len + longest_path + " HTTP/1.1\r\n".len;
     const auth = auth_prefix.len + token_size_max + 2;
     const etag = etag_prefix.len + etag_size_max + 2;
-    const body = 2 + ids_max * (id_digits_max + 1);
+    const body = 2 + @max(ids_max * (id_digits_max + 1), items_max * (item_digits_max + 1));
     const length = body_headers.len + id_digits_max + 2;
     break :blk line + fixed_headers.len + auth + etag + length + closing.len + body;
 };
@@ -210,16 +230,18 @@ pub fn write(buffer: *[request_size_max]u8, params: Params) u32 {
     }
     if (row.body) {
         w.text(body_headers);
-        w.number(bodyLength(params.ids));
+        w.number(if (row.items) bodyLength(u64, params.items) else bodyLength(u32, params.ids));
         w.text("\r\n");
     }
     w.text(closing);
-    if (row.body) writeBody(&w, params.ids);
+    if (row.body) {
+        if (row.items) writeBody(u64, &w, params.items) else writeBody(u32, &w, params.ids);
+    }
     assert(w.at <= worst_case);
     return w.at;
 }
 
-fn bodyLength(ids: []const u32) u32 {
+fn bodyLength(comptime Id: type, ids: []const Id) u32 {
     assert(ids.len > 0);
     assert(ids.len <= ids_max);
     var length: u32 = 2 + @as(u32, @intCast(ids.len)) - 1;
@@ -227,7 +249,7 @@ fn bodyLength(ids: []const u32) u32 {
     return length;
 }
 
-fn writeBody(w: *Writer, ids: []const u32) void {
+fn writeBody(comptime Id: type, w: *Writer, ids: []const Id) void {
     assert(ids.len > 0);
     const start = w.at;
     w.text("[");
@@ -236,14 +258,15 @@ fn writeBody(w: *Writer, ids: []const u32) void {
         w.number(id);
     }
     w.text("]");
-    assert(w.at - start == bodyLength(ids));
+    assert(w.at - start == bodyLength(Id, ids));
 }
 
-fn digits(value: u32) u32 {
+fn digits(value: u64) u32 {
     var count: u32 = 1;
     var rest = value / 10;
     while (rest > 0) : (rest /= 10) count += 1;
-    assert(count <= id_digits_max);
+    assert(count <= item_digits_max);
+    assert(count == item_digits_max or value < std.math.pow(u64, 10, count));
     return count;
 }
 
@@ -258,7 +281,7 @@ const Writer = struct {
         w.at += @intCast(bytes.len);
     }
 
-    fn number(w: *Writer, value: u32) void {
+    fn number(w: *Writer, value: u64) void {
         const count = digits(value);
         assert(count <= request_size_max - w.at);
         var rest = value;
@@ -289,6 +312,35 @@ test "route: no path ends in a slash" {
         try testing.expect(tail[tail.len - 1] != '/');
         try testing.expect(row.before[0] == '/');
     }
+}
+
+test "route: assets and blueprints page, and names go as item IDs in a body" {
+    try expectWrite(.{ .route = .assets, .subject = 7, .page = 3, .token = "t" }, "GET /characters/7/assets?page=3 HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    try expectWrite(.{ .route = .blueprints, .subject = 7, .page = 1, .token = "t" }, "GET /characters/7/blueprints?page=1 HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    const items = [_]u64{ 1_000_000_000_001, item_id_max };
+    try expectWrite(.{ .route = .asset_names, .subject = 7, .items = &items, .token = "t" }, "POST /characters/7/assets/names HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ body_headers ++ "35\r\n" ++ closing ++ "[1000000000001,9223372036854775807]");
+    try testing.expectError(error.IdsInvalid, check(.{ .route = .asset_names, .subject = 7, .ids = &.{1}, .token = "t" }));
+    try testing.expectError(error.IdsInvalid, check(.{ .route = .asset_names, .subject = 7, .items = &.{0}, .token = "t" }));
+    try testing.expectError(error.IdsInvalid, check(.{ .route = .asset_names, .subject = 7, .items = &.{item_id_max + 1}, .token = "t" }));
+    try testing.expectError(error.IdsInvalid, check(.{ .route = .names, .items = &.{1} }));
+    try testing.expectError(error.IdsInvalid, check(.{ .route = .asset_names, .subject = 7, .token = "t" }));
+    const too_many: [items_max + 1]u64 = @splat(1);
+    try testing.expectError(error.IdsInvalid, check(.{ .route = .asset_names, .subject = 7, .items = &too_many, .token = "t" }));
+    try testing.expectError(error.PageInvalid, check(.{ .route = .assets, .subject = 7, .token = "t" }));
+}
+
+test "route: a full body of the longest item IDs fits beside the longest token" {
+    const static = struct {
+        var buffer: [request_size_max]u8 = undefined;
+        var items: [items_max]u64 = @splat(item_id_max);
+        var token: [token_size_max]u8 = @splat('a');
+    };
+    const length = write(&static.buffer, .{ .route = .asset_names, .subject = id_max, .items = &static.items, .token = &static.token });
+    try testing.expect(length <= worst_case);
+    try testing.expect(std.mem.endsWith(u8, static.buffer[0..length], "9223372036854775807]"));
 }
 
 test "route: a character route builds its path, token and headers" {
