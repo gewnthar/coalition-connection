@@ -399,6 +399,13 @@ test "price store: a batch writes its columns, fetch and flag, and checks the co
     countsRow(&backend, .{ 2, 1, 0 });
     try testing.expectError(error.ExchangeFailed, run.feed(&backend));
     try testing.expectError(error.StoreFailed, run.done(error.ExchangeFailed));
+    // Nor may a batch that isn't the last note the read.
+    try run.begin(.{ .batch = middle });
+    backend = .{};
+    backend.head(&counts_head);
+    countsRow(&backend, .{ 2, 0, 1 });
+    try testing.expectError(error.ExchangeFailed, run.feed(&backend));
+    try testing.expectError(error.StoreFailed, run.done(error.ExchangeFailed));
     // A count that isn't the batch's is refused.
     try run.begin(.{ .batch = batch });
     backend = .{};
