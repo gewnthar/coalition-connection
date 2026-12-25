@@ -126,12 +126,13 @@ SELECT u, 1, 1, decode(repeat('00', 24), 'hex'), decode(repeat('00', 16), 'hex')
     decode(repeat('00', 32), 'hex'), now() + interval '1 day', current_date, 1
 FROM generate_series(1, 25000, 20) AS u;
 
--- Mail: a day's counts for one person in five, and a short queue.
+-- Mail: a day's counts for one person in five, and a short queue that comes due over ten
+-- hours: few are due when the plans are made, however long this file took to load.
 INSERT INTO mail_days (day, user_id, count)
 SELECT current_date - d, u, 1 FROM generate_series(10, 25000, 5) AS u, generate_series(0, 1) AS d;
 
 INSERT INTO mail_queue (user_id, kind, next_try_at, version, key_id, nonce, tag, ciphertext, topic)
-SELECT u, 1, now() + (u % 600) * interval '1 second', 1, 1, decode(repeat('00', 24), 'hex'),
+SELECT u, 1, now() + (u % 600) * interval '1 minute', 1, 1, decode(repeat('00', 24), 'hex'),
     decode(repeat('00', 16), 'hex'), decode(repeat('00', 400), 'hex'), u % 3
 FROM generate_series(4, 25000, 25) AS u;
 

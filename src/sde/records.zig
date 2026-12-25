@@ -297,6 +297,63 @@ test "records: a type takes its key, fields and English name, and skips the rest
     try testing.expect(!seen.contains(.security));
 }
 
+test "records: CCP's own records give every field the app reads" {
+    // As its export of 2026-12-17 holds them, the type's without its description.
+    const cases = [_]struct { table: Table, id: u32, name: []const u8, line: []const u8 }{
+        .{ .table = .types, .id = 587, .name = "Rifter", .line =
+        \\{"typeID":587,"basePrice":400000,"capacity":140,"factionID":500002,"graphicID":46,"groupID":25,"isRepackable":true,
+        \\"mass":1067000,"marketGroupID":64,"metaGroupID":1,"metaLevel":0,"name":{"de":"Rifter","en":"Rifter","es":"Rifter",
+        \\"fr":"Rifter","ja":"リフター","ko":"리프터","ru":"Rifter","zh":"裂谷级"},"packagedVolume":2500,"portionSize":1,
+        \\"published":true,"raceID":2,"radius":31,"shipTreeGroupID":8,"soundID":20078,"techLevel":1,"volume":27289}
+        },
+        .{ .table = .groups, .id = 25, .name = "Frigate", .line =
+        \\{"groupID":25,"anchorable":false,"anchored":false,"categoryID":6,"fittableNonSingleton":false,"name":{"de":"Fregatte",
+        \\"en":"Frigate","es":"Fragata","fr":"Frégate","ja":"フリゲート","ko":"프리깃","ru":"Фрегат","zh":"护卫舰"},
+        \\"published":true,"useBasePrice":false}
+        },
+        .{ .table = .categories, .id = 6, .name = "Ship", .line =
+        \\{"categoryID":6,"name":{"de":"Schiff","en":"Ship","es":"Nave","fr":"Vaisseau","ja":"艦船","ko":"함선","ru":"Корабль",
+        \\"zh":"舰船"},"published":true}
+        },
+        .{ .table = .solar_systems, .id = 30000142, .name = "Jita", .line =
+        \\{"solarSystemID":30000142,"border":true,"constellationID":20000020,"disallowedAnchorCategories":[22,65],
+        \\"factionID":500006,"hub":true,"luminosity":1.692,"name":{"de":"Jita","en":"Jita","es":"Jita","fr":"Jita","ja":"ジタ",
+        \\"ko":"지타","ru":"Jita","zh":"吉他"},"planetIDs":[40009077,40009078,40009080,40009082,40009098,40009116,40009119,40009123],
+        \\"position":{"x":-1.29064861735e+17,"y":6.075530691e+16,"z":1.1746922706e+17},
+        \\"position2D":{"x":-4.314377210785387e+16,"y":1.7873848444682317e+17},"radius":3591948992512,"regionID":10000002,
+        \\"regional":true,"securityClass":"B","securityStatus":0.945913,"starID":40009076,
+        \\"stargateIDs":[50001248,50001249,50001250,50013876,50013913,50013921,50013928]}
+        },
+        .{ .table = .planet_schematics, .id = 65, .name = "Superconductors", .line =
+        \\{"schematicID":65,"cycleTime":3600,"name":{"de":"Superconductors","en":"Superconductors","es":"Superconductores",
+        \\"fr":"Superconducteurs","ja":"超電導体","ko":"초전도체","ru":"Superconductors","zh":"超导体"},
+        \\"pins":[2470,2472,2474,2480,2484,2485,2491,2494],"types":[{"typeID":2389,"isInput":true,"quantity":40},
+        \\{"typeID":3645,"isInput":true,"quantity":40},{"typeID":9838,"isInput":false,"quantity":5}]}
+        },
+    };
+    comptime assert(cases.len == tables.count);
+    var row: Row = .{};
+    for (cases) |case| {
+        var seen: Seen = .empty;
+        try parse(case.table, case.line, &row, &seen);
+        try testing.expectEqual(case.id, row.id);
+        try testing.expectEqualStrings(case.name, row.nameSlice());
+        for (case.table.fields()) |field| try testing.expect(seen.contains(field));
+        switch (case.table) {
+            .types => try testing.expect(row.group == 25 and row.volume == 27289 and row.capacity == 140 and row.published),
+            .groups => try testing.expectEqual(@as(u32, 6), row.category),
+            .categories => {},
+            .solar_systems => try testing.expectEqual(@as(f64, 0.945913), row.security),
+            .planet_schematics => {
+                try testing.expectEqual(@as(u32, 3_600), row.cycle_time);
+                try testing.expectEqual(@as(u32, 3), row.types_len);
+                try testing.expectEqual(SchematicType{ .type_id = 3645, .quantity = 40, .input = true }, row.types[1]);
+                try testing.expectEqual(SchematicType{ .type_id = 9838, .quantity = 5, .input = false }, row.types[2]);
+            },
+        }
+    }
+}
+
 test "records: the older key name and a plain string name are read too" {
     const row = try expectRow(.groups, "{\"groupID\":25,\"categoryID\":6,\"name\":\"Frigate\"}");
     try testing.expectEqual(@as(u32, 25), row.id);
