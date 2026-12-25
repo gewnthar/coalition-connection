@@ -170,7 +170,8 @@ pub const Place = enum(u8) {
     asset_safety = 3,
     /// Hangar or Deliveries: a player structure.
     structure = 4,
-    /// A slot, bay, hold or cargo of a ship CCP leaves out: the one being flown, in space.
+    /// A slot, bay, hold, cargo, hangar or tube of a ship CCP leaves out: the one being
+    /// flown, in space.
     flying = 5,
     other = 6,
     /// More than `place_steps_max` steps up, or a loop.
@@ -201,7 +202,8 @@ fn placeOf(comptime at: []const u8, comptime flag: []const u8) []const u8 {
     return std.fmt.comptimePrint("CASE WHEN {[a]s} IS NULL THEN {[unknown]d} WHEN {[a]s} = 2004 THEN {[safety]d} " ++
         "WHEN {[a]s} BETWEEN 30000000 AND 32999999 THEN {[system]d} WHEN {[a]s} BETWEEN 60000000 AND 63999999 THEN {[station]d} " ++
         "WHEN {[f]s} IN ('Hangar', 'Deliveries') THEN {[structure]d} WHEN strpos({[f]s}, 'Slot') > 0 OR strpos({[f]s}, 'Bay') > 0 " ++
-        "OR strpos({[f]s}, 'Hold') > 0 OR strpos({[f]s}, 'Cargo') > 0 THEN {[flying]d} ELSE {[other]d} END", .{
+        "OR strpos({[f]s}, 'Hold') > 0 OR strpos({[f]s}, 'Cargo') > 0 OR strpos({[f]s}, 'Hangar') > 0 OR strpos({[f]s}, 'Tube') > 0 " ++
+        "THEN {[flying]d} ELSE {[other]d} END", .{
         .a = at,
         .f = flag,
         .unknown = @backingInt(Place.unknown),
@@ -358,40 +360,53 @@ fn vouch(comptime from: []const u8) []const u8 {
         "etag = NULL, expires_at = EXCLUDED.expires_at, read_at = now(), refused_at = NULL RETURNING subject) ", .{ route_number, from });
 }
 
-/// The places of read $3's items that hold others, walked up from each of them alone, at
-/// most one step past `place_steps_max`: the walk's last step is the place, unless it went
-/// that far. Only for the characters `cur` selects.
-const fill_places = std.fmt.comptimePrint("held AS (SELECT h.item_id, h.location_id, h.flag FROM cur JOIN character_items h " ++
-    "ON h.character_id = cur.character_id AND h.read = $3 WHERE h.item_id IN (SELECT x.location_id FROM character_items x " ++
-    "WHERE x.character_id = $1 AND x.read = $3 UNION ALL SELECT y.location_id FROM character_blueprints y " ++
-    "WHERE y.character_id = $1 AND y.read = $3)), " ++
-    "walk (item, at, flag, steps) AS (SELECT item_id, location_id, flag, 1 FROM held UNION ALL " ++
-    "SELECT w.item, p.location_id, p.flag, w.steps + 1 FROM walk w JOIN character_items p ON p.character_id = $1 " ++
-    "AND p.read = $3 AND p.item_id = w.at WHERE w.steps <= {[steps]d}), " ++
-    "placed AS (INSERT INTO character_item_places (character_id, read, item_id, place_id, flag, steps) " ++
-    "SELECT DISTINCT ON (w.item) $1, $3, w.item, CASE WHEN w.steps <= {[steps]d} THEN w.at END, " ++
-    "CASE WHEN w.steps <= {[steps]d} THEN w.flag END, CASE WHEN w.steps <= {[steps]d} THEN w.steps END " ++
-    "FROM walk w ORDER BY w.item, w.steps DESC ON CONFLICT (character_id, read, item_id) DO NOTHING RETURNING item_id, place_id, flag, steps), ", .{ .steps = place_steps_max });
+/// A subquery for the one row of `table` of character $1's read $3 and item `key`, run
+/// once per row through the table's key, which LIMIT makes Postgres do. Reason: the
+/// planner can't know how many rows a read holds and expects about one, so a plain join may
+/// compare every item with every other: seconds for 10,000 items, minutes for 100,000.
+fn lookup(comptime table: []const u8, comptime columns: []const u8, comptime key: []const u8) []const u8 {
+    comptime assert(table.len > 0 and columns.len > 0);
+    comptime assert(key.len > 0);
+    return "LATERAL (SELECT " ++ columns ++ " FROM " ++ table ++ " i WHERE i.character_id = $1 AND i.read = $3 AND i.item_id = " ++ key ++ " LIMIT 1)";
+}
 
-/// Read $3's rows for the page: every item, and every blueprint that isn't one (it may be
-/// in a running job), at its holder's place when a holder has it, grouped, with names.
-/// Only for the characters `cur` selects; the places come from `placed`, the statement's
-/// own.
-const fill_rows = "src AS (SELECT it.item_id, it.type_id, it.location_id, it.flag, greatest(it.quantity, 1)::int8 AS quantity, " ++
-    "b.runs, b.material_efficiency AS me, b.time_efficiency AS te, false AS in_job FROM cur JOIN character_items it " ++
-    "ON it.character_id = cur.character_id AND it.read = $3 LEFT JOIN character_blueprints b ON b.character_id = it.character_id " ++
-    "AND b.read = $3 AND b.item_id = it.item_id UNION ALL SELECT b.item_id, b.type_id, b.location_id, b.flag, 1, b.runs, " ++
-    "b.material_efficiency, b.time_efficiency, true FROM cur JOIN character_blueprints b ON b.character_id = cur.character_id " ++
-    "AND b.read = $3 WHERE NOT EXISTS (SELECT 1 FROM character_items x WHERE x.character_id = b.character_id AND x.read = $3 " ++
-    "AND x.item_id = b.item_id)), " ++
-    "at AS (SELECT s.*, own.name AS own, h.type_id AS holder_type, hn.name AS holder_name, coalesce(p.steps > 1, false) AS deeper, " ++
-    "CASE WHEN h.item_id IS NULL THEN s.location_id ELSE p.place_id END AS spot, " ++
-    "CASE WHEN h.item_id IS NULL THEN s.flag ELSE p.flag END AS spot_flag FROM src s " ++
-    "LEFT JOIN character_item_names own ON own.character_id = $1 AND own.read = $3 AND own.item_id = s.item_id " ++
-    "LEFT JOIN character_items h ON h.character_id = $1 AND h.read = $3 AND h.item_id = s.location_id " ++
-    "LEFT JOIN character_item_names hn ON hn.character_id = $1 AND hn.read = $3 AND hn.item_id = s.location_id " ++
-    "LEFT JOIN placed p ON p.item_id = s.location_id), " ++
-    "kinds AS (SELECT a.*, " ++ placeOf("a.spot", "a.spot_flag") ++ " AS place FROM at a), " ++
+/// Read $3's rows before they are grouped: every item, and every blueprint that isn't one
+/// (it may be in a running job). Only for the characters `cur` selects.
+const fill_source = "src AS (SELECT it.item_id, it.type_id, it.location_id, it.flag, greatest(it.quantity, 1)::int8 AS quantity, " ++
+    "own.name AS own, b.runs, b.material_efficiency AS me, b.time_efficiency AS te, false AS in_job FROM cur JOIN character_items it " ++
+    "ON it.character_id = cur.character_id AND it.read = $3 LEFT JOIN " ++
+    lookup("character_blueprints", "i.runs, i.material_efficiency, i.time_efficiency", "it.item_id") ++ " b ON true LEFT JOIN " ++
+    lookup("character_item_names", "i.name", "it.item_id") ++ " own ON true " ++
+    "UNION ALL SELECT b.item_id, b.type_id, b.location_id, b.flag, 1, NULL, b.runs, b.material_efficiency, b.time_efficiency, true " ++
+    "FROM cur JOIN character_blueprints b ON b.character_id = cur.character_id AND b.read = $3 LEFT JOIN " ++
+    lookup("character_items", "i.item_id", "b.item_id") ++ " x ON true WHERE x.item_id IS NULL), ";
+
+/// The places of the items that hold others, walked up from each of them alone, at most
+/// one step past `place_steps_max`: the walk's last step is the place, unless it went that
+/// far.
+const fill_places = "held AS (SELECT h.*, n.name FROM (SELECT DISTINCT location_id FROM src) l CROSS JOIN " ++
+    lookup("character_items", "i.item_id, i.type_id, i.location_id, i.flag", "l.location_id") ++ " h LEFT JOIN " ++
+    lookup("character_item_names", "i.name", "l.location_id") ++ " n ON true), " ++
+    "walk (item, type, name, at, flag, steps) AS (SELECT item_id, type_id, name, location_id, flag, 1 FROM held UNION ALL " ++
+    "SELECT w.item, w.type, w.name, p.location_id, p.flag, w.steps + 1 FROM walk w CROSS JOIN " ++
+    lookup("character_items", "i.location_id, i.flag", "w.at") ++ std.fmt.comptimePrint(" p WHERE w.steps <= {[steps]d}), " ++
+    "ends AS (SELECT DISTINCT ON (w.item) w.item, w.type, w.name, CASE WHEN w.steps <= {[steps]d} THEN w.at END AS place_id, " ++
+    "CASE WHEN w.steps <= {[steps]d} THEN w.flag END AS flag, CASE WHEN w.steps <= {[steps]d} THEN w.steps END AS steps " ++
+    "FROM walk w ORDER BY w.item, w.steps DESC), " ++
+    "placed AS (INSERT INTO character_item_places (character_id, read, item_id, place_id, flag, steps) " ++
+    "SELECT $1, $3, item, place_id, flag, steps FROM ends ON CONFLICT (character_id, read, item_id) DO NOTHING), ", .{ .steps = place_steps_max });
+
+/// The read's rows for the page: the source's, each with its holder's type, name and place
+/// when an item holds it, grouped, with names. A holder reaches the rows it holds through a
+/// window over their common location, never a join, for `lookup`'s reason.
+const fill_rows = "mixed AS (SELECT s.*, NULL::int4 AS h_type, NULL::text AS h_name, NULL::int8 AS h_at, NULL::text AS h_flag, " ++
+    "NULL::int4 AS h_steps FROM src s UNION ALL SELECT NULL, NULL, e.item, NULL, NULL, NULL, NULL, NULL, NULL, NULL, " ++
+    "e.type, e.name, e.place_id, e.flag, e.steps FROM ends e), " ++
+    "at AS (SELECT m.*, max(m.h_type) OVER l AS holder_type, max(m.h_name) OVER l AS holder_name, max(m.h_at) OVER l AS held_at, " ++
+    "max(m.h_flag) OVER l AS held_flag, coalesce(max(m.h_steps) OVER l > 1, false) AS deeper FROM mixed m WINDOW l AS (PARTITION BY m.location_id)), " ++
+    "kinds AS (SELECT a.*, " ++ placeOf("a.spot", "a.spot_flag") ++ " AS place FROM (SELECT t.*, " ++
+    "CASE WHEN t.holder_type IS NULL THEN t.location_id ELSE t.held_at END AS spot, " ++
+    "CASE WHEN t.holder_type IS NULL THEN t.flag ELSE t.held_flag END AS spot_flag FROM at t WHERE t.item_id IS NOT NULL) a), " ++
     "grouped AS (SELECT type_id, own, place, CASE WHEN place IN (1, 2, 4, 6) THEN spot ELSE 0 END AS place_id, holder_type, holder_name, " ++
     "deeper, runs, me, te, in_job, sum(quantity)::int8 AS quantity, count(*)::int4 AS stacks, min(item_id) AS first_id FROM kinds " ++
     "GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11), " ++
@@ -408,7 +423,7 @@ const fill_rows = "src AS (SELECT it.item_id, it.type_id, it.location_id, it.fla
 pub const Switch = query.Statement(
     "WITH RECURSIVE " ++ guard["WITH ".len..] ++ "cur AS (UPDATE character_inventory i SET shown = $3, shown_at = now(), failure = NULL FROM ok " ++
         "WHERE i.character_id = ok.character_id AND i.latest = $3 RETURNING i.character_id), " ++
-        dropOthers("cur", "$3") ++ ", " ++ fill_places ++ fill_rows ++ vouch("cur") ++ "SELECT subject FROM vouched",
+        dropOthers("cur", "$3") ++ ", " ++ fill_source ++ fill_places ++ fill_rows ++ vouch("cur") ++ "SELECT subject FROM vouched",
     &.{ .int8, .int8, .int8, .int8 },
     &.{.int8},
 );
@@ -616,6 +631,9 @@ test "inventory store: every store is guarded on both scopes and the tick, and o
     inline for (.{ Begin, Stop }) |Statement| try testing.expect(std.mem.startsWith(u8, Statement.text, guard));
     try testing.expect(std.mem.startsWith(u8, Switch.text, "WITH RECURSIVE " ++ guard["WITH ".len..]));
     try testing.expect(contains(Switch.text, "WHERE w.steps <= 8)"));
+    // Every other row of the read is found through its key, one at a time (`lookup`).
+    try testing.expectEqual(@as(usize, 6), std.mem.count(u8, Switch.text, "i.character_id = $1 AND i.read = $3 AND i.item_id = "));
+    try testing.expectEqual(@as(usize, 6), std.mem.count(u8, Switch.text, " LIMIT 1) "));
     try testing.expect(contains(Switch.text, "DELETE FROM character_item_places d USING cur x"));
     try testing.expect(contains(Begin.text, "DELETE FROM character_item_places d USING began x"));
     try testing.expect(contains(Switch.text, "AND i.latest = $3 RETURNING"));
