@@ -34,8 +34,8 @@ SELECT 90000000 + n, 1, 1, decode(repeat('00', 24), 'hex'), decode(repeat('00', 
 FROM generate_series(1, 6) n;
 INSERT INTO user_features (user_id, feature) VALUES (:ann, 1), (:bob, 1);
 SELECT '-- Ann turns skill queues on: a watch for each of her characters, none for Bob';
-EXECUTE alerts_choose(:ann, 2, 0);
-EXECUTE alerts_choose(:ann, 2, 0);
+EXECUTE alerts_choose(:ann, 2, 0, 0);
+EXECUTE alerts_choose(:ann, 2, 0, 0);
 SELECT string_agg(character_id::text, ',' ORDER BY character_id) FROM alert_watches;
 SELECT '-- the token loses the scope, then gets it back';
 UPDATE esi_tokens SET scopes = 29 WHERE character_id = 90000005;
@@ -92,7 +92,7 @@ SELECT (SELECT count(*) FROM alert_watches) + (SELECT count(*) FROM alerts);
 INSERT INTO user_features (user_id, feature) VALUES (:ann, 1);
 SELECT count(*), count(state) FROM alert_watches;
 SELECT '-- the choice goes, logged';
-EXECUTE alerts_choose(:ann, 0, 0);
+EXECUTE alerts_choose(:ann, 0, 0, 0);
 SELECT count(*) FROM alert_watches;
 SELECT action, detail FROM audit_log WHERE action LIKE 'alert.%' ORDER BY id;
 SELECT '-- by email: Ann has a confirmed address with alerts on, Bob none; both choose skill queues by email';
@@ -100,9 +100,9 @@ INSERT INTO contact_addresses (user_id, confirmed_version, confirmed_key_id, con
     confirmed_ciphertext, confirmations_day, confirmations, alerts)
 VALUES (:ann, 1, 1, decode(repeat('01', 24), 'hex'), decode(repeat('02', 16), 'hex'), convert_to('pilot@example.org', 'UTF8'),
     current_date, 0, true);
-EXECUTE alerts_choose(:ann, 2, 2);
-EXECUTE alerts_choose(:bob, 2, 2);
-EXECUTE alerts_choose(:bob, 2, 2);
+EXECUTE alerts_choose(:ann, 2, 2, 0);
+EXECUTE alerts_choose(:bob, 2, 2, 0);
+EXECUTE alerts_choose(:bob, 2, 2, 0);
 SELECT '-- the page''s read and the sweep''s, each column of the type the app declares';
 EXECUTE notes_read(:ann) \gdesc
 EXECUTE alert_mail_pick \gdesc
@@ -187,13 +187,13 @@ CREATE TEMP TABLE picked (shape, id, words, n, made, newest, v, k, nonce, tag, s
 SELECT shape, n, made, newest FROM picked;
 SELECT count(*) FILTER (WHERE mailing) FROM alerts WHERE user_id = :ann;
 INSERT INTO alerts (user_id, character_id, kind, event, mailing) VALUES (:ann, 90000001, 1, 2, true);
-EXECUTE alerts_choose(:ann, 2, 0);
+EXECUTE alerts_choose(:ann, 2, 0, 0);
 SELECT count(*) FILTER (WHERE mailing) FROM alerts WHERE user_id = :ann;
 SELECT '-- a mark a judging made while the box went off is cleared when it goes on again; a site without email keeps the box';
 INSERT INTO alerts (user_id, character_id, kind, event, mailing) VALUES (:ann, 90000001, 1, 2, true);
-EXECUTE alerts_choose(:ann, 2, 2);
+EXECUTE alerts_choose(:ann, 2, 2, 0);
 SELECT count(*) FILTER (WHERE mailing) FROM alerts WHERE user_id = :ann;
-EXECUTE alerts_choose(:ann, 2, -1);
+EXECUTE alerts_choose(:ann, 2, -1, 0);
 SELECT email FROM alert_choices WHERE user_id = :ann;
 SELECT '-- a drop finds Ann''s address changed since the read: nothing changes';
 INSERT INTO alerts (user_id, character_id, kind, event, mailing) VALUES (:ann, 90000001, 1, 2, true);
@@ -276,7 +276,7 @@ coalesce | bigint
 text | text
 coalesce | smallint
 int2 | smallint
-int8 | bigint
+coalesce | bigint
 int8 | bigint
 int2 | smallint
 id | bigint
@@ -290,8 +290,8 @@ confirmed_nonce | bytea
 confirmed_tag | bytea
 confirmed_ciphertext | bytea
 -- the page reads the boxes and whether an email can reach each
-0 |  | 5 | 2 | 2 | 2 |  | 2 |  |  | 
-0 |  | 0 | 2 | 2 | 2 |  | 0 |  |  | 
+0 |  | 5 | 2 | 2 | 2 |  | 2 | 0 | 0 | 
+0 |  | 0 | 2 | 2 | 2 |  | 0 | 0 | 0 | 
 -- judged by email: each alert marked, each person a turn five minutes on
  |  | 6
 f | 1 | 1

@@ -231,6 +231,7 @@ pub const lists = Lists{
         .{ .name = "tokens.store.KeysInUse", .table = "esi_tokens", .reason = key_check },
         .{ .name = "tokens.store.KeysInUse", .table = "mail_queue", .reason = key_check },
         .{ .name = "tokens.store.KeysInUse", .table = "contact_addresses", .reason = key_check },
+        .{ .name = "tokens.store.KeysInUse", .table = "alert_hooks", .reason = key_check },
     },
     .empty = &.{
         .{ .name = "", .table = "token_key_checks", .reason = "the server writes it at its first start, sealed with its own keys" },

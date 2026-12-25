@@ -1,5 +1,5 @@
-//! Prints, on stderr, the SQL that tools/groups_race.sh, tools/inventory_check.sh and
-//! tools/alerts_check.sh run
+//! Prints, on stderr, the SQL that tools/groups_race.sh, tools/inventory_check.sh,
+//! tools/alerts_check.sh and tools/hooks_check.sh run
 //! against a real Postgres: every migration in order, as the server applies them, then the
 //! group statements an ask races (ask, join, add, approve), each as a prepared statement
 //! named after its action, and the inventory and alerts statements the checks run.
@@ -50,6 +50,13 @@ pub fn main() void {
         .{ "alert_mail_queue", alert_mail.Queue },
         .{ "alert_mail_drop", alert_mail.Drop },
         .{ "alert_mail_hold", alert_mail.Hold },
+        .{ "hook_change", app.alerts.hook.ChangeHook },
+        .{ "hook_posted", app.alerts.hook.Posted },
+        .{ "hook_failed", app.alerts.hook.Failed },
+        .{ "hook_limited", app.alerts.hook.Limited },
+        .{ "hook_gone", app.alerts.hook.Gone },
+        .{ "hook_drop", app.alerts.hook.Drop },
+        .{ "hook_hold", app.alerts.hook.Hold },
     };
     inline for (checked) |pair| {
         comptime assert(std.mem.findScalar(u8, pair[1].text, '\n') == null);
@@ -58,6 +65,8 @@ pub fn main() void {
     // A statement with no parameters.
     comptime assert(alert_mail.Pick.parameter_types.len == 0);
     std.debug.print("PREPARE alert_mail_pick AS {s};\n", .{alert_mail.Pick.text});
+    comptime assert(app.alerts.hook.Pick.parameter_types.len == 0);
+    std.debug.print("PREPARE hook_pick AS {s};\n", .{app.alerts.hook.Pick.text});
 }
 
 /// The parameter types as PREPARE lists them: "int8, bool, int8".
