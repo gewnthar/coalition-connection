@@ -36,6 +36,7 @@ pub const srp = @import("srp/root.zig");
 pub const admin = @import("admin/root.zig");
 pub const mail = @import("mail/root.zig");
 pub const alerts = @import("alerts/root.zig");
+pub const industry = @import("industry/root.zig");
 
 test {
     _ = constants;
@@ -68,4 +69,5 @@ test {
     _ = admin;
     _ = mail;
     _ = alerts;
+    _ = industry;
 }

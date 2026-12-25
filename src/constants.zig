@@ -467,6 +467,34 @@ pub const sde_activity_materials_max: u32 = 32;
 pub const sde_activity_products_max: u32 = 32;
 pub const sde_activity_skills_max: u32 = 16;
 
+/// Things the industry book (src/industry/book.zig) holds a recipe for. Reason: CCP's
+/// export of 2026-12-25 gives 4,312 made from published blueprints, formulas and planet
+/// schematics; half again leaves room, and a book past it fails its fill by name.
+pub const industry_recipes_max: u32 = 6_144;
+
+/// Inputs all the book's recipes take, summed. Reason: at most 32 a recipe, some 8 on
+/// average; 16 each for every recipe leaves room.
+pub const industry_inputs_max: u32 = 16 * industry_recipes_max;
+
+/// Skills all the book's recipes name, summed. Reason: at most 16 a recipe, 1 to 3 on
+/// average.
+pub const industry_skills_max: u32 = 4 * industry_recipes_max;
+
+/// Items the book names (every product and input). Reason: some 6,000 in the export;
+/// twice that, and each is some 240 bytes, so two books are some 6 MiB.
+pub const industry_items_max: u32 = 12_288;
+
+/// Groups those items fall in. Reason: the export has some 1,600 groups in all.
+pub const industry_groups_max: u32 = 2_048;
+
+/// Things one search on the Build page lists. Reason: more is a list nobody reads; the
+/// page asks for more letters instead.
+pub const industry_found_max: u32 = 50;
+
+/// Time between looks at whether a table the book reads has changed. Reason: one look is
+/// a read of two small tables; a release or new prices show within a minute.
+pub const industry_book_look_ns: u64 = 60 * std.time.ns_per_s;
+
 /// Most rows kept from GET /markets/prices. Reason: ESI prices some 15,000 types; at most
 /// some 100 bytes of JSON each, the bound's answer is under `esi_response_size_max`, and
 /// a longer answer is refused rather than stored cut short.
