@@ -199,12 +199,12 @@ comptime {
 /// The lock every store takes first: the character's token and its person's tick of
 /// `feature`, so neither goes while the statement writes, and nothing is written once
 /// either has gone. The character must still be person $`user`'s, and its token must hold
-/// `scope`: a token granted again meanwhile with less, or a character linked to someone
+/// every scope in `scope`: a token granted again meanwhile with less, or a character linked to someone
 /// else, stores nothing.
 fn guard(comptime user: u8, comptime scope: []const u8, comptime feature: []const u8) []const u8 {
     return std.fmt.comptimePrint("WITH ok AS (SELECT t.character_id FROM esi_tokens t JOIN characters c ON c.character_id = t.character_id " ++
         "JOIN user_features f ON f.user_id = c.user_id AND f.feature = {s} WHERE t.character_id = $1 AND c.user_id = ${d} " ++
-        "AND t.scopes & {s} <> 0 FOR SHARE OF t, f), ", .{ feature, user, scope });
+        "AND t.scopes & {s} = {s} FOR SHARE OF t, f), ", .{ feature, user, scope, scope });
 }
 
 fn featureOf(comptime part: Part) []const u8 {
@@ -591,11 +591,11 @@ test "character store: each store locks its guard and vouches in the same statem
         try testing.expect(contains(Statement.text, "INSERT INTO esi_reads"));
     }
     try testing.expect(contains(StoreSkills.text, "SELECT 1, character_id, 0, $2"));
-    try testing.expect(contains(StoreSkills.text, "AND c.user_id = $10 AND t.scopes & 1 <> 0"));
-    try testing.expect(contains(StoreWallet.text, "AND c.user_id = $5 AND t.scopes & 16 <> 0"));
-    try testing.expect(contains(Refused.text, "f.feature = $5 WHERE t.character_id = $1 AND c.user_id = $3 AND t.scopes & $4 <> 0"));
+    try testing.expect(contains(StoreSkills.text, "AND c.user_id = $10 AND t.scopes & 1 = 1"));
+    try testing.expect(contains(StoreWallet.text, "AND c.user_id = $5 AND t.scopes & 16 = 16"));
+    try testing.expect(contains(Refused.text, "f.feature = $5 WHERE t.character_id = $1 AND c.user_id = $3 AND t.scopes & $4 = $4"));
     try testing.expect(contains(StoreWallet.text, "f.feature = 1 WHERE"));
-    try testing.expect(contains(StoreOnline.text, "f.feature = 2 WHERE t.character_id = $1 AND c.user_id = $5 AND t.scopes & 32 <> 0"));
+    try testing.expect(contains(StoreOnline.text, "f.feature = 2 WHERE t.character_id = $1 AND c.user_id = $5 AND t.scopes & 32 = 32"));
     try testing.expect(contains(StoreOnline.text, "SELECT 8, character_id, 0, $2"));
     try testing.expect(contains(StoreOnline.text, "ON CONFLICT (character_id) DO UPDATE SET seen_at = EXCLUDED.seen_at"));
     try testing.expect(contains(StoreWallet.text, "SELECT 5, character_id, 0, $2"));

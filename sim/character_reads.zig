@@ -24,7 +24,7 @@
 //! Inventory runs as one more part of a pilot's job (src/esi/inventory_walk.zig): ESI's
 //! assets and blueprints each have a version that changes now and then in a storm, with
 //! one to three pages (an asset version now and then has 101, too many), and a names
-//! answer for the items asked about. The model keeps every stored row under its read
+//! answer for the items asked about; in a storm a page now and then can't be read. The model keeps every stored row under its read
 //! number, as migration 22 does, and the triggers delete them all when the character, its
 //! token or its tick of Inventory goes, also while a read runs.
 //!
@@ -578,6 +578,8 @@ fn inventoryReply(w: *World, index: u32, bytes: []const u8, out: []u8) u32 {
         extra = std.fmt.bufPrint(&head_extra, "X-Pages: {d}\r\nLast-Modified: {s}\r\n", .{ pages, &modified }) catch unreachable;
         const base: u64 = @as(u64, version) * 10_000;
         writer.writeByte('[') catch unreachable;
+        // Now and then in a storm, a page that can't be read: the read stops, noted.
+        if (w.phase == .storm and w.chance(3)) writer.writeAll("{\"item_id\":0}") catch unreachable;
         if (page <= pages and assets) {
             for (0..2) |k| writer.print("{s}{{\"item_id\":{d},\"location_flag\":\"Hangar\",\"location_id\":60003760,\"is_singleton\":{},\"quantity\":1,\"type_id\":587}}", .{
                 if (k == 0) "" else ",", base + page * 10 + k, k == 0,
@@ -667,6 +669,16 @@ fn deliver(wl: *Workload) void {
     }
 }
 
+/// A 401 or 403: part `p` of the character is refused until a new grant, by the guard.
+fn applyRefused(w: *World, character_id: u32, user_id: u64, p: u32) u32 {
+    const index = character_id - id_base;
+    const c = &w.characters[index];
+    if (!w.guard(index, p) or World.userOf(index) != user_id) return 0;
+    if (!grants(c.scopes, p)) return 0;
+    if (c.rows[p]) |*row| row.refused = true else c.rows[p] = .{ .read_at = w.wall(), .expires_at = w.wall(), .refused = true, .etag = 0 };
+    return 1;
+}
+
 /// Runs a store job as Postgres would, now; returns its row count.
 fn apply(w: *World, job: reads.Job) u32 {
     switch (job) {
@@ -707,14 +719,7 @@ fn apply(w: *World, job: reads.Job) u32 {
             row.read_at = w.wall();
             return 1;
         },
-        .refused => |r| {
-            const c = &w.characters[r.character_id - id_base];
-            const p = @backingInt(r.part);
-            if (!w.guard(r.character_id - id_base, p) or World.userOf(r.character_id - id_base) != r.user_id) return 0;
-            if (!grants(c.scopes, p)) return 0;
-            if (c.rows[p]) |*row| row.refused = true else c.rows[p] = .{ .read_at = w.wall(), .expires_at = w.wall(), .refused = true, .etag = 0 };
-            return 1;
-        },
+        .refused => |r| return applyRefused(w, r.character_id, r.user_id, @backingInt(r.part)),
         inline .skills, .queue, .location, .ship, .wallet, .online => |stored, tag| {
             const meta = stored.meta;
             const index = meta.character_id - id_base;
@@ -806,12 +811,12 @@ fn applyInventory(w: *World, job: walk.Job) u32 {
         .stop => |stop| {
             const index = stop.character_id - id_base;
             const c = &w.characters[index];
-            if (!inventoryGuard(w, index, stop.user_id) or c.inventory.latest == 0) return 0;
+            if (!inventoryGuard(w, index, stop.user_id) or c.inventory.latest != stop.read) return 0;
             c.rows[inventory_part] = .{ .read_at = w.wall(), .expires_at = stop.expires, .refused = false, .etag = 0 };
             w.counts.inventory_stopped += 1;
             return 1;
         },
-        .refused => |r| return apply(w, .{ .refused = .{ .character_id = r.character_id, .user_id = r.user_id, .part = .inventory } }),
+        .refused => |r| return applyRefused(w, r.character_id, r.user_id, inventory_part),
     }
 }
 

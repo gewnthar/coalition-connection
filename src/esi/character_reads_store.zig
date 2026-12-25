@@ -187,7 +187,7 @@ fn startInventory(exchange: *Exchange, step: walk.Job, writer: *wire.Writer) Err
         .wanted => |w| return query.startExtended(writer, inventory_store.NamesWanted, &inventory_store.wantedParameters(w.character_id, w.read, w.after)),
         .names => |n| return query.startExtended(writer, inventory_store.StoreNames, &inventory_store.namesParameters(n.character_id, n.user_id, n.read, n.rows, texts)),
         .switch_read => |w| return query.startExtended(writer, inventory_store.Switch, &inventory_store.switchParameters(w.character_id, w.user_id, w.read, w.expires)),
-        .stop => |w| return query.startExtended(writer, inventory_store.Stop, &inventory_store.stopParameters(w.character_id, w.user_id, w.failure, w.expires)),
+        .stop => |w| return query.startExtended(writer, inventory_store.Stop, &inventory_store.stopParameters(w.character_id, w.user_id, w.read, w.failure, w.expires)),
         .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.character_id, r.user_id, .inventory)),
     }
 }
@@ -442,7 +442,7 @@ test "character reads store: inventory steps go with their lists, a read number 
     const steps = [_]struct { job: walk.Job, text: []const u8 }{
         .{ .job = .{ .items = .{ .character_id = 9, .user_id = 4, .read = 2, .rows = &.{item} } }, .text = "Hangar" },
         .{ .job = .{ .switch_read = .{ .character_id = 9, .user_id = 4, .read = 2, .expires = 100 } }, .text = "SET shown = $3" },
-        .{ .job = .{ .stop = .{ .character_id = 9, .user_id = 4, .failure = .changed, .expires = 100 } }, .text = "SET failure = $3" },
+        .{ .job = .{ .stop = .{ .character_id = 9, .user_id = 4, .read = 2, .failure = .changed, .expires = 100 } }, .text = "SET failure = $3" },
         .{ .job = .{ .refused = .{ .character_id = 9, .user_id = 4 } }, .text = "refused_at = now()" },
     };
     for (steps) |case| {

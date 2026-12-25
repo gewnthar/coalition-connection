@@ -659,7 +659,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             switch (slot.walk.result) {
                 .switched => self.counts.stored[at] += 1,
                 .refused => self.counts.refused[at] += 1,
-                .stopped, .failed, .store_failed => self.counts.failed[at] += 1,
+                .stopped, .store_failed => self.counts.failed[at] += 1,
                 .gone => return self.end(index, .gone),
             }
             self.end(index, .done);

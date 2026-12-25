@@ -37,6 +37,17 @@ fn answerPage(walk: *Walk, route: @import("route.zig").Route, number: u16, respo
     walk.onAnswer(response, wall);
 }
 
+/// Answers a new read's first page with `response`, which must stop it for `failure`.
+fn expectStopped(walk: *Walk, response: *const answer.Response, failure: store.Failure) !void {
+    try begun(walk);
+    try answerPage(walk, .assets, 1, response);
+    const stop = walk.next(wall).store.stop;
+    try testing.expectEqual(failure, stop.failure);
+    try testing.expectEqual(@as(i64, 3), stop.read);
+    walk.onStored(1);
+    try testing.expectEqual(walk_mod.Result.stopped, walk.result);
+}
+
 test "inventory walk: assets, blueprints, names and the switch, in order, under one read number" {
     var walk: Walk = .{};
     try begun(&walk);
@@ -133,20 +144,23 @@ test "inventory walk: a refused page marks the read refused, a failed one ends i
     walk.onStored(1);
     try testing.expectEqual(walk_mod.Result.refused, walk.result);
 
-    try begun(&walk);
+    // A failed page, an unreadable one, no answer, or a 401 stop the read, noted as failed.
     const failed = page(503, "", null, lm);
-    try answerPage(&walk, .assets, 1, &failed);
-    try testing.expectEqual(walk_mod.Result.failed, walk.result);
-
-    try begun(&walk);
+    try expectStopped(&walk, &failed, .failed);
     const bad = page(200, "[{}]", "1", lm);
-    try answerPage(&walk, .assets, 1, &bad);
-    try testing.expectEqual(walk_mod.Result.failed, walk.result);
-
+    try expectStopped(&walk, &bad, .failed);
+    const unauthorized = page(401, "", null, lm);
+    try expectStopped(&walk, &unauthorized, .failed);
+    // A count past even the routes' bound is still too many pages; one that isn't a
+    // number is a failed page.
+    const huge = page(200, "[]", "600", lm);
+    try expectStopped(&walk, &huge, .too_many_pages);
+    const junk = page(200, "[]", "6x", lm);
+    try expectStopped(&walk, &junk, .failed);
     try begun(&walk);
     _ = walk.next(wall);
     walk.onAnswer(error.DeadlinePassed, wall);
-    try testing.expectEqual(walk_mod.Result.failed, walk.result);
+    try testing.expectEqual(store.Failure.failed, walk.next(wall).store.stop.failure);
 
     try begun(&walk);
     const one = page(200, "[]", "1", lm);
@@ -172,7 +186,7 @@ test "inventory walk: an ask the queue refuses ends a page read, but only skips 
     try begun(&walk);
     _ = walk.next(wall);
     walk.onRefusedAsk();
-    try testing.expectEqual(walk_mod.Result.failed, walk.result);
+    try testing.expectEqual(store.Failure.failed, walk.next(wall).store.stop.failure);
 
     try begun(&walk);
     const empty = page(200, "[]", "1", lm);

@@ -57,6 +57,9 @@ pub const Failure = enum(u8) {
     too_many_pages = 1,
     /// EVE's data changed between pages: the next read is after ESI's Expires.
     changed = 2,
+    /// A page failed, couldn't be read, or its token was refused mid-read: the next read
+    /// is an hour on, as after a whole one.
+    failed = 3,
 };
 
 /// The static data's category of ships, and its groups of containers a pilot can name.
@@ -77,7 +80,7 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\    shown int8 NOT NULL CHECK (shown >= 0),
     \\    latest int8 NOT NULL CHECK (latest >= 1 AND latest >= shown),
     \\    shown_at timestamptz,
-    \\    failure int2 CHECK (failure BETWEEN 1 AND 2),
+    \\    failure int2 CHECK (failure BETWEEN 1 AND 3),
     \\    CHECK ((shown = 0) = (shown_at IS NULL))
     \\);
     \\CREATE TABLE character_items (
@@ -253,12 +256,13 @@ pub const Switch = query.Statement(
     &.{.int8},
 );
 
-/// A read given up for `Failure` $3: the shown set stays, the failure is noted for the
-/// page, and nothing is asked again before Expires $4.
+/// Read $5 given up for `Failure` $3, while it is still the latest: the shown set stays,
+/// the failure is noted for the page, and nothing is asked again before Expires $4 or an
+/// hour after now.
 pub const Stop = query.Statement(
     guard ++ "cur AS (UPDATE character_inventory i SET failure = $3 FROM ok WHERE i.character_id = ok.character_id " ++
-        "RETURNING i.character_id), " ++ vouch("cur") ++ "SELECT subject FROM vouched",
-    &.{ .int8, .int8, .int2, .int8 },
+        "AND i.latest = $5 RETURNING i.character_id), " ++ vouch("cur") ++ "SELECT subject FROM vouched",
+    &.{ .int8, .int8, .int2, .int8, .int8 },
     &.{.int8},
 );
 
@@ -416,8 +420,8 @@ pub fn switchParameters(character_id: u32, user_id: u64, read: i64, expires: i64
     return parameters;
 }
 
-pub fn stopParameters(character_id: u32, user_id: u64, failure: Failure, expires: i64) Stop.Parameters {
-    const parameters: Stop.Parameters = .{ characterValue(character_id), userValue(user_id), .{ .int2 = @backingInt(failure) }, .{ .int8 = expires } };
+pub fn stopParameters(character_id: u32, user_id: u64, read: i64, failure: Failure, expires: i64) Stop.Parameters {
+    const parameters: Stop.Parameters = .{ characterValue(character_id), userValue(user_id), .{ .int2 = @backingInt(failure) }, .{ .int8 = expires }, readValue(read) };
     assert(parameters[2].?.int2 >= 1);
     assert(parameters[3].?.int8 == expires);
     return parameters;

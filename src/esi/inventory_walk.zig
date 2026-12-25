@@ -9,11 +9,12 @@
 //!   a time and are asked for without stored ETags: a read is stored whole or not at all,
 //!   so a 304 for one page would have nothing to stand for.
 //!
-//!   A failed page, a reply that can't be read, or a store that fails ends the read: the
-//!   shown set stays, and the rows stored so far go at the next read's start. More than
-//!   `inventory_pages_max` pages, or pages that changed under the read, end it with a
-//!   noted failure and nothing asked again before ESI's Expires. A 401 or 403 marks the
-//!   read refused until a new grant. A names request that fails or is refused only leaves
+//!   A failed page, a reply that can't be read, more than `inventory_pages_max` pages, or
+//!   pages that changed under the read, stop it with a noted failure: the shown set stays,
+//!   the rows stored so far go at the next read's start, and nothing is asked again for an
+//!   hour, or before ESI's Expires. A 401 counts as a failed page, since one access token
+//!   may run out on a long read; a 403 marks the read refused until a new grant. A store
+//!   that fails ends the read with nothing noted. A names request that fails or is refused only leaves
 //!   the rest of the names out: the read is still whole. A store that writes nothing means
 //!   the character, its token or its tick went.
 //!
@@ -62,7 +63,7 @@ pub const Job = union(enum) {
     wanted: struct { character_id: u32, read: i64, after: u64, out: *[store.wanted_max]u64 },
     names: struct { character_id: u32, user_id: u64, read: i64, rows: []const inventory.Name },
     switch_read: struct { character_id: u32, user_id: u64, read: i64, expires: i64 },
-    stop: struct { character_id: u32, user_id: u64, failure: store.Failure, expires: i64 },
+    stop: struct { character_id: u32, user_id: u64, read: i64, failure: store.Failure, expires: i64 },
     /// A 401 or 403: the read is refused until a new grant.
     refused: struct { character_id: u32, user_id: u64 },
 };
@@ -75,8 +76,6 @@ pub const Result = enum(u8) {
     stopped,
     /// Refused by ESI: marked so until a new grant.
     refused,
-    /// A page failed or couldn't be read: nothing changed but leftovers.
-    failed,
     /// A store failed.
     store_failed,
     /// The character, its token or its tick went.
@@ -111,7 +110,7 @@ pub const Walk = struct {
     user_id: u64 = 0,
     lane: rate.Lane = .background,
     step: Step = .done,
-    result: Result = .failed,
+    result: Result = .gone,
     /// An action is out: its result is awaited.
     out: bool = false,
     read: u64 = 0,
@@ -173,10 +172,10 @@ pub const Walk = struct {
             .begin => .{ .store = .{ .begin = .{ .character_id = id, .user_id = user, .out = &walk.read } } },
             .assets, .blueprints => walk.nextPage(wall),
             .wanted => .{ .store = .{ .wanted = .{ .character_id = id, .read = walk.readNumber(), .after = walk.after, .out = &walk.wanted } } },
-            .names => .{ .ask = .{ .route = .asset_names, .lane = .background, .page = 0, .items = walk.wanted[0..walk.wanted_count] } },
+            .names => .{ .ask = .{ .route = .asset_names, .lane = walk.lane, .page = 0, .items = walk.wanted[0..walk.wanted_count] } },
             .store_names => .{ .store = .{ .names = .{ .character_id = id, .user_id = user, .read = walk.readNumber(), .rows = walk.data.names[0..walk.rows] } } },
             .switch_read => .{ .store = .{ .switch_read = .{ .character_id = id, .user_id = user, .read = walk.readNumber(), .expires = walk.expires } } },
-            .stop => .{ .store = .{ .stop = .{ .character_id = id, .user_id = user, .failure = walk.failure, .expires = walk.expires } } },
+            .stop => .{ .store = .{ .stop = .{ .character_id = id, .user_id = user, .read = walk.readNumber(), .failure = walk.failure, .expires = walk.expires } } },
             .refused => .{ .store = .{ .refused = .{ .character_id = id, .user_id = user } } },
             .done => unreachable,
         };
@@ -200,7 +199,7 @@ pub const Walk = struct {
         return .{ .ask = .{ .route = if (walk.step == .assets) .assets else .blueprints, .lane = asked.lane, .page = asked.page, .items = &.{} } };
     }
 
-    /// The ask `next` gave couldn't be queued for good: the read ends as failed, or a
+    /// The ask `next` gave couldn't be queued for good: the read stops as failed, or a
     /// names batch is left out.
     pub fn onRefusedAsk(walk: *Walk) void {
         assert(walk.out);
@@ -208,7 +207,7 @@ pub const Walk = struct {
         walk.out = false;
         if (walk.step == .names) return walk.toSwitch();
         _ = walk.reader.onError(walk.asked);
-        walk.finish(.failed);
+        walk.stop(.failed);
     }
 
     /// The store job `next` gave ended: its row count, or null when it failed.
@@ -289,6 +288,7 @@ pub const Walk = struct {
     fn stop(walk: *Walk, failure: store.Failure) void {
         assert(walk.step == .assets or walk.step == .blueprints);
         assert(walk.read >= 1);
+        assert(!walk.out);
         walk.expires = @max(walk.expires, walk.reader.expires_latest);
         walk.failure = failure;
         walk.pending = false;
@@ -310,7 +310,7 @@ pub const Walk = struct {
         assert(walk.step == .assets or walk.step == .blueprints);
         const got = response catch {
             _ = walk.reader.onError(walk.asked);
-            return walk.finish(.failed);
+            return walk.stop(.failed);
         };
         const verdict = walk.reader.onAnswer(walk.asked, got, wall);
         switch (verdict) {
@@ -319,10 +319,13 @@ pub const Walk = struct {
             .restart => walk.stop(.changed),
             .failed => |err| switch (err) {
                 error.PagesChanged => walk.stop(.changed),
-                error.PageFailed => if (got.status == 401 or got.status == 403) {
+                // A 401 mid-read may be an access token that ran out on a long read: only a
+                // 403 marks the read refused until a new grant.
+                error.PageFailed => if (got.status == 403) {
                     walk.step = .refused;
-                } else walk.finish(.failed),
-                error.PagesInvalid => walk.finish(.failed),
+                } else walk.stop(.failed),
+                // A count past even the routes' bound is still too many pages.
+                error.PagesInvalid => walk.stop(if (tooManyPages(got)) .too_many_pages else .failed),
             },
         }
     }
@@ -338,9 +341,16 @@ pub const Walk = struct {
             walk.data = .{ .blueprints = undefined };
             break :blk inventory.parseBlueprints(got.body, &walk.data.blueprints);
         };
-        walk.rows = parsed catch return walk.finish(.failed);
+        walk.rows = parsed catch return walk.stop(.failed);
         walk.pending = true;
         walk.last = last;
+    }
+
+    /// Whether a page's X-Pages is a plain number past `pages_max`.
+    fn tooManyPages(got: *const answer.Response) bool {
+        const text = got.headers.pages orelse return false;
+        const count = std.fmt.parseInt(u32, text, 10) catch return false;
+        return count > pages_max;
     }
 
     fn onNames(walk: *Walk, response: queue.AnswerError!*const answer.Response) void {
