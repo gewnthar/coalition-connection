@@ -68,18 +68,20 @@ zig-out/bin/coalition-connection "$work/config.zon" > "$work/server.out" 2> "$wo
 server=$!
 trap 'kill -TERM "$server" 2> /dev/null || true' EXIT
 
-# The loader looks a minute after the start, and a failed look isn't tried again for an
-# hour, so it ends the wait. Fifteen minutes is many times what a whole load takes.
+# The loader looks a minute after the start. A failed look isn't tried again for an hour,
+# so it ends the wait, and so do four minutes without another table: each takes far less.
 loaded=""
-tries=0
-while [ "$tries" -lt 180 ] && [ "$loaded" != "$expected" ]; do
+waited=0
+while [ "$waited" -lt 48 ] && [ "$loaded" != "$expected" ]; do
     sleep 5
-    tries=$((tries + 1))
+    waited=$((waited + 1))
     kill -0 "$server" 2> /dev/null || break
     ! grep -q 'static data: .*; the next look is in an hour' "$work/server.log" || break
     # shellcheck disable=SC2086
-    loaded=$($psql -X -q -tA -v ON_ERROR_STOP=1 \
+    now=$($psql -X -q -tA -v ON_ERROR_STOP=1 \
         -c "SELECT string_agg(name, ' ' ORDER BY name COLLATE \"C\") FROM sde_tables")
+    [ "$now" = "$loaded" ] || waited=0
+    loaded=$now
 done
 
 echo "The loader's messages:"

@@ -4,7 +4,8 @@
 //! The export has a release and a version per table; a table's records follow from its
 //! version alone, so the set a version names is always known. Each step the export may
 //! move to a new release, changing some tables and keeping others; and each download may
-//! find the host down, come cut short, hold a bad record, or come whole. The store keeps
+//! find the host down, come cut short, hold a bad record, or come whole. A table's address
+//! mostly redirects to its file, as CCP's does, and now and then answers itself. The store keeps
 //! each table's rows with the release that wrote them, applies a batch only when its job
 //! commits, and may refuse one. The server may restart at any step: the loader starts
 //! over, and a store job in flight commits or not.
@@ -303,7 +304,11 @@ fn replyFor(w: *Workload, bytes: []const u8, fate: Fate) Error![]const u8 {
         writer.print("HTTP/1.1 302 Found\r\nLocation: /tranquility/{d}/\r\n\r\n", .{w.exported.release}) catch return error.OutOfBounds;
         return writer.buffered();
     }
-    var parts = std.mem.splitScalar(u8, path["/tranquility/".len..], '/');
+    // A file is /blobs/<release>/<table>.jsonl here, so it says what it holds.
+    const is_file = std.mem.startsWith(u8, path, sde.index.files_root);
+    const under = if (is_file) sde.index.files_root else sde.index.root;
+    if (!std.mem.startsWith(u8, path, under)) return error.InvariantBroken;
+    var parts = std.mem.splitScalar(u8, path[under.len..], '/');
     const release = std.fmt.parseInt(u32, parts.next().?, 10) catch return error.InvariantBroken;
     const file = parts.next().?;
     if (w.exported.versionAt(release, .types) == null) {
@@ -313,7 +318,9 @@ fn replyFor(w: *Workload, bytes: []const u8, fate: Fate) Error![]const u8 {
     if (file.len == 0) return indexFor(w, release, bytes, &writer);
     for (std.enums.values(Table)) |table| {
         if (std.mem.startsWith(u8, file, table.file()) and file.len == table.file().len + ".jsonl".len) {
-            return tableFor(w, release, table, fate, &writer);
+            if (is_file or w.random.uintLessThan(u8, 8) == 0) return tableFor(w, release, table, fate, &writer);
+            writer.print("HTTP/1.1 302 Moved Temporarily\r\nLocation: /blobs/{d}/{s}\r\n\r\n", .{ release, file }) catch return error.OutOfBounds;
+            return writer.buffered();
         }
     }
     return error.InvariantBroken;

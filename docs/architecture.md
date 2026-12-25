@@ -299,8 +299,8 @@ systems come from CCP's static data export at sde.evetech.net, loaded into Postg
 `src/sde/`. A minute after start and then once a day (an hour after a failure) the loader
 asks `/tranquility/latest/`, follows its redirect only to a path under `/tranquility/` on
 the same host, and reads that release's index with the ETag of the last index whose tables
-all loaded. A table whose version changed is read again whole; one whose version didn't
-isn't read at all.
+all loaded. A table whose version changed is read again whole, from the file its address
+redirects to, under `/blobs/` on the same host; one whose version didn't isn't read at all.
 
 A table is far larger than an answer's 4 MiB, so it is streamed: the outgoing pool runs at
 most one stream at a time, leaving its other workers free. That worker inflates the gzip in

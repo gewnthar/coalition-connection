@@ -11,7 +11,8 @@
 //! Every path the app follows is checked here: it must lie under /tranquility/ on
 //! sde.evetech.net, as an absolute URL on that host, an absolute path, or a path relative
 //! to the index's own, and hold only letters, digits and . _ - /, with no empty or dot
-//! segment. Nothing else is ever requested.
+//! segment. A table's address redirects once more, to its file, which may lie under
+//! /blobs/ too. Nothing else is ever requested.
 //!
 //! Inputs:
 //!   The index's text and a Location header: untrusted.
@@ -30,6 +31,8 @@ pub const path_size_max = constants.sde_path_size_max;
 pub const host = "sde.evetech.net";
 pub const root = "/tranquility/";
 pub const latest_path = root ++ "latest/";
+/// Where a table's address redirects: CCP names each file by a hash of what it holds.
+pub const files_root = "/blobs/";
 
 pub const Error = error{
     /// Not a JSON object of the expected shape, or not UTF-8.
@@ -43,8 +46,8 @@ pub const Error = error{
 };
 
 pub const PathError = error{
-    /// Not under /tranquility/ on the same host, too long, or with a forbidden byte or
-    /// segment.
+    /// Not under /tranquility/ (or, for a table's file, /blobs/) on the same host, too
+    /// long, or with a forbidden byte or segment.
     PathInvalid,
 };
 
@@ -101,6 +104,21 @@ pub const Index = struct {
 /// Resolves `link` (an absolute URL on `host`, an absolute path, or a path relative to
 /// `base`, which ends in '/') into `out`, and checks it lies under /tranquility/.
 pub fn resolve(base: []const u8, link: []const u8, out: *Path) PathError!void {
+    assert(base.len > 0);
+    try resolveUnder(&.{root}, base, link, out);
+    assert(out.len >= root.len);
+}
+
+/// Resolves where a table's address redirects, as `resolve` does, to a file under
+/// /tranquility/ or /blobs/.
+pub fn resolveFile(base: []const u8, link: []const u8, out: *Path) PathError!void {
+    assert(base.len > 0);
+    try resolveUnder(&.{ root, files_root }, base, link, out);
+    if (out.bytes[out.len - 1] == '/') return error.PathInvalid;
+    assert(out.len > files_root.len);
+}
+
+fn resolveUnder(roots: []const []const u8, base: []const u8, link: []const u8, out: *Path) PathError!void {
     assert(base.len > 0 and base[base.len - 1] == '/');
     assert(base[0] == '/');
     const absolute = "https://" ++ host ++ "/";
@@ -116,14 +134,17 @@ pub fn resolve(base: []const u8, link: []const u8, out: *Path) PathError!void {
     @memcpy(out.bytes[0..prefix.len], prefix);
     @memcpy(out.bytes[prefix.len..][0..rest.len], rest);
     out.len = @intCast(prefix.len + rest.len);
-    try check(out.slice());
-    assert(out.len >= root.len);
+    // An empty link resolves to the base itself, so there is always a path to check.
+    try check(out.bytes[0..out.len], roots);
 }
 
-/// Letters, digits and . _ - / only, under /tranquility/, with no empty or dot segment.
-fn check(path: []const u8) PathError!void {
+/// Letters, digits and . _ - / only, under one of `roots`, with no empty or dot segment.
+fn check(path: []const u8, roots: []const []const u8) PathError!void {
     assert(path.len <= path_size_max);
-    if (!std.mem.startsWith(u8, path, root)) return error.PathInvalid;
+    assert(roots.len > 0);
+    for (roots) |allowed| {
+        if (std.mem.startsWith(u8, path, allowed)) break;
+    } else return error.PathInvalid;
     for (path) |byte| switch (byte) {
         'a'...'z', 'A'...'Z', '0'...'9', '.', '_', '-', '/' => {},
         else => return error.PathInvalid,
@@ -136,7 +157,7 @@ fn check(path: []const u8) PathError!void {
         if (segment.len == 0 and !last) return error.PathInvalid;
         if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return error.PathInvalid;
     }
-    assert(path.len >= root.len);
+    assert(path[0] == '/');
 }
 
 /// Reads the index at `base` (its own path, ending in '/') into `index`.
@@ -306,6 +327,29 @@ test "index: links resolve under /tranquility/ only" {
     var long: [path_size_max]u8 = @splat('a');
     var path: Path = .{};
     try testing.expectError(error.PathInvalid, resolve(base, &long, &path));
+}
+
+test "index: a table's file may lie under /blobs/ too, on the same host" {
+    const base = "/tranquility/3142455/";
+    // Where CCP's server sent the app for categories.jsonl on 2026-12-25.
+    const blob = "/blobs/d18645f30d42450d55a25d8e8cd1c9f57e16fd491c97b00f2233d5daec10fa43.jsonl";
+    var path: Path = .{};
+    try resolveFile(base, blob, &path);
+    try testing.expectEqualStrings(blob, path.slice());
+    try resolveFile(base, "https://sde.evetech.net" ++ blob, &path);
+    try testing.expectEqualStrings(blob, path.slice());
+    try resolveFile(base, "types.jsonl", &path);
+    try testing.expectEqualStrings("/tranquility/3142455/types.jsonl", path.slice());
+    // Only a table's redirect may: the index's own links stay under /tranquility/.
+    try testing.expectError(error.PathInvalid, resolve(base, blob, &path));
+    const refused = [_][]const u8{
+        "https://evil.example/blobs/x.jsonl", "http://sde.evetech.net/blobs/x.jsonl",
+        "//evil.example/blobs/x.jsonl",       "/blobs/../etc/x",
+        "/blobs/",                            "/blobs",
+        "/other/x.jsonl",                     "/tranquility/3142455/",
+        "/blobs/a%2e",                        "",
+    };
+    for (refused) |link| try testing.expectError(error.PathInvalid, resolveFile(base, link, &path));
 }
 
 test "index: the release and each table loaded are read, the others dropped" {
