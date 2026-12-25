@@ -37,7 +37,10 @@
 //! character read workload runs pilots' read jobs through the ESI queue, a scripted SSO and
 //! a model of Postgres, with ticks, grants and removals racing them (sim/character_reads.zig).
 //! The alerts workload runs the alerts sweep over a model of its claim, with choices,
-//! ticks, tokens and queues changing between a read and its judgment (sim/alerts.zig). As
+//! ticks, tokens and queues changing between a read and its judgment (sim/alerts.zig).
+//! The alert email workload runs the alert email sweep over a model of its statements, with
+//! alerts, choices and addresses changing between a read and its queueing, Postgres failing
+//! and restarts (sim/alert_mail.zig). As
 //! components land, each one joins this loop as a real workload (logins, ESI polling, live
 //! updates). A failing seed replays exactly. On seed 1, the seed CI runs, each workload's
 //! trace and counts must also equal the values pinned below, so a change in what a run
@@ -67,6 +70,7 @@ const names_workload = @import("names.zig");
 const alerts_workload = @import("alerts.zig");
 const sde_workload = @import("sde.zig");
 const contact_keys_workload = @import("contact_keys.zig");
+const alert_mail_workload = @import("alert_mail.zig");
 const grants_workload = @import("grants.zig");
 const character_reads_workload = @import("character_reads.zig");
 
@@ -152,6 +156,8 @@ const pinned = struct {
     const grants: Pin = .{ .trace = 0xb9a8fd360788dd03, .counts = 0x51377061ef1ef849 };
     /// The alerts sweep workload (sim/alerts.zig).
     const alerts: Pin = .{ .trace = 0xbb16e76a2619fb8b, .counts = 0xe8c82d4bb2516dd1 };
+    /// The alert email workload (sim/alert_mail.zig).
+    const alert_mail: Pin = .{ .trace = 0x6bdbf14d60f366bf, .counts = 0x4bc2606a39695236 };
     /// The name sweep workload (sim/names.zig).
     const names: Pin = .{ .trace = 0x1f2c1eac6f3da38f, .counts = 0xaaf7b16a0297ad42 };
     /// The static data workload (sim/sde.zig).
@@ -395,6 +401,7 @@ pub fn main() SimError!void {
     try runGrants(seed);
     try runCharacterReads(seed);
     try runAlerts(seed);
+    try runAlertMail(seed);
 }
 
 /// Runs the placeholder send workload above on its own table and prints what it did.
@@ -751,6 +758,25 @@ fn runSde(seed: u64) SimError!void {
     try checkPinned(seed, "sde", "trace", s.trace, pinned.sde.trace);
     try checkPinned(seed, "sde", "counts", digest(s), pinned.sde.counts);
     std.debug.print("sim: sde trace={x:0>16} ok\n", .{s.trace});
+}
+
+/// Runs the alert email workload (sim/alert_mail.zig) and prints what it did.
+fn runAlertMail(seed: u64) SimError!void {
+    const m = alert_mail_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the alert email workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: alert mail jobs={d} picks={d} emails={d} mailed={d} changed={d} capped={d} site capped={d} dropped={d} stale={d} made={d} offs={d} failures={d} lost after={d} restarts={d}\n", .{
+        m.jobs, m.picks, m.emails, m.alerts_mailed, m.changed, m.capped, m.site_capped, m.dropped, m.stale, m.made, m.choices_off, m.failures, m.lost_after, m.restarts,
+    });
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ m.emails, m.alerts_mailed, m.changed, m.capped, m.site_capped, m.dropped, m.choices_off, m.failures, m.lost_after, m.restarts };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "alert mail", "trace", m.trace, pinned.alert_mail.trace);
+    try checkPinned(seed, "alert mail", "counts", digest(m), pinned.alert_mail.counts);
+    std.debug.print("sim: alert mail trace={x:0>16} ok\n", .{m.trace});
 }
 
 /// Runs the key-rotation workload (sim/contact_keys.zig) and prints what it did.
