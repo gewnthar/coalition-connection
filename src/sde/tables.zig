@@ -1,9 +1,8 @@
 //! The static data tables the app loads (roadmap core 70), and every name it reads them by.
 //!
-//! CCP's static data export names its tables and fields; only `types` is named on its
-//! page, so the other names come from its older export. Every one of them is here, in
-//! one compile-time list, and a field may be accepted under more than one name. A load
-//! logs, by name, any field it never found, so a wrong name is a one-line fix.
+//! CCP's static data export names its tables and fields. Its names of 2026-12-17 are all
+//! here, in one compile-time list, with the ones its older exports used for the same field.
+//! A load logs, by name, any field it never found, so a changed name is a one-line fix.
 //!
 //! Limits (src/constants.zig):
 //!   sde_name_size_max, sde_schematic_types_max.
@@ -15,7 +14,7 @@ const constants = @import("../constants.zig");
 pub const name_size_max = constants.sde_name_size_max;
 pub const schematic_types_max = constants.sde_schematic_types_max;
 
-/// A field's names, as the export may write them, first the newer.
+/// A field's names, as the export may write them.
 pub const Names = []const []const u8;
 
 pub const Table = enum(u8) {
@@ -91,11 +90,10 @@ pub const schematic_type_quantity: Names = &.{"quantity"};
 /// The language a localized name is read in.
 pub const language = "en";
 
-/// The index (latest/ and each release's own): its release, its tables, and in each
-/// table its name, version and the link to its JSON Lines file.
+/// The index (latest/ and each release's own): its release and its tables, each under its
+/// name (`Table.file`) with its version and the link to its JSON Lines file.
 pub const index_release: Names = &.{"release"};
 pub const index_tables: Names = &.{"tables"};
-pub const index_table_name: Names = &.{ "name", "table", "key" };
 pub const index_table_version: Names = &.{"version"};
 pub const index_table_jsonl: Names = &.{"jsonl"};
 pub const index_table_url: Names = &.{"url"};

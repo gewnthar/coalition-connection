@@ -3,9 +3,10 @@
 //!
 //! Job:
 //!   https://sde.evetech.net/tranquility/latest/ redirects to the current release, whose
-//!   index names the release and lists every table with its links and a version that
-//!   changes only when the table does. This reads the release and, for each table the
-//!   app loads (src/sde/tables.zig), its version and the path of its JSON Lines file.
+//!   index names the release and holds one object with a member for every table, under the
+//!   table's name: its links, and a version that changes only when the table does. This
+//!   reads the release and, for each table the app loads (src/sde/tables.zig), its version
+//!   and the path of its JSON Lines file.
 //!
 //! Every path the app follows is checked here: it must lie under /tranquility/ on
 //! sde.evetech.net, as an absolute URL on that host, an absolute path, or a path relative
@@ -184,28 +185,44 @@ fn readToken(reader: *json.Reader, token: *Token) error{ Syntax, Invalid }!void 
     assert(token.len == len);
 }
 
+/// The tables' object: each member is a table under its name, read when the app loads it.
 fn readTables(reader: *json.Reader, base: []const u8, index: *Index) Error!void {
     assert(reader.at > 0);
     assert(base.len > 0);
-    reader.arrayBegin() catch return error.Syntax;
+    reader.objectBegin() catch return error.Syntax;
+    var name: [tables.member_name_size_max]u8 = undefined;
     var first = true;
-    const items_max = reader.text.len / 2 + 1;
-    var items: u32 = 0;
-    while (items < items_max) : (items += 1) {
-        if (!(reader.element(first) catch return error.Syntax)) break;
+    const members_max = reader.text.len / 4 + 1;
+    var members: u32 = 0;
+    while (members < members_max) : (members += 1) {
+        const len = (reader.member(first, &name) catch return error.Syntax) orelse break;
         first = false;
-        try readTable(reader, base, index);
+        const table = if (len <= name.len) tableNamed(name[0..len]) else null;
+        if (table) |which| {
+            try readTable(reader, base, &index.entries[@backingInt(which)]);
+        } else {
+            reader.skip() catch return error.Syntax;
+        }
     } else return error.Syntax;
-    assert(items < items_max);
+    assert(members < members_max);
 }
 
-/// One table's object: kept when its name is one the app loads, else read and dropped.
-fn readTable(reader: *json.Reader, base: []const u8, index: *Index) Error!void {
+/// The table the app loads whose name in the index is `name`, or null.
+fn tableNamed(name: []const u8) ?tables.Table {
+    assert(name.len <= tables.member_name_size_max);
+    for (std.enums.values(tables.Table)) |table| {
+        if (std.mem.eql(u8, table.file(), name)) return table;
+    }
+    return null;
+}
+
+/// One loaded table's object, into its `slot`.
+fn readTable(reader: *json.Reader, base: []const u8, slot: *Entry) Error!void {
     assert(reader.at > 0);
     assert(base.len > 0);
+    if (slot.found) return error.TableRepeated;
     reader.objectBegin() catch return error.Syntax;
     var entry: Entry = .{};
-    var table: ?tables.Table = null;
     var link: [path_size_max + 1]u8 = undefined;
     var link_len: ?u32 = null;
     var name: [tables.member_name_size_max]u8 = undefined;
@@ -216,9 +233,7 @@ fn readTable(reader: *json.Reader, base: []const u8, index: *Index) Error!void {
         const len = (reader.member(first, &name) catch return error.Syntax) orelse break;
         first = false;
         const member = name[0..@min(len, name.len)];
-        if (len <= name.len and tables.among(tables.index_table_name, member) and reader.atString()) {
-            table = try readName(reader);
-        } else if (len <= name.len and tables.among(tables.index_table_version, member)) {
+        if (len <= name.len and tables.among(tables.index_table_version, member)) {
             readToken(reader, &entry.version) catch |err| switch (err) {
                 error.Syntax => return error.Syntax,
                 error.Invalid => entry.version.len = 0,
@@ -229,28 +244,12 @@ fn readTable(reader: *json.Reader, base: []const u8, index: *Index) Error!void {
             reader.skip() catch return error.Syntax;
         }
     } else return error.Syntax;
-    const which = table orelse return;
-    const slot = &index.entries[@backingInt(which)];
-    if (slot.found) return error.TableRepeated;
     if (entry.version.len == 0) return error.TableInvalid;
     const length = link_len orelse return error.TableInvalid;
     if (length > path_size_max) return error.TableInvalid;
     resolve(base, link[0..length], &entry.path) catch return error.TableInvalid;
     entry.found = true;
     slot.* = entry;
-}
-
-/// A table's name: one the app loads, or null for any other.
-fn readName(reader: *json.Reader) Error!?tables.Table {
-    assert(reader.at > 0);
-    var text: [tables.member_name_size_max]u8 = undefined;
-    const len = reader.string(&text) catch return error.Syntax;
-    if (len > text.len) return null;
-    for (std.enums.values(tables.Table)) |table| {
-        if (std.mem.eql(u8, table.file(), text[0..len])) return table;
-    }
-    assert(len <= text.len);
-    return null;
 }
 
 /// The jsonl object's url, copied into `out` (its full length returned, which may be
@@ -310,34 +309,48 @@ test "index: links resolve under /tranquility/ only" {
 }
 
 test "index: the release and each table loaded are read, the others dropped" {
+    // The types entry is CCP's own, whole. The other two are made up: a table the app
+    // doesn't load, and one with a number for its version and a relative link.
     const text =
-        \\{"buildNumber":3142455,"release":"2026-12-10",
-        \\"tables":[{"name":"types","version":"a1","jsonl":{"url":"types.jsonl","size":1}},
-        \\{"name":"dogmaEffects","version":"b","jsonl":{"url":"https://elsewhere.example/x"}},
-        \\{"name":"mapSolarSystems","version":7,"jsonl":{"url":"/tranquility/3142455/mapSolarSystems.jsonl"}}]}
+        \\{"release":"20261217T111834Z","buildNumber":3857798,"releaseDate":"2026-12-17T11:18:34Z","tables":{
+        \\"dogmaEffects":{"version":"7b1726b4","jsonl":{"url":"https://elsewhere.example/x"}},
+        \\"mapSolarSystems":{"version":7,"jsonl":{"url":"mapSolarSystems.jsonl"}},
+        \\"types":{"version":"07aa790460c86066de5a80240de27691cd786a26664f3a3971c238a7f6855010",
+        \\"flatbuffers":{"binaryUrl":"https://sde.evetech.net/tranquility/20261217T111834Z/types.fb",
+        \\"schemaUrl":"https://sde.evetech.net/tranquility/20261217T111834Z/types.fbs",
+        \\"binarySchemaUrl":"https://sde.evetech.net/tranquility/20261217T111834Z/types.bfbs"},
+        \\"jsonl":{"url":"https://sde.evetech.net/tranquility/20261217T111834Z/types.jsonl",
+        \\"recordSchemaUrl":"https://sde.evetech.net/tranquility/20261217T111834Z/types.schema.json"},
+        \\"record":{"urlTemplate":"https://sde.evetech.net/tranquility/20261217T111834Z/types/{key}.json",
+        \\"schemaUrl":"https://sde.evetech.net/tranquility/20261217T111834Z/types.schema.json",
+        \\"exampleUrl":"https://sde.evetech.net/tranquility/20261217T111834Z/types/0.json"}}}}
     ;
     var index: Index = .{};
-    try parse(text, "/tranquility/3142455/", &index);
-    try testing.expectEqualStrings("2026-12-10", index.release.slice());
+    try parse(text, "/tranquility/latest/", &index);
+    try testing.expectEqualStrings("20261217T111834Z", index.release.slice());
     const types = index.entries[@backingInt(tables.Table.types)];
     try testing.expect(types.found);
-    try testing.expectEqualStrings("a1", types.version.slice());
-    try testing.expectEqualStrings("/tranquility/3142455/types.jsonl", types.path.slice());
+    try testing.expectEqualStrings("07aa790460c86066de5a80240de27691cd786a26664f3a3971c238a7f6855010", types.version.slice());
+    try testing.expectEqualStrings("/tranquility/20261217T111834Z/types.jsonl", types.path.slice());
     const systems = index.entries[@backingInt(tables.Table.solar_systems)];
     try testing.expectEqualStrings("7", systems.version.slice());
+    try testing.expectEqualStrings("/tranquility/latest/mapSolarSystems.jsonl", systems.path.slice());
     try testing.expect(!index.entries[@backingInt(tables.Table.groups)].found);
 }
 
 test "index: each bad index gives its named error" {
     const base = "/tranquility/1/";
     const cases = [_]struct { text: []const u8, err: Error }{
-        .{ .text = "{\"tables\":[]}", .err = error.ReleaseInvalid },
+        .{ .text = "{\"tables\":{}}", .err = error.ReleaseInvalid },
         .{ .text = "{\"release\":\"a b\"}", .err = error.ReleaseInvalid },
-        .{ .text = "{\"release\":1,\"tables\":[{\"name\":\"types\",\"jsonl\":{\"url\":\"t\"}}]}", .err = error.TableInvalid },
-        .{ .text = "{\"release\":1,\"tables\":[{\"name\":\"types\",\"version\":\"v\"}]}", .err = error.TableInvalid },
-        .{ .text = "{\"release\":1,\"tables\":[{\"name\":\"types\",\"version\":\"v\",\"jsonl\":{\"url\":\"/x\"}}]}", .err = error.TableInvalid },
-        .{ .text = "{\"release\":1,\"tables\":[{\"name\":\"types\",\"version\":\"v\",\"jsonl\":{\"url\":\"t\"}}," ++
-            "{\"name\":\"types\",\"version\":\"v\",\"jsonl\":{\"url\":\"t\"}}]}", .err = error.TableRepeated },
+        .{ .text = "{\"release\":1,\"tables\":{\"types\":{\"jsonl\":{\"url\":\"t\"}}}}", .err = error.TableInvalid },
+        .{ .text = "{\"release\":1,\"tables\":{\"types\":{\"version\":\"v\"}}}", .err = error.TableInvalid },
+        .{ .text = "{\"release\":1,\"tables\":{\"types\":{\"version\":\"v\",\"jsonl\":{\"url\":\"/x\"}}}}", .err = error.TableInvalid },
+        .{ .text = "{\"release\":1,\"tables\":{\"types\":{\"version\":\"v\",\"jsonl\":{\"url\":\"t\"}}," ++
+            "\"types\":{\"version\":\"v\",\"jsonl\":{\"url\":\"t\"}}}}", .err = error.TableRepeated },
+        // A list of tables, or a loaded table that isn't an object.
+        .{ .text = "{\"release\":1,\"tables\":[{\"name\":\"types\",\"version\":\"v\",\"jsonl\":{\"url\":\"t\"}}]}", .err = error.Syntax },
+        .{ .text = "{\"release\":1,\"tables\":{\"types\":\"v\"}}", .err = error.Syntax },
         .{ .text = "{\"release\":1", .err = error.Syntax },
         .{ .text = "[]", .err = error.Syntax },
     };
