@@ -271,9 +271,10 @@ pub const login_characters_page_size_max: u32 = 512 * 1024;
 /// account's timezone and availability, a leave read and a leave form, each with a note, a
 /// groups form with a group's name and description, a groups page form with its note, the
 /// people list's search, a contact address with a one-time token, and a My characters
-/// page's character and sort, and the inventory page's question (its search at its
-/// longest), come to under 3392 bytes; src/live/login.zig checks it at compile time.
-pub const login_wait_size_max: u32 = 3392;
+/// page's character and sort, the inventory page's question (its search at its longest),
+/// and a Discord webhook a form sets, come to under 3584 bytes; src/live/login.zig checks
+/// it at compile time.
+pub const login_wait_size_max: u32 = 3584;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
 /// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;
@@ -586,6 +587,64 @@ pub const alert_mail_unmark_max: u32 = 1000;
 /// People one sweep job emails at most. Reason: each is three statements and a seal, so
 /// one job stays short; at one job a minute it is more than the site's daily cap.
 pub const alert_mail_people_max: u8 = 8;
+
+/// Nanoseconds between looks of the Discord alert sweep (src/alerts/hook_sweep.zig).
+/// Reason: Discord may ask for a wait of one second; one indexed read every ten seconds
+/// costs Postgres nothing, and a wait is never cut short.
+pub const alert_hook_interval_ns: u64 = 10 * std.time.ns_per_s;
+
+/// Seconds after a person's oldest alert marked for Discord before their post goes.
+/// Reason: one check's alerts, made within a few minutes, then go together, as by email.
+pub const alert_hook_gather_s: u32 = 300;
+
+/// Alerts one Discord post lists at most, oldest first, within `alert_hook_content_max`.
+pub const alert_hook_listed_max: u32 = 20;
+
+/// Bytes a Discord post's content holds at most. Reason: Discord takes 2,000 characters,
+/// and a character is at least one byte.
+pub const alert_hook_content_max: u32 = 2_000;
+
+/// Seconds a person picked for a post is held before another look may pick them again.
+/// Reason: well past the outgoing request's timeout, so a post in flight is never doubled
+/// by the sweep itself; only a restart mid-post can send one twice.
+pub const alert_hook_lease_s: u32 = 300;
+
+/// Seconds a failed post waits before each of its retries: a server error or a lost
+/// connection is tried again after 1, 5 and 30 minutes, then its alerts are left unsent.
+pub const alert_hook_retry_s = [_]u32{ 60, 300, 1_800 };
+
+/// The shortest and longest wait Discord's rate limit may set, in seconds.
+pub const alert_hook_wait_min_s: u32 = 1;
+pub const alert_hook_wait_max_s: u32 = 3_600;
+
+/// Seconds between two test posts of one person. Reason: the button is a check, not a
+/// way to post often.
+pub const alert_hook_test_gap_s: u32 = 60;
+
+/// Seconds a person whose rows don't decode waits before the next look. Reason: such a
+/// row is a bug, so a warning an hour is enough.
+pub const alert_hook_hold_s: u32 = 3_600;
+
+/// People one Discord sweep job looks at most. Reason: posts go two at a time, so a job
+/// reads only as many people as there are free posts, and writes back as many answers.
+pub const alert_hook_people_max: u8 = 2;
+
+/// Discord posts in the outgoing pool at once, and one a person. Reason: a slow Discord
+/// may hold at most two of the pool's workers.
+pub const alert_hook_requests_max: u32 = 2;
+
+/// Mail and Discord requests in the outgoing pool at once, together. Reason: one worker
+/// is always left for logins, however slow both services are.
+pub const outgoing_side_requests_max: u32 = outgoing_workers_max - 1;
+
+/// Bytes of a webhook address the form takes, and of one stored ("id/token").
+pub const alert_hook_url_size_max: u32 = 256;
+pub const alert_hook_stored_size_max: u32 = 128;
+
+/// Bytes of one Discord request (its head, path, and the JSON content escaped at most two
+/// bytes to one) and of its reply (Discord's headers and a short JSON error).
+pub const alert_hook_request_size_max: u32 = 5 * 1024;
+pub const alert_hook_reply_size_max: u32 = 8 * 1024;
 
 /// Pages one inventory read may take, of a character's assets and of its blueprints each.
 /// Reason: ESI pages 1,000 rows, so 100,000 items a character; a bigger hoard is a named
@@ -1730,6 +1789,11 @@ comptime {
     assert(mail_requests_max >= 1 and mail_requests_max < outgoing_workers_max);
     // ESI leaves a pool slot for the key fetch, mail and logins.
     assert(esi_requests_out_max + mail_requests_max + 1 < outgoing_requests_max);
+    assert(alert_hook_requests_max >= 1 and alert_hook_requests_max <= outgoing_side_requests_max);
+    assert(mail_requests_max <= outgoing_side_requests_max and outgoing_side_requests_max < outgoing_workers_max);
+    assert(esi_requests_out_max + mail_requests_max + alert_hook_requests_max + 1 < outgoing_requests_max);
+    assert(alert_hook_lease_s * 1000 > 2 * outgoing_request_timeout_ms);
+    assert(alert_hook_people_max == alert_hook_requests_max);
     assert(esi_requests_out_max <= esi_queue_open_max);
     assert(esi_page_reads_out_max >= 1 and esi_page_reads_out_max <= esi_requests_out_max);
     assert(esi_expires_default_s <= esi_expires_ahead_max_s);

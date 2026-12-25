@@ -275,7 +275,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "SELECT c.character_id, c.name, tok.scopes, EXISTS", .kind = .inventory_who },
         .{ .start = "WITH sn AS (SELECT DISTINCT ON (k.structure_id) k.structure_id, k.name", .kind = .inventory_rows },
         .{ .start = "SELECT 0::int2, u.timezone, u.alerts_seen_id", .kind = .notes_read },
-        .{ .start = "WITH before AS (SELECT kind, email FROM alert_choices WHERE user_id = $1", .kind = .alerts_choose },
+        .{ .start = "WITH before AS (SELECT kind, email, discord FROM alert_choices WHERE user_id = $1", .kind = .alerts_choose },
         .{ .start = "UPDATE users SET alerts_seen_id = greatest(alerts_seen_id, $2)", .kind = .alerts_seen },
         .{ .start = "UPDATE characters SET label = $3 WHERE user_id = $1 AND character_id = $2", .kind = .set_label },
         .{ .start = "WITH dropped AS (DELETE FROM user_features WHERE user_id = $1", .kind = .set_features },
@@ -444,6 +444,8 @@ pub const Users = struct {
         alert_kinds: i64 = 0,
         /// The kinds also by email, within `alert_kinds`.
         alert_emails: i64 = 0,
+        /// The kinds also to Discord, within `alert_kinds`.
+        alert_discord: i64 = 0,
         /// The timezone and availability as stored (migration 6); null is NULL.
         timezone: [bound_size_max]u8 = undefined,
         timezone_len: ?u8 = null,

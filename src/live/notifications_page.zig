@@ -10,8 +10,12 @@
 //!   second box, "also by email", off at first, and ticking it turns the kind on too; when
 //!   an email can't reach the pilot, the page says why (no confirmed address, or the Alerts
 //!   choice on the account page off) and links to the account page, never changing that
-//!   choice itself. A site that sends none shows no such boxes, and says so. Opening the
-//!   page changes nothing. Character names are escaped as any other text.
+//!   choice itself. A site that sends none shows no such boxes, and says so. Each kind has
+//!   a third box, "also to Discord", which works as the email one does; below, the
+//!   person's Discord webhook: a field to paste one when none is set (saying so when
+//!   Discord said the last one is gone, or when a pasted one was refused, with what a right
+//!   one looks like), or, once set, never the address, only buttons to test and to remove
+//!   it. Opening the page changes nothing. Character names are escaped as any other text.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -26,6 +30,9 @@ const mine_page = @import("my_characters_page.zig");
 pub const path = "/notifications";
 pub const seen_path = "/notifications/seen";
 pub const kinds_path = "/notifications/kinds";
+pub const hook_path = "/notifications/discord";
+/// The query the page is sent back with after a refused webhook.
+pub const refused_query = "webhook=refused";
 
 const Job = notes.Job;
 const Alert = notes.Alert;
@@ -63,7 +70,8 @@ const stopped_text = html.markup(kinds.queue_stopped);
 const stopped_at = html.markup(kinds.queue_stopped_at);
 const stopped_at_end = html.markup(kinds.queue_stopped_at_end);
 const kinds_start = html.markup("<h2>Alerts to keep</h2>\n<form method=\"post\" action=\"" ++ kinds_path ++ "\">\n");
-const kinds_end = html.markup("<p><button type=\"submit\">Save</button></p>\n</form>\n</body>\n</html>\n");
+const kinds_end = html.markup("<p><button type=\"submit\">Save</button></p>\n</form>\n");
+const page_end = html.markup("</body>\n</html>\n");
 const too_long = html.markup("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Notifications - Coalition Connection</title>\n</head>\n<body>\n<p>This page is too long to show.</p>\n</body>\n</html>\n");
 
 /// Each kind's checkbox, checked or not, and the note for a kind whose feature isn't ticked.
@@ -101,6 +109,33 @@ const no_address = html.markup("<p>Alert emails can't go to you yet: you have no
     "Set one on <a href=\"/account\">your account page</a>.</p>\n");
 const alerts_off = html.markup("<p>Alert emails can't go to you while the Alerts choice on " ++
     "<a href=\"/account\">your account page</a> is off.</p>\n");
+/// Each kind's third box, to Discord, checked or not.
+const discord_boxes: [kinds.all.len][2]html.Markup = boxes: {
+    var boxes: [kinds.all.len][2]html.Markup = undefined;
+    for (kinds.all, 0..) |kind, index| {
+        const input = std.fmt.comptimePrint("<p><label><input type=\"checkbox\" name=\"discord\" value=\"{d}\"", .{kind.id});
+        const rest = "> also to Discord</label></p>\n";
+        boxes[index] = .{ html.markup(input ++ rest), html.markup(input ++ " checked" ++ rest) };
+    }
+    break :boxes boxes;
+};
+const hook_head = html.markup("<h2>Discord</h2>\n");
+const hook_none = html.markup("<p>No Discord webhook is set, so no alert goes to Discord.</p>\n");
+const hook_lost = html.markup("<p>Discord said your webhook is gone, so it was forgotten. Paste a new one to post alerts again.</p>\n");
+const hook_refused = html.markup("<p>That isn't a Discord webhook. A right one looks like " ++
+    "https://discord.com/api/webhooks/123456789012345678/abc-DEF_ghi: in Discord, a channel's settings, " ++
+    "Integrations, Webhooks, Copy Webhook URL.</p>\n");
+const hook_form = html.markup("<form method=\"post\" action=\"" ++ hook_path ++ "\"><input type=\"hidden\" name=\"action\" value=\"set\">" ++
+    "<p><label>Webhook <input type=\"password\" name=\"webhook\" autocomplete=\"off\" required maxlength=\"256\"></label> " ++
+    "<button type=\"submit\">Set webhook</button></p></form>\n");
+const hook_set = html.markup("<p>A webhook is set. It is kept sealed, and never shown again. " ++
+    "Paste another below to replace it.</p>\n<form method=\"post\" action=\"" ++ hook_path ++ "\">" ++
+    "<input type=\"hidden\" name=\"action\" value=\"test\"><button type=\"submit\">Post a test line</button></form>\n" ++
+    "<form method=\"post\" action=\"" ++ hook_path ++ "\"><input type=\"hidden\" name=\"action\" value=\"remove\">" ++
+    "<button type=\"submit\">Remove the webhook</button></form>\n");
+const hook_note = html.markup("<p>Posts gather a few minutes of alerts and list up to 20, with no mentions. " ++
+    "A test posts one line, at most once a minute. If Discord's answer to a post is lost, the post is tried again, " ++
+    "so it may show twice.</p>\n");
 const emails_note = html.markup("<p>Emails gather a few minutes of alerts, at most one an hour, " ++
     "and each lists up to 20, with a link to stop them.</p>\n");
 
@@ -108,9 +143,12 @@ const emails_note = html.markup("<p>Emails gather a few minutes of alerts, at mo
 pub const page_size_max: u32 = size: {
     var fixed: u32 = head.trusted_bytes.len + times_utc.trusted_bytes.len + seen_start.trusted_bytes.len + 40 +
         seen_end.trusted_bytes.len + table_start.trusted_bytes.len + table_end.trusted_bytes.len +
-        kinds_start.trusted_bytes.len + kinds_end.trusted_bytes.len + 64;
-    for (kind_boxes[0..], kind_needs[0..], email_boxes[0..]) |boxes, needs, email| {
-        fixed += boxes[1].trusted_bytes.len + needs.trusted_bytes.len + kind_end.trusted_bytes.len + email[1].trusted_bytes.len;
+        kinds_start.trusted_bytes.len + kinds_end.trusted_bytes.len + page_end.trusted_bytes.len + 64 +
+        hook_head.trusted_bytes.len + hook_refused.trusted_bytes.len + @max(hook_none.trusted_bytes.len, hook_lost.trusted_bytes.len) +
+        hook_set.trusted_bytes.len + hook_form.trusted_bytes.len + hook_note.trusted_bytes.len;
+    for (kind_boxes[0..], kind_needs[0..], email_boxes[0..], discord_boxes[0..]) |boxes, needs, email, discord| {
+        fixed += boxes[1].trusted_bytes.len + needs.trusted_bytes.len + kind_end.trusted_bytes.len + email[1].trusted_bytes.len +
+            discord[1].trusted_bytes.len;
     }
     fixed += @max(no_email.trusted_bytes.len, no_address.trusted_bytes.len, alerts_off.trusted_bytes.len) + emails_note.trusted_bytes.len;
     const row: u32 = row_start.trusted_bytes.len + 32 + cell.trusted_bytes.len + 40 + users.name_size_max * html.render.escape_expansion_max +
@@ -125,13 +163,14 @@ comptime {
 }
 
 /// Writes the page for `job` into `buffer`, with the email boxes when the site sends email
-/// (`mail_on`); a page that doesn't fit is a short one that says so, never cut.
-pub fn render(buffer: []u8, job: *const Job, mail_on: bool) []const u8 {
+/// (`mail_on`), and the note on a refused webhook when the page comes back after one
+/// (`refused`); a page that doesn't fit is a short one that says so, never cut.
+pub fn render(buffer: []u8, job: *const Job, mail_on: bool, refused: bool) []const u8 {
     assert(buffer.len >= too_long.trusted_bytes.len);
     assert(job.done and job.failure == null);
     var zone: tz.Zone = undefined;
     const zoned = job.timezone.len > 0 and (if (tz.load(job.timezone.slice(), &zone)) |_| true else |_| false);
-    const written = write(buffer, job, if (zoned) &zone else null, mail_on) catch {
+    const written = write(buffer, job, if (zoned) &zone else null, mail_on, refused) catch {
         @memcpy(buffer[0..too_long.trusted_bytes.len], too_long.trusted_bytes);
         return buffer[0..too_long.trusted_bytes.len];
     };
@@ -139,7 +178,7 @@ pub fn render(buffer: []u8, job: *const Job, mail_on: bool) []const u8 {
     return written;
 }
 
-fn write(buffer: []u8, job: *const Job, zone: ?*const tz.Zone, mail_on: bool) html.render.Error![]const u8 {
+fn write(buffer: []u8, job: *const Job, zone: ?*const tz.Zone, mail_on: bool, refused: bool) html.render.Error![]const u8 {
     assert(job.done and job.count <= notes.shown_max);
     var writer: html.Writer = .init(buffer);
     try writer.raw(head);
@@ -160,6 +199,8 @@ fn write(buffer: []u8, job: *const Job, zone: ?*const tz.Zone, mail_on: bool) ht
         try writer.raw(table_end);
     }
     try writeKinds(&writer, job, mail_on);
+    try writeHook(&writer, job, refused);
+    try writer.raw(page_end);
     assert(writer.written().len > head.trusted_bytes.len);
     return writer.written();
 }
@@ -209,17 +250,42 @@ fn writeKinds(writer: *html.Writer, job: *const Job, mail_on: bool) html.render.
         if (mail_on) {
             if ((job.emailed & bit) != 0) try writer.raw(email_boxes[index][1]) else try writer.raw(email_boxes[index][0]);
         }
+        if ((job.discord & bit) != 0) try writer.raw(discord_boxes[index][1]) else try writer.raw(discord_boxes[index][0]);
     }
     if (mail_on) try writer.raw(emails_note);
     try writer.raw(kinds_end);
 }
 
-/// What the kinds form chose: the kinds, and those also by email.
-pub const Choice = struct { set: kinds.Set = 0, emailed: kinds.Set = 0 };
+/// The Discord section: the webhook's state, and its forms.
+fn writeHook(writer: *html.Writer, job: *const Job, refused: bool) html.render.Error!void {
+    assert(job.discord & ~job.chosen == 0);
+    assert(@backingInt(job.hook) <= 2);
+    try writer.raw(hook_head);
+    if (refused) try writer.raw(hook_refused);
+    switch (job.hook) {
+        .none => try writer.raw(hook_none),
+        .lost => try writer.raw(hook_lost),
+        .set => try writer.raw(hook_set),
+    }
+    try writer.raw(hook_form);
+    try writer.raw(hook_note);
+}
 
-/// The kinds form's body: every field is "kind=<number>" or "email=<number>" naming a kind
-/// the table has, each at most once; a kind by email is chosen too; none ticked sends an
-/// empty body. Null for any other body.
+/// Whether the page's target is the one a refused webhook sends it back to.
+pub fn refusedOfTarget(target: []const u8) bool {
+    const at = std.mem.findScalar(u8, target, '?') orelse return false;
+    assert(at < target.len);
+    return std.mem.eql(u8, target[at + 1 ..], refused_query);
+}
+
+/// What the kinds form chose: the kinds, and those also by email and to Discord.
+pub const Choice = struct { set: kinds.Set = 0, emailed: kinds.Set = 0, discord: kinds.Set = 0 };
+
+const form_names = [_][]const u8{ "kind=", "email=", "discord=" };
+
+/// The kinds form's body: every field is "kind=<number>", "email=<number>" or
+/// "discord=<number>" naming a kind the table has, each at most once; a kind by email or
+/// to Discord is chosen too; none ticked sends an empty body. Null for any other body.
 pub fn kindsOfForm(body: []const u8) ?Choice {
     var choice: Choice = .{};
     if (body.len == 0) return choice;
@@ -227,22 +293,27 @@ pub fn kindsOfForm(body: []const u8) ?Choice {
     var count: u32 = 0;
     while (fields.next()) |field| : (count += 1) {
         assert(count <= body.len);
-        const by_email = std.mem.startsWith(u8, field, "email=");
-        if (!by_email and !std.mem.startsWith(u8, field, "kind=")) return null;
-        const digits = field[if (by_email) "email=".len else "kind=".len..];
+        const which = for (form_names, 0..) |name, index| {
+            if (std.mem.startsWith(u8, field, name)) break index;
+        } else return null;
+        const digits = field[form_names[which].len..];
         if (digits.len == 0 or digits.len > 2) return null;
         for (digits) |byte| if (!std.ascii.isDigit(byte)) return null;
         const id = std.fmt.parseUnsigned(u8, digits, 10) catch return null;
         const kind = kinds.byId(id) catch return null;
         const bit = @as(kinds.Set, 1) << kind.id;
-        const into = if (by_email) &choice.emailed else &choice.set;
+        const into = switch (which) {
+            0 => &choice.set,
+            1 => &choice.emailed,
+            else => &choice.discord,
+        };
         if ((into.* & bit) != 0) return null;
         into.* |= bit;
     }
-    // Ticking "also by email" turns the kind on too.
-    choice.set |= choice.emailed;
-    assert(choice.set & ~kinds.known == 0 and choice.emailed & ~choice.set == 0);
-    assert(@popCount(choice.set) + @popCount(choice.emailed) >= count);
+    // Ticking "also by email" or "also to Discord" turns the kind on too.
+    choice.set |= choice.emailed | choice.discord;
+    assert(choice.set & ~kinds.known == 0 and choice.emailed & ~choice.set == 0 and choice.discord & ~choice.set == 0);
+    assert(@popCount(choice.set) + @popCount(choice.emailed) + @popCount(choice.discord) >= count);
     return choice;
 }
 
@@ -279,7 +350,7 @@ test "notifications page: alerts newest first, new ones marked, names escaped, t
         var buffer: [page_size_max]u8 = undefined;
     };
     const job = &static.job;
-    job.init(5, .read, 0, 0, 0);
+    job.init(5, .read, 0, 0, 0, 0);
     job.done = true;
     job.seen_id = 7;
     job.chosen = 2;
@@ -288,7 +359,7 @@ test "notifications page: alerts newest first, new ones marked, names escaped, t
     testAlert(&job.alerts[1], 8, "Ann Bee", .ending, 1_800_003_600);
     testAlert(&job.alerts[2], 7, "Bob Sea", .stopped, 1_799_999_000);
     job.count = 3;
-    const page = render(&static.buffer, job, false);
+    const page = render(&static.buffer, job, false, false);
     try testing.expect(contains(page, "<input type=\"hidden\" name=\"up_to\" value=\"9\">"));
     try testing.expect(contains(page, "This site sends no emails"));
     try testing.expect(!contains(page, "name=\"email\""));
@@ -303,7 +374,7 @@ test "notifications page: alerts newest first, new ones marked, names escaped, t
     job.ticked = 2;
     job.chosen = 0;
     job.count = 0;
-    const empty = render(&static.buffer, job, false);
+    const empty = render(&static.buffer, job, false, false);
     try testing.expect(contains(empty, "<p>No alerts yet.</p>"));
     try testing.expect(!contains(empty, "up_to"));
     try testing.expect(contains(empty, "value=\"1\"> Skill queues</label>"));
@@ -311,7 +382,7 @@ test "notifications page: alerts newest first, new ones marked, names escaped, t
     // A buffer too small gets the short page.
     var small: [512]u8 = undefined;
     job.count = 3;
-    try testing.expect(contains(render(&small, job, false), "too long to show"));
+    try testing.expect(contains(render(&small, job, false, false), "too long to show"));
 }
 
 test "notifications page: email boxes only when the site sends email, and why one can't go" {
@@ -320,25 +391,58 @@ test "notifications page: email boxes only when the site sends email, and why on
         var buffer: [page_size_max]u8 = undefined;
     };
     const job = &static.job;
-    job.init(5, .read, 0, 0, 0);
+    job.init(5, .read, 0, 0, 0, 0);
     job.done = true;
     job.chosen = 2;
     job.emailed = 2;
     job.ticked = 2;
     job.reach = .no_address;
-    const unaddressed = render(&static.buffer, job, true);
+    const unaddressed = render(&static.buffer, job, true, false);
     try testing.expect(contains(unaddressed, "you have no confirmed address. Set one on <a href=\"/account\">"));
     try testing.expect(contains(unaddressed, "<input type=\"checkbox\" name=\"email\" value=\"1\" checked> also by email</label>"));
     try testing.expect(!contains(unaddressed, "This site sends no emails"));
     job.reach = .alerts_off;
     job.emailed = 0;
-    const off = render(&static.buffer, job, true);
+    const off = render(&static.buffer, job, true, false);
     try testing.expect(contains(off, "while the Alerts choice on <a href=\"/account\">your account page</a> is off"));
     try testing.expect(contains(off, "name=\"email\" value=\"1\"> also by email"));
     job.reach = .reachable;
-    const reachable = render(&static.buffer, job, true);
+    const reachable = render(&static.buffer, job, true, false);
     try testing.expect(!contains(reachable, "can't go"));
     try testing.expect(contains(reachable, "at most one an hour"));
+}
+
+test "notifications page: the Discord boxes and the webhook, never its address" {
+    const static = struct {
+        var job: Job = undefined;
+        var buffer: [page_size_max]u8 = undefined;
+    };
+    const job = &static.job;
+    job.init(5, .read, 0, 0, 0, 0);
+    job.done = true;
+    job.chosen = 2;
+    job.discord = 2;
+    job.ticked = 2;
+    const unset = render(&static.buffer, job, false, false);
+    try testing.expect(contains(unset, "<input type=\"checkbox\" name=\"discord\" value=\"1\" checked> also to Discord</label>"));
+    try testing.expect(contains(unset, "No Discord webhook is set"));
+    try testing.expect(contains(unset, "name=\"webhook\""));
+    try testing.expect(!contains(unset, "isn't a Discord webhook"));
+    try testing.expect(!contains(unset, "Post a test line"));
+    try testing.expect(std.mem.endsWith(u8, unset, "</body>\n</html>\n"));
+    job.hook = .set;
+    job.discord = 0;
+    const set = render(&static.buffer, job, false, true);
+    try testing.expect(contains(set, "name=\"discord\" value=\"1\"> also to Discord"));
+    try testing.expect(contains(set, "A webhook is set. It is kept sealed"));
+    try testing.expect(contains(set, "value=\"test\"><button type=\"submit\">Post a test line"));
+    try testing.expect(contains(set, "value=\"remove\">"));
+    try testing.expect(contains(set, "isn't a Discord webhook. A right one looks like https://discord.com/api/webhooks/"));
+    job.hook = .lost;
+    try testing.expect(contains(render(&static.buffer, job, false, false), "Discord said your webhook is gone"));
+    try testing.expect(refusedOfTarget("/notifications?webhook=refused"));
+    try testing.expect(!refusedOfTarget("/notifications"));
+    try testing.expect(!refusedOfTarget("/notifications?webhook=refusedx"));
 }
 
 test "notifications page: forms parse only what the page sends" {
@@ -351,6 +455,10 @@ test "notifications page: forms parse only what the page sends" {
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("email=1&email=1"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind=2"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("email=2"));
+    try testing.expectEqual(@as(?Choice, .{ .set = 2, .emailed = 2, .discord = 2 }), kindsOfForm("kind=1&email=1&discord=1"));
+    try testing.expectEqual(@as(?Choice, .{ .set = 2, .discord = 2 }), kindsOfForm("discord=1"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("discord=1&discord=1"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("discord=2"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind="));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("other=1"));
     try testing.expectEqual(@as(?i64, 42), upToOfForm("up_to=42"));

@@ -55,6 +55,9 @@ pub const Kind = enum(u8) {
     /// A pilot's contact email address (src/users/contact.zig), bound to the user ID in
     /// place of a character ID, confirmed or pending alike.
     contact_address = 2,
+    /// A person's Discord webhook (src/alerts/hook.zig), "id/token", bound to the user ID
+    /// in place of a character ID.
+    alert_hook = 3,
     /// A queued email asking a pilot to confirm their contact address (src/mail/). Each
     /// kind of queued email has a kind here of its own, from 16 up, bound to the user ID in
     /// place of a character ID, so a queued message never opens as a token or as another
