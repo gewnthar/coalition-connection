@@ -64,10 +64,13 @@ explicit inputs and outputs. The rules that keep it that way:
   error. The ESI client alone knows the rate-limit state, so no component can starve
   another or trip the error limit.
 - **Outgoing HTTPS reaches a fixed list of hosts.** The list is in `src/net/hosts.zig`:
-  EVE's login and ESI hosts, the sending service for [email](#email), and CCP's
-  [static data](#static-data) export, sde.evetech.net. A release that adds a service adds
+  EVE's login and ESI hosts, the sending service for [email](#email), CCP's
+  [static data](#static-data) export, sde.evetech.net, and discord.com, where a pilot's
+  alerts go to the Discord webhook they paste (a webhook is the pilot's own secret, kept
+  sealed as a contact address is; the app always posts to discord.com, whichever of
+  Discord's hosts the pasted address names). A release that adds a service adds
   its host there on purpose, in a slice of its own, with any secret it needs as a Podman
-  secret: Discord's webhooks in 0.2, the rest of Discord in 0.5, and zKillboard in 0.9 if SRP reads killmail links from it.
+  secret: the rest of Discord in 0.5, and zKillboard in 0.9 if SRP reads killmail links from it.
   Openfire runs on each coalition's own server, so its address is the list's one entry that
   comes from the config file, read once at startup.
 - **`access` decides; it does not act.** It computes each user's state, groups and

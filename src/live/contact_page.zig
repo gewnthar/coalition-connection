@@ -544,6 +544,20 @@ const privacy_page = html.markup(
     \\character's name and what happened, in your timezone, says how many more there are, and links to your
     \\notifications page and to stop alert emails. A mark goes when its email is queued, when you untick the box
     \\or the kind, when an email can't reach you, or unsent after a day; the alert stays on your page.</li>
+    \\<li>If you set a Discord webhook on your notifications page: only its number and token, encrypted, never
+    \\shown again; when it was set, when you last asked for a test and when a post last went; and how many times a
+    \\failing post was tried. It is kept until you remove it or set another, or Discord says it is gone. Setting
+    \\and removing it are noted in the audit log, without the webhook.</li>
+    \\<li>If you tick "also to Discord" for a kind of alert (off at first; ticking it turns the kind on too, and
+    \\each change is noted in the audit log): each alert of that kind made while it is ticked and a webhook is set
+    \\is marked to be posted, and when your next post may go is kept. One goes about five minutes after your
+    \\oldest marked alert, later if Discord asks this site to wait. Each lists up to 20 of your alerts, oldest
+    \\first, with when each was made, the character's name and what happened, in your timezone, says how many
+    \\more there are, and links to your notifications page; nothing else about your characters. It goes to
+    \\Discord, which posts it in the channel of your webhook. A test posts one line naming this site, at most one
+    \\a minute. A mark goes when its post goes, when you untick the box or the kind or remove the webhook, after
+    \\a failing post was tried again 1, 5 and 30 minutes later, or unsent after a day; the alert stays on your
+    \\page. If Discord's answer to a post is lost, the post is tried again, so it may show twice.</li>
     \\<li>While you are logged in: a session, holding your account's number and your main's name, which ends
     \\7 days after you log in or when you log out.</li>
     \\<li>An audit log: an entry each time an admin opens your page, the do-not-kick list, the availability
@@ -573,9 +587,11 @@ const privacy_page = html.markup(
     \\characters, a leave of absence that hasn't ended, and when leadership last sent them a check-in. The time in
     \\game shows only while you have Last time in game ticked; otherwise the list says "not shared". It is the one
     \\feature whose reads anyone but you sees.</li>
-    \\<li>No page shows your contact address to anyone but you.</li>
-    \\<li>The people who run this site's server can read its database and its logs. Your tokens and your contact
-    \\address are encrypted there, but the server holds the key.</li>
+    \\<li>No page shows your contact address to anyone but you, and no page shows your Discord webhook at all.</li>
+    \\<li>Anyone who can read the Discord channel your webhook posts to sees the alerts posted there, and Discord
+    \\keeps them under its own rules.</li>
+    \\<li>The people who run this site's server can read its database and its logs. Your tokens, your contact
+    \\address and your Discord webhook are encrypted there, but the server holds the key.</li>
     \\</ul>
     \\<h2>How long, and how to remove it</h2>
     \\<ul>
@@ -595,6 +611,8 @@ const privacy_page = html.markup(
     \\management.</li>
     \\<li>On your account page you can clear your timezone, when you play and your leave of absence, turn your email
     \\choices off, and remove your contact address.</li>
+    \\<li>On your notifications page you can untick "also to Discord" and remove your Discord webhook. What was
+    \\already posted stays in the channel until you delete it in Discord.</li>
     \\<li>Every email about leadership's messages or alerts ends with a link that turns that one off, without
     \\logging in. The link holds your account's number, the topic, the number of the site's key, and a code only
     \\this site can make with that key, so nothing about it is stored. Once the site retires that key, the link
@@ -789,5 +807,9 @@ test "contact page: the privacy page is whole and fits a response" {
     // Alerts (src/alerts/watch.zig): the choice, the background reads, and how long alerts stay.
     try testing.expect(std.mem.find(u8, page, "its skill queue is also read in the background about once a day") != null);
     try testing.expect(std.mem.find(u8, page, "deleted\nafter 30 days") != null);
+    // Discord (src/alerts/hook.zig): the webhook, what a post holds, and who sees it.
+    try testing.expect(std.mem.find(u8, page, "only its number and token, encrypted, never\nshown again") != null);
+    try testing.expect(std.mem.find(u8, page, "a failing post was tried again 1, 5 and 30 minutes later") != null);
+    try testing.expect(std.mem.find(u8, page, "Anyone who can read the Discord channel") != null);
     try testing.expect(privacy_page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
 }
