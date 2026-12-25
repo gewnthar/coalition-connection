@@ -159,6 +159,13 @@ INSERT INTO sde_schematics (id, name, cycle_time, types, release)
 SELECT n, 'Schematic ' || n, 3600, '[{"type_id":1,"quantity":40,"input":true}]', '1' FROM generate_series(1, 70) AS n;
 INSERT INTO sde_systems (id, name, security, release)
 SELECT 30000000 + n, 'System ' || n, (n % 20) / 10.0 - 1, '1' FROM generate_series(1, 8500) AS n;
+-- EVE's public prices and cost indexes, one whole answer each.
+INSERT INTO eve_prices (answer_id, type_id, average_price, adjusted_price)
+SELECT 1, n, CASE WHEN n % 7 <> 0 THEN n * 1.5 END, n * 1.25 FROM generate_series(1, 15000) AS n;
+INSERT INTO eve_cost_indexes (answer_id, system_id, manufacturing, reaction)
+SELECT 1, 30000000 + n, (n % 100) / 1000.0, CASE WHEN n % 3 = 0 THEN 0.01 END FROM generate_series(1, 5400) AS n;
+INSERT INTO industry_reads (name, answer_id, etag, rows, read_at)
+VALUES ('prices', 1, '"p1"', 15000, now()), ('systems', 1, '"s1"', 5400, now());
 INSERT INTO sde_tables (name, version, release, loaded_at)
 VALUES ('types', 'v1', '1', now()), ('groups', 'v1', '1', now()), ('categories', 'v1', '1', now()),
     ('planetSchematics', 'v1', '1', now()), ('mapSolarSystems', 'v1', '1', now()), ('blueprints', 'v1', '1', now());

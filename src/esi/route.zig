@@ -68,6 +68,10 @@ pub const Route = enum(u8) {
     /// GET /universe/structures/{structure_id}: a player structure's name and system, for
     /// a character with docking access (esi-universe.read_structures.v1); a 403 otherwise.
     structure,
+    /// GET /markets/prices: every type's average and adjusted price. Public.
+    market_prices,
+    /// GET /industry/systems: every solar system's cost index for each activity. Public.
+    industry_systems,
 
     pub fn info(route: Route) Info {
         return switch (route) {
@@ -84,9 +88,15 @@ pub const Route = enum(u8) {
             .blueprints => character("/blueprints", true),
             .asset_names => .{ .method = .post, .before = "/characters/", .after = "/assets/names", .subject = .character, .token = true, .paged = false, .body = true, .items = true },
             .structure => .{ .method = .get, .before = "/universe/structures/", .after = "", .subject = .structure, .token = true, .paged = false, .body = false },
+            .market_prices => public("/markets/prices"),
+            .industry_systems => public("/industry/systems"),
         };
     }
 };
+
+fn public(path: []const u8) Info {
+    return .{ .method = .get, .before = path, .after = "", .subject = .none, .token = false, .paged = false, .body = false };
+}
 
 fn character(after: []const u8, paged: bool) Info {
     return .{ .method = .get, .before = "/characters/", .after = after, .subject = .character, .token = true, .paged = paged, .body = false };

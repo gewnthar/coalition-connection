@@ -467,6 +467,31 @@ pub const sde_activity_materials_max: u32 = 32;
 pub const sde_activity_products_max: u32 = 32;
 pub const sde_activity_skills_max: u32 = 16;
 
+/// Most rows kept from GET /markets/prices. Reason: ESI prices some 15,000 types; at most
+/// some 100 bytes of JSON each, the bound's answer is under `esi_response_size_max`, and
+/// a longer answer is refused rather than stored cut short.
+pub const industry_prices_max: u32 = 40_000;
+
+/// Most rows kept from GET /industry/systems. Reason: New Eden has some 8,500 solar
+/// systems, of which some 5,400 have cost indexes, each a few hundred bytes of JSON.
+pub const industry_systems_max: u32 = 12_000;
+
+/// Rows of prices or cost indexes one statement stores. Reason: three columns of at most
+/// 25 bytes a row, so a batch is some 75 KiB, inside `postgres_send_size_max`.
+pub const industry_batch_rows_max: u32 = 1_000;
+
+/// Time between reads of prices and cost indexes. Reason: ESI caches both for an hour and
+/// EVE recomputes them daily; an unchanged answer costs one 304.
+pub const industry_interval_ns: u64 = 6 * 60 * 60 * std.time.ns_per_s;
+
+/// Time the price read waits after a failure. Reason: ESI being down is not fixed by
+/// asking again at once.
+pub const industry_failure_wait_ns: u64 = 60 * 60 * std.time.ns_per_s;
+
+/// Time after startup before the first read of prices. Reason: two minutes, after the
+/// static data's first look, so startup itself isn't slowed.
+pub const industry_first_wait_ns: u64 = 2 * 60 * std.time.ns_per_s;
+
 /// Rows a batch of blueprints holds. Reason: a blueprint with every activity at every
 /// bound is some 30 KiB of JSON, and a batch is one statement of at most
 /// `postgres_send_size_max`; src/sde/store.zig checks it.
