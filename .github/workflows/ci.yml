@@ -221,9 +221,9 @@ jobs:
       - name: zig ast-check on every tracked .zig and .zon file
         run: |
           set -euo pipefail
-          # The repository holds a few dozen such files; far more means something like a
+          # The repository holds a few hundred such files; far more means something like a
           # vendored tree was committed by mistake, which this job shouldn't read through.
-          files_max=256
+          files_max=512
           git ls-files -z -- '*.zig' '*.zon' > "$RUNNER_TEMP/files"
           count=$(tr -cd '\0' < "$RUNNER_TEMP/files" | wc -c)
           if [ "$count" -eq 0 ] || [ "$count" -gt "$files_max" ]; then
