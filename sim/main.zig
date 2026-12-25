@@ -134,25 +134,26 @@ const pinned = struct {
     /// Added with the Postgres loop workload.
     const pg_loop: Pin = .{ .trace = 0x2d9cd44758b52031, .counts = 0x6c81265bbaa3fae7 };
     /// The ESI queue workload (sim/esi_queue.zig); moved when POST /universe/names joined
-    /// the routes it draws from, and again when GET /characters/{id}/online did.
-    const esi_queue: Pin = .{ .trace = 0xd025333d7760b9ec, .counts = 0x0f068bbe0582084d };
+    /// the routes it draws from, again when GET /characters/{id}/online did, and with the
+    /// inventory routes.
+    const esi_queue: Pin = .{ .trace = 0x1ce036cb41aab121, .counts = 0x91a9a1bed6c3f29b };
     /// The ESI rate-limit workload (sim/esi_limits.zig); moved with the queue's.
-    const esi_limits: Pin = .{ .trace = 0xeae0497989b70157, .counts = 0x54b9cc051572d6c7 };
+    const esi_limits: Pin = .{ .trace = 0x693ffbea86d57442, .counts = 0x0463eeb677813fa1 };
     /// The ESI paged-read workload (sim/esi_pages.zig).
     const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
     /// The affiliation sweep workload (sim/affiliation.zig).
     const affiliation: Pin = .{ .trace = 0x30fd5f53032d57f2, .counts = 0x4f7ff77790c603c5 };
     /// The key-rotation workload (sim/contact_keys.zig).
     const contact_keys: Pin = .{ .trace = 0x2f1aec51a81e5aea, .counts = 0xddc80424db85ee40 };
-    /// The scope-grant workload (sim/grants.zig); moved when Last time in game added a scope.
-    const grants: Pin = .{ .trace = 0x5bc850b9ea5888ba, .counts = 0xf21c02c5800bb45c };
+    /// The scope-grant workload (sim/grants.zig); moved when Inventory added two scopes.
+    const grants: Pin = .{ .trace = 0xb9a8fd360788dd03, .counts = 0x51377061ef1ef849 };
     /// The name sweep workload (sim/names.zig).
     const names: Pin = .{ .trace = 0x1f2c1eac6f3da38f, .counts = 0xaaf7b16a0297ad42 };
     /// The static data workload (sim/sde.zig).
     const sde: Pin = .{ .trace = 0x3fe39b95f322e71b, .counts = 0xfef7a0454bbd6d34 };
-    /// The character read workload (sim/character_reads.zig); moved when the daily sweep of
-    /// last times in game joined it.
-    const character_reads: Pin = .{ .trace = 0x7c388777635086f6, .counts = 0x0fd0b48657a65bbc };
+    /// The character read workload (sim/character_reads.zig); moved when inventory reads
+    /// joined it.
+    const character_reads: Pin = .{ .trace = 0x12e9d367f2b94fbe, .counts = 0xd5ba605630a56af3 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -780,6 +781,9 @@ fn runCharacterReads(seed: u64) SimError!void {
     });
     std.debug.print("sim: character_reads claims={d} claimed={d} online_stored={d} online_unticks={d} online_checked={d}\n", .{
         r.claims, r.claimed, r.online_stored, r.online_unticks, r.online_checked,
+    });
+    std.debug.print("sim: character_reads inventory switched={d} stopped={d} names={d} unticks={d}\n", .{
+        r.inventory_switched, r.inventory_stopped, r.inventory_names, r.inventory_unticks,
     });
     try checkPinned(seed, "character_reads", "trace", r.trace, pinned.character_reads.trace);
     try checkPinned(seed, "character_reads", "counts", digest(r), pinned.character_reads.counts);

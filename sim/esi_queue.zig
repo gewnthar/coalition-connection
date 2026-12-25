@@ -163,6 +163,7 @@ const Workload = struct {
 };
 
 const ids = [_]u32{ 90000001, 90000002, 98000001 };
+const items = [_]u64{ 1_000_000_000_001, std.math.maxInt(i64) };
 
 fn enqueueOne(wl: *Workload) Error!void {
     const w = &wl.world;
@@ -174,7 +175,8 @@ fn enqueueOne(wl: *Workload) Error!void {
         .route = chosen,
         .subject = if (row.subject != .none) 90000000 + w.draw(1000) else 0,
         .page = if (row.paged) @intCast(1 + w.draw(esi.route.pages_max)) else 0,
-        .ids = if (row.body) ids[0 .. 1 + w.draw(ids.len)] else &.{},
+        .ids = if (row.body and !row.items) ids[0 .. 1 + w.draw(ids.len)] else &.{},
+        .items = if (row.items) &items else &.{},
         .token = if (row.token) "eyJ.sim-token_x" else null,
     };
     const tag = w.tag_next;

@@ -233,7 +233,8 @@ fn enqueueOne(wl: *Workload) Error!void {
         .route = r,
         .subject = @intCast(caller),
         .page = if (info.paged) 1 else 0,
-        .ids = if (info.body) &.{ 90000001, 90000002 } else &.{},
+        .ids = if (info.body and !info.items) &.{ 90000001, 90000002 } else &.{},
+        .items = if (info.items) &.{1_000_000_000_001} else &.{},
         .token = if (info.token) "tok.en" else null,
     };
     const ticket = wl.q.enqueue(.{ .tag = tag, .lane = lane, .params = params }, w.now()) catch |err| switch (err) {

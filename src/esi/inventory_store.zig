@@ -370,9 +370,9 @@ pub fn itemsParameters(character_id: u32, user_id: u64, read: i64, rows: []const
     assert(rows.len <= inventory.page_rows_max);
     texts.len = 0;
     const parameters: StoreItems.Parameters = .{
-        characterValue(character_id),                      userValue(user_id),                                  readValue(read),
-        .{ .text = texts.list(rows, ',', writeItemId) },   .{ .text = texts.list(rows, ',', writeType) },       .{ .text = texts.list(rows, ',', writeQuantity) },
-        .{ .text = texts.list(rows, ',', writeLocation) }, .{ .text = texts.list(rows, ',', writeFlag) },       .{ .text = texts.list(rows, ',', writeSingleton) },
+        characterValue(character_id),                      userValue(user_id),                            readValue(read),
+        .{ .text = texts.list(rows, ',', writeItemId) },   .{ .text = texts.list(rows, ',', writeType) }, .{ .text = texts.list(rows, ',', writeQuantity) },
+        .{ .text = texts.list(rows, ',', writeLocation) }, .{ .text = texts.list(rows, ',', writeFlag) }, .{ .text = texts.list(rows, ',', writeSingleton) },
     };
     assert(texts.len <= rows.len * item_row_max);
     return parameters;
@@ -382,9 +382,9 @@ pub fn blueprintsParameters(character_id: u32, user_id: u64, read: i64, rows: []
     assert(rows.len <= inventory.page_rows_max);
     texts.len = 0;
     const parameters: StoreBlueprints.Parameters = .{
-        characterValue(character_id),                    userValue(user_id),                                readValue(read),
-        .{ .text = texts.list(rows, ',', writeItemId) }, .{ .text = texts.list(rows, ',', writeType) },     .{ .text = texts.list(rows, ',', writeLocation) },
-        .{ .text = texts.list(rows, ',', writeFlag) },   .{ .text = texts.list(rows, ',', writeRuns) },     .{ .text = texts.list(rows, ',', writeMaterial) },
+        characterValue(character_id),                    userValue(user_id),                            readValue(read),
+        .{ .text = texts.list(rows, ',', writeItemId) }, .{ .text = texts.list(rows, ',', writeType) }, .{ .text = texts.list(rows, ',', writeLocation) },
+        .{ .text = texts.list(rows, ',', writeFlag) },   .{ .text = texts.list(rows, ',', writeRuns) }, .{ .text = texts.list(rows, ',', writeMaterial) },
         .{ .text = texts.list(rows, ',', writeTime) },
     };
     assert(texts.len <= rows.len * blueprint_row_max);
@@ -402,7 +402,7 @@ pub fn namesParameters(character_id: u32, user_id: u64, read: i64, rows: []const
     assert(rows.len >= 1 and rows.len <= inventory.names_ids_max);
     texts.len = 0;
     const parameters: StoreNames.Parameters = .{
-        characterValue(character_id),                    userValue(user_id), readValue(read),
+        characterValue(character_id),                    userValue(user_id),                                        readValue(read),
         .{ .text = texts.list(rows, ',', writeItemId) }, .{ .text = texts.list(rows, names.separator, writeName) },
     };
     assert(texts.len <= rows.len * name_row_max);
