@@ -172,7 +172,7 @@ const too_long = html.markup(
     \\
 );
 
-fn reasonText(value: Status) []const u8 {
+pub fn reasonText(value: Status) []const u8 {
     return switch (value) {
         .age => unreachable,
         .not_ticked => "not ticked",

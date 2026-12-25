@@ -271,7 +271,7 @@ fn addRunners(
     const runners = [_]Runner{
         .{ .name = "fuzz", .path = "fuzz/main.zig", .description = "Run the seeded fuzzer" },
         .{ .name = "sim", .path = "sim/main.zig", .description = "Run a seeded simulation" },
-        .{ .name = "groups-sql", .path = "tools/groups_sql.zig", .description = "Print the schema and the raced group statements for tools/groups_race.sh" },
+        .{ .name = "groups-sql", .path = "tools/groups_sql.zig", .description = "Print the schema, the raced group statements and the inventory statements for tools/groups_race.sh and tools/inventory_check.sh" },
     };
     const steps_before = b.top_level_steps.count();
     assert(root.root_source_file != null);

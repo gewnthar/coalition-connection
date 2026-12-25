@@ -177,6 +177,60 @@ SELECT 90000000 + c, 1, 1000000000000 + c * 1000 + i, 'Box ' || i
 FROM generate_series(1001, 3500) AS c, generate_series(10, 180, 10) AS i;
 INSERT INTO esi_reads (route, subject, page, expires_at, read_at)
 SELECT 9, 90000000 + c, 0, now() + (c % 3600) * interval '1 second', now() FROM generate_series(1001, 3500) AS c;
+-- The places of the items that hold others: their boxes, in a station's hangar.
+INSERT INTO character_item_places (character_id, read, item_id, place_id, flag, steps)
+SELECT 90000000 + c, 1, 1000000000000 + c * 1000 + i, 60000000 + c % 400, 'Hangar', 1
+FROM generate_series(1001, 3500) AS c, generate_series(10, 180, 10) AS i;
+
+-- One person with a large inventory: person 1's first 20 characters, 10,000 stacks each, a
+-- tenth of them blueprints. A box in a station's hangar every 100 items holds 9 boxes, and
+-- each box holds 9 items.
+INSERT INTO user_features (user_id, feature) VALUES (1, 3);
+UPDATE esi_tokens SET scopes = 255 WHERE character_id BETWEEN 90000001 AND 90000020;
+INSERT INTO character_inventory (character_id, shown, latest, shown_at)
+SELECT 90000000 + c, 1, 1, now() - c * interval '1 minute' FROM generate_series(1, 20) AS c;
+INSERT INTO character_items (character_id, read, item_id, type_id, quantity, location_id, flag, singleton)
+SELECT 90000000 + c, 1, 2000000000000 + c * 100000 + i, 1 + (c * 7 + i) % 50000, 1 + i % 1000,
+    CASE WHEN i % 100 = 0 THEN 60000000 + (c + i / 100) % 400
+        WHEN i % 10 = 0 THEN 2000000000000 + c * 100000 + i - i % 100
+        ELSE 2000000000000 + c * 100000 + i - i % 10 END,
+    CASE WHEN i % 100 = 0 THEN 'Hangar' ELSE 'Cargo' END, i % 10 = 0
+FROM generate_series(1, 20) AS c, generate_series(0, 8999) AS i;
+INSERT INTO character_blueprints (character_id, read, item_id, type_id, location_id, flag, runs,
+    material_efficiency, time_efficiency)
+SELECT 90000000 + c, 1, 2000000000000 + c * 100000 + 9000 + b, 1 + (c + b) % 50000,
+    2000000000000 + c * 100000 + (b % 90) * 100 + 10, 'Cargo', CASE WHEN b % 2 = 0 THEN -1 ELSE b % 50 END, b % 11, (b % 11) * 2
+FROM generate_series(1, 20) AS c, generate_series(0, 999) AS b;
+INSERT INTO character_items (character_id, read, item_id, type_id, quantity, location_id, flag, singleton)
+SELECT character_id, 1, item_id, type_id, CASE WHEN runs = -1 THEN -1 ELSE -2 END, location_id, flag, true
+FROM character_blueprints WHERE character_id BETWEEN 90000001 AND 90000020;
+INSERT INTO character_item_names (character_id, read, item_id, name)
+SELECT 90000000 + c, 1, 2000000000000 + c * 100000 + i, 'Crate ' || i
+FROM generate_series(1, 20) AS c, generate_series(0, 8999, 10) AS i;
+INSERT INTO character_item_places (character_id, read, item_id, place_id, flag, steps)
+SELECT 90000000 + c, 1, 2000000000000 + c * 100000 + i, 60000000 + (c + i / 100) % 400, 'Hangar',
+    CASE WHEN i % 100 = 0 THEN 1 ELSE 2 END
+FROM generate_series(1, 20) AS c, generate_series(0, 8999, 10) AS i;
+INSERT INTO esi_reads (route, subject, page, expires_at, read_at)
+SELECT 9, 90000000 + c, 0, now() + interval '1 hour', now() FROM generate_series(1, 20) AS c;
+
+-- The page's rows, as the switch of each read groups them: here one row a stack.
+INSERT INTO character_item_rows (character_id, read, first_id, type_id, type_name, group_name, own_name, place, place_id,
+    system_name, holder_type, holder_type_name, holder_name, deeper, runs, material_efficiency, time_efficiency, in_job,
+    quantity, stacks, words)
+SELECT it.character_id, 1, it.item_id, it.type_id, 'Type ' || it.type_id, 'Group ' || (1 + it.type_id % 1500), own.name,
+    1, CASE WHEN h.item_id IS NULL THEN it.location_id ELSE p.place_id END, NULL, h.type_id,
+    CASE WHEN h.item_id IS NOT NULL THEN 'Type ' || h.type_id END, hn.name, coalesce(p.steps > 1, false),
+    b.runs, b.material_efficiency, b.time_efficiency, false, greatest(it.quantity, 1), 1,
+    lower(concat_ws(' ', 'Type ' || it.type_id, 'Group ' || (1 + it.type_id % 1500), own.name,
+        CASE WHEN h.item_id IS NOT NULL THEN 'Type ' || h.type_id END, hn.name))
+FROM character_items it
+LEFT JOIN character_item_names own ON own.character_id = it.character_id AND own.read = 1 AND own.item_id = it.item_id
+LEFT JOIN character_items h ON h.character_id = it.character_id AND h.read = 1 AND h.item_id = it.location_id
+LEFT JOIN character_item_names hn ON hn.character_id = it.character_id AND hn.read = 1 AND hn.item_id = it.location_id
+LEFT JOIN character_item_places p ON p.character_id = it.character_id AND p.read = 1 AND p.item_id = it.location_id
+LEFT JOIN character_blueprints b ON b.character_id = it.character_id AND b.read = 1 AND b.item_id = it.item_id
+WHERE it.read = 1 AND (h.item_id IS NOT NULL OR it.location_id BETWEEN 60000000 AND 63999999);
 
 COMMIT;
 

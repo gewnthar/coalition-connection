@@ -157,6 +157,115 @@ pub const schema_sql = std.fmt.comptimePrint(
     .feature = feature_id,
 });
 
+/// The most steps from an item that holds others up to the place it is finally in; more,
+/// or a loop, is an unknown place (src/live/inventory_page.zig).
+pub const place_steps_max: u8 = 8;
+
+/// Where a row of the inventory page is, by the ID its items are finally in and, for an ID
+/// that isn't a station, system or asset safety, the flag of the item there
+/// (src/live/inventory_page.zig says each in words).
+pub const Place = enum(u8) {
+    station = 1,
+    system = 2,
+    asset_safety = 3,
+    /// Hangar or Deliveries: a player structure.
+    structure = 4,
+    /// A slot, bay, hold or cargo of a ship CCP leaves out: the one being flown, in space.
+    flying = 5,
+    other = 6,
+    /// More than `place_steps_max` steps up, or a loop.
+    unknown = 7,
+
+    /// Whether the place is told apart by its ID.
+    pub fn hasId(place: Place) bool {
+        return switch (place) {
+            .station, .system, .structure, .other => true,
+            .asset_safety, .flying, .unknown => false,
+        };
+    }
+};
+
+comptime {
+    // The statements name the places by number.
+    assert(@backingInt(Place.system) == 2);
+    for (std.enums.values(Place)) |place| {
+        const number = @backingInt(place);
+        assert(place.hasId() == (number == 1 or number == 2 or number == 4 or number == 6));
+    }
+}
+
+/// The SQL that gives the `Place` of ID `at` (NULL: unknown) and flag `flag`.
+fn placeOf(comptime at: []const u8, comptime flag: []const u8) []const u8 {
+    comptime assert(at.len > 0 and flag.len > 0);
+    comptime assert(std.mem.findScalar(u8, at, '\'') == null and std.mem.findScalar(u8, flag, '\'') == null);
+    return std.fmt.comptimePrint("CASE WHEN {[a]s} IS NULL THEN {[unknown]d} WHEN {[a]s} = 2004 THEN {[safety]d} " ++
+        "WHEN {[a]s} BETWEEN 30000000 AND 32999999 THEN {[system]d} WHEN {[a]s} BETWEEN 60000000 AND 63999999 THEN {[station]d} " ++
+        "WHEN {[f]s} IN ('Hangar', 'Deliveries') THEN {[structure]d} WHEN strpos({[f]s}, 'Slot') > 0 OR strpos({[f]s}, 'Bay') > 0 " ++
+        "OR strpos({[f]s}, 'Hold') > 0 OR strpos({[f]s}, 'Cargo') > 0 THEN {[flying]d} ELSE {[other]d} END", .{
+        .a = at,
+        .f = flag,
+        .unknown = @backingInt(Place.unknown),
+        .safety = @backingInt(Place.asset_safety),
+        .system = @backingInt(Place.system),
+        .station = @backingInt(Place.station),
+        .structure = @backingInt(Place.structure),
+        .flying = @backingInt(Place.flying),
+        .other = @backingInt(Place.other),
+    });
+}
+
+/// Migration 23: for each item of a read that holds others, the place it is finally in,
+/// the flag of the item there, and how many steps up that is; no place (NULL) is more than
+/// `place_steps_max` steps, or a loop. And the read's rows as the inventory page shows them
+/// (src/users/inventory.zig): stacks alike in item, own name, place, holder and blueprint
+/// as one, with the static data's names and the lower-cased words a search looks in, so
+/// the page neither walks nor groups. `Switch` fills both in.
+pub const places_sql = std.fmt.comptimePrint(
+    \\CREATE TABLE character_item_places (
+    \\    character_id int8 NOT NULL REFERENCES characters (character_id) ON DELETE CASCADE,
+    \\    read int8 NOT NULL CHECK (read >= 1),
+    \\    item_id int8 NOT NULL CHECK (item_id > 0),
+    \\    place_id int8 CHECK (place_id > 0),
+    \\    flag text CHECK (octet_length(flag) BETWEEN 1 AND {[flag]d}),
+    \\    steps int2 CHECK (steps BETWEEN 1 AND {[steps]d}),
+    \\    CHECK ((place_id IS NULL) = (flag IS NULL) AND (place_id IS NULL) = (steps IS NULL)),
+    \\    PRIMARY KEY (character_id, read, item_id)
+    \\);
+    \\CREATE TABLE character_item_rows (
+    \\    character_id int8 NOT NULL REFERENCES characters (character_id) ON DELETE CASCADE,
+    \\    read int8 NOT NULL CHECK (read >= 1),
+    \\    first_id int8 NOT NULL CHECK (first_id > 0),
+    \\    type_id int4 NOT NULL CHECK (type_id > 0),
+    \\    type_name text,
+    \\    group_name text,
+    \\    own_name text CHECK (octet_length(own_name) BETWEEN 1 AND {[name]d}),
+    \\    place int2 NOT NULL CHECK (place BETWEEN 1 AND 7),
+    \\    place_id int8 NOT NULL CHECK (place_id >= 0),
+    \\    system_name text,
+    \\    holder_type int4 CHECK (holder_type > 0),
+    \\    holder_type_name text,
+    \\    holder_name text CHECK (octet_length(holder_name) BETWEEN 1 AND {[name]d}),
+    \\    deeper bool NOT NULL,
+    \\    runs int4 CHECK (runs >= -1),
+    \\    material_efficiency int2,
+    \\    time_efficiency int2,
+    \\    in_job bool NOT NULL,
+    \\    quantity int8 NOT NULL CHECK (quantity >= 1),
+    \\    stacks int4 NOT NULL CHECK (stacks >= 1),
+    \\    words text NOT NULL,
+    \\    PRIMARY KEY (character_id, read, first_id)
+    \\);
+    \\CREATE OR REPLACE FUNCTION character_inventory_forget(ids int8[]) RETURNS void LANGUAGE sql AS $forget$
+    \\    DELETE FROM character_item_rows WHERE character_id = ANY (ids);
+    \\    DELETE FROM character_item_places WHERE character_id = ANY (ids);
+    \\    DELETE FROM character_item_names WHERE character_id = ANY (ids);
+    \\    DELETE FROM character_blueprints WHERE character_id = ANY (ids);
+    \\    DELETE FROM character_items WHERE character_id = ANY (ids);
+    \\    DELETE FROM character_inventory WHERE character_id = ANY (ids);
+    \\    DELETE FROM esi_reads WHERE route = {[route]d} AND subject = ANY (ids);
+    \\$forget$
+, .{ .flag = inventory.flag_size_max, .steps = place_steps_max, .route = route_number, .name = inventory.name_size_max });
+
 /// The lock every store takes first, as src/esi/character_store.zig's: the character's
 /// token and its person's tick, while the character is person $2's and its token holds
 /// both scopes.
@@ -171,7 +280,7 @@ const current = "cur AS (SELECT i.character_id FROM character_inventory i JOIN o
 /// Deletes the rows of every read but `keep` for the characters `from` selects.
 fn dropOthers(comptime from: []const u8, comptime keep: []const u8) []const u8 {
     var text: []const u8 = "";
-    for (.{ "character_items", "character_blueprints", "character_item_names" }, 0..) |table, index| {
+    for (.{ "character_items", "character_blueprints", "character_item_names", "character_item_places", "character_item_rows" }, 0..) |table, index| {
         text = text ++ std.fmt.comptimePrint("{s}d{d} AS (DELETE FROM {s} d USING {s} x WHERE d.character_id = x.character_id AND d.read <> {s})", .{ if (index == 0) "" else ", ", index, table, from, keep });
     }
     return text;
@@ -246,12 +355,56 @@ fn vouch(comptime from: []const u8) []const u8 {
         "etag = NULL, expires_at = EXCLUDED.expires_at, read_at = now(), refused_at = NULL RETURNING subject) ", .{ route_number, from });
 }
 
+/// The places of read $3's items that hold others, walked up from each of them alone, at
+/// most one step past `place_steps_max`: the walk's last step is the place, unless it went
+/// that far. Only for the characters `cur` selects.
+const fill_places = std.fmt.comptimePrint("held AS (SELECT h.item_id, h.location_id, h.flag FROM cur JOIN character_items h " ++
+    "ON h.character_id = cur.character_id AND h.read = $3 WHERE h.item_id IN (SELECT x.location_id FROM character_items x " ++
+    "WHERE x.character_id = $1 AND x.read = $3 UNION ALL SELECT y.location_id FROM character_blueprints y " ++
+    "WHERE y.character_id = $1 AND y.read = $3)), " ++
+    "walk (item, at, flag, steps) AS (SELECT item_id, location_id, flag, 1 FROM held UNION ALL " ++
+    "SELECT w.item, p.location_id, p.flag, w.steps + 1 FROM walk w JOIN character_items p ON p.character_id = $1 " ++
+    "AND p.read = $3 AND p.item_id = w.at WHERE w.steps <= {[steps]d}), " ++
+    "placed AS (INSERT INTO character_item_places (character_id, read, item_id, place_id, flag, steps) " ++
+    "SELECT DISTINCT ON (w.item) $1, $3, w.item, CASE WHEN w.steps <= {[steps]d} THEN w.at END, " ++
+    "CASE WHEN w.steps <= {[steps]d} THEN w.flag END, CASE WHEN w.steps <= {[steps]d} THEN w.steps END " ++
+    "FROM walk w ORDER BY w.item, w.steps DESC RETURNING item_id, place_id, flag, steps), ", .{ .steps = place_steps_max });
+
+/// Read $3's rows for the page: every item, and every blueprint that isn't one (it may be
+/// in a running job), at its holder's place when a holder has it, grouped, with names.
+/// Only for the characters `cur` selects; the places come from `placed`, the statement's
+/// own.
+const fill_rows = "src AS (SELECT it.item_id, it.type_id, it.location_id, it.flag, greatest(it.quantity, 1)::int8 AS quantity, " ++
+    "b.runs, b.material_efficiency AS me, b.time_efficiency AS te, false AS in_job FROM cur JOIN character_items it " ++
+    "ON it.character_id = cur.character_id AND it.read = $3 LEFT JOIN character_blueprints b ON b.character_id = it.character_id " ++
+    "AND b.read = $3 AND b.item_id = it.item_id UNION ALL SELECT b.item_id, b.type_id, b.location_id, b.flag, 1, b.runs, " ++
+    "b.material_efficiency, b.time_efficiency, true FROM cur JOIN character_blueprints b ON b.character_id = cur.character_id " ++
+    "AND b.read = $3 WHERE NOT EXISTS (SELECT 1 FROM character_items x WHERE x.character_id = b.character_id AND x.read = $3 " ++
+    "AND x.item_id = b.item_id)), " ++
+    "at AS (SELECT s.*, own.name AS own, h.type_id AS holder_type, hn.name AS holder_name, coalesce(p.steps > 1, false) AS deeper, " ++
+    "CASE WHEN h.item_id IS NULL THEN s.location_id ELSE p.place_id END AS spot, " ++
+    "CASE WHEN h.item_id IS NULL THEN s.flag ELSE p.flag END AS spot_flag FROM src s " ++
+    "LEFT JOIN character_item_names own ON own.character_id = $1 AND own.read = $3 AND own.item_id = s.item_id " ++
+    "LEFT JOIN character_items h ON h.character_id = $1 AND h.read = $3 AND h.item_id = s.location_id " ++
+    "LEFT JOIN character_item_names hn ON hn.character_id = $1 AND hn.read = $3 AND hn.item_id = s.location_id " ++
+    "LEFT JOIN placed p ON p.item_id = s.location_id), " ++
+    "kinds AS (SELECT a.*, " ++ placeOf("a.spot", "a.spot_flag") ++ " AS place FROM at a), " ++
+    "grouped AS (SELECT type_id, own, place, CASE WHEN place IN (1, 2, 4, 6) THEN spot ELSE 0 END AS place_id, holder_type, holder_name, " ++
+    "deeper, runs, me, te, in_job, sum(quantity)::int8 AS quantity, count(*)::int4 AS stacks, min(item_id) AS first_id FROM kinds " ++
+    "GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11), " ++
+    "ranked AS (INSERT INTO character_item_rows (character_id, read, first_id, type_id, type_name, group_name, own_name, place, place_id, " ++
+    "system_name, holder_type, holder_type_name, holder_name, deeper, runs, material_efficiency, time_efficiency, in_job, quantity, stacks, words) " ++
+    "SELECT $1, $3, g.first_id, g.type_id, t.name, gr.name, g.own, g.place, g.place_id, sy.name, g.holder_type, ht.name, g.holder_name, " ++
+    "g.deeper, g.runs, g.me, g.te, g.in_job, g.quantity, g.stacks, lower(concat_ws(' ', coalesce(t.name, 'Type ' || g.type_id), gr.name, " ++
+    "g.own, ht.name, g.holder_name)) FROM grouped g LEFT JOIN sde_types t ON t.id = g.type_id LEFT JOIN sde_groups gr ON gr.id = t.group_id " ++
+    "LEFT JOIN sde_types ht ON ht.id = g.holder_type LEFT JOIN sde_systems sy ON g.place = 2 AND sy.id = g.place_id), ";
+
 /// The last statement of a whole read $3: it is shown from now, every other read's rows
-/// go, and its Expires is $4.
+/// go, the places of its items that hold others are filled in, and its Expires is $4.
 pub const Switch = query.Statement(
-    guard ++ "cur AS (UPDATE character_inventory i SET shown = $3, shown_at = now(), failure = NULL FROM ok " ++
+    "WITH RECURSIVE " ++ guard["WITH ".len..] ++ "cur AS (UPDATE character_inventory i SET shown = $3, shown_at = now(), failure = NULL FROM ok " ++
         "WHERE i.character_id = ok.character_id AND i.latest = $3 RETURNING i.character_id), " ++
-        dropOthers("cur", "$3") ++ ", " ++ vouch("cur") ++ "SELECT subject FROM vouched",
+        dropOthers("cur", "$3") ++ ", " ++ fill_places ++ fill_rows ++ vouch("cur") ++ "SELECT subject FROM vouched",
     &.{ .int8, .int8, .int8, .int8 },
     &.{.int8},
 );
@@ -456,7 +609,11 @@ test "inventory store: every store is guarded on both scopes and the tick, and o
         try testing.expect(contains(Statement.text, "WHERE i.latest = $3"));
         try testing.expect(contains(Statement.text, "ON CONFLICT (character_id, read, item_id) DO NOTHING"));
     }
-    inline for (.{ Begin, Switch, Stop }) |Statement| try testing.expect(std.mem.startsWith(u8, Statement.text, guard));
+    inline for (.{ Begin, Stop }) |Statement| try testing.expect(std.mem.startsWith(u8, Statement.text, guard));
+    try testing.expect(std.mem.startsWith(u8, Switch.text, "WITH RECURSIVE " ++ guard["WITH ".len..]));
+    try testing.expect(contains(Switch.text, "WHERE w.steps <= 8)"));
+    try testing.expect(contains(Switch.text, "DELETE FROM character_item_places d USING cur x"));
+    try testing.expect(contains(Begin.text, "DELETE FROM character_item_places d USING began x"));
     try testing.expect(contains(Switch.text, "AND i.latest = $3 RETURNING"));
     try testing.expect(contains(Switch.text, "d.read <> $3"));
     try testing.expect(contains(Begin.text, "d.read <> x.shown"));
@@ -465,6 +622,12 @@ test "inventory store: every store is guarded on both scopes and the tick, and o
     try testing.expect(contains(StoreBlueprints.text, "BETWEEN 60000000 AND 63999999"));
     try testing.expect(contains(NamesWanted.text, "g.category_id = 6 OR g.id IN (12, 340, 448, 649)) ORDER BY i.item_id LIMIT 500"));
     try testing.expect(contains(StoreNames.text, "chr(31)"));
+}
+
+test "inventory store: migration 23 keeps places, and forgets them with the rest" {
+    try testing.expect(contains(places_sql, "steps int2 CHECK (steps BETWEEN 1 AND 8)"));
+    try testing.expect(contains(places_sql, "DELETE FROM character_item_places WHERE character_id = ANY (ids);"));
+    try testing.expect(contains(places_sql, "DELETE FROM esi_reads WHERE route = 9 AND subject = ANY (ids);"));
 }
 
 test "inventory store: migration 22 lets esi_reads hold the read, and forgets it with the rest" {

@@ -138,6 +138,8 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .list_availability => "\x00\x03timezone" ++ column ++ text ++ "availability" ++ column ++ text ++ "name" ++ column ++ text,
         .my_characters => comptime describe(my_list_types),
         .my_detail => comptime describe(my_detail_types),
+        .inventory_who => comptime describe(inventory_who_types),
+        .inventory_rows => comptime describe(inventory_row_types),
         else => "\x00\x01user_id" ++ column ++ int8,
     });
     const refused: ?*const [5]u8 = switch (kind) {
@@ -150,6 +152,9 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .my_characters => try listMine(self, store, out),
         // The stand-in keeps no skills or queue: the detail page lists none.
         .my_detail => null,
+        .inventory_who => try listInventoryWho(self, store, out),
+        // The stand-in keeps nothing read: the inventory page shows no rows.
+        .inventory_rows => null,
         .choose_main => try chooseMain(self, store, out),
         .remove_character => try removeCharacter(self, store, out),
         .set_label => try setLabel(self, store, out),
@@ -166,7 +171,14 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .list_availability => try stand_in_account.listAvailability(self, store, out),
         else => unreachable,
     };
+    try reply(out, refused);
+}
+
+/// The statement's end: refused with `refused`'s SQLSTATE, or done.
+fn reply(out: *Output, refused: ?*const [5]u8) Error!void {
+    assert(out.length > 0);
     if (refused) |code| {
+        assert(code[0] >= '0' and code[0] <= 'Z');
         try out.begin('E');
         try out.string("SERROR");
         try out.bytes("C");
@@ -413,6 +425,12 @@ fn featuresAudit(store: *Users, user: i64, action: []const u8, count: u32) void 
 /// stand-in is built on its own, so it can't import them.
 pub const my_list_types = "8tt8t8t88t2888t8tb8tt88bt" ++ "88b" ++ "88b" ++ "88b" ++ "88b" ++ "88b";
 pub const my_detail_types = "28t22888";
+/// The column types of the inventory page's statements (src/users/inventory.zig, whose
+/// tests check these against them).
+pub const inventory_who_types = "8t8b88b82";
+pub const inventory_row_types = "8ttt828t8ttb822b888";
+/// The feature whose tick lets inventory be read (src/esi/inventory_store.zig).
+pub const inventory_feature_id: u6 = 3;
 /// The column types of the setup checklist's read (src/users/setup.zig, whose tests check
 /// these against it).
 pub const setup_types = "tbb8t8";
@@ -443,6 +461,40 @@ fn describe(comptime types: []const u8) []const u8 {
         bytes = bytes ++ field[0..20] ++ "";
     }
     return bytes;
+}
+
+/// The inventory page's characters: person $1's, each with its name, token's scopes and
+/// the person's tick of Inventory, and nothing read.
+pub fn listInventoryWho(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const owner_of = try self.boundId(0);
+    const user = store.userRowConst(owner_of) orelse return null;
+    assert(user.id == owner_of);
+    const ticked = (user.features & (@as(i64, 1) << inventory_feature_id)) != 0;
+    for (&store.characters) |*row| {
+        if (row.id == 0 or row.user != owner_of) continue;
+        try out.begin('D');
+        try out.int(i16, @intCast(inventory_who_types.len));
+        try out.int(i32, 8);
+        try out.int(i64, row.id);
+        try out.int(i32, row.name_len);
+        try out.bytes(row.nameSlice());
+        if (store.tokenRowConst(row.id)) |held| {
+            try out.int(i32, 8);
+            try out.int(i64, held.scopes);
+        } else try out.int(i32, -1);
+        try out.int(i32, 1);
+        try out.bytes(&.{@intFromBool(ticked)});
+        // The read's esi_reads row, then the shown read and its failure: none.
+        try out.int(i32, -1);
+        try out.int(i32, -1);
+        try out.int(i32, 1);
+        try out.bytes(&.{0});
+        try out.int(i32, -1);
+        try out.int(i32, -1);
+        out.finish();
+    }
+    return null;
 }
 
 /// The My characters list: person $1's characters, or only character $2 when it isn't 0,
