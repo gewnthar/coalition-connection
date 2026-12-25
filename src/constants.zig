@@ -460,6 +460,18 @@ pub const sde_name_size_max: u32 = eve_name_size_max;
 /// at most three inputs and one output; twice that leaves room without a guess at waste.
 pub const sde_schematic_types_max: u32 = 8;
 
+/// Most materials, products and skills one blueprint activity names. Reason: CCP's export
+/// of 2026-12-25 has at most 24 materials, 16 products and 7 skills in one; a record past
+/// a bound is refused by name, so a table is never stored cut short.
+pub const sde_activity_materials_max: u32 = 32;
+pub const sde_activity_products_max: u32 = 32;
+pub const sde_activity_skills_max: u32 = 16;
+
+/// Rows a batch of blueprints holds. Reason: a blueprint with every activity at every
+/// bound is some 30 KiB of JSON, and a batch is one statement of at most
+/// `postgres_send_size_max`; src/sde/store.zig checks it.
+pub const sde_blueprint_batch_rows_max: u32 = 4;
+
 /// Longest line of a static data table, in bytes. Reason: one record a line, and the
 /// longest records (types with every language's description) are some tens of KiB.
 pub const sde_line_size_max: u32 = 256 * 1024;

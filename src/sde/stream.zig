@@ -107,6 +107,9 @@ pub const Stream = struct {
     last: bool = false,
     records: u32 = 0,
     seen: records.Seen = .empty,
+    /// The first blueprint activity of the table the app doesn't know, to be logged once.
+    unknown_activity: [tables.member_name_size_max]u8 = undefined,
+    unknown_activity_len: u32 = 0,
     failure: ?Error = null,
     state: std.atomic.Value(State) = .init(.filling),
     line: [line_size_max]u8 = undefined,
@@ -127,6 +130,7 @@ pub const Stream = struct {
         stream.last = false;
         stream.records = 0;
         stream.seen = .empty;
+        stream.unknown_activity_len = 0;
         stream.failure = null;
         stream.state = .init(.filling);
         stream.handoff = waitTaken;
@@ -148,6 +152,7 @@ pub const Stream = struct {
         stream.last = false;
         stream.records = 0;
         stream.seen = .empty;
+        stream.unknown_activity_len = 0;
         stream.failure = null;
         stream.state.store(.filling, .release);
     }
@@ -233,7 +238,11 @@ pub const Stream = struct {
             if (row.id == 0) continue;
             stream.rows_len += 1;
             stream.records += 1;
-            if (stream.rows_len == batch_rows_max) try stream.hand(false);
+            if (row.unknown_activity_len > 0 and stream.unknown_activity_len == 0) {
+                @memcpy(stream.unknown_activity[0..row.unknown_activity_len], row.unknown_activity[0..row.unknown_activity_len]);
+                stream.unknown_activity_len = row.unknown_activity_len;
+            }
+            if (stream.rows_len == stream.table.batchRows()) try stream.hand(false);
         } else return error.RecordsTooMany;
         try check.verify();
         if (stream.records == 0) return error.TableEmpty;
@@ -243,8 +252,8 @@ pub const Stream = struct {
     }
 
     fn hand(stream: *Stream, last: bool) Error!void {
-        assert(stream.rows_len <= batch_rows_max);
-        assert(stream.rows_len == batch_rows_max or last);
+        assert(stream.rows_len <= stream.table.batchRows());
+        assert(stream.rows_len == stream.table.batchRows() or last);
         assert(stream.records >= stream.rows_len);
         stream.last = last;
         stream.handed = stream.rows_len;

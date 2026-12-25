@@ -146,15 +146,22 @@ FROM generate_series(1, 25000) AS u, generate_series(1, 10) AS e;
 INSERT INTO sde_categories (id, name, release) SELECT n, 'Category ' || n, '1' FROM generate_series(1, 50) AS n;
 INSERT INTO sde_groups (id, category_id, name, release)
 SELECT n, 1 + n % 50, 'Group ' || n, '1' FROM generate_series(1, 1500) AS n;
-INSERT INTO sde_types (id, group_id, name, published, volume, capacity, release)
-SELECT n, 1 + n % 1500, 'Type ' || n, n % 3 <> 0, n % 1000, 0, '1' FROM generate_series(1, 50000) AS n;
+INSERT INTO sde_types (id, group_id, name, published, volume, capacity, packaged_volume, release)
+SELECT n, 1 + n % 1500, 'Type ' || n, n % 3 <> 0, n % 1000, 0, CASE WHEN n % 50 <> 0 THEN n % 500 END, '1'
+FROM generate_series(1, 50000) AS n;
+INSERT INTO sde_blueprints (id, max_production_limit, activities, release)
+SELECT n, 30, jsonb_build_object('manufacturing', jsonb_build_object('time', 6000,
+    'materials', '[{"type_id":34,"quantity":32000},{"type_id":35,"quantity":6000}]'::jsonb,
+    'products', jsonb_build_array(jsonb_build_object('type_id', 1 + n % 50000, 'quantity', 1)),
+    'skills', '[{"type_id":3380,"level":1}]'::jsonb)), '1'
+FROM generate_series(1, 5200) AS n;
 INSERT INTO sde_schematics (id, name, cycle_time, types, release)
 SELECT n, 'Schematic ' || n, 3600, '[{"type_id":1,"quantity":40,"input":true}]', '1' FROM generate_series(1, 70) AS n;
 INSERT INTO sde_systems (id, name, security, release)
 SELECT 30000000 + n, 'System ' || n, (n % 20) / 10.0 - 1, '1' FROM generate_series(1, 8500) AS n;
 INSERT INTO sde_tables (name, version, release, loaded_at)
 VALUES ('types', 'v1', '1', now()), ('groups', 'v1', '1', now()), ('categories', 'v1', '1', now()),
-    ('planetSchematics', 'v1', '1', now()), ('mapSolarSystems', 'v1', '1', now());
+    ('planetSchematics', 'v1', '1', now()), ('mapSolarSystems', 'v1', '1', now()), ('blueprints', 'v1', '1', now());
 
 -- Inventory for 2,500 characters (people 21 to 2,520), 200 items each, a tenth of them
 -- blueprints: one read shown, its rows and names, and the token's three scopes.

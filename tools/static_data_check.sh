@@ -21,7 +21,7 @@ valkey=${VALKEY_CLI:-valkey-cli}
 port=${POSTGRES_PORT:-5432}
 bundle=${CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
 # Every table src/sde/tables.zig reads, by the export's names, sorted.
-expected="categories groups mapSolarSystems planetSchematics types"
+expected="blueprints categories groups mapSolarSystems planetSchematics types"
 # Made up for the test, never used anywhere else: letters and digits, as the app requires.
 postgres_password=madeUpStaticPostgresPassword0123456789
 owner_password=madeUpStaticOwnerPassword0123456789abcd
@@ -107,11 +107,22 @@ SELECT format('%s has %s rows, fewer than %s', name, found, least) FROM (VALUES
     ('groups', (SELECT count(*) FROM sde_groups), 1450),
     ('categories', (SELECT count(*) FROM sde_categories), 42),
     ('planetSchematics', (SELECT count(*) FROM sde_schematics), 61),
-    ('mapSolarSystems', (SELECT count(*) FROM sde_systems), 7600)
+    ('mapSolarSystems', (SELECT count(*) FROM sde_systems), 7600),
+    ('blueprints', (SELECT count(*) FROM sde_blueprints), 4600)
 ) AS t (name, found, least) WHERE found < least
 UNION ALL
-SELECT 'type 587 isn''t the Rifter, a published frigate with a size' WHERE NOT EXISTS (
-    SELECT 1 FROM sde_types WHERE id = 587 AND name = 'Rifter' AND group_id = 25 AND published AND volume > 0)
+SELECT 'type 587 isn''t the Rifter, a published frigate of 2,500 m³ packaged' WHERE NOT EXISTS (
+    SELECT 1 FROM sde_types WHERE id = 587 AND name = 'Rifter' AND group_id = 25 AND published AND volume > 0
+        AND packaged_volume = 2500)
+UNION ALL
+SELECT 'blueprint 691 doesn''t take 32,000 of type 34 and make one 587' WHERE NOT EXISTS (
+    SELECT 1 FROM sde_blueprints WHERE id = 691
+        AND activities -> 'manufacturing' -> 'materials' @> '[{"type_id": 34, "quantity": 32000}]'
+        AND activities -> 'manufacturing' -> 'products' = '[{"type_id": 587, "quantity": 1}]')
+UNION ALL
+SELECT 'formula 46209 doesn''t make 3,000 of type 16679' WHERE NOT EXISTS (
+    SELECT 1 FROM sde_blueprints WHERE id = 46209
+        AND activities -> 'reaction' -> 'products' = '[{"type_id": 16679, "quantity": 3000}]')
 UNION ALL
 SELECT 'group 25 isn''t Frigate, in category 6, Ship' WHERE NOT EXISTS (
     SELECT 1 FROM sde_groups g JOIN sde_categories c ON c.id = g.category_id
@@ -154,6 +165,7 @@ SELECT format('| %s | %s | %s |', name, found, nameless) FROM (
     UNION ALL SELECT 'categories', count(*), count(*) FILTER (WHERE name IS NULL) FROM sde_categories
     UNION ALL SELECT 'planetSchematics', count(*), count(*) FILTER (WHERE name IS NULL) FROM sde_schematics
     UNION ALL SELECT 'mapSolarSystems', count(*), count(*) FILTER (WHERE name IS NULL) FROM sde_systems
+    UNION ALL SELECT 'blueprints', count(*), 0 FROM sde_blueprints
 ) AS t;
 SQL
 

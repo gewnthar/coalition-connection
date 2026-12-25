@@ -5,7 +5,10 @@
 //!   Read the line as one JSON object, take its key and the fields the table names
 //!   (src/sde/tables.zig), skip every other member, and fill one `Row`. A name may be a
 //!   string or an object of languages, of which English is kept. A schematic's types may
-//!   be an object keyed by type ID or an array of objects that carry their key.
+//!   be an object keyed by type ID or an array of objects that carry their key. A
+//!   blueprint's activities are an object of activities, each with its time and its
+//!   materials, products and skills; an activity the app doesn't know is skipped and its
+//!   name kept, so a load can log it.
 //!
 //! Inputs:
 //!   A line from CCP's export: untrusted. It must be UTF-8, at most
@@ -24,6 +27,10 @@ const Table = tables.Table;
 const Field = tables.Field;
 pub const name_size_max = tables.name_size_max;
 pub const schematic_types_max = tables.schematic_types_max;
+pub const materials_max = tables.materials_max;
+pub const products_max = tables.products_max;
+pub const skills_max = tables.skills_max;
+const Activity = tables.Activity;
 
 /// The largest ID kept: Postgres's int4.
 pub const id_max: u32 = std.math.maxInt(i32);
@@ -39,12 +46,45 @@ pub const Error = error{
     NameInvalid,
     /// A schematic names more than `schematic_types_max` types.
     TypesTooMany,
+    /// A blueprint activity names more than `materials_max` materials.
+    MaterialsTooMany,
+    /// A blueprint activity names more than `products_max` products.
+    ProductsTooMany,
+    /// A blueprint activity names more than `skills_max` skills.
+    SkillsTooMany,
 };
 
 pub const SchematicType = struct {
     type_id: u32,
     quantity: u32,
     input: bool,
+};
+
+/// A material or a product: a type and how many, and for invention the chance of it.
+pub const Item = struct {
+    type_id: u32 = 0,
+    quantity: u32 = 0,
+    /// From 0 to 1; null when the record gives none. CCP's are two decimals at most, which
+    /// an f32 keeps and prints back as written.
+    probability: ?f32 = null,
+};
+
+pub const Skill = struct {
+    type_id: u32 = 0,
+    level: u8 = 0,
+};
+
+/// One activity of a blueprint, kept whole.
+pub const BlueprintActivity = struct {
+    present: bool = false,
+    /// Seconds.
+    time: u32 = 0,
+    materials: [materials_max]Item = undefined,
+    materials_len: u32 = 0,
+    products: [products_max]Item = undefined,
+    products_len: u32 = 0,
+    skills: [skills_max]Skill = undefined,
+    skills_len: u32 = 0,
 };
 
 /// One record, of any table: a table fills its own fields and leaves the rest zero.
@@ -65,6 +105,14 @@ pub const Row = struct {
     security: f64 = 0,
     types: [schematic_types_max]SchematicType = undefined,
     types_len: u32 = 0,
+    /// A type's packaged size in m³: its `packagedVolume`, else its `volume`, else null
+    /// (the size isn't known).
+    packaged_volume: ?f64 = null,
+    max_production_limit: u32 = 0,
+    activities: [tables.activity_count]BlueprintActivity = @splat(.{}),
+    /// The first activity in the record the app doesn't know, kept to be logged.
+    unknown_activity: [tables.member_name_size_max]u8 = undefined,
+    unknown_activity_len: u32 = 0,
 
     pub fn nameSlice(row: *const Row) []const u8 {
         assert(row.name_len <= name_size_max);
@@ -88,6 +136,8 @@ pub fn parse(table: Table, line: []const u8, row: *Row, seen: *Seen) Error!void 
     const members_max = line.len / 4 + 1;
     var first = true;
     var members: u32 = 0;
+    // The record's own fields, apart from those other records of the load had.
+    var held: Seen = .empty;
     while (members < members_max) : (members += 1) {
         const len = (reader.member(first, &name) catch return error.Syntax) orelse break;
         first = false;
@@ -95,10 +145,14 @@ pub fn parse(table: Table, line: []const u8, row: *Row, seen: *Seen) Error!void 
             reader.skip() catch return error.Syntax;
             continue;
         }
-        try member(table, &reader, name[0..len], row, seen);
+        try member(table, &reader, name[0..len], row, &held);
     } else return error.Syntax;
+    seen.setUnion(held);
+    const seen_volume = held.contains(.volume);
     reader.end() catch return error.Syntax;
     if (!row.keyed) return error.KeyInvalid;
+    // A type with no packaged size is hauled at its own size, when it has one.
+    if (table == .types and row.packaged_volume == null and seen_volume) row.packaged_volume = row.volume;
     assert(row.id <= id_max);
     assert(row.name_len <= name_size_max);
 }
@@ -140,7 +194,165 @@ fn readField(field: Field, reader: *json.Reader, row: *Row) Error!void {
             row.security = value;
         },
         .schematic_types => row.types_len = try readTypes(reader, &row.types),
+        .packaged_volume => row.packaged_volume = try readMeasure(reader),
+        .max_production_limit => row.max_production_limit = readIdOrZero(reader) catch return error.FieldInvalid,
+        .activities => try readActivities(reader, row),
     }
+}
+
+/// A blueprint's activities: an object keyed by activity. One the app doesn't know is
+/// skipped and the first such name kept; one named twice is refused.
+fn readActivities(reader: *json.Reader, row: *Row) Error!void {
+    assert(reader.at > 0);
+    assert(row.unknown_activity_len == 0);
+    if (!reader.atObject()) return error.FieldInvalid;
+    reader.objectBegin() catch return error.Syntax;
+    var name: [tables.member_name_size_max]u8 = undefined;
+    var first = true;
+    const members_max = reader.text.len / 4 + 1;
+    var members: u32 = 0;
+    while (members < members_max) : (members += 1) {
+        const len = (reader.member(first, &name) catch return error.Syntax) orelse break;
+        first = false;
+        const text = name[0..@min(len, name.len)];
+        const known: ?Activity = if (len <= name.len) std.meta.stringToEnum(Activity, text) else null;
+        if (known) |activity| {
+            const slot = &row.activities[@backingInt(activity)];
+            if (slot.present) return error.FieldInvalid;
+            try readActivity(reader, slot);
+        } else {
+            if (row.unknown_activity_len == 0) {
+                @memcpy(row.unknown_activity[0..text.len], text);
+                row.unknown_activity_len = @intCast(text.len);
+            }
+            reader.skip() catch return error.Syntax;
+        }
+    } else return error.Syntax;
+    assert(row.unknown_activity_len <= row.unknown_activity.len);
+}
+
+/// One activity's object: its time and its lists; any other member is skipped.
+fn readActivity(reader: *json.Reader, out: *BlueprintActivity) Error!void {
+    assert(reader.at > 0);
+    assert(!out.present);
+    if (!reader.atObject()) return error.FieldInvalid;
+    reader.objectBegin() catch return error.Syntax;
+    out.* = .{ .present = true };
+    var name: [tables.member_name_size_max]u8 = undefined;
+    var first = true;
+    const members_max = reader.text.len / 4 + 1;
+    var members: u32 = 0;
+    while (members < members_max) : (members += 1) {
+        const len = (reader.member(first, &name) catch return error.Syntax) orelse break;
+        first = false;
+        const text = name[0..@min(len, name.len)];
+        if (len > name.len) {
+            reader.skip() catch return error.Syntax;
+        } else if (tables.among(tables.activity_time, text)) {
+            out.time = readIdOrZero(reader) catch return error.FieldInvalid;
+        } else if (tables.among(tables.activity_materials, text)) {
+            out.materials_len = try readItems(reader, &out.materials, false, error.MaterialsTooMany);
+        } else if (tables.among(tables.activity_products, text)) {
+            out.products_len = try readItems(reader, &out.products, true, error.ProductsTooMany);
+        } else if (tables.among(tables.activity_skills, text)) {
+            out.skills_len = try readSkills(reader, &out.skills);
+        } else {
+            reader.skip() catch return error.Syntax;
+        }
+    } else return error.Syntax;
+    assert(out.materials_len <= materials_max and out.products_len <= products_max);
+}
+
+/// An array of materials or products, at most `out.len`; one more is `too_many`.
+fn readItems(reader: *json.Reader, out: []Item, probability: bool, too_many: Error) Error!u32 {
+    assert(reader.at > 0);
+    assert(out.len == materials_max or out.len == products_max);
+    reader.arrayBegin() catch return error.FieldInvalid;
+    var count: u32 = 0;
+    var first = true;
+    const items_max = reader.text.len / 2 + 1;
+    var items: u32 = 0;
+    while (items < items_max) : (items += 1) {
+        if (!(reader.element(first) catch return error.Syntax)) break;
+        first = false;
+        if (count == out.len) return too_many;
+        out[count] = try readItem(reader, probability);
+        count += 1;
+    } else return error.Syntax;
+    assert(count <= out.len);
+    return count;
+}
+
+/// One material or product: its type and how many, and a product's chance if it has one.
+fn readItem(reader: *json.Reader, probability: bool) Error!Item {
+    assert(reader.at > 0);
+    if (!reader.atObject()) return error.FieldInvalid;
+    reader.objectBegin() catch return error.Syntax;
+    var item: Item = .{};
+    var name: [tables.member_name_size_max]u8 = undefined;
+    var first = true;
+    const members_max = reader.text.len / 4 + 1;
+    var members: u32 = 0;
+    while (members < members_max) : (members += 1) {
+        const len = (reader.member(first, &name) catch return error.Syntax) orelse break;
+        first = false;
+        const text = name[0..@min(len, name.len)];
+        if (len <= name.len and tables.among(tables.item_type, text)) {
+            item.type_id = readId(reader) catch return error.FieldInvalid;
+        } else if (len <= name.len and tables.among(tables.item_quantity, text)) {
+            item.quantity = readId(reader) catch return error.FieldInvalid;
+        } else if (len <= name.len and probability and tables.among(tables.item_probability, text)) {
+            const value = reader.float() catch return error.FieldInvalid;
+            if (!(value >= 0 and value <= 1)) return error.FieldInvalid;
+            item.probability = @floatCast(value);
+        } else {
+            reader.skip() catch return error.Syntax;
+        }
+    } else return error.Syntax;
+    if (item.type_id == 0 or item.quantity == 0) return error.FieldInvalid;
+    assert(item.type_id <= id_max and item.quantity <= id_max);
+    return item;
+}
+
+/// An activity's skills, at most `skills_max`: each a type and a level from 0 to 5.
+fn readSkills(reader: *json.Reader, out: *[skills_max]Skill) Error!u32 {
+    assert(reader.at > 0);
+    reader.arrayBegin() catch return error.FieldInvalid;
+    var count: u32 = 0;
+    var first = true;
+    var name: [tables.member_name_size_max]u8 = undefined;
+    const items_max = reader.text.len / 2 + 1;
+    var items: u32 = 0;
+    while (items < items_max) : (items += 1) {
+        if (!(reader.element(first) catch return error.Syntax)) break;
+        first = false;
+        if (count == skills_max) return error.SkillsTooMany;
+        if (!reader.atObject()) return error.FieldInvalid;
+        reader.objectBegin() catch return error.Syntax;
+        var skill: Skill = .{};
+        var level: ?i64 = null;
+        var inner_first = true;
+        var members: u32 = 0;
+        while (members < items_max) : (members += 1) {
+            const len = (reader.member(inner_first, &name) catch return error.Syntax) orelse break;
+            inner_first = false;
+            const text = name[0..@min(len, name.len)];
+            if (len <= name.len and tables.among(tables.item_type, text)) {
+                skill.type_id = readId(reader) catch return error.FieldInvalid;
+            } else if (len <= name.len and tables.among(tables.item_level, text)) {
+                level = reader.integer() catch return error.FieldInvalid;
+            } else {
+                reader.skip() catch return error.Syntax;
+            }
+        } else return error.Syntax;
+        const value = level orelse return error.FieldInvalid;
+        if (skill.type_id == 0 or value < 0 or value > 5) return error.FieldInvalid;
+        skill.level = @intCast(value);
+        out[count] = skill;
+        count += 1;
+    } else return error.Syntax;
+    assert(count <= skills_max);
+    return count;
 }
 
 /// A whole number from 1 to `id_max`.
@@ -345,6 +557,7 @@ test "records: CCP's own records give every field the app reads" {
         \\"pins":[2470,2472,2474,2480,2484,2485,2491,2494],"types":[{"typeID":2389,"isInput":true,"quantity":40},
         \\{"typeID":3645,"isInput":true,"quantity":40},{"typeID":9838,"isInput":false,"quantity":5}]}
         },
+        .{ .table = .blueprints, .id = 691, .name = "", .line = blueprint_691 },
     };
     comptime assert(cases.len == tables.count);
     var row: Row = .{};
@@ -355,7 +568,8 @@ test "records: CCP's own records give every field the app reads" {
         try testing.expectEqualStrings(case.name, row.nameSlice());
         for (case.table.fields()) |field| try testing.expect(seen.contains(field));
         switch (case.table) {
-            .types => try testing.expect(row.group == 25 and row.volume == 27289 and row.capacity == 140 and row.published),
+            .types => try testing.expect(row.group == 25 and row.volume == 27289 and row.capacity == 140 and row.published and
+                row.packaged_volume.? == 2500),
             .groups => try testing.expectEqual(@as(u32, 6), row.category),
             .categories => {},
             .solar_systems => try testing.expectEqual(@as(f64, 0.945913), row.security),
@@ -365,7 +579,104 @@ test "records: CCP's own records give every field the app reads" {
                 try testing.expectEqual(SchematicType{ .type_id = 3645, .quantity = 40, .input = true }, row.types[1]);
                 try testing.expectEqual(SchematicType{ .type_id = 9838, .quantity = 5, .input = false }, row.types[2]);
             },
+            .blueprints => try testing.expectEqual(@as(u32, 30), row.max_production_limit),
         }
+    }
+}
+
+/// CCP's own blueprint records, as its export of 2026-12-25 holds them.
+pub const blueprint_691 =
+    \\{"blueprintTypeID":691,"activities":{"copying":{"time":4800},"invention":{"materials":[{"quantity":2,"typeID":20172},{"quantity":2,"typeID":20424}],"products":[{"probability":0.3,"quantity":1,"typeID":11372},{"probability":0.3,"quantity":1,"typeID":11401}],"skills":[{"level":1,"typeID":11445},{"level":1,"typeID":11452},{"level":1,"typeID":21791}],"time":63900},"manufacturing":{"materials":[{"quantity":32000,"typeID":34},{"quantity":6000,"typeID":35},{"quantity":2500,"typeID":36},{"quantity":500,"typeID":37}],"products":[{"quantity":1,"typeID":587}],"skills":[{"level":1,"typeID":3380}],"time":6000},"research_material":{"time":2100},"research_time":{"time":2100}},"maxProductionLimit":30}
+;
+pub const blueprint_46209 =
+    \\{"blueprintTypeID":46209,"activities":{"reaction":{"materials":[{"quantity":5,"typeID":4051},{"quantity":100,"typeID":16659},{"quantity":100,"typeID":16662}],"products":[{"quantity":3000,"typeID":16679}],"skills":[{"level":3,"typeID":45746}],"time":10800}},"maxProductionLimit":1000}
+;
+
+test "records: a real blueprint keeps every activity, list and chance" {
+    const row = try expectRow(.blueprints, blueprint_691);
+    try testing.expectEqual(@as(u32, 691), row.id);
+    try testing.expectEqual(@as(u32, 0), row.unknown_activity_len);
+    const making = &row.activities[@backingInt(Activity.manufacturing)];
+    try testing.expect(making.present);
+    try testing.expectEqual(@as(u32, 6000), making.time);
+    try testing.expectEqual(@as(u32, 4), making.materials_len);
+    try testing.expectEqual(Item{ .type_id = 34, .quantity = 32000 }, making.materials[0]);
+    try testing.expectEqual(Item{ .type_id = 37, .quantity = 500 }, making.materials[3]);
+    try testing.expectEqual(Item{ .type_id = 587, .quantity = 1 }, making.products[0]);
+    try testing.expectEqual(Skill{ .type_id = 3380, .level = 1 }, making.skills[0]);
+    const invention = &row.activities[@backingInt(Activity.invention)];
+    try testing.expectEqual(@as(u32, 63900), invention.time);
+    try testing.expectEqual(@as(u32, 2), invention.products_len);
+    try testing.expectEqual(@as(f32, 0.3), invention.products[1].probability.?);
+    try testing.expectEqual(@as(u32, 11401), invention.products[1].type_id);
+    try testing.expectEqual(@as(u32, 3), invention.skills_len);
+    const copying = &row.activities[@backingInt(Activity.copying)];
+    try testing.expect(copying.present and copying.time == 4800 and copying.materials_len == 0);
+    try testing.expect(row.activities[@backingInt(Activity.research_time)].time == 2100);
+    try testing.expect(!row.activities[@backingInt(Activity.reaction)].present);
+}
+
+test "records: a real reaction formula keeps its one activity" {
+    const row = try expectRow(.blueprints, blueprint_46209);
+    try testing.expectEqual(@as(u32, 1000), row.max_production_limit);
+    const reaction = &row.activities[@backingInt(Activity.reaction)];
+    try testing.expect(reaction.present and reaction.time == 10800);
+    try testing.expectEqual(@as(u32, 3), reaction.materials_len);
+    try testing.expectEqual(Item{ .type_id = 16679, .quantity = 3000 }, reaction.products[0]);
+    try testing.expectEqual(Skill{ .type_id = 45746, .level = 3 }, reaction.skills[0]);
+    try testing.expect(!row.activities[@backingInt(Activity.manufacturing)].present);
+}
+
+test "records: an unknown activity is skipped and named, the rest still read" {
+    const row = try expectRow(.blueprints,
+        \\{"_key":5,"activities":{"tinkering":{"time":1,"materials":[{"typeID":-4}]},"zz":{},
+        \\"copying":{"time":9}},"maxProductionLimit":1}
+    );
+    try testing.expectEqualStrings("tinkering", row.unknown_activity[0..row.unknown_activity_len]);
+    try testing.expectEqual(@as(u32, 9), row.activities[@backingInt(Activity.copying)].time);
+}
+
+test "records: a type without a packaged size keeps its size, and with neither has none" {
+    const plain = try expectRow(.types, "{\"_key\":34,\"volume\":0.01}");
+    try testing.expectEqual(@as(f64, 0.01), plain.packaged_volume.?);
+    const none = try expectRow(.types, "{\"_key\":35}");
+    try testing.expectEqual(@as(?f64, null), none.packaged_volume);
+    try expectRefused(.types, "{\"_key\":1,\"packagedVolume\":-2}", error.FieldInvalid);
+}
+
+test "records: each bad blueprint gives its named error" {
+    try expectRefused(.blueprints, "{\"_key\":1,\"activities\":[]}", error.FieldInvalid);
+    try expectRefused(.blueprints, "{\"_key\":1,\"activities\":{\"copying\":{},\"copying\":{}}}", error.FieldInvalid);
+    try expectRefused(.blueprints, "{\"_key\":1,\"activities\":{\"copying\":{\"time\":-1}}}", error.FieldInvalid);
+    try expectRefused(.blueprints, "{\"_key\":1,\"activities\":{\"copying\":{\"materials\":[{\"typeID\":3}]}}}", error.FieldInvalid);
+    try expectRefused(.blueprints, "{\"_key\":1,\"activities\":{\"invention\":{\"products\":[{\"typeID\":3,\"quantity\":1,\"probability\":1.5}]}}}", error.FieldInvalid);
+    try expectRefused(.blueprints, "{\"_key\":1,\"activities\":{\"copying\":{\"skills\":[{\"typeID\":3,\"level\":6}]}}}", error.FieldInvalid);
+    try expectRefused(.blueprints, "{\"_key\":1,\"activities\":{\"copying\":{\"skills\":[{\"typeID\":3}]}}}", error.FieldInvalid);
+    try expectRefused(.blueprints, "{\"_key\":1,\"maxProductionLimit\":-1}", error.FieldInvalid);
+    // A material's chance is no field of it: skipped, as any other member.
+    const row = try expectRow(.blueprints, "{\"_key\":1,\"activities\":{\"copying\":{\"materials\":[{\"typeID\":3,\"quantity\":1,\"probability\":9}]}}}");
+    try testing.expectEqual(@as(?f32, null), row.activities[@backingInt(Activity.copying)].materials[0].probability);
+}
+
+test "records: each list of an activity at its bound is kept and one past it refused" {
+    const cases = [_]struct { list: []const u8, item: []const u8, max: u32, err: Error }{
+        .{ .list = "materials", .item = "{\"typeID\":7,\"quantity\":1}", .max = materials_max, .err = error.MaterialsTooMany },
+        .{ .list = "products", .item = "{\"typeID\":7,\"quantity\":1}", .max = products_max, .err = error.ProductsTooMany },
+        .{ .list = "skills", .item = "{\"typeID\":7,\"level\":1}", .max = skills_max, .err = error.SkillsTooMany },
+    };
+    for (cases) |case| {
+        var line: [4096]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&line);
+        try writer.print("{{\"_key\":1,\"activities\":{{\"manufacturing\":{{\"{s}\":[", .{case.list});
+        for (0..case.max) |n| try writer.print("{s}{s}", .{ if (n == 0) "" else ",", case.item });
+        const at = writer.end;
+        try writer.writeAll("]}}}");
+        const row = try expectRow(.blueprints, writer.buffered());
+        const making = &row.activities[@backingInt(Activity.manufacturing)];
+        try testing.expectEqual(case.max, making.materials_len + making.products_len + making.skills_len);
+        writer.end = at;
+        try writer.print(",{s}]}}}}", .{case.item});
+        try expectRefused(.blueprints, writer.buffered(), case.err);
     }
 }
 
