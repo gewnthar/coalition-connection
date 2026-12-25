@@ -147,6 +147,7 @@ test "server with login: a client logs in through the loop, and a stop ends the 
         "<p><a href=\"/characters\">Your characters</a></p>\n" ++
         "<p><a href=\"/my-characters\">My characters: skills, places, ships and wallets</a></p>\n" ++
         "<p><a href=\"/inventory\">Inventory: everything your characters own, and where</a></p>\n" ++
+        "<p><a href=\"/notifications\">Notifications</a></p>\n" ++
         "<p><a href=\"/account\">Your account: timezone and when you play</a></p>\n<p><a href=\"/groups\">Your groups</a></p>\n</body>\n</html>\n"));
     // Other paths still get the router's answer, beside the login's routes.
     run.world.arrive("GET /x HTTP/1.1\r\nHost: a\r\n\r\n", false);

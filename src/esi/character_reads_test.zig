@@ -347,11 +347,11 @@ test "character reads: the waiting line holds 256 and refuses the next at once" 
 test "character reads: a sweep's job reads only last time in game, in the background lane" {
     var run: Run = .{};
     run.init();
-    try testing.expectEqual(@as(u32, reads.sweep_max), run.reads.sweepRoom());
-    try run.reads.requestSweep(character, user, 1, wall);
+    try testing.expectEqual(@as(u32, reads.sweep_max), run.reads.sweepRoom(.online));
+    try run.reads.requestSweep(.online, character, user, 1, wall);
     try testing.expectEqual(@as(u32, 1), run.reads.sweeping());
     // One job a character: neither a second sweep's nor a pilot's runs beside it.
-    try testing.expectError(error.Busy, run.reads.requestSweep(character, user, 1, wall));
+    try testing.expectError(error.Busy, run.reads.requestSweep(.online, character, user, 1, wall));
     try testing.expectEqual(reads.Requested.already, try run.reads.request(character, user));
     // Every part due, both features ticked: only last time in game is wanted.
     run.plan(scopes.known, true, &.{});
@@ -373,7 +373,7 @@ test "character reads: a sweep's job reads only last time in game, in the backgr
 test "character reads: a sweep's job needs the feature ticked, and a pilot's never reads it" {
     var run: Run = .{};
     run.init();
-    try run.reads.requestSweep(character, user, 1, wall);
+    try run.reads.requestSweep(.online, character, user, 1, wall);
     // Only My characters ticked: nothing is due for the sweep.
     const job = run.store.take(0);
     job.plan.out.* = .{ .version = 1, .ciphertext_len = 1, .stored_at_us = 5, .scopes = scopes.known, .ticked = 0b10 };
@@ -394,9 +394,9 @@ test "character reads: sweep jobs take at most their share, and never ahead of a
     var run: Run = .{};
     run.init();
     var id: u32 = 1;
-    while (id <= reads.sweep_max) : (id += 1) try run.reads.requestSweep(id, user, 1, wall);
-    try testing.expectEqual(@as(u32, 0), run.reads.sweepRoom());
-    try testing.expectError(error.Busy, run.reads.requestSweep(id, user, 1, wall));
+    while (id <= reads.sweep_max) : (id += 1) try run.reads.requestSweep(.online, id, user, 1, wall);
+    try testing.expectEqual(@as(u32, 0), run.reads.sweepRoom(.online));
+    try testing.expectError(error.Busy, run.reads.requestSweep(.online, id, user, 1, wall));
     try testing.expectEqual(@as(u64, 1), run.reads.counts.sweep_refused);
     var pilot: u32 = 100;
     while (pilot < 100 + reads.running_max - reads.sweep_max) : (pilot += 1) _ = try run.reads.request(pilot, user);
@@ -408,11 +408,37 @@ test "character reads: sweep jobs take at most their share, and never ahead of a
     var other: Run = .{};
     other.init();
     _ = try other.reads.request(character, user);
-    try testing.expectEqual(@as(u32, 0), other.reads.sweepRoom());
-    try testing.expectError(error.Busy, other.reads.requestSweep(character + 1, user, 1, wall));
+    try testing.expectEqual(@as(u32, 0), other.reads.sweepRoom(.online));
+    try testing.expectError(error.Busy, other.reads.requestSweep(.online, character + 1, user, 1, wall));
     other.reads.tick(1, wall);
-    try testing.expectEqual(@as(u32, reads.sweep_max), other.reads.sweepRoom());
+    try testing.expectEqual(@as(u32, reads.sweep_max), other.reads.sweepRoom(.online));
     other.check();
+}
+
+test "character reads: both sweeps wanting room take turns, and one alone takes it all" {
+    var run: Run = .{};
+    run.init();
+    // Online alone: room, and its claim passes the turn to the skill queues.
+    try testing.expectEqual(@as(u32, reads.sweep_max), run.reads.sweepRoom(.online));
+    run.reads.sweepClaiming(.online, 1);
+    try testing.expectEqual(@as(u32, reads.sweep_max), run.reads.sweepRoom(.online));
+    // Both want room now: only the one whose turn it is gets any.
+    try testing.expectEqual(@as(u32, reads.sweep_max), run.reads.sweepRoom(.skillqueue));
+    try testing.expectEqual(@as(u32, 0), run.reads.sweepRoom(.online));
+    run.reads.sweepClaiming(.skillqueue, 2);
+    try testing.expectEqual(@as(u32, reads.sweep_max), run.reads.sweepRoom(.online));
+    try testing.expectEqual(@as(u32, 0), run.reads.sweepRoom(.skillqueue));
+    // A claim of none (judging only) keeps the turn where it was, but wants nothing more.
+    run.reads.sweepClaiming(.online, 0);
+    try testing.expectEqual(run.reads.sweep_turn, .online);
+    try testing.expectEqual(@as(u32, reads.sweep_max), run.reads.sweepRoom(.skillqueue));
+    // Both want room again, and it is still online's turn.
+    try testing.expectEqual(@as(u32, reads.sweep_max), run.reads.sweepRoom(.online));
+    try testing.expectEqual(@as(u32, 0), run.reads.sweepRoom(.skillqueue));
+    // A sweep's job reads only its own part.
+    try run.reads.requestSweep(.skillqueue, character, user, 1, wall);
+    try testing.expect(run.reads.slots[0].sweep and run.reads.slots[0].sweep_part == .skillqueue);
+    run.check();
 }
 
 fn inventoryReply(esi: *FakeEsi, status: u16, body: []const u8, pages: ?[]const u8) queue.Answer {

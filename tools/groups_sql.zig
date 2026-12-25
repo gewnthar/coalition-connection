@@ -1,7 +1,8 @@
-//! Prints, on stderr, the SQL that tools/groups_race.sh and tools/inventory_check.sh run
+//! Prints, on stderr, the SQL that tools/groups_race.sh, tools/inventory_check.sh and
+//! tools/alerts_check.sh run
 //! against a real Postgres: every migration in order, as the server applies them, then the
 //! group statements an ask races (ask, join, add, approve), each as a prepared statement
-//! named after its action, and the inventory statements the check runs.
+//! named after its action, and the inventory and alerts statements the checks run.
 //! Built and run by `zig build groups-sql`; never installed.
 
 const std = @import("std");
@@ -12,6 +13,7 @@ const groups = app.storage.groups;
 const query = app.pg.query;
 const inventory_store = app.esi.inventory_store;
 const inventory = app.users.inventory;
+const watch = app.alerts.watch;
 
 /// The actions an ask can race, and the ask itself.
 const raced = [_]groups.Action{ .ask, .join, .add, .approve };
@@ -38,6 +40,9 @@ pub fn main() void {
         .{ "inventory_switch", inventory_store.Switch },
         .{ "inventory_who", inventory.WhoList },
         .{ "inventory_rows", inventory.Rows },
+        .{ "alerts_claim", watch.Claim },
+        .{ "alerts_choose", watch.SetChoices },
+        .{ "alerts_seen", watch.MarkSeen },
     };
     inline for (checked) |pair| {
         comptime assert(std.mem.findScalar(u8, pair[1].text, '\n') == null);

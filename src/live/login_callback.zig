@@ -59,6 +59,7 @@ const groups_page = @import("groups_page.zig");
 const admin = @import("../admin/root.zig");
 const html = @import("../html/root.zig");
 const features = @import("../users/features.zig");
+const setup_type = @import("../users/setup.zig");
 const scopes = @import("../sso/scopes.zig");
 const code_size_max = constants.sso_code_size_max;
 const secret_size_max = constants.sso_client_secret_size_max;
@@ -581,7 +582,8 @@ pub fn page(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     else
         null;
     // The page's fixed parts and the longest name, escaped, fit (`page_size_max`).
-    const written = renderPage(&self.page_buffer, name, missing, admin_link) catch unreachable;
+    const alerts_new: u8 = if (name != null) wait.alerts_new else 0;
+    const written = renderPage(&self.page_buffer, name, missing, alerts_new, admin_link) catch unreachable;
     assert(written.len > 0 and written.ptr == &self.page_buffer);
     return written;
 }
@@ -637,6 +639,13 @@ const page_links = html.markup(
     \\<p><a href="/characters">Your characters</a></p>
     \\<p><a href="/my-characters">My characters: skills, places, ships and wallets</a></p>
     \\<p><a href="/inventory">Inventory: everything your characters own, and where</a></p>
+    \\<p><a href="/notifications">Notifications</a>
+);
+const page_notes_new = html.markup(" (");
+const page_notes_new_end = html.markup(" new)");
+const page_notes_many = html.markup(" (" ++ std.fmt.comptimePrint("{d}", .{setup_type.alerts_new_max}) ++ " or more new)");
+const page_links_rest = html.markup(
+    \\</p>
     \\<p><a href="/account">Your account: timezone and when you play</a></p>
     \\<p><a href="/groups">Your groups</a></p>
     \\
@@ -659,6 +668,7 @@ const page_end = html.markup(
 /// every byte escaped at its longest.
 pub const page_size_max: u32 = page_start.trusted_bytes.len + page_name_start.trusted_bytes.len +
     session.name_size_max * html.render.escape_expansion_max + page_name_end.trusted_bytes.len + page_links.trusted_bytes.len +
+    page_notes_many.trusted_bytes.len + page_links_rest.trusted_bytes.len +
     page_setup_start.trusted_bytes.len + page_setup_of.trusted_bytes.len + page_setup_end.trusted_bytes.len +
     2 * setup_digits_max + page_admin_link.trusted_bytes.len + page_end.trusted_bytes.len;
 
@@ -675,8 +685,9 @@ comptime {
 /// Writes the page into `buffer`: who `name` is, escaped, with the logout button, the setup
 /// line when `setup` says something is missing and, when `admin_link`, a link to the admin
 /// space; or with no name the login button.
-fn renderPage(buffer: *[page_size_max]u8, name: ?[]const u8, setup: ?Setup, admin_link: bool) html.render.Error![]const u8 {
+fn renderPage(buffer: *[page_size_max]u8, name: ?[]const u8, setup: ?Setup, alerts_new: u8, admin_link: bool) html.render.Error![]const u8 {
     assert(name == null or (name.?.len > 0 and name.?.len <= session.name_size_max));
+    assert(alerts_new <= setup_type.alerts_new_max and (alerts_new == 0 or name != null));
     assert(!admin_link or name != null);
     assert(setup == null or (name != null and setup.?.done < setup.?.total));
     var writer: html.Writer = .init(buffer);
@@ -694,6 +705,8 @@ fn renderPage(buffer: *[page_size_max]u8, name: ?[]const u8, setup: ?Setup, admi
             try writer.raw(page_setup_end);
         }
         try writer.raw(page_links);
+        try writeNew(&writer, alerts_new);
+        try writer.raw(page_links_rest);
         if (admin_link) try writer.raw(page_admin_link);
     } else {
         try writer.raw(page_logged_out);
@@ -704,9 +717,35 @@ fn renderPage(buffer: *[page_size_max]u8, name: ?[]const u8, setup: ?Setup, admi
     return written;
 }
 
+/// After the notifications link: how many alerts are new, when any are.
+fn writeNew(writer: *html.Writer, alerts_new: u8) html.render.Error!void {
+    assert(alerts_new <= setup_type.alerts_new_max);
+    assert(writer.context == .text);
+    if (alerts_new == 0) return;
+    if (alerts_new == setup_type.alerts_new_max) return writer.raw(page_notes_many);
+    var digits: [setup_digits_max]u8 = undefined;
+    try writer.raw(page_notes_new);
+    try writer.text(std.fmt.bufPrint(&digits, "{d}", .{alerts_new}) catch unreachable);
+    try writer.raw(page_notes_new_end);
+}
+
 comptime {
     assert(@sizeOf(Held) <= constants.login_link_size_max);
     assert(links_max > 0 and links_max <= constants.postgres_jobs_max);
     // The cap still leaves the usual longest job, which runs `NameMain` once, its time.
     assert(link_timeout_ns >= (link_type.statements_max - 1) * constants.postgres_query_timeout_ns);
+}
+
+test "home page: the notifications link says how many alerts are new, when any are" {
+    const static = struct {
+        var buffer: [page_size_max]u8 = undefined;
+    };
+    const none = try renderPage(&static.buffer, "Ann Bee", null, 0, false);
+    try std.testing.expect(std.mem.find(u8, none, "<a href=\"/notifications\">Notifications</a></p>") != null);
+    const some = try renderPage(&static.buffer, "Ann Bee", null, 7, false);
+    try std.testing.expect(std.mem.find(u8, some, "<a href=\"/notifications\">Notifications</a> (7 new)</p>") != null);
+    const many = try renderPage(&static.buffer, "Ann Bee", null, setup_type.alerts_new_max, false);
+    try std.testing.expect(std.mem.find(u8, many, "Notifications</a> (100 or more new)</p>") != null);
+    const out = try renderPage(&static.buffer, null, null, 0, false);
+    try std.testing.expect(std.mem.find(u8, out, "/notifications") == null);
 }

@@ -212,6 +212,16 @@ pub const login_inventories_max: u32 = 4;
 /// src/live/login_inventory.zig checks it at compile time.
 pub const login_inventory_size_max: u32 = 704 * 1024;
 
+/// Notifications page jobs the login routes hold at once (src/live/login.zig): one per page
+/// read or form saved. Reason: as the inventory page's, a page holds one only for its one
+/// statement and the writing of its answer; one past them is answered 503.
+pub const login_notes_max: u32 = 4;
+
+/// The login routes' copy of one notifications page job: 200 alerts with every name at its
+/// longest. Reason: they come to under 24 KiB; src/live/login_notifications.zig checks it at
+/// compile time.
+pub const login_note_size_max: u32 = 24 * 1024;
+
 /// Account settings jobs the login routes hold at once (src/live/login.zig): one per account
 /// page being read from Postgres or account form being saved. Reason: like the choices, a
 /// job takes one statement, milliseconds; 16 is more than a coalition makes in the same
@@ -528,6 +538,27 @@ pub const online_sweep_jobs_max: u8 = 4;
 /// Seconds between the sweep's looks for characters whose last time in game is due.
 /// Reason: one indexed claim a minute is light and keeps a day's reads spread out.
 pub const online_sweep_interval_s: u32 = 60;
+
+/// Watched characters whose stored skill queue one alerts sweep statement judges at most
+/// (src/alerts/watch.zig). Reason: each is a few indexed lookups, and a full batch makes
+/// the next statement go at once, so this bounds one statement, not the day's work.
+pub const alerts_judge_max: u8 = 32;
+
+/// Seconds between a watched character's read and its judgment. Reason: a background read
+/// waits behind pilots' own and ESI's limits; ten minutes is ample, and a read that is
+/// later still is judged as missing.
+pub const alerts_judge_wait_s: u32 = 600;
+
+/// Days an alert is kept. Reason: the page shows the newest 200, and a month is more than
+/// any skill queue alert is worth.
+pub const alerts_kept_days: u32 = 30;
+
+/// Old alerts one judging statement deletes at most, oldest first. Reason: bounds the
+/// statement; at one a minute it outpaces any rate alerts can be made at.
+pub const alerts_expire_max: u32 = 1000;
+
+/// Alerts the notifications page shows, newest first.
+pub const alerts_shown_max: u32 = 200;
 
 /// Pages one inventory read may take, of a character's assets and of its blueprints each.
 /// Reason: ESI pages 1,000 rows, so 100,000 items a character; a bigger hoard is a named
@@ -1520,6 +1551,11 @@ pub const memory_table = [_]MemoryRow{
         .size = login_inventory_size_max,
     },
     .{
+        .name = "Login routes' copy of a notifications page job, one per job held",
+        .count = login_notes_max,
+        .size = login_note_size_max,
+    },
+    .{
         .name = "Login routes' copy of a setup checklist read, one per read held",
         .count = login_setups_max,
         .size = login_setup_size_max,
@@ -1740,7 +1776,7 @@ comptime {
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
     assert(login_lists_max > 0 and login_choices_max > 0 and login_accounts_max > 0 and login_groups_max > 0);
     assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max + admin_views_max + login_groups_max +
-        login_contacts_max + login_mines_max + login_inventories_max + login_setups_max <= postgres_jobs_max);
+        login_contacts_max + login_mines_max + login_inventories_max + login_notes_max + login_setups_max <= postgres_jobs_max);
     assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
@@ -1996,6 +2032,7 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, login_groups_max) * login_group_size_max +
         @as(u64, login_mines_max) * login_mine_size_max +
         @as(u64, login_inventories_max) * login_inventory_size_max +
+        @as(u64, login_notes_max) * login_note_size_max +
         @as(u64, login_contacts_max) * login_contact_size_max +
         @as(u64, login_setups_max) * login_setup_size_max +
         login_characters_page_size_max +
@@ -2009,6 +2046,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 37), rows);
+    try std.testing.expectEqual(@as(u32, 38), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

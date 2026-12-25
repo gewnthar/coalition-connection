@@ -140,6 +140,7 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .my_detail => comptime describe(my_detail_types),
         .inventory_who => comptime describe(inventory_who_types),
         .inventory_rows => comptime describe(inventory_row_types),
+        .notes_read => comptime describe(notes_read_types),
         else => "\x00\x01user_id" ++ column ++ int8,
     });
     const refused: ?*const [5]u8 = switch (kind) {
@@ -155,6 +156,9 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .inventory_who => try listInventoryWho(self, store, out),
         // The stand-in keeps nothing read: the inventory page shows no rows.
         .inventory_rows => null,
+        .notes_read => try readNotes(self, store, out),
+        .alerts_choose => try chooseAlerts(self, store, out),
+        .alerts_seen => null, // The stand-in keeps no alerts: no mark names one of theirs.
         .choose_main => try chooseMain(self, store, out),
         .remove_character => try removeCharacter(self, store, out),
         .set_label => try setLabel(self, store, out),
@@ -385,6 +389,51 @@ pub fn setFeatures(self: anytype, store: *Users, out: *Output) Error!?*const [5]
     return null;
 }
 
+/// The notifications page's head row for person $1: timezone, read mark 0, chosen kinds and
+/// features; no alerts, which the stand-in doesn't keep. No row for a person it doesn't hold.
+pub fn readNotes(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const id = try self.boundId(0);
+    const user = store.userRowConst(id) orelse return null;
+    assert(user.id == id);
+    try out.begin('D');
+    try out.int(i16, notes_read_types.len);
+    try out.int(i32, 2);
+    try out.int(i16, 0);
+    if (user.timezoneSlice()) |zone| {
+        try out.int(i32, @intCast(zone.len));
+        try out.bytes(zone);
+    } else try out.int(i32, -1);
+    for ([_]i64{ 0, user.alert_kinds, user.features }) |value| {
+        try out.int(i32, 8);
+        try out.int(i64, value);
+    }
+    for (0..6) |_| try out.int(i32, -1);
+    out.finish();
+    return null;
+}
+
+/// Person $1's chosen alert kinds become the set $2; the one row counts the kinds changed.
+pub fn chooseAlerts(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const owner_of = try self.boundId(0);
+    const bytes = try self.boundText(1);
+    if (bytes.len != 8) return error.Malformed;
+    const set = std.mem.readInt(i64, bytes[0..8], .big);
+    if (set < 0 or (set & 1) != 0) return error.Malformed;
+    // The foreign key: a user Postgres doesn't hold can't choose.
+    const user = store.userRow(owner_of) orelse return if (set == 0) null else "23503";
+    const changed: u64 = @intCast(user.alert_kinds ^ set);
+    user.alert_kinds = set;
+    assert(user.id == owner_of);
+    try out.begin('D');
+    try out.int(i16, 1);
+    try out.int(i32, 8);
+    try out.int(i64, @popCount(changed));
+    out.finish();
+    return null;
+}
+
 /// The bound character's token deleted when the character is the bound user's, with its
 /// audit entry, and its name back when it is theirs.
 pub fn removeAccess(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
@@ -429,11 +478,14 @@ pub const my_detail_types = "28t22888";
 /// tests check these against them).
 pub const inventory_who_types = "8t8b88b82";
 pub const inventory_row_types = "8ttt828t8ttb822b888";
+/// The column types of the notifications page's read (src/users/notifications.zig, whose
+/// tests check these against it).
+pub const notes_read_types = "2t8888t2288";
 /// The feature whose tick lets inventory be read (src/esi/inventory_store.zig).
 pub const inventory_feature_id: u6 = 3;
 /// The column types of the setup checklist's read (src/users/setup.zig, whose tests check
 /// these against it).
-pub const setup_types = "tbb8t8";
+pub const setup_types = "tbb8t88";
 /// The column types of who hasn't been seen (src/admin/inactivity.zig, whose stand-in test
 /// checks these against it).
 pub const inactive_types = "tt8b888888b";

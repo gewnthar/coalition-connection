@@ -65,7 +65,7 @@ jobs:
 
       # An ask raced against a join, an add and an approval, in both orders, on the
       # Postgres the app runs on: one row is left each time. Then the inventory reads and
-      # page, through their own statements.
+      # page, and the alerts, through their own statements.
       - name: Group statements race on a real Postgres
         run: |
           set -euo pipefail
@@ -86,6 +86,11 @@ jobs:
           docker exec groups-race createdb -h 127.0.0.1 -U postgres inventory
           PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d inventory" \
             sh tools/inventory_check.sh "$RUNNER_TEMP/groups.sql"
+          # The alerts statements, in a database of their own.
+          shellcheck tools/alerts_check.sh
+          docker exec groups-race createdb -h 127.0.0.1 -U postgres alerts
+          PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d alerts" \
+            sh tools/alerts_check.sh "$RUNNER_TEMP/groups.sql"
 
       - name: The app's image starts as its unit runs it, on epoll under the default seccomp
         run: |

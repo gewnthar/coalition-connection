@@ -81,7 +81,7 @@ fn setupRow(out: *Output, user: *const Users.User, confirmed: bool, character: ?
     assert(character == null or character.?.user == user.id);
     assert(character != null or scopes == 0);
     try out.begin('D');
-    try out.int(i16, 6);
+    try out.int(i16, 7);
     if (user.timezoneSlice()) |zone| {
         try out.int(i32, @intCast(zone.len));
         try out.bytes(zone);
@@ -98,6 +98,9 @@ fn setupRow(out: *Output, user: *const Users.User, confirmed: bool, character: ?
     } else try out.int(i32, -1);
     try out.int(i32, 8);
     try out.int(i64, scopes);
+    // The stand-in keeps no alerts: none is new.
+    try out.int(i32, 8);
+    try out.int(i64, 0);
     out.finish();
 }
 
