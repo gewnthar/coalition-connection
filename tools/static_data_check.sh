@@ -2,7 +2,9 @@
 # Reads CCP's real static data export with the app's own loader: starts the built server on
 # an empty database, as a fresh install does, waits until every table the loader reads is
 # stored, and checks the rows: enough of them, known names, and nothing that points at a
-# row that isn't there. So a change in the export's layout shows up here first, and not in
+# row that isn't there. Then it waits for ESI's public prices and cost indexes, which the
+# server reads two minutes after the start, and checks those too: the app's only look at
+# ESI's real answers. So a change in the export's layout shows up here first, and not in
 # an install.
 #
 # Usage: sh tools/static_data_check.sh <work folder>
@@ -44,8 +46,8 @@ $valkey ACL SETUSER coalition on ">$valkey_password" resetchannels -@all \
     +hello +auth +ping +get +set +del '~login:*' '~session:*' > /dev/null
 
 # The config: the example's, with the socket, the secrets and the CA bundle in the work
-# folder. No one signs in and the database has no characters, so the static data's host is
-# the only one the server has anything to ask.
+# folder. No one signs in and the database has no characters, so the static data's host
+# and ESI's public prices are all the server has to ask for.
 cp "$bundle" "$work/ca-bundle.pem"
 printf '%s\n' "madeUpEveClientSecret0123456789" > "$work/eve-client-secret"
 printf '%s\n' "$valkey_password" > "$work/valkey-password"
@@ -84,8 +86,21 @@ while [ "$waited" -lt 48 ] && [ "$loaded" != "$expected" ]; do
     loaded=$now
 done
 
+# The price read asks two minutes after the start; a failed one waits an hour, so it ends
+# the wait too.
+waited=0
+read_kinds=0
+while [ "$waited" -lt 60 ] && [ "$read_kinds" != 2 ]; do
+    kill -0 "$server" 2> /dev/null || break
+    ! grep -q 'price read: ' "$work/server.log" || break
+    # shellcheck disable=SC2086
+    read_kinds=$($psql -X -q -tA -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM industry_reads")
+    [ "$read_kinds" = 2 ] || sleep 5
+    waited=$((waited + 1))
+done
+
 echo "The loader's messages:"
-grep 'static data:' "$work/server.log" || echo "(none)"
+grep -E 'static data:|price read:' "$work/server.log" || echo "(none)"
 echo
 status=0
 if [ "$loaded" != "$expected" ]; then
@@ -136,6 +151,22 @@ SELECT 'schematic 65 isn''t Superconductors, with two inputs and an output' WHER
         AND jsonb_array_length(types) = 3
         AND jsonb_array_length(jsonb_path_query_array(types, '$[*] ? (@.input == true)')) = 2)
 UNION ALL
+SELECT 'ESI''s prices and cost indexes were not both stored' WHERE (SELECT count(*) FROM industry_reads) <> 2
+UNION ALL
+SELECT format('%s prices are stored, fewer than 10000', count(*)) FROM eve_prices p
+JOIN industry_reads r ON r.name = 'prices' AND p.answer_id = r.answer_id HAVING count(*) < 10000
+UNION ALL
+SELECT format('%s cost indexes are stored, fewer than 4000', count(*)) FROM eve_cost_indexes c
+JOIN industry_reads r ON r.name = 'systems' AND c.answer_id = r.answer_id HAVING count(*) < 4000
+UNION ALL
+SELECT 'Tritanium (34) has no adjusted price' WHERE NOT EXISTS (
+    SELECT 1 FROM eve_prices p JOIN industry_reads r ON r.name = 'prices' AND p.answer_id = r.answer_id
+    WHERE p.type_id = 34 AND p.adjusted_price > 0)
+UNION ALL
+SELECT 'Jita (30000142) has no manufacturing cost index' WHERE NOT EXISTS (
+    SELECT 1 FROM eve_cost_indexes c JOIN industry_reads r ON r.name = 'systems' AND c.answer_id = r.answer_id
+    WHERE c.system_id = 30000142 AND c.manufacturing > 0)
+UNION ALL
 SELECT format('%s published types have no name', count(*)) FROM sde_types
 WHERE published AND name IS NULL HAVING count(*) > 0
 UNION ALL
@@ -166,6 +197,8 @@ SELECT format('| %s | %s | %s |', name, found, nameless) FROM (
     UNION ALL SELECT 'planetSchematics', count(*), count(*) FILTER (WHERE name IS NULL) FROM sde_schematics
     UNION ALL SELECT 'mapSolarSystems', count(*), count(*) FILTER (WHERE name IS NULL) FROM sde_systems
     UNION ALL SELECT 'blueprints', count(*), 0 FROM sde_blueprints
+    UNION ALL SELECT 'ESI prices', count(*), 0 FROM eve_prices
+    UNION ALL SELECT 'ESI cost indexes', count(*), 0 FROM eve_cost_indexes
 ) AS t;
 SQL
 
