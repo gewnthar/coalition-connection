@@ -316,6 +316,13 @@ list (`src/sde/tables.zig`), and a load logs by name any field it never found.
 Skills, ship types and systems take their names from these tables; `eve_names` keeps
 corporations, alliances and stations.
 
+Once a week, and on a pull request that changes `src/sde/`, `static-data.yml` runs
+`tools/static_data_check.sh`: the real server, on an empty database, reads CCP's real
+export, and the test checks what it stored. It fails when a table or a field the app reads
+is gone, when a table has far fewer rows than it had, when a known row reads wrong, or when
+a row points at one that isn't there. It is not required for merging, since CCP's server may
+be down.
+
 ## SRP skill checks
 
 Decided 2026-10-23 (roadmap SRP 1). When a pilot in a skill-checked ship lacks a required

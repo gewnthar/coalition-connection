@@ -1,0 +1,163 @@
+#!/bin/sh
+# Reads CCP's real static data export with the app's own loader: starts the built server on
+# an empty database, as a fresh install does, waits until every table the loader reads is
+# stored, and checks the rows: enough of them, known names, and nothing that points at a
+# row that isn't there. So a change in the export's layout shows up here first, and not in
+# an install.
+#
+# Usage: sh tools/static_data_check.sh <work folder>
+#
+# psql connects as the PG* variables say, as a superuser, to an empty database named
+# coalition; $PSQL replaces the plain `psql`. Valkey listens on 127.0.0.1:6379 and
+# $VALKEY_CLI (plain `valkey-cli` unless set) reaches it as its default user. Postgres's
+# port as the server sees it, on 127.0.0.1, is $POSTGRES_PORT (5432 unless set), and
+# $CA_BUNDLE is the authorities the server trusts (Ubuntu's unless set). The work folder
+# must not exist yet. Run from the repository.
+set -eu
+
+work=$1
+psql=${PSQL:-psql}
+valkey=${VALKEY_CLI:-valkey-cli}
+port=${POSTGRES_PORT:-5432}
+bundle=${CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
+# Every table src/sde/tables.zig reads, by the export's names, sorted.
+expected="categories groups mapSolarSystems planetSchematics types"
+# Made up for the test, never used anywhere else: letters and digits, as the app requires.
+postgres_password=madeUpStaticPostgresPassword0123456789
+owner_password=madeUpStaticOwnerPassword0123456789abcd
+valkey_password=madeUpStaticValkeyPassword0123456789ab
+
+umask 077
+mkdir "$work"
+work=$(cd "$work" && pwd)
+
+# The roles, as deploy/postgres/app-role.sh makes them, with the database the owner's, and
+# Valkey's user, as deploy/valkey/start.sh makes it.
+# shellcheck disable=SC2086 # $PSQL is a command line, split into its words.
+$psql -X -q -v ON_ERROR_STOP=1 > /dev/null <<SQL
+CREATE ROLE coalition_owner LOGIN PASSWORD '$owner_password';
+CREATE ROLE coalition_app LOGIN PASSWORD '$postgres_password';
+ALTER DATABASE coalition OWNER TO coalition_owner;
+SQL
+# shellcheck disable=SC2086
+$valkey ACL SETUSER coalition on ">$valkey_password" resetchannels -@all \
+    +hello +auth +ping +get +set +del '~login:*' '~session:*' > /dev/null
+
+# The config: the example's, with the socket, the secrets and the CA bundle in the work
+# folder. No one signs in and the database has no characters, so the static data's host is
+# the only one the server has anything to ask.
+cp "$bundle" "$work/ca-bundle.pem"
+printf '%s\n' "madeUpEveClientSecret0123456789" > "$work/eve-client-secret"
+printf '%s\n' "$valkey_password" > "$work/valkey-password"
+printf '%s\n' "$postgres_password" > "$work/postgres-password"
+printf '%s\n' "$owner_password" > "$work/owner-password"
+printf '\001madeUpTokenKey0123456789abcdefgh' > "$work/token-key"
+sed -e "s|\"/run/coalition-connection/app.sock\"|\"$work/app.sock\"|" \
+    -e "s|\.proxy_user = 101,|.proxy_user = $(id -u),|" \
+    -e "s|\"/run/secrets/eve-client-secret\"|\"$work/eve-client-secret\"|" \
+    -e "s|\"/run/secrets/valkey-password\"|\"$work/valkey-password\"|" \
+    -e "s|\"/etc/coalition-connection/app/ca-bundle.pem\"|\"$work/ca-bundle.pem\"|" \
+    -e "s|\.postgres_port = 5432,|.postgres_port = $port,|" \
+    -e "s|\"/run/secrets/postgres-app-password\"|\"$work/postgres-password\"|" \
+    -e "s|\"/run/secrets/token-key\"|\"$work/token-key\"|" \
+    docs/config.example.zon > "$work/config.zon"
+
+zig build --release=safe
+zig-out/bin/coalition-connection migrate "$work/config.zon" "$work/owner-password"
+zig-out/bin/coalition-connection "$work/config.zon" > "$work/server.out" 2> "$work/server.log" &
+server=$!
+trap 'kill -TERM "$server" 2> /dev/null || true' EXIT
+
+# The loader looks a minute after the start, and a failed look isn't tried again for an
+# hour, so it ends the wait. Fifteen minutes is many times what a whole load takes.
+loaded=""
+tries=0
+while [ "$tries" -lt 180 ] && [ "$loaded" != "$expected" ]; do
+    sleep 5
+    tries=$((tries + 1))
+    kill -0 "$server" 2> /dev/null || break
+    ! grep -q 'static data: .*; the next look is in an hour' "$work/server.log" || break
+    # shellcheck disable=SC2086
+    loaded=$($psql -X -q -tA -v ON_ERROR_STOP=1 \
+        -c "SELECT string_agg(name, ' ' ORDER BY name COLLATE \"C\") FROM sde_tables")
+done
+
+echo "The loader's messages:"
+grep 'static data:' "$work/server.log" || echo "(none)"
+echo
+status=0
+if [ "$loaded" != "$expected" ]; then
+    echo "FAILED: loaded ${loaded:-nothing}; expected $expected"
+    status=1
+fi
+# A table the index doesn't list, or a field that no record of a table has.
+if grep -qE 'static data: (the index lists no table|no record of) ' "$work/server.log"; then
+    echo "FAILED: the export no longer has something the app reads; the messages above say what"
+    status=1
+fi
+
+# The rows. The least counts are about a tenth under what the export of December 2026 has.
+# shellcheck disable=SC2086
+$psql -X -q -tA -v ON_ERROR_STOP=1 > "$work/problems" <<'SQL'
+SELECT format('%s has %s rows, fewer than %s', name, found, least) FROM (VALUES
+    ('types', (SELECT count(*) FROM sde_types), 40000),
+    ('groups', (SELECT count(*) FROM sde_groups), 1300),
+    ('categories', (SELECT count(*) FROM sde_categories), 40),
+    ('planetSchematics', (SELECT count(*) FROM sde_schematics), 60),
+    ('mapSolarSystems', (SELECT count(*) FROM sde_systems), 7500)
+) AS t (name, found, least) WHERE found < least
+UNION ALL
+SELECT 'type 587 isn''t the Rifter, a published frigate with a size' WHERE NOT EXISTS (
+    SELECT 1 FROM sde_types WHERE id = 587 AND name = 'Rifter' AND group_id = 25 AND published AND volume > 0)
+UNION ALL
+SELECT 'group 25 isn''t Frigate, in category 6, Ship' WHERE NOT EXISTS (
+    SELECT 1 FROM sde_groups g JOIN sde_categories c ON c.id = g.category_id
+    WHERE g.id = 25 AND g.name = 'Frigate' AND c.id = 6 AND c.name = 'Ship')
+UNION ALL
+SELECT 'system 30000142 isn''t Jita, in high security' WHERE NOT EXISTS (
+    SELECT 1 FROM sde_systems WHERE id = 30000142 AND name = 'Jita' AND security > 0.5)
+UNION ALL
+SELECT 'schematic 65 isn''t Superconductors, with two inputs and an output' WHERE NOT EXISTS (
+    SELECT 1 FROM sde_schematics WHERE id = 65 AND name = 'Superconductors' AND cycle_time > 0
+        AND jsonb_array_length(types) = 3
+        AND jsonb_array_length(jsonb_path_query_array(types, '$[*] ? (@.input == true)')) = 2)
+UNION ALL
+SELECT format('%s published types have no name', count(*)) FROM sde_types
+WHERE published AND name IS NULL HAVING count(*) > 0
+UNION ALL
+SELECT format('%s types are in a group that isn''t there', count(*)) FROM sde_types t
+WHERE NOT EXISTS (SELECT 1 FROM sde_groups g WHERE g.id = t.group_id) HAVING count(*) > 0
+UNION ALL
+SELECT format('%s groups are in a category that isn''t there', count(*)) FROM sde_groups g
+WHERE NOT EXISTS (SELECT 1 FROM sde_categories c WHERE c.id = g.category_id) HAVING count(*) > 0
+UNION ALL
+SELECT format('%s inputs and outputs of schematics aren''t types', count(*))
+FROM sde_schematics s, jsonb_array_elements(s.types) AS e
+WHERE NOT EXISTS (SELECT 1 FROM sde_types t WHERE t.id = (e ->> 'type_id')::int4) HAVING count(*) > 0;
+SQL
+if [ -s "$work/problems" ]; then
+    sed 's/^/FAILED: /' "$work/problems"
+    status=1
+fi
+
+# What was stored, as a table for the job's summary.
+# shellcheck disable=SC2086
+$psql -X -q -tA -v ON_ERROR_STOP=1 <<'SQL'
+SELECT '| Table | Rows | Without a name |' UNION ALL SELECT '| --- | --: | --: |';
+SELECT format('| %s | %s | %s |', name, found, nameless) FROM (
+    SELECT 'types' AS name, count(*) AS found, count(*) FILTER (WHERE name IS NULL) AS nameless FROM sde_types
+    UNION ALL SELECT 'groups', count(*), count(*) FILTER (WHERE name IS NULL) FROM sde_groups
+    UNION ALL SELECT 'categories', count(*), count(*) FILTER (WHERE name IS NULL) FROM sde_categories
+    UNION ALL SELECT 'planetSchematics', count(*), count(*) FILTER (WHERE name IS NULL) FROM sde_schematics
+    UNION ALL SELECT 'mapSolarSystems', count(*), count(*) FILTER (WHERE name IS NULL) FROM sde_systems
+) AS t;
+SQL
+
+trap - EXIT
+kill -TERM "$server" 2> /dev/null || true
+if ! wait "$server"; then
+    echo "FAILED: the server didn't stop cleanly"
+    status=1
+fi
+[ "$status" -ne 0 ] || echo "The app reads CCP's export."
+exit "$status"

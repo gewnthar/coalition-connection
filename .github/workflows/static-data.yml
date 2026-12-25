@@ -1,0 +1,84 @@
+name: Static data
+
+# Reads CCP's real static data export with the app's own loader
+# (tools/static_data_check.sh), on the Postgres and Valkey images the units pin, and checks
+# what it stored. Nothing is kept: the export is downloaded, checked and dropped.
+#
+# Once a week, the day after EVE's usual patch day, so a change in the export's layout
+# shows up here first and not in an install; and on a pull request that changes how the app
+# reads it. Not required for merging: CCP's server may be down.
+
+on:
+  pull_request:
+    paths: ['src/sde/**', 'tools/static_data_check.sh', '.github/workflows/static-data.yml']
+  schedule:
+    - cron: "17 6 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.17.1
+  ZIG_PUBLIC_KEY: RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
+  # deploy/postgres.container's and deploy/valkey.container's images.
+  POSTGRES_IMAGE: docker.io/library/postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+  VALKEY_IMAGE: docker.io/valkey/valkey@sha256:92ba8a0e8a8830667bf251bf1784f154bbe9ac3087d80d2c65463ac079f4397e
+
+jobs:
+  static-data:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: Install minisign
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q minisign
+
+      - name: Install Zig ${{ env.ZIG_VERSION }} (signature and SHA-256 checked)
+        run: bash .github/install-zig.sh
+
+      - name: Start Postgres and Valkey
+        run: |
+          set -euo pipefail
+          shellcheck tools/static_data_check.sh
+          docker run -d --name static-postgres -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_PASSWORD=madeUpStaticSuperuserPassword0123456789 -e POSTGRES_DB=coalition \
+            "$POSTGRES_IMAGE" -c fsync=off > /dev/null
+          docker run -d --name static-valkey -p 127.0.0.1:6379:6379 --entrypoint valkey-server \
+            "$VALKEY_IMAGE" --port 6379 --bind 0.0.0.0 --protected-mode no > /dev/null
+          ready=0
+          for _ in $(seq 1 60); do
+            if docker exec static-postgres pg_isready -q -h 127.0.0.1 -U postgres &&
+              docker exec static-valkey valkey-cli ping > /dev/null 2>&1; then ready=1; break; fi
+            sleep 1
+          done
+          test "$ready" -eq 1
+
+      - name: Read CCP's export and check the rows
+        env:
+          PSQL: docker exec -i static-postgres psql -U postgres -d coalition
+          VALKEY_CLI: docker exec -i static-valkey valkey-cli
+        run: |
+          set -euo pipefail
+          status=0
+          sh tools/static_data_check.sh "$RUNNER_TEMP/static" > "$RUNNER_TEMP/static.out" || status=$?
+          cat "$RUNNER_TEMP/static.out"
+          {
+            echo "## CCP's static data export"
+            echo
+            grep -E '^(\||FAILED|The app reads)' "$RUNNER_TEMP/static.out" || echo "The test stopped early."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: The server's log
+        if: always()
+        run: tail -n 50 "$RUNNER_TEMP/static/server.log" 2> /dev/null || true
+
+      - name: Stop Postgres and Valkey
+        if: always()
+        run: docker rm -f static-postgres static-valkey > /dev/null 2>&1 || true
