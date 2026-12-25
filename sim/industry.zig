@@ -184,8 +184,10 @@ const Store = struct {
     }
 };
 
+/// Makes the real queue's checks: a release is only for an answer that held a response.
 const Esi = struct {
     out: ?queue.Request = null,
+    responded: bool = false,
     etag: [64]u8 = undefined,
     generation: u32 = 0,
 
@@ -206,7 +208,8 @@ const Esi = struct {
 
     pub fn release(self: *Esi, ticket: queue.Ticket) void {
         assert(ticket.index == 0);
-        assert(self.out == null);
+        assert(self.out == null and self.responded);
+        self.responded = false;
     }
 };
 
@@ -260,6 +263,7 @@ fn serve(w: *Workload) Error!void {
     mix(&w.counts.trace, fate);
     if (fate == 0) {
         w.counts.down += 1;
+        w.esi.responded = false;
         return w.sweep.onAnswer(.{ .tag = sweep_type.esi_tag, .ticket = ticket, .result = error.DeadlinePassed }, w.now);
     }
     var status: u16 = 200;
@@ -275,6 +279,7 @@ fn serve(w: *Workload) Error!void {
         body = "";
     }
     const response: esi.answer.Response = .{ .status = status, .body = body, .headers = .{ .etag = etag } };
+    w.esi.responded = true;
     w.sweep.onAnswer(.{ .tag = sweep_type.esi_tag, .ticket = ticket, .result = response }, w.now);
 }
 

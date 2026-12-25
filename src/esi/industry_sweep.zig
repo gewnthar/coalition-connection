@@ -165,9 +165,11 @@ pub fn Sweep(comptime Store: type, comptime Esi: type) type {
             const ticket = self.ticket.?;
             assert(ticket.index == answer.ticket.index and ticket.generation == answer.ticket.generation);
             self.ticket = null;
-            // The body is read before the ticket goes back, and the next request after.
+            // The body is read before the ticket goes back, and the next request after. An
+            // answer that holds no response is the queue's to end: only one with a
+            // response is released.
             const outcome = self.take(answer);
-            self.esi.release(ticket);
+            if (answer.result) |_| self.esi.release(ticket) else |_| {}
             switch (outcome) {
                 .good => self.storeNext(now),
                 .unchanged => {
@@ -281,11 +283,14 @@ const FakeStore = struct {
     }
 };
 
+/// Makes the real queue's checks: a release is only for an answer that held a response.
 const FakeEsi = struct {
     full: bool = false,
     last: ?queue.Request = null,
     out: u32 = 0,
     generation: u32 = 0,
+    /// The answer out held a response.
+    responded: bool = false,
 
     pub fn enqueue(self: *FakeEsi, request: queue.Request, now: u64) queue.EnqueueError!queue.Ticket {
         assert(now > 0);
@@ -300,7 +305,7 @@ const FakeEsi = struct {
 
     pub fn release(self: *FakeEsi, ticket: queue.Ticket) void {
         assert(ticket.index == 3);
-        assert(self.out == 1);
+        assert(self.out == 1 and self.responded);
         self.out -= 1;
     }
 };
@@ -335,11 +340,15 @@ const Harness = struct {
     fn reply(h: *Harness, status: u16, body: []const u8, etag: ?[]const u8) void {
         const ticket: queue.Ticket = .{ .index = 3, .generation = @intCast(h.esi.generation) };
         const response: answer_mod.Response = .{ .status = status, .body = body, .headers = .{ .etag = etag } };
+        h.esi.responded = true;
         h.sweep.onAnswer(.{ .tag = esi_tag, .ticket = ticket, .result = response }, 20);
     }
 
     fn fail(h: *Harness) void {
         const ticket: queue.Ticket = .{ .index = 3, .generation = @intCast(h.esi.generation) };
+        // The queue ends an answer without a response itself.
+        h.esi.out -= 1;
+        h.esi.responded = false;
         h.sweep.onAnswer(.{ .tag = esi_tag, .ticket = ticket, .result = error.DeadlinePassed }, 20);
     }
 };
