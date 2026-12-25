@@ -326,14 +326,14 @@ fn indexFor(w: *Workload, release: u32, bytes: []const u8, writer: *std.Io.Write
         writer.writeAll("HTTP/1.1 304 Not Modified\r\n\r\n") catch return error.OutOfBounds;
         return writer.buffered();
     }
-    writer.print("HTTP/1.1 200 OK\r\nETag: {s}\r\n\r\n{{\"release\":\"r{d}\",\"tables\":[", .{ tag, release }) catch return error.OutOfBounds;
+    writer.print("HTTP/1.1 200 OK\r\nETag: {s}\r\n\r\n{{\"release\":\"r{d}\",\"tables\":{{", .{ tag, release }) catch return error.OutOfBounds;
     for (std.enums.values(Table), 0..) |table, at| {
         const version = w.exported.versionAt(release, table).?;
-        writer.print("{s}{{\"name\":\"{s}\",\"version\":\"v{d}\",\"jsonl\":{{\"url\":\"{s}.jsonl\"}}}}", .{
+        writer.print("{s}\"{s}\":{{\"version\":\"v{d}\",\"jsonl\":{{\"url\":\"{s}.jsonl\"}}}}", .{
             if (at == 0) "" else ",", table.file(), version, table.file(),
         }) catch return error.OutOfBounds;
     }
-    writer.writeAll("]}") catch return error.OutOfBounds;
+    writer.writeAll("}}") catch return error.OutOfBounds;
     return writer.buffered();
 }
 

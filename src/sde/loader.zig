@@ -454,7 +454,7 @@ const Harness = struct {
 var harness: Harness = .{};
 
 const index_text =
-    \\{"release":"9","tables":[{"name":"categories","version":"c1","jsonl":{"url":"categories.jsonl"}}]}
+    \\{"release":"9","tables":{"categories":{"version":"c1","jsonl":{"url":"categories.jsonl"}}}}
 ;
 
 fn reply(comptime head: []const u8, comptime body: []const u8) []const u8 {
