@@ -46,6 +46,31 @@ test "login: the notifications page shows the kinds, and its form saves them for
     try testing.expect(notesFree(&f));
 }
 
+test "login: email boxes show and save only while the site sends email" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    f.login.settings.mail_daily_max = 0;
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, post("/notifications/kinds", "email=1")));
+    try testing.expectEqual(@as(i64, 2), f.world.users.userRow(user).?.alert_kinds);
+    try testing.expectEqual(@as(i64, 0), f.world.users.userRow(user).?.alert_emails);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, get("/notifications")));
+    try testing.expect(std.mem.find(u8, body(&f), "This site sends no emails") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "name=\"email\"") == null);
+    f.login.settings.mail_daily_max = 300;
+    // Ticking "also by email" alone turns the kind on too.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(2, post("/notifications/kinds", "email=1")));
+    try testing.expectEqual(@as(i64, 2), f.world.users.userRow(user).?.alert_kinds);
+    try testing.expectEqual(@as(i64, 2), f.world.users.userRow(user).?.alert_emails);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(3, get("/notifications")));
+    try testing.expect(std.mem.find(u8, body(&f), "name=\"email\" value=\"1\" checked> also by email") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "you have no confirmed address") != null);
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, post("/notifications/kinds", "kind=1")));
+    try testing.expectEqual(@as(i64, 0), f.world.users.userRow(user).?.alert_emails);
+    try testing.expect(notesFree(&f));
+}
+
 test "login: the notifications forms check their Origin, then their body, then the session" {
     var f: Fixture = undefined;
     try f.setUp();

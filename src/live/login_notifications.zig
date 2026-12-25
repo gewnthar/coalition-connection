@@ -5,7 +5,8 @@
 //!   one Postgres job (src/users/notifications.zig) for that user, in slots of its own, and
 //!   writes the page from it; opening it changes nothing. `/notifications/seen` (posted
 //!   with `up_to=<id>`) and `/notifications/kinds` (posted with a `kind=<n>` for each box
-//!   ticked) get the checks the other forms have: refused unless the Origin is the site's,
+//!   ticked, and an `email=<n>` for each "also by email", which the site keeps only while
+//!   it sends email) get the checks the other forms have: refused unless the Origin is the site's,
 //!   400 for a body the page doesn't send, home without a session; then one statement for
 //!   the session's user, and back to the page. The person is always the session's user,
 //!   never a field of the request.
@@ -60,7 +61,10 @@ pub fn startNotes(self: anytype, index: u32, request: *const http_request.Reques
         if (wait.route == .notifications_seen) {
             wait.alerts_up_to = page.upToOfForm(body) orelse return self.settle(wait, .refused);
         } else {
-            wait.alert_kinds = page.kindsOfForm(body) orelse return self.settle(wait, .refused);
+            const choice = page.kindsOfForm(body) orelse return self.settle(wait, .refused);
+            wait.alert_kinds = choice.set;
+            // A site that sends no email shows no such boxes: nothing is chosen by email.
+            wait.alert_emails = if (self.settings.mail_daily_max == 0) 0 else choice.emailed;
         }
     }
     self.startUserLookup(index, request, now);
@@ -85,7 +89,7 @@ pub fn startJob(self: anytype, index: u32, now: u64) void {
         else => unreachable, // `onUserLookup` starts a job only for these.
     };
     // The person is the session's user, never a field of the request.
-    held.job.init(wait.user, action, wait.alert_kinds, wait.alerts_up_to);
+    held.job.init(wait.user, action, wait.alert_kinds, wait.alert_emails, wait.alerts_up_to);
     const tag = self.nextTag(index);
     storage.submitTimed(tag, held.job.exchange(), now, timeout_ns) catch |err| switch (err) {
         error.QueueFull => {
@@ -145,7 +149,7 @@ pub fn notesPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     assert(held.owned and held.tag == null);
     self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
     count.* = 2;
-    return page.render(self.characters_buffer, &held.job);
+    return page.render(self.characters_buffer, &held.job, self.settings.mail_daily_max != 0);
 }
 
 comptime {

@@ -479,6 +479,8 @@ pub const Wait = struct {
     /// form's kinds chosen, or the newest alert to mark as read.
     note: ?u8 = null,
     alert_kinds: alert_kinds.Set = 0,
+    /// The kinds chosen also by email, within `alert_kinds`.
+    alert_emails: alert_kinds.Set = 0,
     alerts_up_to: i64 = 0,
     /// The groups page: the slot it holds once its read ended, until released.
     grouping: ?u8 = null,

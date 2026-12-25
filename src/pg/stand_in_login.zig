@@ -404,11 +404,15 @@ pub fn readNotes(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8
         try out.int(i32, @intCast(zone.len));
         try out.bytes(zone);
     } else try out.int(i32, -1);
-    for ([_]i64{ 0, user.alert_kinds, user.features }) |value| {
+    for ([_]i64{ 0, user.alert_kinds, user.features, user.alert_emails }) |value| {
         try out.int(i32, 8);
         try out.int(i64, value);
     }
-    for (0..6) |_| try out.int(i32, -1);
+    // The stand-in keeps no contact addresses: an email can't reach anyone.
+    try out.int(i32, -1);
+    try out.int(i32, 2);
+    try out.int(i16, 0);
+    for (0..3) |_| try out.int(i32, -1);
     out.finish();
     return null;
 }
@@ -421,15 +425,24 @@ pub fn chooseAlerts(self: anytype, store: *Users, out: *Output) Error!?*const [5
     if (bytes.len != 8) return error.Malformed;
     const set = std.mem.readInt(i64, bytes[0..8], .big);
     if (set < 0 or (set & 1) != 0) return error.Malformed;
+    const emailed_bytes = try self.boundText(2);
+    if (emailed_bytes.len != 8) return error.Malformed;
+    const emailed = std.mem.readInt(i64, emailed_bytes[0..8], .big);
+    // Only a kind chosen is chosen by email, as the statement's callers promise.
+    if ((emailed & ~set) != 0) return error.Malformed;
     // The foreign key: a user Postgres doesn't hold can't choose.
     const user = store.userRow(owner_of) orelse return if (set == 0) null else "23503";
     const changed: u64 = @intCast(user.alert_kinds ^ set);
+    // An email choice changed on a kind kept is an entry of its own.
+    const emails_changed: u64 = @intCast((user.alert_emails ^ emailed) & user.alert_kinds & set);
+    const chosen_by_email: u64 = @intCast(emailed & ~user.alert_kinds);
     user.alert_kinds = set;
+    user.alert_emails = emailed;
     assert(user.id == owner_of);
     try out.begin('D');
     try out.int(i16, 1);
     try out.int(i32, 8);
-    try out.int(i64, @popCount(changed));
+    try out.int(i64, @popCount(changed) + @popCount(emails_changed) + @popCount(chosen_by_email));
     out.finish();
     return null;
 }

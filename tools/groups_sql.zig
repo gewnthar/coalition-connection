@@ -14,6 +14,7 @@ const query = app.pg.query;
 const inventory_store = app.esi.inventory_store;
 const inventory = app.users.inventory;
 const watch = app.alerts.watch;
+const alert_mail = app.alerts.mail;
 
 /// The actions an ask can race, and the ask itself.
 const raced = [_]groups.Action{ .ask, .join, .add, .approve };
@@ -43,11 +44,18 @@ pub fn main() void {
         .{ "alerts_claim", watch.Claim },
         .{ "alerts_choose", watch.SetChoices },
         .{ "alerts_seen", watch.MarkSeen },
+        .{ "notes_read", app.users.notifications.Read },
+        .{ "alert_mail_queue", alert_mail.Queue },
+        .{ "alert_mail_drop", alert_mail.Drop },
+        .{ "alert_mail_hold", alert_mail.Hold },
     };
     inline for (checked) |pair| {
         comptime assert(std.mem.findScalar(u8, pair[1].text, '\n') == null);
         std.debug.print("PREPARE {s} ({s}) AS {s};\n", .{ pair[0], comptime typeNames(pair[1].parameter_types), pair[1].text });
     }
+    // A statement with no parameters.
+    comptime assert(alert_mail.Pick.parameter_types.len == 0);
+    std.debug.print("PREPARE alert_mail_pick AS {s};\n", .{alert_mail.Pick.text});
 }
 
 /// The parameter types as PREPARE lists them: "int8, bool, int8".

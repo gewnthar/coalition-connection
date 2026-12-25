@@ -46,7 +46,9 @@ pub const Read = query.Statement(std.fmt.comptimePrint(
     "SELECT 0::int2, u.timezone, u.alerts_seen_id, " ++
         "(SELECT coalesce(bit_or(1::int8 << a.kind), 0) FROM alert_choices a WHERE a.user_id = u.id), " ++
         "(SELECT coalesce(bit_or(1::int8 << f.feature), 0) FROM user_features f WHERE f.user_id = u.id), " ++
-        "NULL::int8, NULL::text, NULL::int2, NULL::int2, NULL::int8, NULL::int8 FROM users u WHERE u.id = $1 " ++
+        "(SELECT coalesce(bit_or(1::int8 << a.kind), 0) FROM alert_choices a WHERE a.user_id = u.id AND a.email), NULL::text, " ++
+        "coalesce((SELECT CASE WHEN c.confirmed_version IS NULL THEN 0 WHEN NOT c.alerts THEN 1 ELSE 2 END::int2 " ++
+        "FROM contact_addresses c WHERE c.user_id = u.id), 0::int2), NULL::int2, NULL::int8, NULL::int8 FROM users u WHERE u.id = $1 " ++
         "UNION ALL (SELECT 1, NULL, a.id, NULL, NULL, a.character_id, c.name, a.kind, a.event, " ++
         "extract(epoch FROM a.about_at)::int8, extract(epoch FROM a.made_at)::int8 " ++
         "FROM alerts a JOIN characters c ON c.character_id = a.character_id WHERE a.user_id = $1 ORDER BY a.id DESC LIMIT {d})",
@@ -75,17 +77,25 @@ pub const Alert = struct {
 
 pub const Action = enum(u8) { read, choose, seen };
 
+/// Whether alert emails can reach the person: no confirmed address, one with the Alerts
+/// choice on the account page off, or one they can.
+pub const Reach = enum(u8) { no_address = 0, alerts_off = 1, reachable = 2 };
+
 pub const Job = struct {
     user: users.UserId,
     action: Action,
-    /// The kinds to choose, or the newest alert to mark as read.
+    /// The kinds to choose and those also by email, or the newest alert to mark as read.
     set: kinds.Set = 0,
+    emailed_set: kinds.Set = 0,
     up_to: i64 = 0,
     query: query.Query = undefined,
     headed: bool = false,
     timezone: account.Timezone = .{},
     seen_id: i64 = 0,
     chosen: kinds.Set = 0,
+    /// The kinds chosen also by email, and whether an email can reach the person.
+    emailed: kinds.Set = 0,
+    reach: Reach = .no_address,
     ticked: features.Set = 0,
     alerts: [shown_max]Alert = undefined,
     count: u32 = 0,
@@ -96,10 +106,11 @@ pub const Job = struct {
     failure: ?Error = null,
 
     /// Sets up the job in place: it is too large to copy.
-    pub fn init(job: *Job, user: users.UserId, action: Action, set: kinds.Set, up_to: i64) void {
+    pub fn init(job: *Job, user: users.UserId, action: Action, set: kinds.Set, emailed_set: kinds.Set, up_to: i64) void {
         assert(user > 0 and user <= std.math.maxInt(i64));
         assert(set & ~kinds.known == 0 and up_to >= 0);
-        job.* = .{ .user = user, .action = action, .set = set, .up_to = up_to };
+        assert(emailed_set & ~set == 0);
+        job.* = .{ .user = user, .action = action, .set = set, .emailed_set = emailed_set, .up_to = up_to };
         assert(job.count == 0 and job.failure == null);
     }
 
@@ -122,7 +133,7 @@ pub const Job = struct {
         const user: i64 = @intCast(job.user);
         job.query = switch (job.action) {
             .read => query.startExtended(writer, Read, &.{.{ .int8 = user }}),
-            .choose => query.startExtended(writer, watch.SetChoices, &(watch.choicesParameters(job.user, job.set) catch unreachable)),
+            .choose => query.startExtended(writer, watch.SetChoices, &(watch.choicesParameters(job.user, job.set, job.emailed_set) catch unreachable)),
             .seen => query.startExtended(writer, watch.MarkSeen, &.{ .{ .int8 = user }, .{ .int8 = job.up_to } }),
         } catch |err| return job.fail(err);
         assert(writer.written().len > 0);
@@ -178,7 +189,14 @@ pub const Job = struct {
                 job.seen_id = id;
                 job.chosen = try kinds.setOf(try intOf(i64, try row.field()));
                 job.ticked = features.setOf(try intOf(i64, try row.field())) catch return error.ValueInvalid;
-                for (0..6) |_| _ = try row.field();
+                job.emailed = try kinds.setOf(try intOf(i64, try row.field()));
+                // Only a kind chosen is chosen by email.
+                if (job.emailed & ~job.chosen != 0) return error.ValueInvalid;
+                _ = try row.field();
+                const reach = try intOf(i16, try row.field());
+                if (reach < 0 or reach > 2) return error.ValueInvalid;
+                job.reach = @fromBackingInt(@intCast(reach));
+                for (0..3) |_| _ = try row.field();
                 job.headed = true;
             },
             1 => {
@@ -245,6 +263,8 @@ test "notifications: the read filters on the person and shows the newest first, 
     try testing.expect(std.mem.find(u8, Read.text, "FROM users u WHERE u.id = $1") != null);
     try testing.expect(std.mem.find(u8, Read.text, "WHERE a.user_id = $1 ORDER BY a.id DESC LIMIT 200)") != null);
     try testing.expect(std.mem.find(u8, Read.text, "WHERE a.user_id = u.id") != null);
+    try testing.expect(std.mem.find(u8, Read.text, "WHERE a.user_id = u.id AND a.email)") != null);
+    try testing.expect(std.mem.find(u8, Read.text, "WHEN NOT c.alerts THEN 1 ELSE 2 END::int2") != null);
 }
 
 fn testField(buffer: []u8, at: *usize, value: ?[]const u8) void {
@@ -270,13 +290,19 @@ fn testRow(buffer: []u8, fields: []const ?[]const u8) query.Row {
 
 test "notifications: rows decode with named errors" {
     var job: Job = undefined;
-    job.init(5, .read, 0, 0);
+    job.init(5, .read, 0, 0, 0);
     var buffer: [512]u8 = undefined;
-    var head = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 2), &int(i64, 2), null, null, null, null, null, null });
+    var unchosen = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 0), &int(i64, 2), &int(i64, 2), null, &int(i16, 2), null, null, null });
+    try testing.expectError(error.ValueInvalid, job.takeRow(&unchosen));
+    var far = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 2), &int(i64, 2), &int(i64, 2), null, &int(i16, 3), null, null, null });
+    try testing.expectError(error.ValueInvalid, job.takeRow(&far));
+    var head = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 2), &int(i64, 2), &int(i64, 2), null, &int(i16, 1), null, null, null });
     try job.takeRow(&head);
     try testing.expect(job.headed);
     try testing.expectEqual(@as(kinds.Set, 2), job.chosen);
-    var again = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 2), &int(i64, 2), null, null, null, null, null, null });
+    try testing.expectEqual(@as(kinds.Set, 2), job.emailed);
+    try testing.expectEqual(Reach.alerts_off, job.reach);
+    var again = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 2), &int(i64, 2), &int(i64, 0), null, &int(i16, 0), null, null, null });
     try testing.expectError(error.RowsTooMany, job.takeRow(&again));
     var alert = testRow(&buffer, &.{ &int(i16, 1), null, &int(i64, 9), null, null, &int(i64, 90000001), "Ann Bee", &int(i16, 1), &int(i16, 2), null, &int(i64, 1_800_000_000) });
     try job.takeRow(&alert);
@@ -291,9 +317,9 @@ test "notifications: rows decode with named errors" {
     try testing.expectError(error.ValueInvalid, job.takeRow(&bad_character));
     var bad_row = testRow(&buffer, &.{ &int(i16, 4), null, &int(i64, 9), null, null, null, null, null, null, null, null });
     try testing.expectError(error.ValueInvalid, job.takeRow(&bad_row));
-    var other = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 8), &int(i64, 2), null, null, null, null, null, null });
+    var other = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 8), &int(i64, 2), &int(i64, 0), null, &int(i16, 0), null, null, null });
     var fresh: Job = undefined;
-    fresh.init(5, .read, 0, 0);
+    fresh.init(5, .read, 0, 0, 0);
     try testing.expectError(error.KindUnknown, fresh.takeRow(&other));
 }
 

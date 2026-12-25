@@ -1102,6 +1102,7 @@ fn Serving(comptime IO: type) type {
         const Migrator = cc.pg.migrate.Migrator(&cc.pg.migrate.schema);
         const Sweep = cc.tokens.sweep.Sweep(IO);
         const Mail = cc.mail.Sender(IO, Outgoing);
+        const AlertMail = cc.alerts.mail_sweep.Sweep(IO);
         const AffiliationStore = cc.esi.affiliation_store.Store(Server.Storage);
         const Affiliations = cc.esi.affiliation_sweep.Sweep(AffiliationStore, Esi);
         const NamesStore = cc.esi.names_store.Store(Server.Storage);
@@ -1140,6 +1141,8 @@ fn Serving(comptime IO: type) type {
         /// The mail sweep, beside it, when the config turns email on (`mail_on`).
         mail: Mail,
         mail_on: bool,
+        /// The alert email sweep, beside it when email is on.
+        alert_mail: AlertMail,
         /// The ESI queue `Outbound` holds, which the login ticks.
         esi: *Esi,
         /// Each character's corporation and alliance, kept by the affiliation sweep, beside
@@ -1201,6 +1204,7 @@ fn Serving(comptime IO: type) type {
             self.mail_on = outbound.mail_buffers != null;
             if (outbound.mail_buffers) |buffers| {
                 self.mail = .init(&outbound.token_keys, &outbound.mail_settings, self.login.settings.origin, config.mail.daily_max, &outbound.outgoing, buffers, self.io.now());
+                self.alert_mail.init(&self.io, &outbound.token_keys, self.login.settings.origin, config.mail.daily_max, self.io.now());
             }
             self.esi = outbound.esi;
             self.login.attachEsi(outbound.esi);
@@ -1239,6 +1243,7 @@ fn Serving(comptime IO: type) type {
         fn storageJobs(self: *Self) cc.pg.driver.Jobs(IO) {
             assert(self.sweep.state != .running);
             assert(!self.mail_on or !self.mail.running);
+            assert(!self.mail_on or self.alert_mail.state == .idle);
             assert(self.affiliations.phase == .idle);
             assert(self.names.phase == .idle);
             assert(self.sde.phase == .idle);
@@ -1274,7 +1279,10 @@ fn Serving(comptime IO: type) type {
             const self: *Self = @ptrCast(@alignCast(context));
             assert(storage.io == &self.io);
             self.sweep.tick(storage, now);
-            if (self.mail_on) self.mail.tick(storage, now);
+            if (self.mail_on) {
+                self.mail.tick(storage, now);
+                self.alert_mail.tick(storage, now);
+            }
             // ESI's answers go back by their request's tag.
             var taken: u32 = 0;
             while (taken < cc.esi.queue.open_max) : (taken += 1) {
@@ -1309,7 +1317,7 @@ fn Serving(comptime IO: type) type {
                 done.tag == cc.esi.affiliation_store.job_tag or done.tag == cc.esi.names_store.job_tag or
                 done.tag == cc.esi.online_sweep.job_tag or cc.esi.character_reads_store.isJobTag(done.tag) or
                 done.tag == cc.esi.online_sweep.alerts_spec.job_tag or
-                done.tag == cc.sde.store.job_tag);
+                done.tag == cc.sde.store.job_tag or done.tag == cc.alerts.mail_sweep.job_tag);
             if (cc.esi.character_reads_store.isJobTag(done.tag)) {
                 const ended = self.reads_store.onDone(done);
                 self.reads.onStored(ended.slot, ended.result, now, self.login.unixNow(now));
@@ -1325,6 +1333,9 @@ fn Serving(comptime IO: type) type {
                 self.alerts.onClaimed(self.alerts_store.onDone(done), now, self.login.unixNow(now));
             } else if (done.tag == cc.sde.store.job_tag) {
                 self.sde.onStored(self.sde_store.onDone(done), now);
+            } else if (done.tag == cc.alerts.mail_sweep.job_tag) {
+                assert(self.mail_on);
+                self.alert_mail.onDone(done, now);
             } else {
                 assert(self.mail_on);
                 self.mail.onDone(done, now);
