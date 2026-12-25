@@ -820,7 +820,7 @@ test "decodeScopes, decodeFeatures: a token's scopes and a user's features read 
     // Features must all be the table's.
     std.mem.writeInt(i64, &field, 0b10, .big);
     try testing.expectEqual(@as(u64, 0b10), try decodeFeatures(&field));
-    std.mem.writeInt(i64, &field, 0b1000, .big);
+    std.mem.writeInt(i64, &field, 0b1_0000, .big);
     try testing.expectError(error.FeaturesInvalid, decodeFeatures(&field));
     try testing.expectError(error.FeaturesInvalid, decodeFeatures(null));
     try testing.expectEqual(@as(u64, 0), try decodeScopes(&zero));

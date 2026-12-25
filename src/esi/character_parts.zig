@@ -1,5 +1,6 @@
-//! A pilot's own characters (roadmap core 59): the five parts read with the character's
-//! token, when each part is due, and bounded parsers for ESI's answers.
+//! A pilot's own characters (roadmap core 59): the parts read with the character's
+//! token, when each part is due, and bounded parsers for ESI's answers. Last time in game
+//! (core 60) and inventory (core 71, src/esi/inventory.zig) are parts too.
 //!
 //! Job:
 //!   Name the five parts (skills, skill queue, location, ship, wallet), the route and the
@@ -52,6 +53,10 @@ pub const Part = enum(u8) {
     wallet,
     /// Last time in game: read once a day by the sweep, never for the pilot's own page.
     online,
+    /// Inventory: every page of the assets and blueprints and the names of ships and
+    /// containers, as one read (src/esi/inventory_walk.zig). Its route is the assets', whose
+    /// esi_reads row vouches for the whole read.
+    inventory,
 
     pub fn routeOf(part: Part) route.Route {
         return switch (part) {
@@ -61,6 +66,7 @@ pub const Part = enum(u8) {
             .ship => .ship,
             .wallet => .wallet,
             .online => .online,
+            .inventory => .assets,
         };
     }
 
@@ -69,6 +75,7 @@ pub const Part = enum(u8) {
         return switch (part) {
             .skills, .skillqueue, .location, .ship, .wallet => 1,
             .online => 2,
+            .inventory => 3,
         };
     }
 
@@ -81,16 +88,21 @@ pub const Part = enum(u8) {
             .ship => comptime scopes.bitOf("esi-location.read_ship_type.v1").?,
             .wallet => comptime scopes.bitOf("esi-wallet.read_character_wallet.v1").?,
             .online => comptime scopes.bitOf("esi-location.read_online.v1").?,
+            .inventory => comptime scopes.bitOf("esi-assets.read_assets.v1").? | scopes.bitOf("esi-characters.read_blueprints.v1").?,
         };
     }
 
     /// The fewest seconds between two reads.
     pub fn gap(part: Part) i64 {
-        return switch (part) {
+        const result: i64 = switch (part) {
             .location, .ship => constants.character_read_fast_gap_s,
             .skills, .skillqueue, .wallet => constants.character_read_slow_gap_s,
             .online => constants.character_online_gap_s,
+            .inventory => constants.inventory_read_gap_s,
         };
+        assert(result > 0);
+        assert(result >= constants.character_read_fast_gap_s);
+        return result;
     }
 };
 
@@ -119,11 +131,11 @@ pub const Stored = struct {
     refused: bool = false,
 };
 
-/// Whether the part is read at all: its feature ticked and the token's scope held.
+/// Whether the part is read at all: its feature ticked and every scope it needs held.
 pub fn wanted(part: Part, ticked: bool, held: scopes.Mask) bool {
     assert(held & ~scopes.known == 0);
-    assert(part.scope() & scopes.known != 0);
-    const result = ticked and (held & part.scope()) != 0;
+    assert(part.scope() & scopes.known == part.scope());
+    const result = ticked and (held & part.scope()) == part.scope();
     return result;
 }
 
@@ -604,6 +616,12 @@ test "character parts: each part's route, scope and gap" {
     try testing.expect(wanted(.wallet, true, scopes.known));
     try testing.expect(!wanted(.wallet, false, scopes.known));
     try testing.expect(!wanted(.wallet, true, scopes.known & ~Part.wallet.scope()));
+    // Inventory needs both its scopes: one alone reads nothing.
+    try testing.expect(wanted(.inventory, true, Part.inventory.scope()));
+    try testing.expect(!wanted(.inventory, true, scopes.bitOf("esi-assets.read_assets.v1").?));
+    try testing.expect(!wanted(.inventory, true, scopes.bitOf("esi-characters.read_blueprints.v1").?));
+    try testing.expectEqual(route.Route.assets, Part.inventory.routeOf());
+    try testing.expectEqual(@as(i64, 3_600), Part.inventory.gap());
 }
 
 test "character parts: due once Expires and the gap have passed, never when refused" {

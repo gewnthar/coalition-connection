@@ -26,6 +26,8 @@ const driver = @import("../pg/driver.zig");
 const token_store = @import("../tokens/store.zig");
 const store = @import("character_store.zig");
 const reads = @import("character_reads.zig");
+const inventory_store = @import("inventory_store.zig");
+const walk = @import("inventory_walk.zig");
 
 const slots_max = reads.running_max;
 
@@ -47,7 +49,7 @@ pub fn isJobTag(tag: u64) bool {
     return result;
 }
 
-pub const Error = query.Error || store.RowError || error{
+pub const Error = query.Error || store.RowError || inventory_store.RowError || error{
     /// A statement returned more than one row.
     RowsTooMany,
     /// Postgres refused the statement (its SQLSTATE in `sqlstate`).
@@ -62,6 +64,7 @@ const Exchange = struct {
     sqlstate: ?[5]u8 = null,
     lists: store.Lists = @splat(.{}),
     times: store.List = .{},
+    texts: inventory_store.Texts = .{},
 };
 
 /// Generic over `Storage`: the driver, or a test's stand-in with its `stopping` and
@@ -169,18 +172,48 @@ fn startQuery(exchange: *Exchange, writer: *wire.Writer) Error!query.Query {
         .online => |o| return query.startExtended(writer, store.StoreOnline, &store.onlineParameters(o.meta.character_id, o.meta.user_id, o.meta.etag, o.meta.expires, o.seen)),
         .unchanged => |u| return query.startExtended(writer, store.Unchanged, &store.unchangedParameters(u.character_id, u.part, u.expires)),
         .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.character_id, r.user_id, r.part)),
+        .inventory => |step| return startInventory(exchange, step, writer),
+    }
+}
+
+fn startInventory(exchange: *Exchange, step: walk.Job, writer: *wire.Writer) Error!query.Query {
+    assert(exchange.job.? == .inventory);
+    assert(exchange.rows == 0);
+    const texts = &exchange.texts;
+    switch (step) {
+        .begin => |b| return query.startExtended(writer, inventory_store.Begin, &inventory_store.beginParameters(b.character_id, b.user_id)),
+        .items => |i| return query.startExtended(writer, inventory_store.StoreItems, &inventory_store.itemsParameters(i.character_id, i.user_id, i.read, i.rows, texts)),
+        .blueprints => |b| return query.startExtended(writer, inventory_store.StoreBlueprints, &inventory_store.blueprintsParameters(b.character_id, b.user_id, b.read, b.rows, texts)),
+        .wanted => |w| return query.startExtended(writer, inventory_store.NamesWanted, &inventory_store.wantedParameters(w.character_id, w.read, w.after)),
+        .names => |n| return query.startExtended(writer, inventory_store.StoreNames, &inventory_store.namesParameters(n.character_id, n.user_id, n.read, n.rows, texts)),
+        .switch_read => |w| return query.startExtended(writer, inventory_store.Switch, &inventory_store.switchParameters(w.character_id, w.user_id, w.read, w.expires)),
+        .stop => |w| return query.startExtended(writer, inventory_store.Stop, &inventory_store.stopParameters(w.character_id, w.user_id, w.failure, w.expires)),
+        .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.character_id, r.user_id, .inventory)),
     }
 }
 
 fn takeRow(exchange: *Exchange, row: *query.Row) Error!void {
     assert(exchange.job != null);
-    if (exchange.rows == 1) return error.RowsTooMany;
+    const rows_max: u32 = switch (exchange.job.?) {
+        .inventory => |step| if (step == .wanted) inventory_store.wanted_max else 1,
+        else => 1,
+    };
+    if (exchange.rows == rows_max) return error.RowsTooMany;
     switch (exchange.job.?) {
         .plan => |plan| {
             assert(row.columns == store.Plan.column_types.len);
             var fields: [store.Plan.column_types.len]?[]const u8 = undefined;
             for (&fields) |*field| field.* = try row.field();
             try store.decodePlan(&fields, plan.out);
+        },
+        .inventory => |step| {
+            assert(row.columns == 1);
+            switch (step) {
+                .begin => |b| b.out.* = try inventory_store.decodePositive(try row.field()),
+                .wanted => |w| w.out[exchange.rows] = try inventory_store.decodePositive(try row.field()),
+                // Every other step returns the character's ID, which is all a row says.
+                else => {},
+            }
         },
         // Every other statement returns the character's ID, which is all a row says.
         else => assert(row.columns == 1),

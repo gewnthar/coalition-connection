@@ -729,7 +729,7 @@ test "link: a token that holds less never replaces a fuller one, and a grant is 
     try testing.expect(job.token_stored);
     try testing.expectEqual(@as(u32, 3), store.tokenRow(90000001).?.stores);
     try testing.expectEqual(@as(u32, 3), store.audits);
-    try testing.expectEqualStrings("character 90000001: My characters, Last time in game", job.grantDetail());
+    try testing.expectEqualStrings("character 90000001: My characters, Last time in game, Inventory", job.grantDetail());
 }
 
 test "link: a character another user holds stores no token" {

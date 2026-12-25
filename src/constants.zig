@@ -519,6 +519,32 @@ pub const online_sweep_jobs_max: u8 = 4;
 /// Reason: one indexed claim a minute is light and keeps a day's reads spread out.
 pub const online_sweep_interval_s: u32 = 60;
 
+/// Pages one inventory read may take, of a character's assets and of its blueprints each.
+/// Reason: ESI pages 1,000 rows, so 100,000 items a character; a bigger hoard is a named
+/// error the inventory page tells.
+pub const inventory_pages_max: u16 = 100;
+
+/// Rows one page of assets or blueprints may hold. Reason: ESI pages 1,000 rows.
+pub const inventory_page_rows_max: u32 = 1_000;
+
+/// Items one names request asks about. Reason: ESI takes 1,000, but 1,000 item IDs of
+/// 19 digits wouldn't fit `esi_request_size_max` beside the token; 500 do.
+pub const inventory_names_ids_max: u32 = 500;
+
+/// Longest location flag kept, in bytes. Reason: ESI's longest, such as
+/// SpecializedIndustrialShipHold, are under 32; a page of items at their longest must fit
+/// `postgres_send_size_max`.
+pub const inventory_flag_size_max: u32 = 40;
+
+/// Longest name a pilot gave a ship or container that is kept, in bytes. Reason: EVE caps
+/// names at some tens of characters; a longer one is left out, and a batch of names at
+/// their longest must fit `postgres_send_size_max`.
+pub const inventory_name_size_max: u32 = 192;
+
+/// Seconds between two inventory reads of a character, at the soonest. Reason: ESI caches
+/// assets and blueprints for an hour.
+pub const inventory_read_gap_s: u32 = 3_600;
+
 /// Highest page number a paged ESI request may name. Reason: bounds the query string;
 /// the reads that page stay well below it.
 pub const esi_pages_max: u16 = 512;
@@ -1612,6 +1638,8 @@ comptime {
     assert(character_read_fast_gap_s < character_read_slow_gap_s);
     assert(affiliation_sweep_interval_ns < affiliation_failure_wait_ns);
     assert(names_ids_max <= esi_affiliation_ids_max);
+    assert(inventory_names_ids_max <= esi_affiliation_ids_max and inventory_names_ids_max * 2 <= esi_affiliation_ids_max);
+    assert(inventory_pages_max <= esi_pages_max and inventory_read_gap_s > character_read_slow_gap_s);
     assert(names_retry_s < names_due_s);
     assert(names_sweep_interval_ns < names_failure_wait_ns);
     assert(names_requests_max >= 1 + 2 * std.math.log2_int_ceil(u32, names_ids_max));
