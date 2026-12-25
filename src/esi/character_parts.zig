@@ -88,7 +88,8 @@ pub const Part = enum(u8) {
             .ship => comptime scopes.bitOf("esi-location.read_ship_type.v1").?,
             .wallet => comptime scopes.bitOf("esi-wallet.read_character_wallet.v1").?,
             .online => comptime scopes.bitOf("esi-location.read_online.v1").?,
-            .inventory => comptime scopes.bitOf("esi-assets.read_assets.v1").? | scopes.bitOf("esi-characters.read_blueprints.v1").?,
+            .inventory => comptime scopes.bitOf("esi-assets.read_assets.v1").? | scopes.bitOf("esi-characters.read_blueprints.v1").? |
+                scopes.bitOf("esi-universe.read_structures.v1").?,
         };
     }
 
@@ -616,8 +617,10 @@ test "character parts: each part's route, scope and gap" {
     try testing.expect(wanted(.wallet, true, scopes.known));
     try testing.expect(!wanted(.wallet, false, scopes.known));
     try testing.expect(!wanted(.wallet, true, scopes.known & ~Part.wallet.scope()));
-    // Inventory needs both its scopes: one alone reads nothing.
+    // Inventory needs all three of its scopes: a token from before structures' names
+    // were read, with only the first two, reads nothing.
     try testing.expect(wanted(.inventory, true, Part.inventory.scope()));
+    try testing.expect(!wanted(.inventory, true, scopes.bitOf("esi-assets.read_assets.v1").? | scopes.bitOf("esi-characters.read_blueprints.v1").?));
     try testing.expect(!wanted(.inventory, true, scopes.bitOf("esi-assets.read_assets.v1").?));
     try testing.expect(!wanted(.inventory, true, scopes.bitOf("esi-characters.read_blueprints.v1").?));
     try testing.expectEqual(route.Route.assets, Part.inventory.routeOf());

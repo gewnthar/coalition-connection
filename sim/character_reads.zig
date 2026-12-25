@@ -26,7 +26,12 @@
 //! one to three pages (an asset version now and then has 101, too many), and a names
 //! answer for the items asked about; in a storm a page now and then can't be read. The model keeps every stored row under its read
 //! number, as migration 22 does, and the triggers delete them all when the character, its
-//! token or its tick of Inventory goes, also while a read runs.
+//! token or its tick of Inventory goes, also while a read runs. Each page also holds an item
+//! in a player structure, so a switch asks for the names of up to three structures
+//! (src/esi/structures_store.zig): ESI refuses a character a third of them with a 403, by
+//! a rule the model knows, and in a storm answers 503s, loses answers and now and then
+//! says the error limit is used up (420). The model keeps each answer for its character
+//! alone, as migration 26 does, and forgets them with its items.
 //!
 //! Checked as the run goes:
 //!   - every request is for a part its job's plan found ticked, granted and due, under
@@ -43,7 +48,14 @@
 //!   - the jobs' and the queue's own counts agree every tick;
 //!   - a read is switched to only when it holds every page of one version of the assets
 //!     and of the blueprints: nobody is ever shown half a set, or a mix of two; the shown
-//!     read stays whole, and no inventory row outlives the token or the tick.
+//!     read stays whole, and no inventory row outlives the token or the tick;
+//!   - the page's rows, made at the switch, belong to the shown read alone, each walked up
+//!     to the station or structure its item is finally in;
+//!   - a structure is asked about only with its character's own token, and only when the
+//!     model's own list of what is wanted holds it: one of the read's structures, not
+//!     answered lately for that character, and named for none of its person's other
+//!     characters; a name is kept only from an answer to that character, a refusal only
+//!     from a 403, and neither outlives the token or the tick.
 //!
 //! Each event folds into a trace hash, and the workload runs twice per seed: both runs
 //! must match, count for count.
@@ -83,14 +95,19 @@ const reply_ticks_max: u32 = 3;
 const store_ticks_max: u32 = 2;
 const lost_ticks: u32 = queue.live_deadline_ns / tick_ns + 5;
 const parts_count: u32 = parts.all.len;
-const all_scopes: u8 = scopes.known;
+const all_scopes: u16 = scopes.known;
 /// Last time in game's index among the parts.
 const online_part: u32 = @backingInt(parts.Part.online);
 /// Inventory's index among the parts: the last.
 const inventory_part: u32 = @backingInt(parts.Part.inventory);
 /// Rows of every read one character's model keeps at most: two reads of at most three
-/// pages of two items and three blueprints, three names and three places, with room.
+/// pages of three items, two blueprints, three names and nine page rows, with room.
 const inventory_rows_max: u32 = 56;
+/// The structure the items of a page `n` are in is this plus `n`.
+const structure_base: u64 = 1_035_466_617_940;
+/// Structures one character's model keeps answers for: one a page, three pages at most.
+const structures_kept_max: u32 = 4;
+const station_id: u64 = 60003760;
 /// A calm's claims are checked this long after it began. Reason: the pilots' reads end
 /// within `calm_check_ticks`, then a claim a minute takes up to four characters.
 const calm_online_ticks: u32 = calm_ticks - calm_settle_ticks - 1;
@@ -101,7 +118,7 @@ comptime {
     assert(id_base + characters_max <= parts.id_max);
     assert(characters_max % users_max == 0);
     assert(online_part == parts_count - 2 and inventory_part == parts_count - 1);
-    assert(scopes.known <= std.math.maxInt(u8));
+    assert(scopes.known <= std.math.maxInt(u16));
     assert(calm_check_ticks < calm_online_ticks);
 }
 
@@ -140,18 +157,26 @@ pub const Counts = struct {
     inventory_stopped: u64 = 0,
     inventory_names: u64 = 0,
     inventory_unticks: u64 = 0,
+    structures_asked: u64 = 0,
+    structures_named: u64 = 0,
+    structures_refused: u64 = 0,
+    error_limited: u64 = 0,
     trace: u64 = fnv_offset,
 };
 
 const Row = struct { read_at: i64, expires_at: i64, refused: bool, etag: u32 };
 
-/// A place is migration 23's: kept by the switch for each item that holds others, here
-/// each page's unpacked ship, which holds the page's other item, under the read switched to.
-const StoredKind = enum(u8) { item, blueprint, name, place };
+/// A row is migration 23's page row, made by the switch for each item of the read switched
+/// to, with the place the item is finally in.
+const StoredKind = enum(u8) { item, blueprint, name, row };
 /// One stored row of an inventory read. An item's ID says its version and page:
-/// version * 10,000 + page * 10 + k for items (k 0, an unpacked ship, or 1), and version *
-/// 10,000 + 5,000 + page for blueprints.
-const Stored = struct { read: u32, kind: StoredKind, item_id: u64 };
+/// version * 10,000 + page * 10 + k for items (k 0, an unpacked ship in a station; 1, in
+/// that ship; 2, in a structure), and version * 10,000 + 5,000 + page for blueprints. An
+/// item's `location` is where it is; a row's is its place.
+const Stored = struct { read: u32, kind: StoredKind, item_id: u64, location: u64 = 0 };
+
+/// Migration 26's answer about one structure for one character.
+const Kept = struct { id: u64, named: bool, asked_at: i64 };
 
 /// What migration 22 keeps for one character.
 const Inventory = struct {
@@ -159,6 +184,8 @@ const Inventory = struct {
     latest: u32 = 0,
     len: u32 = 0,
     rows: [inventory_rows_max]Stored = undefined,
+    structures_len: u32 = 0,
+    structures: [structures_kept_max]Kept = undefined,
 
     /// Deletes the rows of every read but `keep`.
     fn dropOthers(inv: *Inventory, keep: u32) void {
@@ -172,19 +199,40 @@ const Inventory = struct {
         inv.len = kept;
     }
 
-    /// The switch to `read` keeps a place for each unpacked ship of the read, which holds its
-    /// page's other item, as migration 23's statement does for each item that holds others.
-    fn addPlaces(inv: *Inventory, read: u32) void {
+    /// The switch to `read` makes a page row for each item of the read, walked up through
+    /// the items that hold it to the place it is finally in, as migration 23's statement
+    /// does, at most `place_steps_max` steps.
+    fn addRows(inv: *Inventory, read: u32) void {
         assert(read >= 1 and read == inv.shown);
         const len = inv.len;
         for (0..len) |at| {
             const row = inv.rows[at];
-            if (row.read != read or row.kind != .item or row.item_id % 10 != 0) continue;
+            if (row.read != read or row.kind != .item) continue;
             if (inv.len == inv.rows.len) break;
-            inv.rows[inv.len] = .{ .read = read, .kind = .place, .item_id = row.item_id };
+            var place = row.location;
+            var steps: u32 = 0;
+            while (steps < esi.inventory_store.place_steps_max) : (steps += 1) {
+                place = inv.locationOf(read, place) orelse break;
+            }
+            inv.rows[inv.len] = .{ .read = read, .kind = .row, .item_id = row.item_id, .location = place };
             inv.len += 1;
         }
         assert(inv.len >= len);
+    }
+
+    /// Where item `item_id` of `read` is, or null for an ID that is no item of it.
+    fn locationOf(inv: *const Inventory, read: u32, item_id: u64) ?u64 {
+        for (inv.rows[0..inv.len]) |row| {
+            if (row.read == read and row.kind == .item and row.item_id == item_id) return row.location;
+        }
+        return null;
+    }
+
+    fn keptOf(inv: *Inventory, id: u64) ?*Kept {
+        for (inv.structures[0..inv.structures_len]) |*k| {
+            if (k.id == id) return k;
+        }
+        return null;
     }
 
     fn has(inv: *const Inventory, read: u32, kind: StoredKind, item_id: u64) bool {
@@ -208,7 +256,7 @@ fn blueprintPages(version: u32) u32 {
 const Character = struct {
     linked: bool = true,
     token: bool = false,
-    scopes: u8 = 0,
+    scopes: u16 = 0,
     stamp: i64 = 0,
     revoked: bool = false,
     rows: [parts_count]?Row = @splat(null),
@@ -218,7 +266,15 @@ const Character = struct {
     version: [parts_count]u32 = @splat(1),
     blueprint_version: u32 = 1,
     inventory: Inventory = .{},
+    /// The structures the last `structures` statement gave: the only ones it may ask about.
+    wanted_len: u32 = 0,
+    wanted: [walk.structures_max]u64 = undefined,
 };
+
+/// Whether ESI lets character `id` dock at structure `structure`: the model's rule.
+fn docks(id: u32, structure: u64) bool {
+    return (id + structure) % 3 != 0;
+}
 
 /// What a job's plan found, kept by slot for the checks.
 const Snapshot = struct { character: u32 = 0, due: u8 = 0, live: bool = false };
@@ -440,6 +496,7 @@ const World = struct {
     /// A request reached ESI: checked against its character's last plan.
     fn onAsked(w: *World, bytes: []const u8) void {
         w.counts.asked += 1;
+        if (std.mem.startsWith(u8, bytes, "GET /universe/structures/")) return w.onStructureAsked(bytes);
         const id = std.fmt.parseInt(u32, between(bytes, "/characters/", "/"), 10) catch unreachable;
         const part = partOf(bytes);
         const index = id - id_base;
@@ -452,6 +509,22 @@ const World = struct {
         w.fold(id *% 31 +% part);
     }
 
+    /// A structure asked about: with a live plan's own token, and only one the last
+    /// `structures` statement gave that character.
+    fn onStructureAsked(w: *World, bytes: []const u8) void {
+        const id = std.fmt.parseInt(u32, between(bytes, "Bearer tok", "\r\n"), 10) catch unreachable;
+        const structure = std.fmt.parseInt(u64, between(bytes, "/universe/structures/", " "), 10) catch unreachable;
+        const index = id - id_base;
+        assert(index < characters_max);
+        assert(structure > structure_base);
+        w.counts.structures_asked += 1;
+        if (!w.snapshots[index].live) return w.fail("{d} asked about a structure with no plan", .{id});
+        if (w.snapshots[index].due & (@as(u8, 1) << @intCast(inventory_part)) == 0) w.fail("{d} asked about a structure without an inventory read", .{id});
+        const c = &w.characters[index];
+        if (std.mem.findScalar(u64, c.wanted[0..c.wanted_len], structure) == null) w.fail("{d} asked about structure {d}, not wanted", .{ id, structure });
+        w.fold(structure *% 7 +% id);
+    }
+
     /// A read switched to, or shown, must hold every page of one version of the assets and
     /// of the blueprints, and nothing else.
     fn checkWhole(w: *World, index: u32, read: u32) void {
@@ -461,7 +534,7 @@ const World = struct {
         var versions: [2]u64 = .{ 0, 0 };
         var mixed = false;
         for (inv.rows[0..inv.len]) |row| {
-            if (row.read != read or row.kind == .name or row.kind == .place) continue;
+            if (row.read != read or row.kind == .name or row.kind == .row) continue;
             const at: u32 = @backingInt(row.kind);
             const version = row.item_id / 10_000;
             if (versions[at] == 0) versions[at] = version;
@@ -469,7 +542,7 @@ const World = struct {
             counts[at] += 1;
         }
         const whole = !mixed and versions[0] >= 1 and versions[1] >= 1 and
-            counts[0] == 2 * assetPages(@intCast(versions[0])) and counts[1] == blueprintPages(@intCast(versions[1]));
+            counts[0] == 3 * assetPages(@intCast(versions[0])) and counts[1] == blueprintPages(@intCast(versions[1]));
         if (!whole) w.fail("{d}: read {d} shown with half a set or a mix of two", .{ id_base + index, read });
     }
 
@@ -484,10 +557,19 @@ const World = struct {
             const inv = &c.inventory;
             if (inv.latest > 0 and !w.guard(@intCast(index), inventory_part)) w.fail("{d}: inventory rows without token or tick", .{id_base + index});
             if (inv.shown > 0) w.checkWhole(@intCast(index), inv.shown);
-            // Places always belong to the read whose items they place, and only to the shown one.
+            // Page rows belong only to the shown read, each at its item's final place.
             for (inv.rows[0..inv.len]) |row| {
-                if (row.kind != .place) continue;
-                if (row.read != inv.shown or !inv.has(row.read, .item, row.item_id)) w.fail("{d}: a place of another read than its items", .{id_base + index});
+                if (row.kind != .row) continue;
+                if (row.read != inv.shown or !inv.has(row.read, .item, row.item_id)) w.fail("{d}: a page row of another read than its items", .{id_base + index});
+                const page = (row.item_id % 10_000) / 10;
+                const place = if (row.item_id % 10 == 2) structure_base + page else station_id;
+                if (row.location != place) w.fail("{d}: item {d} placed at {d}", .{ id_base + index, row.item_id, row.location });
+            }
+            // Structures' answers: only with the token and the tick, a name only where the
+            // character may dock.
+            if (inv.structures_len > 0 and !w.guard(@intCast(index), inventory_part)) w.fail("{d}: structures kept without token or tick", .{id_base + index});
+            for (inv.structures[0..inv.structures_len]) |k| {
+                if (k.named != docks(id_base + @as(u32, @intCast(index)), k.id)) w.fail("{d}: structure {d} kept against ESI's answer", .{ id_base + index, k.id });
             }
             // A due row only while the token and the tick are there.
             if (w.due_at[index] != null and !w.guard(@intCast(index), online_part)) w.fail("{d}: a due row without token or tick", .{id_base + index});
@@ -496,7 +578,7 @@ const World = struct {
 };
 
 /// Whether a token holding `held` grants every scope part `p` needs.
-fn grants(held: u8, p: usize) bool {
+fn grants(held: u16, p: usize) bool {
     const need = parts.all[p].scope();
     assert(need != 0);
     return held & need == need;
@@ -538,6 +620,7 @@ fn start(wl: *Workload) void {
     for (parts.all) |part| wl.q.limits.assumeNoBucket(part.routeOf());
     wl.q.limits.assumeNoBucket(.blueprints);
     wl.q.limits.assumeNoBucket(.asset_names);
+    wl.q.limits.assumeNoBucket(.structure);
     wl.jobs.init(&wl.store, &wl.refresher, &wl.q);
     wl.online_store = .{ .world = &wl.world };
     wl.sweep.init(&wl.online_store, &wl.jobs, wl.world.now());
@@ -604,10 +687,18 @@ fn inventoryReply(w: *World, index: u32, bytes: []const u8, out: []u8) u32 {
         // Now and then in a storm, a page that can't be read: the read stops, noted.
         if (w.phase == .storm and w.chance(3)) writer.writeAll("{\"item_id\":0}") catch unreachable;
         if (page <= pages and assets) {
-            // The page's unpacked ship, in a hangar, holds its other item.
-            for (0..2) |k| writer.print("{s}{{\"item_id\":{d},\"location_flag\":\"{s}\",\"location_id\":{d},\"is_singleton\":{},\"quantity\":1,\"type_id\":587}}", .{
-                if (k == 0) "" else ",",                    base + page * 10 + k, if (k == 0) "Hangar" else "Cargo",
-                if (k == 0) 60003760 else base + page * 10, k == 0,
+            // The page's unpacked ship, in a station's hangar, holds its second item; its
+            // third is in a structure's hangar.
+            for (0..3) |k| writer.print("{s}{{\"item_id\":{d},\"location_flag\":\"{s}\",\"location_id\":{d},\"is_singleton\":{},\"quantity\":1,\"type_id\":587}}", .{
+                if (k == 0) "" else ",",
+                base + page * 10 + k,
+                if (k == 1) "Cargo" else "Hangar",
+                switch (k) {
+                    0 => station_id,
+                    1 => base + page * 10,
+                    else => structure_base + page,
+                },
+                k == 0,
             }) catch unreachable;
         } else if (page <= pages) {
             writer.print("{{\"item_id\":{d},\"location_flag\":\"Hangar\",\"location_id\":60003760,\"runs\":-1,\"material_efficiency\":10,\"time_efficiency\":20,\"type_id\":691}}", .{base + 5_000 + page}) catch unreachable;
@@ -620,7 +711,30 @@ fn inventoryReply(w: *World, index: u32, bytes: []const u8, out: []u8) u32 {
     return @intCast(head.len + text.len);
 }
 
+/// ESI's answer about a structure: its name, or a 403 where the character may not dock; in
+/// a storm now and then the error limit used up.
+fn structureReply(w: *World, bytes: []const u8, out: []u8) u32 {
+    const id = std.fmt.parseInt(u32, between(bytes, "Bearer tok", "\r\n"), 10) catch unreachable;
+    const structure = std.fmt.parseInt(u64, between(bytes, "/universe/structures/", " "), 10) catch unreachable;
+    assert(id >= id_base and structure > structure_base);
+    if (w.phase == .storm and w.chance(5)) {
+        w.counts.error_limited += 1;
+        return @intCast((std.fmt.bufPrint(out, "HTTP/1.1 420 Error Limited\r\nX-ESI-Error-Limit-Remain: 0\r\nX-ESI-Error-Limit-Reset: 5\r\nContent-Length: 2\r\n\r\n{{}}", .{}) catch unreachable).len);
+    }
+    if (!docks(id, structure)) {
+        w.counts.answered_403 += 1;
+        return @intCast((std.fmt.bufPrint(out, "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{{}}", .{}) catch unreachable).len);
+    }
+    w.counts.answered_200 += 1;
+    var body: [128]u8 = undefined;
+    const text = std.fmt.bufPrint(&body, "{{\"name\":\"S{d}\",\"owner_id\":98000001,\"solar_system_id\":30000142,\"type_id\":35832}}", .{structure}) catch unreachable;
+    const head = std.fmt.bufPrint(out, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n", .{text.len}) catch unreachable;
+    @memcpy(out[head.len..][0..text.len], text);
+    return @intCast(head.len + text.len);
+}
+
 fn replyTo(w: *World, bytes: []const u8, out: []u8) u32 {
+    if (std.mem.startsWith(u8, bytes, "GET /universe/structures/")) return structureReply(w, bytes, out);
     const index = (std.fmt.parseInt(u32, between(bytes, "/characters/", "/"), 10) catch unreachable) - id_base;
     const part = partOf(bytes);
     if (part == inventory_part) return inventoryReply(w, index, bytes, out);
@@ -775,7 +889,8 @@ fn addRows(w: *World, index: u32, read: u32, kind: StoredKind, ids: anytype) voi
     for (ids) |*row| {
         if (inv.has(read, kind, row.item_id)) continue;
         if (inv.len == inventory_rows_max) return w.fail("{d}: more inventory rows than the model holds", .{id_base + index});
-        inv.rows[inv.len] = .{ .read = read, .kind = kind, .item_id = row.item_id };
+        const location: u64 = if (@hasField(@TypeOf(row.*), "location_id") and kind == .item) row.location_id else 0;
+        inv.rows[inv.len] = .{ .read = read, .kind = kind, .item_id = row.item_id, .location = location };
         inv.len += 1;
     }
 }
@@ -828,7 +943,7 @@ fn applyInventory(w: *World, job: walk.Job) u32 {
             w.checkWhole(index, @intCast(done.read));
             c.inventory.shown = @intCast(done.read);
             c.inventory.dropOthers(c.inventory.shown);
-            c.inventory.addPlaces(c.inventory.shown);
+            c.inventory.addRows(c.inventory.shown);
             c.rows[inventory_part] = .{ .read_at = w.wall(), .expires_at = done.expires, .refused = false, .etag = 0 };
             c.data[inventory_part] = true;
             w.counts.inventory_switched += 1;
@@ -843,7 +958,79 @@ fn applyInventory(w: *World, job: walk.Job) u32 {
             return 1;
         },
         .refused => |r| return applyRefused(w, r.character_id, r.user_id, inventory_part),
+        .structures => |q| {
+            const c = &w.characters[q.character_id - id_base];
+            const count = wantedStructures(w, q.character_id - id_base, @intCast(q.read), q.out);
+            @memcpy(c.wanted[0..count], q.out[0..count]);
+            c.wanted_len = count;
+            return count;
+        },
+        .structure => |k| {
+            // The name and system kept must be ESI's answer about this very structure.
+            if (k.name.len > 0) {
+                var expected: [32]u8 = undefined;
+                const name = std.fmt.bufPrint(&expected, "S{d}", .{k.structure_id}) catch unreachable;
+                if (!std.mem.eql(u8, name, k.name) or k.system_id != 30000142) w.fail("{d}: structure {d} kept with another's answer", .{ k.character_id, k.structure_id });
+            }
+            return keepStructure(w, k.character_id - id_base, k.user_id, k.structure_id, k.name.len > 0);
+        },
     }
+}
+
+/// The structures the items of `read` are in, in order, at most a batch: none this
+/// character was answered about lately, none another of its person's characters has a
+/// name for, by migration 26's rules.
+fn wantedStructures(w: *World, index: u32, read: u32, out: *[walk.structures_max]u64) u32 {
+    const inv = &w.characters[index].inventory;
+    var count: u32 = 0;
+    var last: u64 = 0;
+    while (count < walk.structures_max) : (count += 1) {
+        var best: ?u64 = null;
+        for (inv.rows[0..inv.len]) |row| {
+            if (row.read != read or row.kind != .row or row.location <= structure_base or row.location <= last) continue;
+            if (best != null and row.location >= best.?) continue;
+            if (structureSkipped(w, index, row.location)) continue;
+            best = row.location;
+        }
+        out[count] = best orelse break;
+        last = out[count];
+    }
+    assert(count <= walk.structures_max);
+    return count;
+}
+
+fn structureSkipped(w: *World, index: u32, structure: u64) bool {
+    assert(index < characters_max);
+    if (w.characters[index].inventory.keptOf(structure)) |k| {
+        const kept_s: i64 = if (k.named) esi.structures_store.name_kept_s else esi.structures_store.refusal_kept_s;
+        if (k.asked_at > w.wall() - kept_s) return true;
+    }
+    for (&w.characters, 0..) |*other, at| {
+        if (at == index or !other.linked or World.userOf(@intCast(at)) != World.userOf(index)) continue;
+        const k = other.inventory.keptOf(structure) orelse continue;
+        if (k.named) return true;
+    }
+    return false;
+}
+
+/// Keeps one structure's answer for the character, under the inventory guard.
+fn keepStructure(w: *World, index: u32, user: u64, structure: u64, named: bool) u32 {
+    assert(index < characters_max);
+    assert(structure > structure_base and structure <= structure_base + 3);
+    if (!inventoryGuard(w, index, user)) return 0;
+    const inv = &w.characters[index].inventory;
+    if (named) w.counts.structures_named += 1 else w.counts.structures_refused += 1;
+    if (inv.keptOf(structure)) |k| {
+        k.* = .{ .id = structure, .named = named, .asked_at = w.wall() };
+        return 1;
+    }
+    if (inv.structures_len == structures_kept_max) {
+        w.fail("{d}: more structures than the model holds", .{id_base + index});
+        return 1;
+    }
+    inv.structures[inv.structures_len] = .{ .id = structure, .named = named, .asked_at = w.wall() };
+    inv.structures_len += 1;
+    return 1;
 }
 
 fn finishJobs(wl: *Workload) void {
@@ -922,7 +1109,7 @@ fn worldEvents(wl: *Workload) void {
 /// A login stores a token: a new row, or one that replaces a row whose scopes it covers.
 fn grant(w: *World, index: u32) void {
     const c = &w.characters[index];
-    const held: u8 = if (w.chance(70)) all_scopes else @intCast(1 + w.draw(all_scopes));
+    const held: u16 = if (w.chance(70)) all_scopes else @intCast(1 + w.draw(all_scopes));
     if (c.token and c.scopes & held != c.scopes) return;
     w.counts.grants += 1;
     if (held != all_scopes) w.counts.partial_grants += 1;

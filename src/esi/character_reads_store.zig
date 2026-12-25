@@ -27,6 +27,7 @@ const token_store = @import("../tokens/store.zig");
 const store = @import("character_store.zig");
 const reads = @import("character_reads.zig");
 const inventory_store = @import("inventory_store.zig");
+const structures_store = @import("structures_store.zig");
 const walk = @import("inventory_walk.zig");
 
 const slots_max = reads.running_max;
@@ -189,13 +190,19 @@ fn startInventory(exchange: *Exchange, step: walk.Job, writer: *wire.Writer) Err
         .switch_read => |w| return query.startExtended(writer, inventory_store.Switch, &inventory_store.switchParameters(w.character_id, w.user_id, w.read, w.expires)),
         .stop => |w| return query.startExtended(writer, inventory_store.Stop, &inventory_store.stopParameters(w.character_id, w.user_id, w.read, w.failure, w.expires)),
         .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.character_id, r.user_id, .inventory)),
+        .structures => |w| return query.startExtended(writer, structures_store.Wanted, &structures_store.wantedParameters(w.character_id, w.read)),
+        .structure => |k| return query.startExtended(writer, structures_store.Keep, &structures_store.keepParameters(k.character_id, k.user_id, k.structure_id, k.name, k.system_id)),
     }
 }
 
 fn takeRow(exchange: *Exchange, row: *query.Row) Error!void {
     assert(exchange.job != null);
     const rows_max: u32 = switch (exchange.job.?) {
-        .inventory => |step| if (step == .wanted) inventory_store.wanted_max else 1,
+        .inventory => |step| switch (step) {
+            .wanted => inventory_store.wanted_max,
+            .structures => structures_store.per_read_max,
+            else => 1,
+        },
         else => 1,
     };
     if (exchange.rows == rows_max) return error.RowsTooMany;
@@ -211,6 +218,7 @@ fn takeRow(exchange: *Exchange, row: *query.Row) Error!void {
             switch (step) {
                 .begin => |b| b.out.* = try inventory_store.decodePositive(try row.field()),
                 .wanted => |w| w.out[exchange.rows] = try inventory_store.decodePositive(try row.field()),
+                .structures => |w| w.out[exchange.rows] = try structures_store.decodeId(try row.field()),
                 // Every other step returns the character's ID, which is all a row says.
                 else => {},
             }

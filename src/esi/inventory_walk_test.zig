@@ -82,6 +82,10 @@ test "inventory walk: assets, blueprints, names and the switch, in order, under 
     try testing.expectEqual(@as(i64, 3), action.store.switch_read.read);
     try testing.expectEqual(expires_s, action.store.switch_read.expires);
     walk.onStored(1);
+    // Then the structures to name, under the same read: none here.
+    action = walk.next(wall);
+    try testing.expectEqual(@as(i64, 3), action.store.structures.read);
+    walk.onStored(0);
     try testing.expect(!walk.running());
     try testing.expectEqual(walk_mod.Result.switched, walk.result);
 }
@@ -213,4 +217,139 @@ test "inventory walk: an ask the queue refuses ends a page read, but only skips 
     _ = walk.next(wall).store.wanted;
     walk.onStored(0);
     try testing.expect(walk.next(wall).store == .switch_read);
+}
+
+/// A read whole and switched to, at the structures to name.
+fn switched(walk: *Walk) !void {
+    try begun(walk);
+    const empty = page(200, "[]", "1", lm);
+    try answerPage(walk, .assets, 1, &empty);
+    _ = walk.next(wall).store.items;
+    walk.onStored(1);
+    try answerPage(walk, .blueprints, 1, &empty);
+    _ = walk.next(wall).store.blueprints;
+    walk.onStored(1);
+    _ = walk.next(wall).store.wanted;
+    walk.onStored(0);
+    _ = walk.next(wall).store.switch_read;
+    walk.onStored(1);
+}
+
+/// Gives the walk's structures step `ids`.
+fn structures(walk: *Walk, ids: []const u64) void {
+    const action = walk.next(wall);
+    @memcpy(action.store.structures.out[0..ids.len], ids);
+    walk.onStored(@intCast(ids.len));
+}
+
+const named_structure = "{\"name\":\"Fort\",\"owner_id\":1,\"solar_system_id\":30000142,\"type_id\":35832}";
+
+test "inventory walk: structures are asked one at a time in the background lane, a 403 kept as a refusal" {
+    var walk: Walk = .{};
+    try switched(&walk);
+    structures(&walk, &.{ 1035466617946, 1035466617947, 1035466617948 });
+    var action = walk.next(wall);
+    try testing.expectEqual(@import("route.zig").Route.structure, action.ask.route);
+    try testing.expectEqual(@import("limits.zig").Lane.background, action.ask.lane);
+    try testing.expectEqual(@as(u64, 1035466617946), action.ask.structure);
+    const ok: answer.Response = .{ .status = 200, .body = named_structure, .headers = .{} };
+    walk.onAnswer(&ok, wall);
+    action = walk.next(wall);
+    try testing.expectEqualStrings("Fort", action.store.structure.name);
+    try testing.expectEqual(@as(u32, 30000142), action.store.structure.system_id);
+    try testing.expectEqual(@as(u64, 1035466617946), action.store.structure.structure_id);
+    walk.onStored(1);
+    action = walk.next(wall);
+    try testing.expectEqual(@as(u64, 1035466617947), action.ask.structure);
+    const refused: answer.Response = .{ .status = 403, .body = "{\"error\":\"Forbidden\"}", .headers = .{} };
+    walk.onAnswer(&refused, wall);
+    action = walk.next(wall);
+    try testing.expectEqualStrings("", action.store.structure.name);
+    try testing.expectEqual(@as(u32, 0), action.store.structure.system_id);
+    walk.onStored(1);
+    // An answer that can't be read skips that one; the last one done ends the read.
+    action = walk.next(wall);
+    try testing.expectEqual(@as(u64, 1035466617948), action.ask.structure);
+    const bad: answer.Response = .{ .status = 200, .body = "{\"name\":\"\"}", .headers = .{} };
+    walk.onAnswer(&bad, wall);
+    try testing.expect(!walk.running());
+    try testing.expectEqual(walk_mod.Result.switched, walk.result);
+}
+
+test "inventory walk: any other failure of a structure leaves the rest for the next read" {
+    var walk: Walk = .{};
+    const failures = [_]u16{ 401, 420, 429, 500, 503 };
+    for (failures) |status| {
+        try switched(&walk);
+        structures(&walk, &.{ 5, 6 });
+        _ = walk.next(wall).ask;
+        const failed: answer.Response = .{ .status = status, .body = "", .headers = .{} };
+        walk.onAnswer(&failed, wall);
+        try testing.expect(!walk.running());
+        try testing.expectEqual(walk_mod.Result.switched, walk.result);
+    }
+    try switched(&walk);
+    structures(&walk, &.{ 5, 6 });
+    _ = walk.next(wall).ask;
+    walk.onAnswer(error.DeadlinePassed, wall);
+    try testing.expectEqual(walk_mod.Result.switched, walk.result);
+    try switched(&walk);
+    structures(&walk, &.{ 5, 6 });
+    _ = walk.next(wall).ask;
+    walk.onRefusedAsk();
+    try testing.expectEqual(walk_mod.Result.switched, walk.result);
+}
+
+test "inventory walk: a 404 skips that structure alone, so the next is still asked" {
+    var walk: Walk = .{};
+    try switched(&walk);
+    structures(&walk, &.{ 5, 6 });
+    _ = walk.next(wall).ask;
+    const gone: answer.Response = .{ .status = 404, .body = "", .headers = .{} };
+    walk.onAnswer(&gone, wall);
+    const action = walk.next(wall);
+    try testing.expectEqual(@as(u64, 6), action.ask.structure);
+    walk.onAnswer(&gone, wall);
+    try testing.expect(!walk.running());
+    try testing.expectEqual(walk_mod.Result.switched, walk.result);
+}
+
+test "inventory walk: after the switch a failed store leaves the read switched, one that finds nothing is gone" {
+    var walk: Walk = .{};
+    try switched(&walk);
+    _ = walk.next(wall).store.structures;
+    walk.onStored(null);
+    try testing.expectEqual(walk_mod.Result.switched, walk.result);
+    try switched(&walk);
+    structures(&walk, &.{5});
+    _ = walk.next(wall).ask;
+    const refused: answer.Response = .{ .status = 403, .body = "", .headers = .{} };
+    walk.onAnswer(&refused, wall);
+    _ = walk.next(wall).store.structure;
+    walk.onStored(0);
+    try testing.expectEqual(walk_mod.Result.gone, walk.result);
+    try switched(&walk);
+    structures(&walk, &.{5});
+    _ = walk.next(wall).ask;
+    walk.onAnswer(&refused, wall);
+    _ = walk.next(wall).store.structure;
+    walk.onStored(null);
+    try testing.expectEqual(walk_mod.Result.switched, walk.result);
+}
+
+test "inventory walk: structures out of order or past the batch came from a bad row: none is asked" {
+    var walk: Walk = .{};
+    try switched(&walk);
+    structures(&walk, &.{ 6, 5 });
+    try testing.expectEqual(walk_mod.Result.switched, walk.result);
+    try switched(&walk);
+    structures(&walk, &.{ 5, 5 });
+    try testing.expectEqual(walk_mod.Result.switched, walk.result);
+    try switched(&walk);
+    _ = walk.next(wall).store.structures;
+    walk.onStored(walk_mod.structures_max + 1);
+    try testing.expectEqual(walk_mod.Result.switched, walk.result);
+    try switched(&walk);
+    structures(&walk, &.{ 5, @as(u64, 1) << 63 });
+    try testing.expectEqual(walk_mod.Result.switched, walk.result);
 }

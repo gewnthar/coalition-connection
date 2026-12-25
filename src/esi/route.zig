@@ -3,9 +3,11 @@
 //! A path is built only from the table and checked numbers, so no input can name another
 //! path or add a header: a subject ID is 1 to 2^31 - 1 (ESI's IDs are 32-bit signed), a
 //! page is 1 to `esi_pages_max`, an access token holds only base64url characters and
-//! dots. ESI dropped most static-data /universe routes at compatibility date 2026-11-19;
-//! POST /universe/names, which turns up to 1,000 IDs into names, is the one kept here. Paths are written as ESI's current published spec writes them, with
-//! no slash at the end.
+//! dots, and a structure ID is 1 to 2^63 - 1. ESI dropped most static-data /universe routes
+//! at compatibility date 2026-11-19; POST /universe/names, which turns up to 1,000 IDs into
+//! names, is kept here, and GET /universe/structures/{structure_id}, which tells a character
+//! that may dock there a player structure's name. Paths are written as ESI's current
+//! published spec writes them, with no slash at the end.
 //!
 //! Limits (src/constants.zig):
 //!   esi_request_size_max, esi_access_token_size_max, esi_affiliation_ids_max,
@@ -29,8 +31,9 @@ pub const item_id_max: u64 = std.math.maxInt(i64);
 
 pub const Method = enum(u8) { get, post };
 
-/// What a route's path names.
-pub const Subject = enum(u8) { none, character };
+/// What a route's path names: nothing, the character (`Params.subject`), or a structure
+/// (`Params.structure`), read with the token of character `Params.subject`.
+pub const Subject = enum(u8) { none, character, structure };
 
 pub const Info = struct {
     method: Method,
@@ -62,6 +65,9 @@ pub const Route = enum(u8) {
     assets,
     blueprints,
     asset_names,
+    /// GET /universe/structures/{structure_id}: a player structure's name and system, for
+    /// a character with docking access (esi-universe.read_structures.v1); a 403 otherwise.
+    structure,
 
     pub fn info(route: Route) Info {
         return switch (route) {
@@ -77,6 +83,7 @@ pub const Route = enum(u8) {
             .assets => character("/assets", true),
             .blueprints => character("/blueprints", true),
             .asset_names => .{ .method = .post, .before = "/characters/", .after = "/assets/names", .subject = .character, .token = true, .paged = false, .body = true, .items = true },
+            .structure => .{ .method = .get, .before = "/universe/structures/", .after = "", .subject = .structure, .token = true, .paged = false, .body = false },
         };
     }
 };
@@ -92,7 +99,7 @@ pub const ParamError = error{
     TokenUnexpected,
     /// The token is empty, too long, or holds a character a JWT never does.
     TokenInvalid,
-    /// The subject's ID is out of range, or given to a route without one.
+    /// The subject's or structure's ID is out of range, or given to a route without one.
     SubjectInvalid,
     /// The page is out of range, or given to a route that isn't paged.
     PageInvalid,
@@ -108,6 +115,8 @@ pub const ParamError = error{
 pub const Params = struct {
     route: Route,
     subject: u32 = 0,
+    /// The structure a `.structure` route's path names.
+    structure: u64 = 0,
     page: u16 = 0,
     ids: []const u32 = &.{},
     /// Item IDs, for a route whose body holds them.
@@ -130,6 +139,7 @@ pub fn check(params: Params) ParamError!void {
     } else if (row.token) return error.TokenMissing;
     const wants_subject = row.subject != .none;
     if (wants_subject != (params.subject != 0) or params.subject > id_max) return error.SubjectInvalid;
+    if ((row.subject == .structure) != (params.structure != 0) or params.structure > item_id_max) return error.SubjectInvalid;
     if (row.paged != (params.page != 0) or params.page > pages_max) return error.PageInvalid;
     if ((row.body and !row.items) != (params.ids.len != 0) or params.ids.len > ids_max) return error.IdsInvalid;
     if ((row.body and row.items) != (params.items.len != 0) or params.items.len > items_max) return error.IdsInvalid;
@@ -187,7 +197,7 @@ const worst_case: u32 = blk: {
     var longest_path: u32 = 0;
     for (std.enums.values(Route)) |route| {
         const row = route.info();
-        const path = row.before.len + row.after.len + id_digits_max + page_prefix.len + 5;
+        const path = row.before.len + row.after.len + item_digits_max + page_prefix.len + 5;
         longest_path = @max(longest_path, path);
     }
     const line = "POST ".len + longest_path + " HTTP/1.1\r\n".len;
@@ -210,7 +220,11 @@ pub fn write(buffer: *[request_size_max]u8, params: Params) u32 {
     var w: Writer = .{ .buffer = buffer };
     w.text(if (row.method == .post) "POST " else "GET ");
     w.text(row.before);
-    if (row.subject != .none) w.number(params.subject);
+    switch (row.subject) {
+        .none => {},
+        .character => w.number(params.subject),
+        .structure => w.number(params.structure),
+    }
     w.text(row.after);
     if (row.paged) {
         w.text(page_prefix);
@@ -308,6 +322,11 @@ fn expectWrite(params: Params, expected: []const u8) !void {
 test "route: no path ends in a slash" {
     for (std.enums.values(Route)) |r| {
         const row = r.info();
+        // A structure's ID ends its path.
+        if (row.subject == .structure) {
+            try testing.expectEqualStrings("", row.after);
+            continue;
+        }
         const tail = if (row.after.len > 0) row.after else row.before;
         try testing.expect(tail[tail.len - 1] != '/');
         try testing.expect(row.before[0] == '/');
@@ -330,6 +349,19 @@ test "route: assets and blueprints page, and names go as item IDs in a body" {
     const too_many: [items_max + 1]u64 = @splat(1);
     try testing.expectError(error.IdsInvalid, check(.{ .route = .asset_names, .subject = 7, .items = &too_many, .token = "t" }));
     try testing.expectError(error.PageInvalid, check(.{ .route = .assets, .subject = 7, .token = "t" }));
+}
+
+test "route: a structure's path names it, with the character's token" {
+    try expectWrite(.{ .route = .structure, .subject = 7, .structure = 1035466617946, .token = "t" }, "GET /universe/structures/1035466617946 HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    try expectWrite(.{ .route = .structure, .subject = id_max, .structure = item_id_max, .token = "t" }, "GET /universe/structures/9223372036854775807 HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .structure, .subject = 7, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .structure, .subject = 7, .structure = item_id_max + 1, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .structure, .structure = 5, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .skills, .subject = 7, .structure = 5, .token = "t" }));
+    try testing.expectError(error.TokenMissing, check(.{ .route = .structure, .subject = 7, .structure = 5 }));
+    try testing.expectError(error.PageInvalid, check(.{ .route = .structure, .subject = 7, .structure = 5, .page = 1, .token = "t" }));
 }
 
 test "route: a full body of the longest item IDs fits beside the longest token" {

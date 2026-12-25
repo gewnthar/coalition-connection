@@ -67,7 +67,8 @@ const ship_category: u32 = 6;
 const container_groups = "12, 340, 448, 649";
 
 comptime {
-    assert(scope_mask == (scopes.bitOf("esi-assets.read_assets.v1").? | scopes.bitOf("esi-characters.read_blueprints.v1").?));
+    assert(scope_mask == (scopes.bitOf("esi-assets.read_assets.v1").? | scopes.bitOf("esi-characters.read_blueprints.v1").? |
+        scopes.bitOf("esi-universe.read_structures.v1").?));
     assert(route_number == 9 and @backingInt(route.Route.wallet_journal) == 6);
 }
 
@@ -274,7 +275,7 @@ pub const places_sql = std.fmt.comptimePrint(
 /// The lock every store takes first, as src/esi/character_store.zig's: the character's
 /// token and its person's tick, while the character is person $2's and its token holds
 /// both scopes.
-const guard = std.fmt.comptimePrint("WITH ok AS (SELECT t.character_id FROM esi_tokens t JOIN characters c ON c.character_id = t.character_id " ++
+pub const guard = std.fmt.comptimePrint("WITH ok AS (SELECT t.character_id FROM esi_tokens t JOIN characters c ON c.character_id = t.character_id " ++
     "JOIN user_features f ON f.user_id = c.user_id AND f.feature = {d} WHERE t.character_id = $1 AND c.user_id = $2 " ++
     "AND t.scopes & {d} = {d} FOR SHARE OF t, f), ", .{ feature_id, scope_mask, scope_mask });
 
@@ -285,7 +286,7 @@ const current = "cur AS (SELECT i.character_id FROM character_inventory i JOIN o
 /// Deletes the rows of every read but `keep` for the characters `from` selects.
 fn dropOthers(comptime from: []const u8, comptime keep: []const u8) []const u8 {
     var text: []const u8 = "";
-    for (.{ "character_items", "character_blueprints", "character_item_names", "character_item_places", "character_item_rows" }, 0..) |table, index| {
+    for (.{ "character_items", "character_blueprints", "character_item_names", "character_item_rows" }, 0..) |table, index| {
         text = text ++ std.fmt.comptimePrint("{s}d{d} AS (DELETE FROM {s} d USING {s} x WHERE d.character_id = x.character_id AND d.read <> {s})", .{ if (index == 0) "" else ", ", index, table, from, keep });
     }
     return text;
@@ -383,7 +384,7 @@ const fill_source = "src AS (SELECT it.item_id, it.type_id, it.location_id, it.f
 
 /// The places of the items that hold others, walked up from each of them alone, at most
 /// one step past `place_steps_max`: the walk's last step is the place, unless it went that
-/// far.
+/// far. Only the page's rows keep them (migration 26 dropped the table that kept each).
 const fill_places = "held AS (SELECT h.*, n.name FROM (SELECT DISTINCT location_id FROM src) l CROSS JOIN " ++
     lookup("character_items", "i.item_id, i.type_id, i.location_id, i.flag", "l.location_id") ++ " h LEFT JOIN " ++
     lookup("character_item_names", "i.name", "l.location_id") ++ " n ON true), " ++
@@ -392,9 +393,7 @@ const fill_places = "held AS (SELECT h.*, n.name FROM (SELECT DISTINCT location_
     lookup("character_items", "i.location_id, i.flag", "w.at") ++ std.fmt.comptimePrint(" p WHERE w.steps <= {[steps]d}), " ++
     "ends AS (SELECT DISTINCT ON (w.item) w.item, w.type, w.name, CASE WHEN w.steps <= {[steps]d} THEN w.at END AS place_id, " ++
     "CASE WHEN w.steps <= {[steps]d} THEN w.flag END AS flag, CASE WHEN w.steps <= {[steps]d} THEN w.steps END AS steps " ++
-    "FROM walk w ORDER BY w.item, w.steps DESC), " ++
-    "placed AS (INSERT INTO character_item_places (character_id, read, item_id, place_id, flag, steps) " ++
-    "SELECT $1, $3, item, place_id, flag, steps FROM ends ON CONFLICT (character_id, read, item_id) DO NOTHING), ", .{ .steps = place_steps_max });
+    "FROM walk w ORDER BY w.item, w.steps DESC), ", .{ .steps = place_steps_max });
 
 /// The read's rows for the page: the source's, each with its holder's type, name and place
 /// when an item holds it, grouped, with names. A holder reaches the rows it holds through a
@@ -419,7 +418,7 @@ const fill_rows = "mixed AS (SELECT s.*, NULL::int4 AS h_type, NULL::text AS h_n
     "ON CONFLICT (character_id, read, first_id) DO NOTHING), ";
 
 /// The last statement of a whole read $3: it is shown from now, every other read's rows
-/// go, the places of its items that hold others are filled in, and its Expires is $4.
+/// go, its rows for the page are filled in, and its Expires is $4.
 pub const Switch = query.Statement(
     "WITH RECURSIVE " ++ guard["WITH ".len..] ++ "cur AS (UPDATE character_inventory i SET shown = $3, shown_at = now(), failure = NULL FROM ok " ++
         "WHERE i.character_id = ok.character_id AND i.latest = $3 RETURNING i.character_id), " ++
@@ -483,21 +482,21 @@ pub const Texts = struct {
     }
 };
 
-fn userValue(user_id: u64) query.Value {
+pub fn userValue(user_id: u64) query.Value {
     assert(user_id > 0 and user_id <= std.math.maxInt(i64));
     const value: query.Value = .{ .int8 = @intCast(user_id) };
     assert(value.int8 > 0);
     return value;
 }
 
-fn characterValue(character_id: u32) query.Value {
+pub fn characterValue(character_id: u32) query.Value {
     assert(character_id >= 1 and character_id <= route.id_max);
     const value: query.Value = .{ .int8 = character_id };
     assert(value.int8 >= 1);
     return value;
 }
 
-fn readValue(read: i64) query.Value {
+pub fn readValue(read: i64) query.Value {
     assert(read >= 1);
     const value: query.Value = .{ .int8 = read };
     assert(value.int8 == read);
@@ -620,10 +619,10 @@ fn contains(text: []const u8, part: []const u8) bool {
     return std.mem.find(u8, text, part) != null;
 }
 
-test "inventory store: every store is guarded on both scopes and the tick, and on the latest read" {
+test "inventory store: every store is guarded on every scope and the tick, and on the latest read" {
     inline for (.{ StoreItems, StoreBlueprints, StoreNames }) |Statement| {
         try testing.expect(std.mem.startsWith(u8, Statement.text, guard));
-        try testing.expect(contains(Statement.text, "AND t.scopes & 192 = 192 FOR SHARE OF t, f"));
+        try testing.expect(contains(Statement.text, "AND t.scopes & 448 = 448 FOR SHARE OF t, f"));
         try testing.expect(contains(Statement.text, "f.feature = 3"));
         try testing.expect(contains(Statement.text, "WHERE i.latest = $3"));
         try testing.expect(contains(Statement.text, "ON CONFLICT (character_id, read, item_id) DO NOTHING"));
@@ -634,8 +633,10 @@ test "inventory store: every store is guarded on both scopes and the tick, and o
     // Every other row of the read is found through its key, one at a time (`lookup`).
     try testing.expectEqual(@as(usize, 6), std.mem.count(u8, Switch.text, "i.character_id = $1 AND i.read = $3 AND i.item_id = "));
     try testing.expectEqual(@as(usize, 6), std.mem.count(u8, Switch.text, " LIMIT 1) "));
-    try testing.expect(contains(Switch.text, "DELETE FROM character_item_places d USING cur x"));
-    try testing.expect(contains(Begin.text, "DELETE FROM character_item_places d USING began x"));
+    try testing.expect(contains(Switch.text, "DELETE FROM character_item_rows d USING cur x"));
+    try testing.expect(contains(Begin.text, "DELETE FROM character_item_rows d USING began x"));
+    // Migration 26 dropped the places' table: nothing writes it any more.
+    try testing.expect(!contains(Switch.text, "character_item_places") and !contains(Begin.text, "character_item_places"));
     try testing.expect(contains(Switch.text, "AND i.latest = $3 RETURNING"));
     try testing.expect(contains(Switch.text, "d.read <> $3"));
     try testing.expect(contains(Begin.text, "d.read <> x.shown"));

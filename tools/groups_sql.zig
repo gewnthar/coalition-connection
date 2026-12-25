@@ -39,6 +39,8 @@ pub fn main() void {
         .{ "inventory_blueprints", inventory_store.StoreBlueprints },
         .{ "inventory_names", inventory_store.StoreNames },
         .{ "inventory_switch", inventory_store.Switch },
+        .{ "structures_wanted", app.esi.structures_store.Wanted },
+        .{ "structures_keep", app.esi.structures_store.Keep },
         .{ "inventory_who", inventory.WhoList },
         .{ "inventory_rows", inventory.Rows },
         .{ "alerts_claim", watch.Claim },

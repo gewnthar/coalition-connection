@@ -51,6 +51,7 @@ pub const online = @import("online.zig");
 pub const inventory = @import("inventory.zig");
 pub const inventory_store = @import("inventory_store.zig");
 pub const inventory_walk = @import("inventory_walk.zig");
+pub const structures_store = @import("structures_store.zig");
 pub const online_sweep = @import("online_sweep.zig");
 pub const affiliation_store = @import("affiliation_store.zig");
 pub const character_parts = @import("character_parts.zig");
@@ -80,6 +81,7 @@ test {
     _ = inventory;
     _ = inventory_store;
     _ = inventory_walk;
+    _ = structures_store;
     _ = @import("inventory_walk_test.zig");
     _ = online_sweep;
     _ = affiliation_store;

@@ -80,6 +80,8 @@ const plain = blk: {
         entry("src/esi/inventory_store.zig StoreNames", "esi.inventory_store.StoreNames", e.inventory_store.StoreNames),
         entry("src/esi/inventory_store.zig Switch", "esi.inventory_store.Switch", e.inventory_store.Switch),
         entry("src/esi/inventory_store.zig Stop", "esi.inventory_store.Stop", e.inventory_store.Stop),
+        entry("src/esi/structures_store.zig Wanted", "esi.structures_store.Wanted", e.structures_store.Wanted),
+        entry("src/esi/structures_store.zig Keep", "esi.structures_store.Keep", e.structures_store.Keep),
         entry("src/esi/names.zig DueBatch", "esi.names.DueBatch", e.names.DueBatch),
         entry("src/esi/names.zig Store", "esi.names.Store", e.names.Store),
         entry("src/esi/names.zig Defer", "esi.names.Defer", e.names.Defer),

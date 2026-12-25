@@ -5,7 +5,9 @@
 //!   In order: take a new read number; read every page of the assets, then of the
 //!   blueprints, through src/esi/pages.zig, storing each page as it comes; ask for the
 //!   names of the unpacked ships and containers among the items, `names_ids_max` at a
-//!   time, storing each answer; then switch the character to the new read. Pages go one at
+//!   time, storing each answer; then switch the character to the new read; then ask for the
+//!   names of the player structures its items are in (src/esi/structures_store.zig), one
+//!   at a time in the background lane, storing each answer. Pages go one at
 //!   a time and are asked for without stored ETags: a read is stored whole or not at all,
 //!   so a 304 for one page would have nothing to stand for.
 //!
@@ -18,6 +20,12 @@
 //!   the rest of the names out: the read is still whole. A store that writes nothing means
 //!   the character, its token or its tick went.
 //!
+//!   A structure's 403 is a refusal, stored as such; it fails nothing. A 404, or an answer
+//!   that can't be read, skips that structure alone; any other failure of a structure's
+//!   request (ESI down, the error limit, a token run out) leaves it and the rest for the
+//!   next read, and a store that
+//!   fails after the switch leaves the read switched: it is whole.
+//!
 //!   The walk never calls the queue or the store: `next` says what to do, and the job
 //!   brings back each result exactly once.
 //!
@@ -28,7 +36,8 @@
 //!   Store jobs, ESI requests, and how the read ended.
 //!
 //! Limits (src/constants.zig):
-//!   inventory_pages_max, inventory_page_rows_max, inventory_names_ids_max.
+//!   inventory_pages_max, inventory_page_rows_max, inventory_names_ids_max,
+//!   structure_names_per_read_max.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -40,10 +49,12 @@ const queue = @import("queue.zig");
 const rate = @import("limits.zig");
 const inventory = @import("inventory.zig");
 const store = @import("inventory_store.zig");
+const structures_store = @import("structures_store.zig");
 
 pub const pages_max = constants.inventory_pages_max;
 pub const rows_max = inventory.page_rows_max;
 pub const names_max = inventory.names_ids_max;
+pub const structures_max = structures_store.per_read_max;
 /// Names requests one read makes at most: every item of every page, a batch at a time.
 pub const names_rounds_max: u32 = (@as(u32, pages_max) * rows_max + names_max - 1) / names_max;
 
@@ -63,6 +74,10 @@ pub const Job = union(enum) {
     wanted: struct { character_id: u32, read: i64, after: u64, out: *[store.wanted_max]u64 },
     names: struct { character_id: u32, user_id: u64, read: i64, rows: []const inventory.Name },
     switch_read: struct { character_id: u32, user_id: u64, read: i64, expires: i64 },
+    /// The structures to name after the switch, decoded into `out`; the count is the result.
+    structures: struct { character_id: u32, read: i64, out: *[structures_max]u64 },
+    /// One structure's answer: its name and system, or a refusal (`name` empty, system 0).
+    structure: struct { character_id: u32, user_id: u64, structure_id: u64, name: []const u8, system_id: u32 },
     stop: struct { character_id: u32, user_id: u64, read: i64, failure: store.Failure, expires: i64 },
     /// A 401 or 403: the read is refused until a new grant.
     refused: struct { character_id: u32, user_id: u64 },
@@ -85,9 +100,11 @@ pub const Result = enum(u8) {
 pub const Ask = struct {
     route: route.Route,
     lane: rate.Lane,
-    /// 0 for the names route.
+    /// 0 for the names and structure routes.
     page: u16,
     items: []const u64,
+    /// The structure route's structure; 0 for the others.
+    structure: u64 = 0,
 };
 
 pub const Action = union(enum) {
@@ -97,12 +114,13 @@ pub const Action = union(enum) {
     wait,
 };
 
-const Step = enum(u8) { begin, assets, blueprints, wanted, names, store_names, switch_read, stop, refused, done };
+const Step = enum(u8) { begin, assets, blueprints, wanted, names, store_names, switch_read, structures, structure, store_structure, stop, refused, done };
 
 const Data = union {
     items: [rows_max]inventory.Item,
     blueprints: [rows_max]inventory.Blueprint,
     names: [names_max]inventory.Name,
+    structure: inventory.Structure,
 };
 
 pub const Walk = struct {
@@ -129,6 +147,12 @@ pub const Walk = struct {
     wanted_count: u32 = 0,
     rounds: u32 = 0,
     wanted: [store.wanted_max]u64 = undefined,
+    /// Structures: the batch, how many it holds, and the one asked about now.
+    structure_ids: [structures_max]u64 = undefined,
+    structures_count: u8 = 0,
+    structure_at: u8 = 0,
+    /// The structure's answer was a 403: a refusal is stored.
+    structure_refused: bool = false,
     data: Data = undefined,
 
     /// Starts a read of `character_id`'s inventory, its first page in `lane`.
@@ -147,12 +171,15 @@ pub const Walk = struct {
         walk.after = 0;
         walk.wanted_count = 0;
         walk.rounds = 0;
+        walk.structures_count = 0;
+        walk.structure_at = 0;
         assert(walk.running());
     }
 
     pub fn running(walk: *const Walk) bool {
         assert(walk.rounds <= names_rounds_max);
         assert(walk.step != .done or !walk.out);
+        assert(walk.structure_at <= walk.structures_count and walk.structures_count <= structures_max);
         return walk.step != .done;
     }
 
@@ -175,6 +202,9 @@ pub const Walk = struct {
             .names => .{ .ask = .{ .route = .asset_names, .lane = walk.lane, .page = 0, .items = walk.wanted[0..walk.wanted_count] } },
             .store_names => .{ .store = .{ .names = .{ .character_id = id, .user_id = user, .read = walk.readNumber(), .rows = walk.data.names[0..walk.rows] } } },
             .switch_read => .{ .store = .{ .switch_read = .{ .character_id = id, .user_id = user, .read = walk.readNumber(), .expires = walk.expires } } },
+            .structures => .{ .store = .{ .structures = .{ .character_id = id, .read = walk.readNumber(), .out = &walk.structure_ids } } },
+            .structure => .{ .ask = .{ .route = .structure, .lane = .background, .page = 0, .items = &.{}, .structure = walk.structure_ids[walk.structure_at] } },
+            .store_structure => walk.keepStructure(),
             .stop => .{ .store = .{ .stop = .{ .character_id = id, .user_id = user, .read = walk.readNumber(), .failure = walk.failure, .expires = walk.expires } } },
             .refused => .{ .store = .{ .refused = .{ .character_id = id, .user_id = user } } },
             .done => unreachable,
@@ -199,13 +229,27 @@ pub const Walk = struct {
         return .{ .ask = .{ .route = if (walk.step == .assets) .assets else .blueprints, .lane = asked.lane, .page = asked.page, .items = &.{} } };
     }
 
-    /// The ask `next` gave couldn't be queued for good: the read stops as failed, or a
-    /// names batch is left out.
+    fn keepStructure(walk: *const Walk) Action {
+        assert(walk.step == .store_structure);
+        assert(walk.structure_at < walk.structures_count);
+        const refused = walk.structure_refused;
+        return .{ .store = .{ .structure = .{
+            .character_id = walk.character_id,
+            .user_id = walk.user_id,
+            .structure_id = walk.structure_ids[walk.structure_at],
+            .name = if (refused) "" else walk.data.structure.slice(),
+            .system_id = if (refused) 0 else walk.data.structure.system_id,
+        } } };
+    }
+
+    /// The ask `next` gave couldn't be queued for good: the read stops as failed, a names
+    /// batch is left out, or the structures left wait for the next read.
     pub fn onRefusedAsk(walk: *Walk) void {
         assert(walk.out);
-        assert(walk.step == .assets or walk.step == .blueprints or walk.step == .names);
+        assert(walk.step == .assets or walk.step == .blueprints or walk.step == .names or walk.step == .structure);
         walk.out = false;
         if (walk.step == .names) return walk.toSwitch();
+        if (walk.step == .structure) return walk.finish(.switched);
         _ = walk.reader.onError(walk.asked);
         walk.stop(.failed);
     }
@@ -214,9 +258,12 @@ pub const Walk = struct {
     pub fn onStored(walk: *Walk, rows: ?u32) void {
         assert(walk.out and walk.running());
         walk.out = false;
-        const count = rows orelse return walk.finish(.store_failed);
-        // Only a names batch may find nothing; every other store finds its character.
-        if (count == 0 and walk.step != .wanted) return walk.finish(.gone);
+        // After the switch the read is whole: a failed store only leaves the names out.
+        const after_switch = walk.step == .structures or walk.step == .store_structure;
+        const count = rows orelse return walk.finish(if (after_switch) .switched else .store_failed);
+        // Only a batch of names or structures may find nothing; every other store finds
+        // its character.
+        if (count == 0 and walk.step != .wanted and walk.step != .structures) return walk.finish(.gone);
         switch (walk.step) {
             .begin => {
                 assert(walk.read >= 1);
@@ -230,10 +277,12 @@ pub const Walk = struct {
             },
             .wanted => walk.onWanted(count),
             .store_names => walk.afterNames(),
-            .switch_read => walk.finish(.switched),
+            .switch_read => walk.step = .structures,
+            .structures => walk.onStructures(count),
+            .store_structure => walk.nextStructure(),
             .stop => walk.finish(.stopped),
             .refused => walk.finish(.refused),
-            .names, .done => unreachable,
+            .names, .structure, .done => unreachable,
         }
     }
 
@@ -278,6 +327,60 @@ pub const Walk = struct {
         } else walk.toSwitch();
     }
 
+    /// The structures to name, `count` of them in `structure_ids`: a count past the batch,
+    /// or IDs out of order, came from a bad row, so none is asked about.
+    fn onStructures(walk: *Walk, count: u32) void {
+        assert(walk.step == .structures);
+        assert(walk.read >= 1);
+        if (count == 0 or count > structures_max) return walk.finish(.switched);
+        const batch = walk.structure_ids[0..count];
+        for (batch, 0..) |id, index| {
+            if (id > inventory.item_id_max or (index > 0 and id <= batch[index - 1])) return walk.finish(.switched);
+        }
+        walk.structures_count = @intCast(count);
+        walk.structure_at = 0;
+        walk.step = .structure;
+    }
+
+    /// A structure's answer is stored: the next one, or the read is done.
+    fn nextStructure(walk: *Walk) void {
+        assert(walk.step == .store_structure);
+        assert(walk.structure_at < walk.structures_count);
+        walk.structure_at += 1;
+        if (walk.structure_at == walk.structures_count) return walk.finish(.switched);
+        walk.step = .structure;
+    }
+
+    /// A structure's answer: a name to keep, a refusal to keep, or a failure that leaves
+    /// this one and the rest for the next read. A name that can't be read skips this one.
+    fn onStructure(walk: *Walk, response: queue.AnswerError!*const answer.Response) void {
+        assert(walk.step == .structure);
+        assert(walk.structure_at < walk.structures_count);
+        const got = response catch return walk.finish(.switched);
+        if (got.status == 403) {
+            walk.structure_refused = true;
+            walk.step = .store_structure;
+            return;
+        }
+        // A 404, or a name that can't be read, is about this structure alone: the rest go
+        // on, so one that always fails never holds up the others.
+        if (got.status == 404) return walk.skipStructure();
+        if (got.status != 200) return walk.finish(.switched);
+        walk.data = .{ .structure = .{} };
+        inventory.parseStructure(got.body, &walk.data.structure) catch return walk.skipStructure();
+        walk.structure_refused = false;
+        walk.step = .store_structure;
+    }
+
+    /// Nothing is kept about this structure, which the next read asks about again: on to
+    /// the next one, or the read is done.
+    fn skipStructure(walk: *Walk) void {
+        assert(walk.step == .structure);
+        assert(walk.structure_at < walk.structures_count);
+        walk.structure_at += 1;
+        if (walk.structure_at == walk.structures_count) return walk.finish(.switched);
+    }
+
     fn toSwitch(walk: *Walk) void {
         assert(walk.read >= 1);
         assert(walk.step == .wanted or walk.step == .names or walk.step == .store_names);
@@ -307,6 +410,7 @@ pub const Walk = struct {
         assert(walk.out and walk.running());
         walk.out = false;
         if (walk.step == .names) return walk.onNames(response);
+        if (walk.step == .structure) return walk.onStructure(response);
         assert(walk.step == .assets or walk.step == .blueprints);
         const got = response catch {
             _ = walk.reader.onError(walk.asked);

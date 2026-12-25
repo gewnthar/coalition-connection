@@ -5,7 +5,8 @@
 # summed, and names in other alphabets; no query shows another person's item, a new read
 # replaces the old one only once it is whole, and one of 20,000 stacks is switched to
 # within the app's 5 seconds (src/esi/inventory_store.zig, migration
-# 23, and src/users/inventory.zig).
+# 23, and src/users/inventory.zig); and the names of player structures, kept for each
+# character and shown only to its own person (src/esi/structures_store.zig, migration 26).
 #
 # Usage: zig build groups-sql 2> groups.sql && sh tools/inventory_check.sh groups.sql
 # $1 is what `zig build groups-sql` prints. psql connects as the PG* variables say, to an
@@ -38,7 +39,7 @@ WITH a AS (INSERT INTO users DEFAULT VALUES RETURNING id), b AS (INSERT INTO use
 SELECT (SELECT id FROM a) AS ann, (SELECT id FROM b) AS bob \gset
 INSERT INTO characters (character_id, user_id, owner_hash, name) VALUES (90000001, :ann, 'a', 'Ann Bee'), (90000002, :bob, 'b', 'Bob Sea');
 INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext, scopes)
-SELECT c, 1, 1, decode(repeat('00', 24), 'hex'), decode(repeat('00', 16), 'hex'), decode('00', 'hex'), 192 FROM (VALUES (90000001), (90000002)) AS v(c);
+SELECT c, 1, 1, decode(repeat('00', 24), 'hex'), decode(repeat('00', 16), 'hex'), decode('00', 'hex'), 448 FROM (VALUES (90000001), (90000002)) AS v(c);
 INSERT INTO user_features (user_id, feature) VALUES (:ann, 3), (:bob, 3);
 EXECUTE inventory_begin(90000001, :ann) \gset
 EXECUTE inventory_items(90000001, :ann, :latest,
@@ -70,24 +71,65 @@ EXECUTE inventory_rows(:ann, 0, '', '', '', '', '', 0, 1, 10);
 SELECT '-- characters';
 EXECUTE inventory_who(:ann) \gset who_
 SELECT :'who_character_id', :'who_name', :'who_scopes', :'who_exists';
+SELECT '-- structures: Ann is given the name, Bob in the same one is refused and never sees it';
+SELECT shown AS ann_read FROM character_inventory WHERE character_id = 90000001 \gset
+EXECUTE inventory_begin(90000002, :bob) \gset
+EXECUTE inventory_items(90000002, :bob, :latest, '9001,9002', '34,34', '50,7', '60003760,1035466617946', 'Hangar,Hangar', 'f,f');
+EXECUTE inventory_switch(90000002, :bob, :latest, 2000000000);
+SELECT :latest AS bob_read \gset
+EXECUTE structures_wanted(90000001, :ann_read);
+EXECUTE structures_wanted(90000002, :bob_read);
+EXECUTE structures_keep(90000001, :ann, 1035466617946, 'Fort «Ann»', 30000142);
+EXECUTE structures_keep(90000002, :bob, 1035466617946, '', 0);
+SELECT '-- Ann''s second character there is asked nothing, and her page names it in both';
+INSERT INTO characters (character_id, user_id, owner_hash, name) VALUES (90000003, :ann, 'c', 'Ann Too');
+INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext, scopes)
+SELECT 90000003, 1, 1, decode(repeat('00', 24), 'hex'), decode(repeat('00', 16), 'hex'), decode('00', 'hex'), 448;
+EXECUTE inventory_begin(90000003, :ann) \gset
+EXECUTE inventory_items(90000003, :ann, :latest, '9301', '34', '9', '1035466617946', 'Deliveries', 'f');
+EXECUTE inventory_switch(90000003, :ann, :latest, 2000000000);
+EXECUTE structures_wanted(90000003, :latest);
+EXECUTE structures_wanted(90000001, :ann_read);
+EXECUTE structures_wanted(90000002, :bob_read);
+EXECUTE inventory_rows(:ann, 0, 'FORT', '', '', '', '', 0, 2, 0);
+EXECUTE inventory_rows(:bob, 0, '', '', '', '', '', 0, 2, 0);
+EXECUTE inventory_rows(:bob, 0, 'fort', '', '', '', '', 0, 0, 0);
+SELECT '-- a refusal is asked again after a week, a name after 30 days';
+UPDATE character_structures SET asked_at = now() - interval '8 days';
+EXECUTE structures_wanted(90000002, :bob_read);
+EXECUTE structures_wanted(90000001, :ann_read);
+UPDATE character_structures SET asked_at = now() - interval '31 days' WHERE character_id = 90000001;
+EXECUTE structures_wanted(90000001, :ann_read);
+SELECT '-- a token without the third scope keeps nothing';
+UPDATE esi_tokens SET scopes = 192 WHERE character_id = 90000002;
+EXECUTE structures_keep(90000002, :bob, 1035466617946, 'Fort', 30000142);
+SELECT count(*) FROM character_structures WHERE character_id = 90000002 AND name IS NOT NULL;
+UPDATE esi_tokens SET scopes = 448 WHERE character_id = 90000002;
 SELECT '-- a new read that never switches leaves the old one shown';
 EXECUTE inventory_begin(90000001, :ann) \gset
 EXECUTE inventory_items(90000001, :ann, :latest, '1', '34', '1', '60003760', 'Hangar', 'f');
 SELECT count(*) FROM character_item_rows WHERE character_id = 90000001 AND read = :latest;
 EXECUTE inventory_rows(:ann, 0, '', '', '', '', '', 0, 0, 0) \g /dev/null
 SELECT count(*) FROM (SELECT 1 FROM character_item_rows r JOIN character_inventory i ON i.character_id = r.character_id AND r.read = i.shown WHERE r.character_id = 90000001) x;
-SELECT '-- 20,000 stacks in 200 containers, within the app''s 5 seconds';
+SELECT '-- 20,000 stacks in 200 containers in 40 structures, within the app''s 5 seconds';
 EXECUTE inventory_begin(90000002, :bob) \gset
 INSERT INTO character_items (character_id, read, item_id, type_id, quantity, location_id, flag, singleton)
-SELECT 90000002, :latest, 100000 + n, CASE WHEN n <= 200 THEN 3465 ELSE 34 END, 1, CASE WHEN n <= 200 THEN 60003760 ELSE 100001 + n % 200 END,
+SELECT 90000002, :latest, 100000 + n, CASE WHEN n <= 200 THEN 3465 ELSE 34 END, 1, CASE WHEN n <= 200 THEN 1035466600000 + n % 40 ELSE 100001 + n % 200 END,
     'Hangar', n <= 200 FROM generate_series(1, 20000) n;
 SET statement_timeout = '5s';
 EXECUTE inventory_switch(90000002, :bob, :latest, 2000000000);
 RESET statement_timeout;
 SELECT count(*), sum(stacks) FROM character_item_rows WHERE character_id = 90000002;
+SELECT '-- its structures to name and its page, each within a second';
+SET statement_timeout = '1s';
+EXECUTE structures_wanted(90000002, :latest);
+EXECUTE inventory_rows(:bob, 0, 'fort', '', '', '', '', 0, 2, 0);
+RESET statement_timeout;
 SELECT '-- the tick goes, and everything read with it';
 DELETE FROM user_features WHERE user_id = :ann AND feature = 3;
-SELECT (SELECT count(*) FROM character_item_rows WHERE character_id = 90000001) + (SELECT count(*) FROM character_item_places WHERE character_id = 90000001);
+SELECT (SELECT count(*) FROM character_item_rows WHERE character_id IN (90000001, 90000003))
+    + (SELECT count(*) FROM character_structures WHERE character_id IN (90000001, 90000003));
+SELECT count(*) FROM character_structures WHERE character_id = 90000002;
 SQL
 } > "$work/check.sql"
 
@@ -130,16 +172,57 @@ cat > "$work/want.txt" <<'WANT'
 34 | Tritanium | Mineral |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f |  |  |  | f | 11 | 2 | 15
 34 | Tritanium | Mineral |  | 90000001 | 5 | 0 |  | 0 |  |  | f |  |  |  | f | 4 | 3 | 15
 -- characters
-90000001 | Ann Bee | 192 | t
+90000001 | Ann Bee | 448 | t
+-- structures: Ann is given the name, Bob in the same one is refused and never sees it
+90000002
+90000002
+1035466617946
+1035466617946
+90000001
+90000002
+-- Ann's second character there is asked nothing, and her page names it in both
+90000003
+90000003
+34 | Tritanium | Mineral |  | 90000001 | 4 | 1035466617946 | Fort «Ann» | 0 |  |  | f |  |  |  | f | 4 | 1 | 2
+34 | Tritanium | Mineral |  | 90000003 | 4 | 1035466617946 | Fort «Ann» | 0 |  |  | f |  |  |  | f | 9 | 1 | 2
+34 | Tritanium | Mineral |  | 90000002 | 4 | 1035466617946 |  | 0 |  |  | f |  |  |  | f | 7 | 1 | 2
+34 | Tritanium | Mineral |  | 90000002 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f |  |  |  | f | 50 | 1 | 2
+-- a refusal is asked again after a week, a name after 30 days
+1035466617946
+1035466617946
+-- a token without the third scope keeps nothing
+0
 -- a new read that never switches leaves the old one shown
 90000001
 0
 15
--- 20,000 stacks in 200 containers, within the app's 5 seconds
+-- 20,000 stacks in 200 containers in 40 structures, within the app's 5 seconds
 90000002
-2 | 20000
+80 | 20000
+-- its structures to name and its page, each within a second
+1035466600000
+1035466600001
+1035466600002
+1035466600003
+1035466600004
+1035466600005
+1035466600006
+1035466600007
+1035466600008
+1035466600009
+1035466600010
+1035466600011
+1035466600012
+1035466600013
+1035466600014
+1035466600015
+1035466600016
+1035466600017
+1035466600018
+1035466600019
 -- the tick goes, and everything read with it
 0
+1
 WANT
 
 if ! diff -u "$work/want.txt" "$work/got.txt"; then

@@ -38,6 +38,7 @@ const parts = @import("../esi/character_parts.zig");
 const store = @import("../esi/inventory_store.zig");
 const inventory = @import("../esi/inventory.zig");
 const names = @import("../esi/names.zig");
+const structures_store = @import("../esi/structures_store.zig");
 const mine_type = @import("my_characters.zig");
 
 pub const who_max = users.characters_per_user_max;
@@ -161,7 +162,8 @@ pub const Row = struct {
     place: Place,
     /// The place's ID, 0 for a place told without one.
     place_id: u64,
-    /// The station's or system's name; empty until EVE or the static data gives it.
+    /// The station's or system's name, empty until EVE or the static data gives it; or the
+    /// structure's, empty unless one of the person's characters was given it.
     place_name: EveName,
     /// The item that holds the stacks, by type and own name; type 0 for none.
     holder_type: u32,
@@ -203,9 +205,10 @@ pub const WhoList = query.Statement(
     &who_columns,
 );
 
-/// The words of a row's place, as the page writes them.
+/// The words of a row's place, as the page writes them: a structure by the name one of
+/// the person's own characters was given (src/esi/structures_store.zig), if any.
 const place_text = std.fmt.comptimePrint("CASE r.place WHEN {d} THEN coalesce(st.name, '{s}' || r.place_id) " ++
-    "WHEN {d} THEN coalesce(r.system_name, '{s}' || r.place_id) WHEN {d} THEN '{s}' WHEN {d} THEN '{s}' || r.place_id " ++
+    "WHEN {d} THEN coalesce(r.system_name, '{s}' || r.place_id) WHEN {d} THEN '{s}' WHEN {d} THEN coalesce(sn.name, '{s}' || r.place_id) " ++
     "WHEN {d} THEN '{s}' WHEN {d} THEN '{s}' || r.place_id ELSE '{s}' END", .{
     @backingInt(Place.station),      words.station,      @backingInt(Place.system),    words.system,
     @backingInt(Place.asset_safety), words.asset_safety, @backingInt(Place.structure), words.structure,
@@ -223,20 +226,21 @@ fn wordMatch(comptime n: u8) []const u8 {
 /// A page of person $1's rows: character $2 or all (0), words $3 to $7, `Filter` $8,
 /// `Sort` $9, from row $10; each with how many rows match in all.
 pub const Rows = query.Statement(
-    "WITH n AS (SELECT r.*, c.name AS who, st.name AS station_name, " ++ place_text ++ " AS spot FROM characters c " ++
+    "WITH " ++ structures_store.personNames("$1") ++ ", n AS (SELECT r.*, c.name AS who, st.name AS station_name, sn.name AS structure_name, " ++ place_text ++ " AS spot FROM characters c " ++
         "JOIN character_inventory i ON i.character_id = c.character_id " ++
         "JOIN character_item_rows r ON r.character_id = c.character_id AND r.read = i.shown " ++
         std.fmt.comptimePrint("LEFT JOIN eve_names st ON r.place = {d} AND st.id = r.place_id ", .{@backingInt(Place.station)}) ++
+        std.fmt.comptimePrint("LEFT JOIN sn ON r.place = {d} AND sn.structure_id = r.place_id ", .{@backingInt(Place.structure)}) ++
         "WHERE c.user_id = $1 AND ($2 = 0 OR c.character_id = $2) AND ($8 = 0 OR ($8 = 1 AND r.runs IS NOT NULL) " ++
         "OR ($8 = 2 AND r.runs = -1) OR ($8 = 3 AND r.runs >= 0))), " ++
         "m AS (SELECT n.*, count(*) OVER () AS matched FROM n WHERE true " ++
         wordMatch(3) ++ wordMatch(4) ++ wordMatch(5) ++ wordMatch(6) ++ wordMatch(7) ++ ") " ++
         std.fmt.comptimePrint("SELECT type_id::int8, type_name, group_name, own_name, character_id, place, place_id, " ++
-            "CASE place WHEN {d} THEN station_name WHEN {d} THEN system_name END, coalesce(holder_type, 0)::int8, holder_type_name, " ++
+            "CASE place WHEN {d} THEN station_name WHEN {d} THEN system_name WHEN {d} THEN structure_name END, coalesce(holder_type, 0)::int8, holder_type_name, " ++
             "holder_name, deeper, runs::int8, material_efficiency, time_efficiency, in_job, quantity, stacks::int8, matched FROM m " ++
             "ORDER BY CASE WHEN $9 = 1 THEN who END COLLATE \"C\", CASE WHEN $9 = 2 THEN spot END COLLATE \"C\", " ++
             "type_name COLLATE \"C\", own_name COLLATE \"C\" NULLS FIRST, who COLLATE \"C\", spot COLLATE \"C\", " ++
-            "holder_type_name COLLATE \"C\", holder_name COLLATE \"C\", runs, first_id LIMIT {d} OFFSET $10", .{ @backingInt(Place.station), @backingInt(Place.system), rows_max }),
+            "holder_type_name COLLATE \"C\", holder_name COLLATE \"C\", runs, first_id LIMIT {d} OFFSET $10", .{ @backingInt(Place.station), @backingInt(Place.system), @backingInt(Place.structure), rows_max }),
     &.{ .int8, .int8, .text, .text, .text, .text, .text, .int2, .int2, .int8 },
     &row_columns,
 );
@@ -401,7 +405,7 @@ pub const Job = struct {
 };
 
 /// The place, its ID and its name: an ID only where the place is told by one, a name only
-/// for a station or a system.
+/// for a station, a system or a structure.
 fn decodePlace(out: *Row, row: *query.Row) Error!void {
     assert(row.taken == 5);
     const number = try intOf(i16, try row.field());
@@ -411,7 +415,7 @@ fn decodePlace(out: *Row, row: *query.Row) Error!void {
     if (id < 0 or (id == 0) == out.place.hasId()) return error.ValueInvalid;
     out.place_id = @intCast(id);
     try decodeEveName(&out.place_name, try row.field());
-    if (out.place_name.len > 0 and out.place != .station and out.place != .system) return error.ValueInvalid;
+    if (out.place_name.len > 0 and out.place != .station and out.place != .system and out.place != .structure) return error.ValueInvalid;
     assert(row.taken == 8);
 }
 

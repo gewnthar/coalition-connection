@@ -15,6 +15,10 @@
 //!
 //!   A blueprint with runs -1 is an original; any other is a copy with that many runs left.
 //!
+//!   And the answer of GET /universe/structures/{id}, of which only the name and the
+//!   solar system are kept: both must be there, the system an ID in the solar systems'
+//!   range and the name one `nameKept` keeps, or the answer is refused.
+//!
 //! Inputs:
 //!   ESI's answer bodies (untrusted); the item IDs a names request asked about.
 //!
@@ -68,7 +72,14 @@ pub const ParseError = error{
     TooMany,
     /// A names answer naming an item twice, or one that wasn't asked about.
     Repeated,
+    /// A structure's name that `nameKept` wouldn't keep.
+    NameInvalid,
 };
+
+/// Solar systems' IDs: known space, wormholes and the rest, as src/esi/inventory_store.zig
+/// tells a system by them.
+pub const system_id_min: u32 = 30_000_000;
+pub const system_id_max: u32 = 32_999_999;
 
 /// A location flag such as Hangar or Cargo, as ESI writes it.
 pub const Flag = struct {
@@ -365,6 +376,52 @@ fn parseName(reader: *json.Reader, out: *Name) ParseError!bool {
     return keep;
 }
 
+/// A player structure's name and solar system, as ESI gives them to a character that may
+/// dock there.
+pub const Structure = struct {
+    system_id: u32 = 0,
+    len: u8 = 0,
+    bytes: [name_size_max]u8 = undefined,
+
+    pub fn slice(structure: *const Structure) []const u8 {
+        assert(structure.len >= 1);
+        assert(structure.len <= name_size_max);
+        return structure.bytes[0..structure.len];
+    }
+};
+
+/// Reads the answer of GET /universe/structures/{id} into `out`.
+pub fn parseStructure(body: []const u8, out: *Structure) ParseError!void {
+    var reader = try begin(body);
+    reader.objectBegin() catch return error.AnswerSyntax;
+    const Field = enum { name, solar_system_id, unknown };
+    out.system_id = 0;
+    out.len = 0;
+    var seen: u32 = 0;
+    var members: u32 = 0;
+    while (try nextMember(Field, &reader, members)) |field| : (members += 1) {
+        switch (field) {
+            .name => {
+                try mark(&seen, 0);
+                if (!reader.atString()) return error.AnswerSyntax;
+                // The full length comes back even past the buffer: too long is refused below.
+                const len = reader.string(&out.bytes) catch return error.AnswerSyntax;
+                if (len > name_size_max or !nameKept(out.bytes[0..len])) return error.NameInvalid;
+                out.len = @intCast(len);
+            },
+            .solar_system_id => {
+                try mark(&seen, 1);
+                out.system_id = @intCast(try readInt(&reader, system_id_min, system_id_max, error.IdInvalid));
+            },
+            .unknown => {},
+        }
+    }
+    reader.end() catch return error.AnswerSyntax;
+    if (seen != 0b11) return error.FieldInvalid;
+    assert(out.len >= 1 and out.len <= name_size_max);
+    assert(out.system_id >= system_id_min and out.system_id <= system_id_max);
+}
+
 // ---- Tests -------------------------------------------------------------------------------
 
 const testing = std.testing;
@@ -474,4 +531,32 @@ test "inventory: a kept name holds no control byte and is UTF-8" {
     try testing.expect(!nameKept("\xc3"));
     try testing.expect(nameKept(&@as([name_size_max]u8, @splat('x'))));
     try testing.expect(!nameKept(&@as([name_size_max + 1]u8, @splat('x'))));
+}
+
+test "inventory: a structure keeps its name and system, unknown members skipped" {
+    var out: Structure = .{};
+    try parseStructure("{\"name\":\"J-GAMP - Fort ✓\",\"owner_id\":98000001,\"position\":{\"x\":1.5,\"y\":-2,\"z\":3e10}," ++
+        "\"solar_system_id\":30004759,\"type_id\":35834}", &out);
+    try testing.expectEqualStrings("J-GAMP - Fort ✓", out.slice());
+    try testing.expectEqual(@as(u32, 30004759), out.system_id);
+    try parseStructure("{\"solar_system_id\":32999999,\"name\":\"" ++ &@as([name_size_max]u8, @splat('x')) ++ "\"}", &out);
+    try testing.expectEqual(@as(u8, name_size_max), out.len);
+    try testing.expectEqual(system_id_max, out.system_id);
+}
+
+test "inventory: a bad structure answer is refused by name" {
+    var out: Structure = .{};
+    try testing.expectError(error.FieldInvalid, parseStructure("{\"name\":\"a\"}", &out));
+    try testing.expectError(error.FieldInvalid, parseStructure("{\"solar_system_id\":30000142}", &out));
+    try testing.expectError(error.FieldInvalid, parseStructure("{\"name\":\"a\",\"name\":\"b\",\"solar_system_id\":30000142}", &out));
+    try testing.expectError(error.IdInvalid, parseStructure("{\"name\":\"a\",\"solar_system_id\":29999999}", &out));
+    try testing.expectError(error.IdInvalid, parseStructure("{\"name\":\"a\",\"solar_system_id\":33000000}", &out));
+    try testing.expectError(error.NameInvalid, parseStructure("{\"name\":\"\",\"solar_system_id\":30000142}", &out));
+    try testing.expectError(error.NameInvalid, parseStructure("{\"name\":\"a\\u0001\",\"solar_system_id\":30000142}", &out));
+    try testing.expectError(error.NameInvalid, parseStructure("{\"name\":\"" ++ &@as([name_size_max + 1]u8, @splat('x')) ++ "\",\"solar_system_id\":30000142}", &out));
+    try testing.expectError(error.AnswerSyntax, parseStructure("{\"name\":5,\"solar_system_id\":30000142}", &out));
+    try testing.expectError(error.AnswerSyntax, parseStructure("[]", &out));
+    try testing.expectError(error.AnswerSyntax, parseStructure("{\"name\":\"a\",\"solar_system_id\":30000142} x", &out));
+    // The name's error comes before the missing system's.
+    try testing.expectError(error.NameInvalid, parseStructure("{\"name\":\"\"}", &out));
 }
