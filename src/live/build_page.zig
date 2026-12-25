@@ -542,6 +542,8 @@ const Fixture = struct {
     buffer: [64 * 1024]u8 = undefined,
 
     fn setUp(fixture: *Fixture, target: []const u8) !void {
+        assert(target.len > 0);
+        assert(std.mem.startsWith(u8, target, address.path));
         fixture.book.clear();
         fixture.book.stamp = 1;
         _ = try fixture.book.addRecipe(&book_type.rifter_row);

@@ -197,6 +197,8 @@ const Fixture = struct {
     plan: Plan = .{},
 
     fn setUp(fixture: *Fixture, row: *const book_type.RecipeRow) !void {
+        assert(row.per_run >= 1);
+        assert(row.product > 0);
         fixture.book.clear();
         _ = try fixture.book.addRecipe(row);
         const items = [_]book_type.Item{

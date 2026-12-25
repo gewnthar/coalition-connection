@@ -501,6 +501,11 @@ const privacy_page = html.markup(
     \\one of your characters was given is shown on your inventory page and My characters for any of your
     \\characters, and never to anyone else. These go with the character, its token or your tick of Inventory, as
     \\its items do.</li>
+    \\<li>The Build page keeps nothing of its own. When you open it, it reads, for you alone, what the reads above
+    \\keep: your characters' items (leaving out what is fitted to a ship), their blueprints, and their skills'
+    \\active levels, with EVE's static data and public prices. Its address holds only what you chose (the thing, how
+    \\many, an efficiency, the structure, rigs, tax, a solar system and a cargo hold), never your characters or
+    \\items: someone you send it to sees their own.</li>
     \\<li>The kinds of alert you turn on on your notifications page (all are off at first), each change noted in the
     \\audit log. With Skill queues on, for each character whose token holds esi-skills.read_skillqueue.v1 while you
     \\have My characters ticked, its skill queue is also read in the background about once a day, whether or not you

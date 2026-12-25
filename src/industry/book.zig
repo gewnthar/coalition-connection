@@ -48,6 +48,7 @@ comptime {
     assert(name_size_max <= std.math.maxInt(u8));
     assert(recipes_max * recipe_inputs_max >= inputs_max / 2);
     assert(found_max <= std.math.maxInt(u8));
+    assert(@sizeOf(Book) <= constants.industry_book_size_max);
 }
 
 pub const Error = error{
@@ -143,9 +144,9 @@ pub const Book = struct {
     items: [items_max]Item = undefined,
     groups: [groups_max]Group = undefined,
 
-    /// Empties the book in place: it is too large to copy.
+    /// Empties the book in place: it is too large to copy. Its counts may be undefined
+    /// (a book just allocated), so none is read first.
     pub fn clear(book: *Book) void {
-        assert(book.recipe_count <= recipes_max and book.item_count <= items_max);
         book.recipe_count = 0;
         book.input_count = 0;
         book.skill_count = 0;
@@ -154,6 +155,7 @@ pub const Book = struct {
         book.duplicates = 0;
         book.stamp = 0;
         assert(book.recipes_empty());
+        assert(book.item_count == 0 and book.group_count == 0);
     }
 
     fn recipes_empty(book: *const Book) bool {
@@ -396,6 +398,7 @@ const Pairs = struct {
         } else if (pairs.at < pairs.text.len and pairs.text[pairs.at] != end) return error.ValueInvalid;
         const value = std.fmt.parseUnsigned(u64, digits, 10) catch return error.ValueInvalid;
         if (value > std.math.maxInt(u32)) return error.ValueInvalid;
+        assert(pairs.at > start);
         return @intCast(value);
     }
 };

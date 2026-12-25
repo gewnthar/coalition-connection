@@ -2,9 +2,9 @@
 //! other fills.
 //!
 //! Job:
-//!   At the start and every `industry_book_look_ns` after, one fill job (fill.zig) looks
-//!   at whether a table the book reads changed since the current copy was filled, and if
-//!   so fills the spare one. When it ends well the spare becomes current, at once and
+//!   `industry_book_first_wait_ns` after the start and every `industry_book_look_ns`
+//!   after, one fill job (fill.zig) looks at whether a table the book reads changed
+//!   since the current copy was filled, and if so fills the spare one. When it ends well the spare becomes current, at once and
 //!   whole, and the log says how many things, items and products two make there are. A
 //!   failed or refused fill leaves the current copy and is logged; the next look comes
 //!   at the usual time. Before the first fill ends well there is no book, and the page
@@ -14,7 +14,7 @@
 //!   handed back through `onDone`, so the simulator drives the same code.
 //!
 //! Limits (src/constants.zig):
-//!   industry_book_look_ns.
+//!   industry_book_look_ns, industry_book_first_wait_ns.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -25,6 +25,7 @@ const fill = @import("fill.zig");
 
 const Book = book_type.Book;
 pub const look_ns = constants.industry_book_look_ns;
+pub const first_wait_ns = constants.industry_book_first_wait_ns;
 
 /// The tag the fill's jobs carry: below 16 bits, so never one of the login's.
 pub const job_tag: u64 = 0x1d84;
@@ -60,9 +61,10 @@ pub fn Shelf(comptime Storage: type) type {
         job: fill.Job,
         counts: Counts,
 
-        /// `books` are allocated at startup and stay put; the first look is due at once.
+        /// `books` are allocated at startup and stay put; the first look is due after
+        /// `first_wait_ns`.
         pub fn init(self: *Self, storage: *Storage, books: *[2]Book, now: u64) void {
-            self.* = .{ .storage = storage, .books = books, .current = null, .filling = false, .due_ns = now, .job = undefined, .counts = .{} };
+            self.* = .{ .storage = storage, .books = books, .current = null, .filling = false, .due_ns = now + first_wait_ns, .job = undefined, .counts = .{} };
             books[0].clear();
             books[1].clear();
             assert(self.book() == null);
@@ -79,7 +81,7 @@ pub fn Shelf(comptime Storage: type) type {
 
         /// Starts a look when one is due and none is out.
         pub fn tick(self: *Self, now: u64) void {
-            assert(self.due_ns <= now + look_ns or self.filling);
+            assert(self.due_ns <= now + @max(look_ns, first_wait_ns) or self.filling);
             if (self.filling or now < self.due_ns or self.storage.stopping) return;
             const spare: u1 = if (self.current) |at| ~at else 0;
             const known = if (self.current) |at| self.books[at].stamp else 0;
@@ -127,6 +129,8 @@ pub fn Shelf(comptime Storage: type) type {
 // ---- Tests -------------------------------------------------------------------------------
 
 const testing = std.testing;
+/// The first look's time in the tests: the shelf starts at 1.
+const t0 = 1 + first_wait_ns;
 const query = @import("../pg/query.zig");
 const wire = @import("../pg/wire.zig");
 const Backend = @import("../tokens/test_backend.zig").Backend;
@@ -147,6 +151,8 @@ const TestStorage = struct {
 
 /// A data row of raw fields (null for SQL NULL), as Postgres sends it in binary.
 pub fn testRow(backend: *Backend, fields: []const ?[]const u8) void {
+    assert(fields.len <= 16);
+    assert(backend.length < backend.buffer.len);
     var body: [1024]u8 = undefined;
     std.mem.writeInt(i16, body[0..2], @intCast(fields.len), .big);
     var at: usize = 2;
@@ -189,6 +195,8 @@ const Run = struct {
     writer: wire.Writer = undefined,
 
     fn look(run: *Run, now: u64, backend: *const Backend) !void {
+        assert(backend.length > 0);
+        assert(run.storage.exchange == null);
         run.shelf.tick(now);
         const exchange = run.storage.exchange.?;
         run.writer = .init(&run.buffer);
@@ -227,10 +235,13 @@ test "shelf: a fill becomes current whole, and an unchanged stamp leaves it" {
     run.* = .{};
     run.shelf.init(&run.storage, &run.books, 1);
     try testing.expect(run.shelf.book() == null);
+    // Not before the first wait.
+    run.shelf.tick(first_wait_ns);
+    try testing.expect(run.storage.exchange == null);
     var backend: Backend = .{};
     stampRow(&backend, "blueprints=1@5", 7);
     fillRows(&backend);
-    try run.look(1, &backend);
+    try run.look(t0, &backend);
     const book = run.shelf.book().?;
     try testing.expectEqual(@as(u32, 2), book.recipe_count);
     try testing.expectEqual(@as(u32, 1), book.duplicates);
@@ -240,18 +251,18 @@ test "shelf: a fill becomes current whole, and an unchanged stamp leaves it" {
     try testing.expectEqualStrings("", book.nameOf(16679));
     try testing.expect(std.mem.find(u8, run.writer.written(), "ORDER BY product, source") != null);
     // Not due yet: nothing is asked.
-    run.shelf.tick(2);
+    run.shelf.tick(t0 + 1);
     try testing.expect(run.storage.exchange == null);
     backend = .{};
     stampRow(&backend, "blueprints=1@5", 7);
-    try run.look(1 + look_ns, &backend);
+    try run.look(t0 + look_ns, &backend);
     try testing.expectEqual(@as(u64, 1), run.shelf.counts.unchanged);
     try testing.expect(run.shelf.book().? == book);
     // New prices fill the other copy, which then becomes current.
     backend = .{};
     stampRow(&backend, "blueprints=1@5", 8);
     fillRows(&backend);
-    try run.look(1 + 2 * look_ns, &backend);
+    try run.look(t0 + 2 * look_ns, &backend);
     try testing.expect(run.shelf.book().? != book);
     try testing.expectEqual(@as(u64, 2), run.shelf.counts.fills);
 }
@@ -263,27 +274,27 @@ test "shelf: a fill that fails leaves the current copy" {
     var backend: Backend = .{};
     stampRow(&backend, "a", 1);
     fillRows(&backend);
-    try run.look(1, &backend);
+    try run.look(t0, &backend);
     const book = run.shelf.book().?;
     backend = .{};
     stampRow(&backend, "b", 1);
     backend.head(&oids(fill.Recipes));
     testRow(&backend, &.{ &int8(587), &int8(691), &int2(3), &int8(1), &int8(6000), "", "" });
-    run.shelf.tick(1 + look_ns);
+    run.shelf.tick(t0 + look_ns);
     const exchange = run.storage.exchange.?;
     run.writer = .init(&run.buffer);
     try exchange.start(exchange.context, &run.writer);
     try testing.expectError(error.ExchangeFailed, backend.feed(exchange.context, exchange.receive, &run.writer));
     run.storage.exchange = null;
-    run.shelf.onDone(.{ .tag = job_tag, .result = error.ExchangeFailed }, 1 + look_ns);
+    run.shelf.onDone(.{ .tag = job_tag, .result = error.ExchangeFailed }, t0 + look_ns);
     try testing.expectEqual(error.ValueInvalid, run.shelf.job.failure.?);
     try testing.expect(run.shelf.book().? == book);
     try testing.expectEqual(@as(u64, 1), run.shelf.counts.failures);
     // A full line: the look waits for the next time.
     run.storage.full = true;
-    run.shelf.tick(1 + 2 * look_ns);
+    run.shelf.tick(t0 + 2 * look_ns);
     try testing.expect(!run.shelf.filling);
-    try testing.expectEqual(1 + 3 * look_ns, run.shelf.due_ns);
+    try testing.expectEqual(t0 + 3 * look_ns, run.shelf.due_ns);
 }
 
 test "shelf: a stamp missing fails the fill and leaves no book" {
@@ -293,14 +304,14 @@ test "shelf: a stamp missing fails the fill and leaves no book" {
     var backend: Backend = .{};
     backend.head(&oids(fill.Stamp));
     backend.end("SELECT 0\x00");
-    run.shelf.tick(1);
+    run.shelf.tick(t0);
     const exchange = run.storage.exchange.?;
     run.writer = .init(&run.buffer);
     try exchange.start(exchange.context, &run.writer);
     try testing.expectError(error.ExchangeFailed, backend.feed(exchange.context, exchange.receive, &run.writer));
     try testing.expectEqual(error.RowsInvalid, run.shelf.job.failure.?);
     run.storage.exchange = null;
-    run.shelf.onDone(.{ .tag = job_tag, .result = error.ExchangeFailed }, 1);
+    run.shelf.onDone(.{ .tag = job_tag, .result = error.ExchangeFailed }, t0);
     try testing.expect(run.shelf.book() == null);
     _ = query;
 }

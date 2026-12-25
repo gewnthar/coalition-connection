@@ -1110,6 +1110,7 @@ fn Serving(comptime IO: type) type {
         const Names = cc.esi.names_sweep.Sweep(NamesStore, Esi);
         const IndustryStore = cc.esi.industry_store.Store(Server.Storage);
         const Industry = cc.esi.industry_sweep.Sweep(IndustryStore, Esi);
+        const Shelf = cc.industry.shelf.Shelf(Server.Storage);
         const Refresher = cc.tokens.refresh.Refresher(IO, Outgoing);
         const ReadsStore = cc.esi.character_reads_store.Store(Server.Storage);
         const Reads = cc.esi.character_reads.Reads(ReadsStore, Refresher, Esi);
@@ -1160,6 +1161,10 @@ fn Serving(comptime IO: type) type {
         /// EVE's public prices and cost indexes, kept by the price read.
         industry_store: IndustryStore,
         industry: Industry,
+        /// The industry book's two copies, allocated at startup, and the fill that keeps
+        /// them; the Build page reads the current one.
+        books: *[2]cc.industry.book.Book,
+        shelf: Shelf,
         /// Read jobs for pilots' own characters, their refreshes and their store, asked for
         /// by the My characters pages.
         refresher: Refresher,
@@ -1233,6 +1238,8 @@ fn Serving(comptime IO: type) type {
             self.sde_store.init(&self.storage);
             self.sde_stream.init();
             self.sde.init(&outbound.outgoing, &self.sde_store, &self.sde_stream, self.io.now());
+            self.shelf.init(&self.storage, self.books, self.io.now());
+            self.login.attachBooks(.{ .context = self, .book = currentBook });
             self.login.attachReads(.{ .context = self, .request = readsRequest, .holds = readsHolds, .busy = readsBusy });
             self.server.attachStorageJobs(self.storageJobs());
             announceReady(self.listener.socket, self.listener.path()) catch |err| {
@@ -1260,7 +1267,16 @@ fn Serving(comptime IO: type) type {
             assert(self.names.phase == .idle);
             assert(self.industry.phase == .idle);
             assert(self.sde.phase == .idle);
+            assert(!self.shelf.filling);
             return .{ .context = self, .tick = tickJobs, .done = doneJobs };
+        }
+
+        /// The Build page reads the industry book through this.
+        fn currentBook(context: *anyopaque) ?*const cc.industry.book.Book {
+            const self: *Self = @ptrCast(@alignCast(context));
+            assert(@intFromPtr(self.books) != 0);
+            assert(self.shelf.books == self.books);
+            return self.shelf.book();
         }
 
         /// The My characters pages ask for read jobs through these.
@@ -1326,6 +1342,7 @@ fn Serving(comptime IO: type) type {
             self.online.tick(now);
             self.alerts.tick(now);
             self.sde.tick(now);
+            self.shelf.tick(now);
         }
 
         fn doneJobs(context: *anyopaque, done: cc.pg.driver.Done, now: u64) void {
@@ -1336,7 +1353,7 @@ fn Serving(comptime IO: type) type {
                 done.tag == cc.esi.online_sweep.job_tag or cc.esi.character_reads_store.isJobTag(done.tag) or
                 done.tag == cc.esi.online_sweep.alerts_spec.job_tag or
                 done.tag == cc.sde.store.job_tag or done.tag == cc.alerts.mail_sweep.job_tag or
-                done.tag == cc.alerts.hook_sweep.job_tag);
+                done.tag == cc.alerts.hook_sweep.job_tag or done.tag == cc.industry.shelf.job_tag);
             if (cc.esi.character_reads_store.isJobTag(done.tag)) {
                 const ended = self.reads_store.onDone(done);
                 self.reads.onStored(ended.slot, ended.result, now, self.login.unixNow(now));
@@ -1354,6 +1371,8 @@ fn Serving(comptime IO: type) type {
                 self.alerts.onClaimed(self.alerts_store.onDone(done), now, self.login.unixNow(now));
             } else if (done.tag == cc.sde.store.job_tag) {
                 self.sde.onStored(self.sde_store.onDone(done), now);
+            } else if (done.tag == cc.industry.shelf.job_tag) {
+                self.shelf.onDone(done, now);
             } else if (done.tag == cc.alerts.hook_sweep.job_tag) {
                 self.alert_hooks.onDone(done, now);
             } else if (done.tag == cc.alerts.mail_sweep.job_tag) {
@@ -1411,6 +1430,11 @@ fn Serving(comptime IO: type) type {
                 .password = outbound.postgres_password,
             }) catch |err| {
                 std.log.err("Postgres driver: {t}", .{err});
+                return err;
+            };
+            errdefer self.storage.deinit(gpa);
+            self.books = gpa.create([2]cc.industry.book.Book) catch |err| {
+                std.log.err("industry book: {t}", .{err});
                 return err;
             };
             assert(self.server.accepting and self.server.login != null);
@@ -1709,6 +1733,7 @@ fn Serving(comptime IO: type) type {
             startup.beginShutdown();
             self.server.deinit(self.gpa);
             self.storage.deinit(self.gpa);
+            self.gpa.destroy(self.books);
             self.login.deinit(self.gpa);
             self.driver.deinit(self.gpa);
             self.table.deinit(self.gpa);

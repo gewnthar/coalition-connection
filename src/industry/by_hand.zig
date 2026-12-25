@@ -53,17 +53,20 @@ pub const Structure = enum(u8) {
     }
 
     pub fn feeSavingBp(structure: Structure) u32 {
-        return switch (structure) {
+        const saving: u32 = switch (structure) {
             .npc_station, .athanor, .tatara => 0,
             .raitaru => 300,
             .azbel => 400,
             .sotiyo => 500,
         };
+        assert(saving < whole_bp);
+        assert(saving == 0 or structure.materialSavingBp() > 0);
+        return saving;
     }
 
     /// Whether a job of `activity` may run there. Planets need no structure.
     pub fn runs(structure: Structure, activity: Activity) bool {
-        return switch (activity) {
+        const fits = switch (activity) {
             .manufacturing => switch (structure) {
                 .npc_station, .raitaru, .azbel, .sotiyo => true,
                 .athanor, .tatara => false,
@@ -71,10 +74,14 @@ pub const Structure = enum(u8) {
             .reaction => structure == .athanor or structure == .tatara,
             .planet => true,
         };
+        // A structure runs manufacturing or reactions, never both.
+        assert(activity != .manufacturing or fits != (structure == .athanor or structure == .tatara));
+        assert(activity != .reaction or fits == (structure.materialSavingBp() == 0 and structure != .npc_station));
+        return fits;
     }
 
     pub fn label(structure: Structure) []const u8 {
-        return switch (structure) {
+        const text = switch (structure) {
             .npc_station => "NPC station",
             .raitaru => "Raitaru",
             .azbel => "Azbel",
@@ -82,6 +89,9 @@ pub const Structure = enum(u8) {
             .athanor => "Athanor",
             .tatara => "Tatara",
         };
+        assert(text.len > 0);
+        assert(std.ascii.isUpper(text[0]));
+        return text;
     }
 };
 
@@ -97,22 +107,28 @@ pub const Needs = enum(u8) {
     supercapital_shipyard,
 
     pub fn sentence(needs: Needs) []const u8 {
-        return switch (needs) {
+        const text = switch (needs) {
             .any => "",
             .reactor => "A reaction needs an Athanor or Tatara with a reactor, in a system of security 0.4 or less.",
             .capital_shipyard => "This needs an Azbel or Sotiyo with a capital shipyard, outside high security.",
             .supercapital_shipyard => "This needs a Sotiyo with a supercapital shipyard, which needs a sovereignty upgrade.",
         };
+        assert((text.len == 0) == (needs == .any));
+        assert(text.len == 0 or text[text.len - 1] == '.');
+        return text;
     }
 
     /// Whether `structure` can hold the job at all, shipyard aside.
     pub fn allows(needs: Needs, structure: Structure) bool {
-        return switch (needs) {
+        const allowed = switch (needs) {
             .any => true,
             .reactor => structure == .athanor or structure == .tatara,
             .capital_shipyard => structure == .azbel or structure == .sotiyo,
             .supercapital_shipyard => structure == .sotiyo,
         };
+        assert(allowed or needs != .any);
+        assert(!allowed or needs == .any or structure != .npc_station);
+        return allowed;
     }
 };
 

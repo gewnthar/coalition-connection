@@ -70,6 +70,7 @@ const names_workload = @import("names.zig");
 const alerts_workload = @import("alerts.zig");
 const sde_workload = @import("sde.zig");
 const industry_workload = @import("industry.zig");
+const book_workload = @import("book.zig");
 const contact_keys_workload = @import("contact_keys.zig");
 const alert_mail_workload = @import("alert_mail.zig");
 const alert_hooks_workload = @import("alert_hooks.zig");
@@ -171,6 +172,8 @@ const pinned = struct {
     /// blueprints joined, with releases that change them alone.
     /// The price read workload (sim/industry.zig).
     const industry: Pin = .{ .trace = 0x77d01fcf9051d88d, .counts = 0x5aa96a7d0ba74dc3 };
+    /// The industry book workload (sim/book.zig).
+    const book: Pin = .{ .trace = 0xdda406f488cc7eda, .counts = 0x8100ca28e26d13ef };
     const sde: Pin = .{ .trace = 0x73d4e6eee280c191, .counts = 0x7833726afa5dc02a };
     /// The character read workload (sim/character_reads.zig); moved when a full claim of
     /// the sweep came to send the next one at once, and when each read came to ask for the
@@ -409,6 +412,7 @@ pub fn main() SimError!void {
     try runNames(seed);
     try runSde(seed);
     try runIndustry(seed);
+    try runBook(seed);
     try runContactKeys(seed);
     try runGrants(seed);
     try runCharacterReads(seed);
@@ -793,6 +797,27 @@ fn runIndustry(seed: u64) SimError!void {
     try checkPinned(seed, "industry", "trace", s.trace, pinned.industry.trace);
     try checkPinned(seed, "industry", "counts", digest(s), pinned.industry.counts);
     std.debug.print("sim: industry trace={x:0>16} ok\n", .{s.trace});
+}
+
+fn runBook(seed: u64) SimError!void {
+    const s = book_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the industry book workload\n", .{seed});
+        return switch (err) {
+            error.InvariantBroken => error.InvariantBroken,
+            error.OutOfBounds => error.InvariantBroken,
+        };
+    };
+    std.debug.print("sim: book releases={d} fills={d} unchanged={d} failures={d} dropped={d} bad rows={d} pages={d} while filling={d} swaps while held={d} checks={d}\n", .{
+        s.releases, s.fills, s.unchanged, s.failures, s.dropped, s.bad_rows, s.pages, s.pages_while_filling, s.swaps_while_held, s.checks,
+    });
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ s.releases, s.fills, s.unchanged, s.failures, s.dropped, s.bad_rows, s.pages_while_filling, s.swaps_while_held };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "book", "trace", s.trace, pinned.book.trace);
+    try checkPinned(seed, "book", "counts", digest(s), pinned.book.counts);
+    std.debug.print("sim: book trace={x:0>16} ok\n", .{s.trace});
 }
 
 /// Runs the alert email workload (sim/alert_mail.zig) and prints what it did.

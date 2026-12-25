@@ -10,7 +10,7 @@ name: Static data
 
 on:
   pull_request:
-    paths: ['src/sde/**', 'tools/static_data_check.sh', '.github/workflows/static-data.yml']
+    paths: ['src/sde/**', 'src/industry/**', 'tools/static_data_check.sh', '.github/workflows/static-data.yml']
   schedule:
     - cron: "17 6 * * 3"
   workflow_dispatch:
