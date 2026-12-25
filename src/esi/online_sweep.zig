@@ -185,10 +185,12 @@ pub fn Store(comptime Storage: type, comptime spec: Spec) type {
                 assert(self.rows <= self.limit);
                 return;
             }
-            // The count of those judged comes last, once.
-            if (self.judged != null) return error.RowsTooMany;
+            // The count of those judged comes once, among the rows claimed in any order.
             switch (try watch.decodeClaimRow(character, user, try row.field())) {
-                .judged => |count| self.judged = count,
+                .judged => |count| {
+                    if (self.judged != null) return error.RowsTooMany;
+                    self.judged = count;
+                },
                 .read => |read| {
                     if (self.rows == self.limit) return error.RowsTooMany;
                     self.out.?[self.rows] = .{ .character_id = read.character_id, .user_id = read.user_id };
@@ -225,8 +227,9 @@ pub fn Sweep(comptime TheStore: type, comptime Reads: type) type {
 
         store: *TheStore,
         reads: *Reads,
-        /// The claim is out.
+        /// The claim is out, for `limit` jobs.
         claiming: bool,
+        limit: u8,
         /// When the next claim may go, on the monotonic clock.
         next_ns: u64,
         claimed: [claim_max]online.Claimed,
@@ -234,7 +237,7 @@ pub fn Sweep(comptime TheStore: type, comptime Reads: type) type {
 
         /// The first look comes `interval_ns` after `now`.
         pub fn init(self: *Self, store: *TheStore, reads: *Reads, now: u64) void {
-            self.* = .{ .store = store, .reads = reads, .claiming = false, .next_ns = now +| interval_ns, .claimed = undefined, .counts = .{} };
+            self.* = .{ .store = store, .reads = reads, .claiming = false, .limit = 0, .next_ns = now +| interval_ns, .claimed = undefined, .counts = .{} };
             assert(!self.claiming);
             assert(self.next_ns >= now);
         }
@@ -251,6 +254,7 @@ pub fn Sweep(comptime TheStore: type, comptime Reads: type) type {
                 error.Busy => return,
             };
             self.reads.sweepClaiming(spec.part, room);
+            self.limit = @intCast(room);
             self.claiming = true;
             self.counts.claims += 1;
         }
@@ -261,6 +265,8 @@ pub fn Sweep(comptime TheStore: type, comptime Reads: type) type {
             assert(self.claiming);
             self.claiming = false;
             self.next_ns = now +| interval_ns;
+            // The room the claim held is free again: its jobs start now or never.
+            self.reads.sweepClaimed(spec.part, self.limit);
             const claim = result catch {
                 self.counts.claim_failed += 1;
                 return;
@@ -318,6 +324,7 @@ const FakeReads = struct {
     refuse: u32 = 0,
     part: Part = .online,
     claiming: u32 = 0,
+    claimed: u32 = 0,
 
     pub fn sweepRoom(self: *FakeReads, part: Part) u32 {
         assert(part == self.part);
@@ -327,6 +334,11 @@ const FakeReads = struct {
     pub fn sweepClaiming(self: *FakeReads, part: Part, limit: u32) void {
         assert(part == self.part and limit <= self.room);
         self.claiming += 1;
+    }
+
+    pub fn sweepClaimed(self: *FakeReads, part: Part, limit: u32) void {
+        assert(part == self.part and limit <= claim_max);
+        self.claimed += 1;
     }
 
     pub fn requestSweep(self: *FakeReads, part: Part, character_id: u32, user_id: u64, now: u64, wall: i64) error{ Busy, CharacterIdInvalid, UserIdInvalid }!void {

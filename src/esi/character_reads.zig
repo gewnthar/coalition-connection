@@ -113,6 +113,55 @@ pub fn isSweepPart(part: Part) bool {
     return result;
 }
 
+/// How the two sweeps share the `sweep_max` jobs. A claim that is out holds the room it
+/// asked for until it ends, so the other sweep never claims the same slots. A sweep that
+/// asked for room wants it until it claims some; while both want room, only the one whose
+/// turn it is gets any, and a claim for some passes the turn. A claim of none (one that only
+/// judges) leaves the sweep wanting, so the other can't keep every slot to itself.
+pub const SweepShare = struct {
+    turn: Part = .online,
+    /// One bit a part: its sweep wants room.
+    wanting: u8 = 0,
+    /// Room held by each sweep's claim that is out: online's, then the skill queues'.
+    held: [2]u32 = .{ 0, 0 },
+
+    /// The room `part`'s sweep may claim of `free`, the sweep jobs that could start now.
+    pub fn room(share: *SweepShare, part: Part, free: u32) u32 {
+        assert(free <= sweep_max);
+        assert(share.held[0] + share.held[1] <= sweep_max);
+        share.wanting |= bitOf(part);
+        const others = share.wanting & ~bitOf(part);
+        if (others != 0 and share.turn != part) return 0;
+        const held = share.held[0] + share.held[1];
+        return free -| held;
+    }
+
+    pub fn claiming(share: *SweepShare, part: Part, limit: u32) void {
+        assert(share.held[indexOf(part)] == 0);
+        assert(share.held[0] + share.held[1] + limit <= sweep_max);
+        share.held[indexOf(part)] = limit;
+        if (limit == 0) return;
+        share.wanting &= ~bitOf(part);
+        share.turn = if (part == .online) .skillqueue else .online;
+    }
+
+    pub fn claimed(share: *SweepShare, part: Part, limit: u32) void {
+        assert(share.held[indexOf(part)] == limit);
+        assert(limit <= sweep_max);
+        share.held[indexOf(part)] = 0;
+    }
+
+    fn indexOf(part: Part) usize {
+        assert(isSweepPart(part));
+        return @intFromBool(part == .skillqueue);
+    }
+
+    fn bitOf(part: Part) u8 {
+        assert(isSweepPart(part));
+        return @as(u8, 1) << @intCast(@backingInt(part));
+    }
+};
+
 pub const Meta = struct { character_id: u32, user_id: u64, etag: ?[]const u8, expires: i64 };
 
 /// What the store is asked to do. Every result is a row count: 0 means nothing was found
@@ -228,10 +277,8 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
         waiting: [waiting_max]Waiting,
         waiting_head: u16,
         waiting_len: u16,
-        /// The sweep part whose claim goes first when both want room.
-        sweep_turn: Part,
-        /// One bit a part: its sweep asked for room since its last claim.
-        sweep_wanting: u8,
+        /// How the two sweeps share their jobs.
+        sweep_share: SweepShare,
         counts: Counts,
 
         pub fn init(self: *Self, the_store: *Store, refresher: *Refresh, esi: *Esi) void {
@@ -241,8 +288,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             for (&self.slots) |*slot| slot.* = .{};
             self.waiting_head = 0;
             self.waiting_len = 0;
-            self.sweep_turn = .online;
-            self.sweep_wanting = 0;
+            self.sweep_share = .{};
             self.counts = .{};
             assert(self.running() == 0);
             assert(self.waiting_len == 0);
@@ -302,34 +348,27 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
         }
 
         /// How many sweep jobs `part`'s sweep could start now: none while a pilot's job
-        /// waits, nor while the other sweep wants room and it is that one's turn. Asking
-        /// marks the sweep as wanting until its claim (`sweepClaiming`).
+        /// waits, and the share's rules for the two sweeps (`SweepShare`).
         pub fn sweepRoom(self: *Self, part: Part) u32 {
             assert(isSweepPart(part));
             const sweeps = self.sweeping();
             assert(sweeps <= sweep_max);
-            const bit = sweepBit(part);
-            self.sweep_wanting |= bit;
-            const others = self.sweep_wanting & ~bit;
-            if (others != 0 and self.sweep_turn != part) return 0;
-            if (self.waiting_len > 0) return 0;
-            const free = running_max - self.running();
-            return @min(sweep_max - sweeps, free);
+            const free = if (self.waiting_len > 0) 0 else @min(sweep_max - sweeps, running_max - self.running());
+            return self.sweep_share.room(part, free);
         }
 
-        /// `part`'s sweep sent a claim for `limit` jobs: it wants no more room until it asks
-        /// again, and a claim for any passes the turn to the other sweep.
+        /// `part`'s sweep sent a claim for `limit` jobs (`SweepShare.claiming`).
         pub fn sweepClaiming(self: *Self, part: Part, limit: u32) void {
             assert(isSweepPart(part));
             assert(limit <= sweep_max);
-            self.sweep_wanting &= ~sweepBit(part);
-            if (limit > 0) self.sweep_turn = if (part == .online) .skillqueue else .online;
-            assert(self.sweep_wanting & sweepBit(part) == 0);
+            self.sweep_share.claiming(part, limit);
         }
 
-        fn sweepBit(part: Part) u8 {
+        /// `part`'s claim for `limit` ended: its jobs start now, or never (`SweepShare.claimed`).
+        pub fn sweepClaimed(self: *Self, part: Part, limit: u32) void {
             assert(isSweepPart(part));
-            return @as(u8, 1) << @intCast(@backingInt(part));
+            assert(limit <= sweep_max);
+            self.sweep_share.claimed(part, limit);
         }
 
         /// Sweep jobs running.

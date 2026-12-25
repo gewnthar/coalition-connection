@@ -415,26 +415,32 @@ test "character reads: sweep jobs take at most their share, and never ahead of a
     other.check();
 }
 
-test "character reads: both sweeps wanting room take turns, and one alone takes it all" {
+test "character reads: the sweeps never claim the same slots, and take turns while both want room" {
     var run: Run = .{};
     run.init();
-    // Online alone: room, and its claim passes the turn to the skill queues.
-    try testing.expectEqual(@as(u32, reads.sweep_max), run.reads.sweepRoom(.online));
-    run.reads.sweepClaiming(.online, 1);
-    try testing.expectEqual(@as(u32, reads.sweep_max), run.reads.sweepRoom(.online));
-    // Both want room now: only the one whose turn it is gets any.
-    try testing.expectEqual(@as(u32, reads.sweep_max), run.reads.sweepRoom(.skillqueue));
+    const max: u32 = reads.sweep_max;
+    // Online alone gets every slot; its claim holds them until it ends.
+    try testing.expectEqual(max, run.reads.sweepRoom(.online));
+    run.reads.sweepClaiming(.online, max);
+    try testing.expectEqual(@as(u32, 0), run.reads.sweepRoom(.skillqueue));
+    run.reads.sweepClaimed(.online, max);
+    // The turn passed: with both wanting room, only the skill queues get any.
+    try testing.expectEqual(max, run.reads.sweepRoom(.skillqueue));
     try testing.expectEqual(@as(u32, 0), run.reads.sweepRoom(.online));
+    run.reads.sweepClaiming(.skillqueue, 1);
+    try testing.expectEqual(max - 1, run.reads.sweepRoom(.online));
+    run.reads.sweepClaiming(.online, max - 1);
+    run.reads.sweepClaimed(.skillqueue, 1);
+    run.reads.sweepClaimed(.online, max - 1);
+    // A claim of none (judging only) leaves the sweep wanting: the other waits its turn.
+    try testing.expectEqual(max, run.reads.sweepRoom(.skillqueue));
+    run.reads.sweepClaiming(.skillqueue, 0);
+    run.reads.sweepClaimed(.skillqueue, 0);
+    try testing.expectEqual(@as(u32, 0), run.reads.sweepRoom(.online));
+    try testing.expectEqual(max, run.reads.sweepRoom(.skillqueue));
     run.reads.sweepClaiming(.skillqueue, 2);
-    try testing.expectEqual(@as(u32, reads.sweep_max), run.reads.sweepRoom(.online));
-    try testing.expectEqual(@as(u32, 0), run.reads.sweepRoom(.skillqueue));
-    // A claim of none (judging only) keeps the turn where it was, but wants nothing more.
-    run.reads.sweepClaiming(.online, 0);
-    try testing.expectEqual(run.reads.sweep_turn, .online);
-    try testing.expectEqual(@as(u32, reads.sweep_max), run.reads.sweepRoom(.skillqueue));
-    // Both want room again, and it is still online's turn.
-    try testing.expectEqual(@as(u32, reads.sweep_max), run.reads.sweepRoom(.online));
-    try testing.expectEqual(@as(u32, 0), run.reads.sweepRoom(.skillqueue));
+    run.reads.sweepClaimed(.skillqueue, 2);
+    try testing.expectEqual(max, run.reads.sweepRoom(.online));
     // A sweep's job reads only its own part.
     try run.reads.requestSweep(.skillqueue, character, user, 1, wall);
     try testing.expect(run.reads.slots[0].sweep and run.reads.slots[0].sweep_part == .skillqueue);

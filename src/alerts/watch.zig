@@ -76,7 +76,7 @@ const kinds_features: []const u8 = list: {
     var text: []const u8 = "";
     var seen: features.Set = 0;
     for (kinds.all) |kind| {
-        if (seen & (@as(features.Set, 1) << kind.feature) != 0) continue;
+        if ((seen & (@as(features.Set, 1) << kind.feature)) != 0) continue;
         seen |= @as(features.Set, 1) << kind.feature;
         text = text ++ (if (text.len == 0) "" else ", ") ++ std.fmt.comptimePrint("{d}", .{kind.feature});
     }
@@ -104,11 +104,12 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\CREATE TABLE alerts (
     \\    id int8 GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     \\    user_id int8 NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    \\    character_id int8 NOT NULL REFERENCES characters (character_id) ON DELETE CASCADE,
-    \\    kind int2 NOT NULL CHECK (kind BETWEEN 1 AND 62),
+    \\    character_id int8 NOT NULL,
+    \\    kind int2 NOT NULL,
     \\    event int2 NOT NULL CHECK (event BETWEEN 1 AND 2),
     \\    about_at timestamptz,
-    \\    made_at timestamptz NOT NULL DEFAULT now()
+    \\    made_at timestamptz NOT NULL DEFAULT now(),
+    \\    FOREIGN KEY (character_id, kind) REFERENCES alert_watches (character_id, kind) ON DELETE CASCADE
     \\);
     \\CREATE INDEX alerts_by_user ON alerts (user_id, id);
     \\CREATE INDEX alerts_by_watch ON alerts (character_id, kind);
@@ -124,9 +125,6 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\    ), gone AS (
     \\        DELETE FROM alert_watches w USING characters c WHERE c.character_id = w.character_id AND c.user_id = uid
     \\            AND NOT EXISTS (SELECT 1 FROM wanted x WHERE x.character_id = w.character_id AND x.kind = w.kind)
-    \\        RETURNING w.character_id, w.kind
-    \\    ), dropped AS (
-    \\        DELETE FROM alerts x USING gone g WHERE x.character_id = g.character_id AND x.kind = g.kind
     \\    )
     \\    INSERT INTO alert_watches (character_id, kind) SELECT character_id, kind FROM wanted
     \\        ON CONFLICT (character_id, kind) DO NOTHING;
@@ -134,10 +132,10 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\CREATE FUNCTION alert_watches_person() RETURNS trigger LANGUAGE plpgsql AS $person$
     \\BEGIN
     \\    IF TG_OP = 'DELETE' THEN
-    \\        IF TG_TABLE_NAME = 'alert_choices' OR OLD.feature IN ({[features]s}) THEN
+    \\        IF OLD.feature IN ({[features]s}) THEN
     \\            PERFORM alert_watches_sync(OLD.user_id);
     \\        END IF;
-    \\    ELSIF TG_TABLE_NAME = 'alert_choices' OR NEW.feature IN ({[features]s}) THEN
+    \\    ELSIF NEW.feature IN ({[features]s}) THEN
     \\        PERFORM alert_watches_sync(NEW.user_id);
     \\    END IF;
     \\    RETURN NULL;
@@ -170,6 +168,8 @@ const seen_sql = std.fmt.comptimePrint(
     "seen AS (SELECT d.character_id, d.kind, d.state AS was, " ++
         "coalesce((SELECT r.read_at >= now() - interval '{[hour]d} seconds' FROM esi_reads r " ++
         "WHERE r.route = {[route]d} AND r.subject = d.character_id AND r.page = 0 AND r.refused_at IS NULL), false) AS fresh, " ++
+        "EXISTS (SELECT 1 FROM esi_reads r WHERE r.route = {[route]d} AND r.subject = d.character_id AND r.page = 0 " ++
+        "AND r.refused_at IS NOT NULL) AS refused, " ++
         "(SELECT max(q.finishes_at) FROM character_queue q WHERE q.character_id = d.character_id) AS ends, " ++
         "EXISTS (SELECT 1 FROM character_queue q WHERE q.character_id = d.character_id AND q.finishes_at IS NULL) AS paused " ++
         "FROM due d), " ++
@@ -178,10 +178,12 @@ const seen_sql = std.fmt.comptimePrint(
     .{ .hour = hour_s, .day = day_s, .route = queue_route },
 );
 
-/// When a judged watch is next read: three hours on when its queue wasn't read lately,
-/// else by its state, between an hour and a day away.
+/// When a judged watch is next read: a day on when EVE refused its queue (no read is tried
+/// until a new grant), three hours on when it wasn't read lately, else by its state,
+/// between an hour and a day away.
 const next_sql = std.fmt.comptimePrint(
-    "CASE WHEN NOT j.fresh THEN now() + interval '{[late]d} seconds' ELSE now() + least(greatest(" ++
+    "CASE WHEN j.refused THEN now() + interval '{[day]d} seconds' " ++
+        "WHEN NOT j.fresh THEN now() + interval '{[late]d} seconds' ELSE now() + least(greatest(" ++
         "CASE j.state WHEN 0 THEN j.ends - interval '{[day]d} seconds' - now() WHEN 1 THEN j.ends - now() " ++
         "ELSE interval '{[day]d} seconds' END, interval '{[hour]d} seconds'), interval '{[day]d} seconds') END",
     .{ .late = 3 * hour_s, .day = day_s, .hour = hour_s },
@@ -231,14 +233,14 @@ pub fn decodeClaimRow(character: ?[]const u8, user: ?[]const u8, judged: ?[]cons
         const count = query.decodeInt(i64, count_bytes) catch return error.RowInvalid;
         if (count < 0 or count > judge_max) return error.RowInvalid;
         const row: ClaimRow = .{ .judged = @intCast(count) };
-        assert(row.judged <= judge_max);
+        assert(character == null);
         return row;
     }
     const character_id = query.decodeInt(i64, character orelse return error.RowInvalid) catch return error.RowInvalid;
     const user_id = query.decodeInt(i64, user orelse return error.RowInvalid) catch return error.RowInvalid;
     if (character_id < 1 or character_id > route.id_max or user_id < 1) return error.RowInvalid;
     const row: ClaimRow = .{ .read = .{ .character_id = @intCast(character_id), .user_id = @intCast(user_id) } };
-    assert(row.read.character_id >= 1 and row.read.user_id >= 1);
+    assert(judged == null);
     return row;
 }
 
@@ -271,7 +273,7 @@ pub fn choicesParameters(user: u64, set: kinds.Set) error{UserIdInvalid}!SetChoi
     assert(set & ~kinds.known == 0);
     if (user == 0 or user > std.math.maxInt(i64)) return error.UserIdInvalid;
     const parameters: SetChoices.Parameters = .{ .{ .int8 = @intCast(user) }, .{ .int8 = @intCast(set) } };
-    assert(parameters[0].?.int8 > 0);
+    assert((kinds.setOf(parameters[1].?.int8) catch unreachable) == set);
     return parameters;
 }
 
@@ -291,7 +293,7 @@ test "alert watches: the migration's tables, indexes and triggers" {
     try testing.expect(contains(schema_sql, "AFTER INSERT OR DELETE ON alert_choices"));
     try testing.expect(contains(schema_sql, "AFTER INSERT OR DELETE ON user_features"));
     try testing.expect(contains(schema_sql, "AFTER INSERT OR DELETE OR UPDATE OF scopes ON esi_tokens"));
-    try testing.expect(contains(schema_sql, "DELETE FROM alerts x USING gone g"));
+    try testing.expect(contains(schema_sql, "REFERENCES alert_watches (character_id, kind) ON DELETE CASCADE"));
 }
 
 test "alert watches: the claim judges and claims only due rows through the index" {
@@ -301,6 +303,7 @@ test "alert watches: the claim judges and claims only due rows through the index
     try testing.expect(contains(Claim.text, "r.route = 2 AND"));
     try testing.expect(contains(Claim.text, "WHERE made_at < now() - interval '30 days' ORDER BY made_at LIMIT 1000"));
     try testing.expect(contains(Claim.text, "WHEN NOT j.fresh THEN now() + interval '10800 seconds'"));
+    try testing.expect(contains(Claim.text, "CASE WHEN j.refused THEN now() + interval '86400 seconds'"));
 }
 
 test "alert watches: claimed rows decode with named errors" {

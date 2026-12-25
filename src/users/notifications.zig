@@ -160,7 +160,7 @@ pub const Job = struct {
         assert(job.action != .read);
         if (job.changed) return error.RowsTooMany;
         job.changed = true;
-        assert(job.changed);
+        assert(!job.done);
     }
 
     /// Takes one row of `Read`: the head once, or an alert.

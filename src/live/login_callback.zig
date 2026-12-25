@@ -643,7 +643,7 @@ const page_links = html.markup(
 );
 const page_notes_new = html.markup(" (");
 const page_notes_new_end = html.markup(" new)");
-const page_notes_many = html.markup(" (" ++ std.fmt.comptimePrint("{d}", .{setup_type.alerts_new_max}) ++ " or more new)");
+const page_notes_many = html.markup(" (more than " ++ std.fmt.comptimePrint("{d}", .{setup_type.alerts_new_max}) ++ " new)");
 const page_links_rest = html.markup(
     \\</p>
     \\<p><a href="/account">Your account: timezone and when you play</a></p>
@@ -687,7 +687,7 @@ comptime {
 /// space; or with no name the login button.
 fn renderPage(buffer: *[page_size_max]u8, name: ?[]const u8, setup: ?Setup, alerts_new: u8, admin_link: bool) html.render.Error![]const u8 {
     assert(name == null or (name.?.len > 0 and name.?.len <= session.name_size_max));
-    assert(alerts_new <= setup_type.alerts_new_max and (alerts_new == 0 or name != null));
+    assert(alerts_new <= setup_type.alerts_new_max + 1 and (alerts_new == 0 or name != null));
     assert(!admin_link or name != null);
     assert(setup == null or (name != null and setup.?.done < setup.?.total));
     var writer: html.Writer = .init(buffer);
@@ -719,10 +719,10 @@ fn renderPage(buffer: *[page_size_max]u8, name: ?[]const u8, setup: ?Setup, aler
 
 /// After the notifications link: how many alerts are new, when any are.
 fn writeNew(writer: *html.Writer, alerts_new: u8) html.render.Error!void {
-    assert(alerts_new <= setup_type.alerts_new_max);
+    assert(alerts_new <= setup_type.alerts_new_max + 1);
     assert(writer.context == .text);
     if (alerts_new == 0) return;
-    if (alerts_new == setup_type.alerts_new_max) return writer.raw(page_notes_many);
+    if (alerts_new > setup_type.alerts_new_max) return writer.raw(page_notes_many);
     var digits: [setup_digits_max]u8 = undefined;
     try writer.raw(page_notes_new);
     try writer.text(std.fmt.bufPrint(&digits, "{d}", .{alerts_new}) catch unreachable);
@@ -744,8 +744,10 @@ test "home page: the notifications link says how many alerts are new, when any a
     try std.testing.expect(std.mem.find(u8, none, "<a href=\"/notifications\">Notifications</a></p>") != null);
     const some = try renderPage(&static.buffer, "Ann Bee", null, 7, false);
     try std.testing.expect(std.mem.find(u8, some, "<a href=\"/notifications\">Notifications</a> (7 new)</p>") != null);
-    const many = try renderPage(&static.buffer, "Ann Bee", null, setup_type.alerts_new_max, false);
-    try std.testing.expect(std.mem.find(u8, many, "Notifications</a> (100 or more new)</p>") != null);
+    const most = try renderPage(&static.buffer, "Ann Bee", null, setup_type.alerts_new_max, false);
+    try std.testing.expect(std.mem.find(u8, most, "Notifications</a> (100 new)</p>") != null);
+    const many = try renderPage(&static.buffer, "Ann Bee", null, setup_type.alerts_new_max + 1, false);
+    try std.testing.expect(std.mem.find(u8, many, "Notifications</a> (more than 100 new)</p>") != null);
     const out = try renderPage(&static.buffer, null, null, 0, false);
     try std.testing.expect(std.mem.find(u8, out, "/notifications") == null);
 }

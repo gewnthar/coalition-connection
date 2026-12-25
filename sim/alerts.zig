@@ -7,7 +7,9 @@
 //! judged from the stored queue, all in the one statement; due watches at step read moved
 //! to step judge ten minutes on. A model of the read jobs starts each claimed character's
 //! background read, which stores what ESI holds then, or fails (ESI down), or is refused;
-//! a read stores nothing once the character's token or tick is gone.
+//! a read stores nothing once the character's token or tick is gone. Beside it the real
+//! sweep of last times in game runs with a backlog that never ends, sharing the same four
+//! slots through the real `SweepShare`, so the alerts sweep must still get its turns.
 //!
 //! The run alternates storms and calms. In a storm pilots turn the choice, the tick and the
 //! token on and off, also while a read runs; queues are made longer or shorter, paused and
@@ -37,6 +39,7 @@ const online = cc.esi.online;
 const watch = cc.alerts.watch;
 const State = watch.State;
 const Part = cc.esi.character_parts.Part;
+const reads_mod = cc.esi.character_reads;
 
 const characters_max: u32 = 12;
 const users_max: u32 = 3;
@@ -50,6 +53,7 @@ const calm_ticks: u32 = 1_700;
 const cycles: u32 = 6;
 const store_ticks_max: u32 = 3;
 const read_ticks_max: u32 = 20;
+const calm_read_ticks_max: u32 = 5;
 const day_s: i64 = 86_400;
 const hour_s: i64 = 3_600;
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -58,6 +62,7 @@ const fnv_prime: u64 = 0x100000001b3;
 comptime {
     assert(tick_ns == @as(u64, @intCast(tick_s)) * std.time.ns_per_s);
     assert(@as(i64, calm_ticks) * tick_s > day_s + 2 * hour_s);
+    assert(@as(i64, calm_read_ticks_max + 1) * tick_s < cc.constants.alerts_judge_wait_s);
     assert(characters_max % users_max == 0);
 }
 
@@ -80,6 +85,7 @@ pub const Counts = struct {
     queue_changes: u64 = 0,
     restarts: u64 = 0,
     restarts_committed: u64 = 0,
+    online_started: u64 = 0,
     calms_checked: u64 = 0,
     trace: u64 = fnv_offset,
 };
@@ -117,7 +123,7 @@ const Character = struct {
     running_judged: bool = false,
 };
 
-const Pending = struct { character_id: u32, ready: u32 };
+const Pending = struct { character_id: u32, part: Part, ready: u32 };
 
 const World = struct {
     random: std.Random.DefaultPrng,
@@ -170,50 +176,66 @@ const World = struct {
     }
 };
 
-/// Plays the claim's store: the same calls as src/esi/online_sweep.zig's `Store`.
-const Store = struct {
-    pub const sweep_spec = sweep_mod.alerts_spec;
-    out: ?*[sweep_mod.claim_max]online.Claimed = null,
-    limit: u8 = 0,
-    ready: u32 = 0,
-    world: *World,
+/// Plays a claim's store: the same calls as src/esi/online_sweep.zig's `Store`.
+fn Store(comptime spec: sweep_mod.Spec) type {
+    return struct {
+        const Self = @This();
+        pub const sweep_spec = spec;
+        out: ?*[sweep_mod.claim_max]online.Claimed = null,
+        limit: u8 = 0,
+        ready: u32 = 0,
+        world: *World,
 
-    pub fn submit(s: *Store, out: *[sweep_mod.claim_max]online.Claimed, limit: u8, now: u64) error{Busy}!void {
-        assert(now == s.world.now());
-        assert(limit <= sweep_mod.claim_max);
-        if (s.out != null) return error.Busy;
-        if (!s.world.calm and s.world.chance(5)) return error.Busy;
-        s.* = .{ .world = s.world, .out = out, .limit = limit, .ready = s.world.tick + 1 + s.world.draw(store_ticks_max) };
-    }
-};
+        pub fn submit(s: *Self, out: *[sweep_mod.claim_max]online.Claimed, limit: u8, now: u64) error{Busy}!void {
+            assert(now == s.world.now());
+            assert(limit <= sweep_mod.claim_max and (limit > 0 or spec.judges));
+            if (s.out != null) return error.Busy;
+            if (!s.world.calm and s.world.chance(5)) return error.Busy;
+            s.* = .{ .world = s.world, .out = out, .limit = limit, .ready = s.world.tick + 1 + s.world.draw(store_ticks_max) };
+        }
+    };
+}
 
-/// Plays the read jobs: room for four sweep jobs, each a background read of one queue.
+const AlertsStore = Store(sweep_mod.alerts_spec);
+const OnlineStore = Store(sweep_mod.online_spec);
+
+/// Plays the read jobs' four sweep slots, shared by both sweeps through the real
+/// `SweepShare`: a skill queue read stores what ESI holds; a last-time-in-game read only
+/// takes its slot for a while.
 const Reads = struct {
     world: *World,
+    share: reads_mod.SweepShare = .{},
     pending: [sweep_mod.claim_max]?Pending = @splat(null),
 
     pub fn sweepRoom(r: *Reads, part: Part) u32 {
-        assert(part == .skillqueue);
-        var room: u32 = 0;
-        for (r.pending) |slot| room += @intFromBool(slot == null);
-        assert(room <= sweep_mod.claim_max);
-        return room;
+        var free: u32 = 0;
+        for (r.pending) |slot| free += @intFromBool(slot == null);
+        assert(free <= sweep_mod.claim_max);
+        return r.share.room(part, free);
     }
 
     pub fn sweepClaiming(r: *Reads, part: Part, limit: u32) void {
-        assert(part == .skillqueue);
-        assert(limit <= r.sweepRoom(part));
+        assert(limit <= sweep_mod.claim_max);
+        r.share.claiming(part, limit);
+    }
+
+    pub fn sweepClaimed(r: *Reads, part: Part, limit: u32) void {
+        assert(limit <= sweep_mod.claim_max);
+        r.share.claimed(part, limit);
     }
 
     pub fn requestSweep(r: *Reads, part: Part, character_id: u32, user_id: u64, now: u64, wall: i64) error{ Busy, CharacterIdInvalid, UserIdInvalid }!void {
-        assert(part == .skillqueue and now > 0 and wall > 0);
+        assert(now > 0 and wall > 0);
         assert(user_id == World.userOf(character_id - id_base));
         for (r.pending) |slot| {
             if (slot) |held| if (held.character_id == character_id) return error.Busy;
         }
         for (&r.pending) |*slot| {
             if (slot.* != null) continue;
-            slot.* = .{ .character_id = character_id, .ready = r.world.tick + 1 + r.world.draw(read_ticks_max) };
+            // In a calm a read ends well inside the ten minutes its judgment waits.
+            const ticks_max: u32 = if (r.world.calm) calm_read_ticks_max else read_ticks_max;
+            slot.* = .{ .character_id = character_id, .part = part, .ready = r.world.tick + 1 + r.world.draw(ticks_max) };
+            if (part == .online) r.world.counts.online_started += 1;
             return;
         }
         return error.Busy;
@@ -222,33 +244,57 @@ const Reads = struct {
 
 const Workload = struct {
     world: World,
-    store: Store,
+    store: AlertsStore,
+    online_store: OnlineStore,
     reads: Reads,
-    sweep: sweep_mod.Sweep(Store, Reads),
+    sweep: sweep_mod.Sweep(AlertsStore, Reads),
+    /// The last-time-in-game sweep, with a backlog that never ends: every claim is full.
+    online: sweep_mod.Sweep(OnlineStore, Reads),
 };
+
+/// The due watch at `step` due longest, by due time then character, as the index orders.
+fn dueFirst(w: *const World, judge: bool) ?u32 {
+    var best: ?u32 = null;
+    for (w.characters, 0..) |c, i| {
+        const held = c.watch orelse continue;
+        if (held.judge != judge or held.due_at > w.wall()) continue;
+        if (best == null or held.due_at < w.characters[best.?].watch.?.due_at) best = @intCast(i);
+    }
+    assert(best == null or best.? < characters_max);
+    return best;
+}
 
 /// Judges and claims as the statement does, all at once.
 fn claim(w: *World, out: *[sweep_mod.claim_max]online.Claimed, limit: u8) sweep_mod.Claimed {
     var judged: u8 = 0;
-    for (&w.characters, 0..) |*c, i| {
-        if (judged == watch.judge_max) break;
-        const held = &(c.watch orelse continue);
-        if (!held.judge or held.due_at > w.wall()) continue;
-        judged += 1;
-        judgeOne(w, c, @intCast(i));
+    while (judged < watch.judge_max) : (judged += 1) {
+        const index = dueFirst(w, true) orelse break;
+        judgeOne(w, &w.characters[index], index);
     }
     var rows: u8 = 0;
-    for (&w.characters, 0..) |*c, i| {
-        if (rows == limit) break;
-        const held = &(c.watch orelse continue);
-        if (held.judge or held.due_at > w.wall()) continue;
+    while (rows < limit) : (rows += 1) {
+        const index = dueFirst(w, false) orelse break;
+        const held = &w.characters[index].watch.?;
         held.judge = true;
         held.due_at = w.wall() + @as(i64, cc.constants.alerts_judge_wait_s);
-        out[rows] = .{ .character_id = id_base + @as(u32, @intCast(i)), .user_id = World.userOf(@intCast(i)) };
-        rows += 1;
+        out[rows] = .{ .character_id = id_base + index, .user_id = World.userOf(index) };
     }
     w.counts.judged += judged;
     return .{ .rows = rows, .full = (limit > 0 and rows == limit) or judged == watch.judge_max };
+}
+
+/// Ends the online claim when it is ready: always full, of characters taken in turn.
+fn finishOnline(wl: *Workload) void {
+    const w = &wl.world;
+    const out = wl.online_store.out orelse return;
+    if (wl.online_store.ready > w.tick) return;
+    wl.online_store.out = null;
+    const limit = wl.online_store.limit;
+    for (out[0..limit], 0..) |*row, at| {
+        const index: u32 = @intCast((w.tick + at) % characters_max);
+        row.* = .{ .character_id = id_base + index, .user_id = World.userOf(index) };
+    }
+    wl.online.onClaimed(.{ .rows = limit, .full = true }, w.now(), w.wall());
 }
 
 fn judgeOne(w: *World, c: *Character, index: u32) void {
@@ -309,6 +355,7 @@ fn finishReads(wl: *Workload) void {
         const held = slot.* orelse continue;
         if (held.ready > w.tick) continue;
         slot.* = null;
+        if (held.part == .online) continue;
         const index = held.character_id - id_base;
         const c = &w.characters[index];
         if (!w.calm and w.chance(15)) {
@@ -360,6 +407,26 @@ fn storm(wl: *Workload) void {
     if (w.chance(1)) restart(wl);
 }
 
+/// The storm's last change: every person's choice and tick on, and a few queues that end
+/// within hours, their watches due now, so the calm sees each run, then stop.
+fn stopSoon(w: *World) void {
+    assert(w.calm);
+    // Everyone turns alerts on and ticks My characters as the calm starts, so it has
+    // watches to check; tokens stay as the storm left them.
+    w.chose = @splat(true);
+    w.ticked = @splat(true);
+    w.sync();
+    var count: u32 = 0;
+    while (count < 3) : (count += 1) {
+        const c = &w.characters[w.draw(characters_max)];
+        c.real = .{ .ends = w.wall() + @as(i64, 2 + w.draw(6)) * hour_s };
+        const held = &(c.watch orelse continue);
+        if (!held.judge) held.due_at = w.wall();
+    }
+    assert(count == 3);
+    w.counts.queue_changes += count;
+}
+
 /// The process restarts: a claim out may have been committed, and reads in flight are lost.
 fn restart(wl: *Workload) void {
     const w = &wl.world;
@@ -369,9 +436,7 @@ fn restart(wl: *Workload) void {
             w.counts.restarts_committed += 1;
         }
     }
-    wl.store = .{ .world = w };
-    wl.reads = .{ .world = w };
-    wl.sweep.init(&wl.store, &wl.reads, w.now());
+    initSweeps(wl);
     w.counts.restarts += 1;
 }
 
@@ -402,25 +467,39 @@ fn runOnce(seed: u64, wl: *Workload) Error!Counts {
     const w = &wl.world;
     for (&w.characters, 0..) |*c, i| c.real = .{ .ends = w.wall() + @as(i64, @intCast(i)) * 4 * hour_s };
     w.sync();
-    wl.store = .{ .world = w };
-    wl.reads = .{ .world = w };
-    wl.sweep.init(&wl.store, &wl.reads, w.now());
+    initSweeps(wl);
     var cycle: u32 = 0;
     while (cycle < cycles) : (cycle += 1) {
         w.calm = false;
         var step: u32 = 0;
         while (step < storm_ticks + calm_ticks) : (step += 1) {
-            if (step == storm_ticks) w.calm = true;
+            if (step == storm_ticks) {
+                w.calm = true;
+                stopSoon(w);
+            }
             w.tick += 1;
             if (!w.calm) storm(wl);
             finishReads(wl);
             finishClaim(wl);
+            finishOnline(wl);
+            wl.online.tick(w.now());
             wl.sweep.tick(w.now());
             try checkTick(wl);
         }
         try checkCalm(w);
     }
     return w.counts;
+}
+
+/// Both sweeps and the read jobs start over, as at the process's start.
+fn initSweeps(wl: *Workload) void {
+    const w = &wl.world;
+    wl.store = .{ .world = w };
+    wl.online_store = .{ .world = w };
+    wl.reads = .{ .world = w };
+    wl.sweep.init(&wl.store, &wl.reads, w.now());
+    wl.online.init(&wl.online_store, &wl.reads, w.now());
+    assert(!wl.sweep.claiming and !wl.online.claiming);
 }
 
 fn checkTick(wl: *const Workload) Error!void {

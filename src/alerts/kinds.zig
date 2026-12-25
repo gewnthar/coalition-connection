@@ -70,11 +70,11 @@ comptime {
         // The scope is the part's and one of its feature's.
         assert(@popCount(kind.scope) == 1 and kind.scope == kind.part.scope());
         const feature = features.byId(kind.feature) catch unreachable;
-        assert(feature.scopes & kind.scope != 0 and kind.feature == kind.part.feature());
+        assert((feature.scopes & kind.scope) != 0 and kind.feature == kind.part.feature());
         // Names and sentences go into a page's markup as they are.
         for (kind.name ++ kind.tells) |byte| assert(byte >= 0x20 and byte < 0x7f and byte != '<' and byte != '&' and byte != '"' and byte != '>');
     }
-    assert(known & 1 == 0 and known < (@as(Set, 1) << 63));
+    assert((known & 1) == 0 and known < (@as(Set, 1) << 63));
 }
 
 pub const Error = error{
@@ -95,8 +95,7 @@ pub fn byId(id: u64) Error!*const Kind {
 pub fn setOf(bits: i64) Error!Set {
     if (bits < 0) return error.KindUnknown;
     const set: Set = @intCast(bits);
-    if (set & ~known != 0) return error.KindUnknown;
-    assert(set & 1 == 0);
+    if ((set & ~known) != 0) return error.KindUnknown;
     return set;
 }
 

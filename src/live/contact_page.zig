@@ -493,8 +493,9 @@ const privacy_page = html.markup(
     \\data's names of their types, groups and solar systems as they were at the read. These go with the read.</li>
     \\<li>The kinds of alert you turn on on your notifications page (all are off at first), each change noted in the
     \\audit log. With Skill queues on, for each character whose token holds esi-skills.read_skillqueue.v1 while you
-    \\have My characters ticked, its skill queue is also read in the background about once a day while you are away
-    \\(more often, at most once an hour, as the queue nears its end), and kept as My characters keeps it; with it is
+    \\have My characters ticked, its skill queue is also read in the background about once a day, whether or not you
+    \\are on the site (more often, at most once an hour, as the queue nears its end, and every three hours while
+    \\reading it fails), and kept as My characters keeps it; with it is
     \\kept what the queue was last found to be (running, ending within a day, or stopped) and when it is next looked
     \\at. Each alert keeps the character, what happened, the time it is about and when it was made, and is deleted
     \\after 30 days; the newest alert you marked as read is kept too. A character's alerts and what is kept for

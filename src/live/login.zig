@@ -1768,7 +1768,7 @@ fn allowedMethods(route: Route) []const u8 {
 /// The longest characters page: its fixed parts, the longer sort link, and every row at
 /// its longest.
 /// The buffer the characters page and the other pages but home share: the longest of them.
-const pages_buffer_size: u32 = @max(characters_page_size_max, groups_page.page_size_max, user_pages.user_page_size_max);
+const pages_buffer_size: u32 = @max(characters_page_size_max, groups_page.page_size_max, user_pages.user_page_size_max, @import("notifications_page.zig").page_size_max);
 
 /// The value of `name` in a query ("a=1&b=2"), or null when it isn't there. A value named
 /// twice, or one with an escape, is an error: the callback takes no such query.

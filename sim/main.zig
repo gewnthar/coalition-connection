@@ -151,7 +151,7 @@ const pinned = struct {
     /// The scope-grant workload (sim/grants.zig); moved when Inventory added two scopes.
     const grants: Pin = .{ .trace = 0xb9a8fd360788dd03, .counts = 0x51377061ef1ef849 };
     /// The alerts sweep workload (sim/alerts.zig).
-    const alerts: Pin = .{ .trace = 0x94b3d07df39d3f61, .counts = 0xc77603cfcb34581a };
+    const alerts: Pin = .{ .trace = 0xbb16e76a2619fb8b, .counts = 0xe8c82d4bb2516dd1 };
     /// The name sweep workload (sim/names.zig).
     const names: Pin = .{ .trace = 0x1f2c1eac6f3da38f, .counts = 0xaaf7b16a0297ad42 };
     /// The static data workload (sim/sde.zig).
@@ -723,7 +723,7 @@ fn runAlerts(seed: u64) SimError!void {
     std.debug.print("sim: alerts ending={d} stopped={d} forgotten={d} changes={d} queues={d} restarts={d} committed={d} calms={d}\n", .{ a.told_ending, a.told_stopped, a.forgotten, a.changes, a.queue_changes, a.restarts, a.restarts_committed, a.calms_checked });
     if (seed == pinned_seed) {
         // The pinned run reaches every outcome.
-        const reached = [_]u64{ a.claim_failures, a.stale, a.reads_failed, a.reads_refused, a.reads_dropped, a.told_ending, a.told_stopped, a.forgotten, a.restarts, a.restarts_committed, a.calms_checked };
+        const reached = [_]u64{ a.claim_failures, a.stale, a.reads_failed, a.reads_refused, a.reads_dropped, a.told_ending, a.told_stopped, a.forgotten, a.restarts, a.restarts_committed, a.calms_checked, a.online_started };
         for (reached) |count| if (count == 0) return error.InvariantBroken;
     }
     try checkPinned(seed, "alerts", "trace", a.trace, pinned.alerts.trace);

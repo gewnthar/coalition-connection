@@ -215,7 +215,7 @@ pub fn upToOfForm(body: []const u8) ?i64 {
     for (digits) |byte| if (!std.ascii.isDigit(byte)) return null;
     const id = std.fmt.parseUnsigned(i64, digits, 10) catch return null;
     if (id == 0) return null;
-    assert(id > 0 and digits.len <= 18);
+    assert(prefix.len + digits.len == body.len);
     return id;
 }
 

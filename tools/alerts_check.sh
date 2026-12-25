@@ -2,7 +2,7 @@
 # Turns skill queue alerts on for one of two people on a real Postgres, and judges their
 # characters' stored queues through the app's own statement with made-up times: fine,
 # ending, stopped (empty, ended and paused), a queue not read lately, a second judgment that
-# tells what got worse once, old alerts expiring, the read mark kept to one's own alerts,
+# tells what got worse once, a queue EVE refused, old alerts expiring, the read mark kept to one's own alerts,
 # and everything gone once the choice is off (src/alerts/watch.zig, migration 24).
 #
 # Usage: zig build groups-sql 2> groups.sql && sh tools/alerts_check.sh groups.sql
@@ -68,6 +68,11 @@ UPDATE alert_watches SET step = 1, due_at = now() - interval '1 second';
 EXECUTE alerts_claim(0);
 SELECT character_id, coalesce(state::text, '-'), round(extract(epoch FROM due_at - now()) / 3600) FROM alert_watches ORDER BY character_id;
 SELECT character_id, event FROM alerts ORDER BY made_at, character_id;
+SELECT '-- EVE refused the queue: not judged, and looked at again a day on';
+UPDATE esi_reads SET refused_at = now() WHERE route = 2 AND subject = 90000001;
+UPDATE alert_watches SET step = 1, due_at = now() - interval '1 second' WHERE character_id = 90000001;
+EXECUTE alerts_claim(0);
+SELECT state, round(extract(epoch FROM due_at - now()) / 3600) FROM alert_watches WHERE character_id = 90000001;
 SELECT '-- the read mark: only one''s own alerts, and never lowered';
 SELECT max(id) AS newest, min(id) AS oldest FROM alerts \gset
 EXECUTE alerts_seen(:bob, :newest);
@@ -130,6 +135,9 @@ cat > "$work/want.txt" <<'WANT'
 90000001 | 1
 90000002 | 2
 90000004 | 1
+-- EVE refused the queue: not judged, and looked at again a day on
+ |  | 1
+1 | 24
 -- the read mark: only one's own alerts, and never lowered
 5
 5
