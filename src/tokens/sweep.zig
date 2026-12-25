@@ -21,8 +21,9 @@
 //!   column, so once the pending pass is done every address that can still move there is
 //!   under the current key, and the confirmed pass finds them all. Each pass with its own cursor by user and the same batch size
 //!   and pace (`ContactSweepBatch`, `ContactReseal`), each address written back only while
-//!   its column still holds the nonce it was read with. Only once all three passes are done
-//!   does the log say the previous key can be retired. A job that fails (Postgres down, slow,
+//!   its column still holds the nonce it was read with. Last come the Discord webhooks
+//!   (src/alerts/hook.zig), by user, the same way (`HookSweepBatch`, `HookReseal`). Only once
+//!   all four passes are done does the log say the previous key can be retired. A job that fails (Postgres down, slow,
 //!   or refusing) is tried again after the interval from the same cursor. A key file with
 //!   one key has nothing to move, so the sweep is finished from the start.
 //!
@@ -76,7 +77,7 @@ const Phase = enum(u8) { reading, writing, done };
 
 /// What the sweep moves now, in this order: token rows by character, then the pending and
 /// the confirmed contact addresses by user.
-pub const Pass = enum(u8) { tokens, pending, confirmed };
+pub const Pass = enum(u8) { tokens, pending, confirmed, hooks };
 
 /// One row read, and what it becomes.
 const Row = struct {
@@ -197,15 +198,19 @@ pub fn Sweep(comptime IO: type) type {
                 self.unopened_total += self.unopened;
                 if (self.rows_count > 0) {
                     self.after = self.rows[self.rows_count - 1].character_id;
-                } else if (self.pass != .confirmed) {
+                } else if (self.pass != .hooks) {
                     // This pass is done: the next starts from its first row.
-                    self.pass = if (self.pass == .tokens) .pending else .confirmed;
+                    self.pass = switch (self.pass) {
+                        .tokens => .pending,
+                        .pending => .confirmed,
+                        .confirmed, .hooks => .hooks,
+                    };
                     self.after = 0;
                 } else if (self.unopened_total == 0) {
                     self.state = .finished;
                     // Silent when there was nothing to move, as on every start between rotations.
                     if (self.moved_total > 0) {
-                        std.log.info("token sweep: every token and contact address is under key {d}; moved {d}; " ++
+                        std.log.info("token sweep: every token, contact address and webhook is under key {d}; moved {d}; " ++
                             "the previous key can be retired", .{ self.keys.current(), self.moved_total });
                     }
                 } else {
@@ -232,6 +237,7 @@ pub fn Sweep(comptime IO: type) type {
             self.query = switch (self.pass) {
                 .tokens => query.startExtended(writer, store.SweepBatch, &parameters),
                 .confirmed => query.startExtended(writer, store.ContactSweepBatch(.confirmed), &parameters),
+                .hooks => query.startExtended(writer, store.HookSweepBatch, &parameters),
                 .pending => query.startExtended(writer, store.ContactSweepBatch(.pending), &parameters),
             } catch |err| return self.fail(err);
             assert(writer.written().len > 0);
@@ -284,8 +290,12 @@ pub fn Sweep(comptime IO: type) type {
             }
             entry.old_nonce = stored.nonce[0..seal.nonce_length].*;
             var sealed: seal.Sealed = undefined;
-            // A token is bound to its character, an address to its user.
-            const kind: seal.Kind = if (self.pass == .tokens) .esi_refresh else .contact_address;
+            // A token is bound to its character, an address and a webhook to its user.
+            const kind: seal.Kind = switch (self.pass) {
+                .tokens => .esi_refresh,
+                .pending, .confirmed => .contact_address,
+                .hooks => .alert_hook,
+            };
             seal.reseal(IO, self.io, self.keys, stored, kind, character_id, &sealed) catch |err| switch (err) {
                 error.RandomUnavailable => return error.RandomUnavailable,
                 else => {
@@ -313,6 +323,7 @@ pub fn Sweep(comptime IO: type) type {
                 self.query = try switch (self.pass) {
                     .tokens => query.startExtended(writer, store.Reseal, &parameters),
                     .confirmed => query.startExtended(writer, store.ContactReseal(.confirmed), &parameters),
+                    .hooks => query.startExtended(writer, store.HookReseal, &parameters),
                     .pending => query.startExtended(writer, store.ContactReseal(.pending), &parameters),
                 };
                 return .pending;
@@ -468,6 +479,29 @@ test "sweep: pending, then confirmed contact addresses move after the tokens, bo
     var empty = batchRead(&.{});
     try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try empty.feed(last.context, last.receive, &writer));
     sweep.onDone(.{ .tag = job_tag, .result = {} }, 5 + 3 * interval_ns);
+    // Then the webhooks, sealed to their users as the addresses are.
+    try testing.expectEqual(Pass.hooks, sweep.pass);
+    storage.exchange = null;
+    sweep.tick(&storage, 6 + 4 * interval_ns);
+    const hooks = storage.exchange.?;
+    writer = .init(&buffer);
+    try hooks.start(hooks.context, &writer);
+    try testing.expect(std.mem.find(u8, writer.written(), "FROM alert_hooks WHERE key_id = $1 AND user_id > $2") != null);
+    var webhook: [24]u8 = undefined;
+    @memcpy(&webhook, "123456789012345678/token");
+    var sealed_hook: seal.Sealed = undefined;
+    try seal.seal(TestRandom, &random, &previous, .alert_hook, @intCast(user), &webhook, &sealed_hook);
+    var hook_read = batchRead(&.{.{ .id = user, .sealed = sealed_hook }});
+    try testing.expectEqual(driver.Exchange.Step.pending, try hook_read.feed(hooks.context, hooks.receive, &writer));
+    try testing.expect(std.mem.find(u8, writer.written(), "UPDATE alert_hooks SET version = $2") != null);
+    var hook_plain: seal.Plain = .{};
+    defer hook_plain.wipe();
+    try seal.open(&keys, sweep.rows[0].sealed.?.stored(), .alert_hook, @intCast(user), &hook_plain);
+    try testing.expectEqualStrings(&webhook, hook_plain.slice());
+    var hook_moved = resealAnswer(user, true);
+    try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try hook_moved.feed(hooks.context, hooks.receive, &writer));
+    sweep.onDone(.{ .tag = job_tag, .result = {} }, 7 + 4 * interval_ns);
+    try emptyBatch(&sweep, &storage, 8 + 5 * interval_ns);
     try testing.expectEqual(State.finished, sweep.state);
     try testing.expectEqual(@as(u64, 1), sweep.unopened_total);
 }
@@ -539,6 +573,9 @@ test "sweep: a batch moves its rows, and an empty batch finishes the sweep" {
     try testing.expectEqual(Pass.confirmed, sweep.pass);
     try testing.expectEqual(State.idle, sweep.state);
     try emptyBatch(&sweep, &storage, 7 + 3 * interval_ns);
+    try testing.expectEqual(Pass.hooks, sweep.pass);
+    try testing.expectEqual(State.idle, sweep.state);
+    try emptyBatch(&sweep, &storage, 8 + 4 * interval_ns);
     try testing.expectEqual(State.finished, sweep.state);
 }
 
@@ -572,6 +609,7 @@ test "sweep: a row that doesn't open is passed, never read again, and named at t
     sweep.onDone(.{ .tag = job_tag, .result = {} }, 3 + interval_ns);
     try emptyBatch(&sweep, &storage, 3 + 2 * interval_ns);
     try emptyBatch(&sweep, &storage, 4 + 3 * interval_ns);
+    try emptyBatch(&sweep, &storage, 5 + 4 * interval_ns);
     try testing.expectEqual(State.finished, sweep.state);
     try testing.expectEqual(@as(u64, 1), sweep.unopened_total);
 }

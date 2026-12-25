@@ -56,14 +56,15 @@ pub const schema_sql = std.fmt.comptimePrint(
     seal.nonce_length, seal.tag_length, seal.token_size_max,
 });
 
-/// Every key ID some token row, queued email (src/mail/queue.zig) or contact address
-/// (src/users/contact.zig) is sealed under: at most 256, one per int2 the tables take,
+/// Every key ID some token row, queued email (src/mail/queue.zig), contact address
+/// (src/users/contact.zig) or Discord webhook (src/alerts/hook.zig) is sealed under: at most 256, one per int2 the tables take,
 /// since UNION drops repeats. An email past its give-up time is never opened again, only
 /// deleted, so its key doesn't count; nor does a pending address whose link has ended.
 pub const KeysInUse = query.Statement(
     "SELECT DISTINCT key_id FROM esi_tokens UNION SELECT key_id FROM mail_queue WHERE give_up_at > now() " ++
         "UNION SELECT confirmed_key_id FROM contact_addresses WHERE confirmed_key_id IS NOT NULL " ++
-        "UNION SELECT pending_key_id FROM contact_addresses WHERE pending_ends_at > now()",
+        "UNION SELECT pending_key_id FROM contact_addresses WHERE pending_ends_at > now() " ++
+        "UNION SELECT key_id FROM alert_hooks",
     &.{},
     &.{.int2},
 );
@@ -164,10 +165,32 @@ pub fn ContactReseal(comptime column: AddressColumn) type {
     );
 }
 
+/// Up to `sweep_rows_max` Discord webhooks (src/alerts/hook.zig) sealed under the previous
+/// key ($1), after user $2, in user order: the same cursor as `SweepBatch`, by user.
+pub const HookSweepBatch = query.Statement(
+    std.fmt.comptimePrint(
+        "SELECT user_id, version, key_id, nonce, tag, ciphertext FROM alert_hooks " ++
+            "WHERE key_id = $1 AND user_id > $2 ORDER BY user_id LIMIT {d}",
+        .{sweep_rows_max},
+    ),
+    &.{ .int2, .int8 },
+    &.{ .int8, .int2, .int2, .bytea, .bytea, .bytea },
+);
+
+/// One swept webhook, resealed, written only while the row still holds the nonce it was
+/// read with ($7), so a webhook set or removed since the read is never overwritten.
+pub const HookReseal = query.Statement(
+    "UPDATE alert_hooks SET version = $2, key_id = $3, nonce = $4, tag = $5, ciphertext = $6 " ++
+        "WHERE user_id = $1 AND nonce = $7 RETURNING user_id",
+    &.{ .int8, .int2, .int2, .bytea, .bytea, .bytea, .bytea },
+    &.{.int8},
+);
+
 comptime {
     // One set of parameters serves every reseal: `resealParameters` writes them all.
     assert(ContactReseal(.confirmed).Parameters == Reseal.Parameters);
     assert(ContactReseal(.pending).Parameters == Reseal.Parameters);
+    assert(HookReseal.Parameters == Reseal.Parameters);
 }
 
 /// A row's `stored_at` in whole microseconds, as `int8`: what a login or a refresh last set

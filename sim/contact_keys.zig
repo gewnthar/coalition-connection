@@ -1,5 +1,6 @@
-//! Key-rotation workload for the simulation run: the re-encrypt sweep moving tokens and
-//! contact addresses to the current key while the app keeps changing addresses.
+//! Key-rotation workload for the simulation run: the re-encrypt sweep moving tokens,
+//! contact addresses and Discord webhooks to the current key while the app keeps changing
+//! addresses and webhooks.
 //!
 //! The real sweep (src/tokens/sweep.zig) runs its real jobs against a scripted Postgres
 //! that holds `esi_tokens` and `contact_addresses` in memory. The scripted server reads the
@@ -119,7 +120,7 @@ const Storage = struct {
 };
 
 const Sweep = sweep_type.Sweep(Random);
-const Table = enum { tokens, confirmed, pending };
+const Table = enum { tokens, confirmed, pending, hooks };
 
 const Workload = struct {
     prng: std.Random.DefaultPrng,
@@ -131,6 +132,8 @@ const Workload = struct {
     tokens: [characters_max]Slot,
     confirmed: [users_max]Slot,
     pending: [users_max]Slot,
+    /// Discord webhooks (src/alerts/hook.zig), one a user, sealed to the user.
+    hooks: [users_max]Slot,
     /// The pending token each user's confirmation read, by user: 0 for none.
     read_token: [users_max]u32,
     versions: u32,
@@ -158,7 +161,11 @@ fn textOf(buffer: *[64]u8, id: u64, version: u32) []const u8 {
 }
 
 fn kindOf(table: Table) seal.Kind {
-    return if (table == .tokens) .esi_refresh else .contact_address;
+    return switch (table) {
+        .tokens => .esi_refresh,
+        .confirmed, .pending => .contact_address,
+        .hooks => .alert_hook,
+    };
 }
 
 fn idOf(table: Table, index: u32) u64 {
@@ -173,6 +180,7 @@ fn slots(w: *Workload, table: Table) []Slot {
         .tokens => &w.tokens,
         .confirmed => &w.confirmed,
         .pending => &w.pending,
+        .hooks => &w.hooks,
     };
 }
 
@@ -192,7 +200,7 @@ fn give(w: *Workload, keys: *const Keys, table: Table, index: u32) void {
 /// the pending token, or its confirmation, which moves the address only while the row
 /// holds the token read; or both removed.
 fn act(w: *Workload) void {
-    const choice = w.prng.random().uintLessThan(u32, 4);
+    const choice = w.prng.random().uintLessThan(u32, 6);
     var index = w.prng.random().uintLessThan(u32, users_max);
     if (choice == 2) {
         // A confirmation follows a read: the first user from here whose read is out.
@@ -214,11 +222,14 @@ fn act(w: *Workload) void {
                 w.counts.confirms += 1;
             }
         },
-        else => {
+        3 => {
             w.confirmed[index].present = false;
             pending.present = false;
             w.counts.removes += 1;
         },
+        // A webhook set or replaced, or removed.
+        4 => give(w, &w.rotated, .hooks, index),
+        else => w.hooks[index].present = false,
     }
     assert(!pending.present or pending.version > 0);
     w.fold(index);
@@ -227,7 +238,7 @@ fn act(w: *Workload) void {
 /// Nothing is left under the previous key: what a finished sweep promises.
 fn checkFinished(w: *Workload) Error!void {
     assert(w.sweep.state == .finished);
-    inline for (.{ Table.tokens, Table.confirmed, Table.pending }) |table| {
+    inline for (.{ Table.tokens, Table.confirmed, Table.pending, Table.hooks }) |table| {
         for (slots(w, table)) |*slot| {
             if (slot.present and slot.sealed.key_id != w.rotated.current()) return error.InvariantBroken;
         }
@@ -237,7 +248,7 @@ fn checkFinished(w: *Workload) Error!void {
 
 /// Every value held opens under the current key file as its last text.
 fn check(w: *Workload) Error!void {
-    inline for (.{ Table.tokens, Table.confirmed, Table.pending }) |table| {
+    inline for (.{ Table.tokens, Table.confirmed, Table.pending, Table.hooks }) |table| {
         for (slots(w, table), 0..) |*slot, at| {
             if (!slot.present) continue;
             const index: u32 = @intCast(at);
@@ -324,7 +335,9 @@ fn readWritten(bytes: []const u8) Error!Written {
             'P' => {
                 const sql = body[std.mem.findScalar(u8, body, 0).? + 1 ..];
                 written.write = std.mem.startsWith(u8, sql, "UPDATE");
-                written.table = if (std.mem.find(u8, sql, "esi_tokens") != null) .tokens else if (std.mem.find(u8, sql, "confirmed_") != null) .confirmed else .pending;
+                written.table = if (std.mem.find(u8, sql, "esi_tokens") != null) .tokens else if (std.mem.find(u8, sql, "alert_hooks") != null)
+                    .hooks
+                else if (std.mem.find(u8, sql, "confirmed_") != null) .confirmed else .pending;
                 parsed = true;
             },
             'B' => {
@@ -485,11 +498,13 @@ fn setUp(w: *Workload, seed: u64) !void {
     w.tokens = @splat(.{});
     w.confirmed = @splat(.{});
     w.pending = @splat(.{});
+    w.hooks = @splat(.{});
     w.read_token = @splat(0);
     for (0..characters_max) |at| give(w, &w.previous, .tokens, @intCast(at));
     for (0..users_max) |at| {
         if (w.percent(80)) give(w, &w.previous, .confirmed, @intCast(at));
         if (w.percent(70)) give(w, &w.previous, .pending, @intCast(at));
+        if (w.percent(50)) give(w, &w.previous, .hooks, @intCast(at));
     }
     w.sweep = Sweep.init(&w.random, &w.rotated, interval_ns);
 }

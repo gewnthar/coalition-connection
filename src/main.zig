@@ -1103,6 +1103,7 @@ fn Serving(comptime IO: type) type {
         const Sweep = cc.tokens.sweep.Sweep(IO);
         const Mail = cc.mail.Sender(IO, Outgoing);
         const AlertMail = cc.alerts.mail_sweep.Sweep(IO);
+        const AlertHooks = cc.alerts.hook_sweep.Sweep(Outgoing);
         const AffiliationStore = cc.esi.affiliation_store.Store(Server.Storage);
         const Affiliations = cc.esi.affiliation_sweep.Sweep(AffiliationStore, Esi);
         const NamesStore = cc.esi.names_store.Store(Server.Storage);
@@ -1143,6 +1144,8 @@ fn Serving(comptime IO: type) type {
         mail_on: bool,
         /// The alert email sweep, beside it when email is on.
         alert_mail: AlertMail,
+        /// The Discord alert sweep, over the outgoing pool's Discord lane.
+        alert_hooks: AlertHooks,
         /// The ESI queue `Outbound` holds, which the login ticks.
         esi: *Esi,
         /// Each character's corporation and alliance, kept by the affiliation sweep, beside
@@ -1206,6 +1209,7 @@ fn Serving(comptime IO: type) type {
                 self.mail = .init(&outbound.token_keys, &outbound.mail_settings, self.login.settings.origin, config.mail.daily_max, &outbound.outgoing, buffers, self.io.now());
                 self.alert_mail.init(&self.io, &outbound.token_keys, self.login.settings.origin, config.mail.daily_max, self.io.now());
             }
+            self.alert_hooks.init(&outbound.token_keys, self.login.settings.origin, &outbound.outgoing, self.io.now());
             self.esi = outbound.esi;
             self.login.attachEsi(outbound.esi);
             self.affiliation_store.init(&self.storage);
@@ -1244,6 +1248,7 @@ fn Serving(comptime IO: type) type {
             assert(self.sweep.state != .running);
             assert(!self.mail_on or !self.mail.running);
             assert(!self.mail_on or self.alert_mail.state == .idle);
+            assert(self.alert_hooks.state == .idle);
             assert(self.affiliations.phase == .idle);
             assert(self.names.phase == .idle);
             assert(self.sde.phase == .idle);
@@ -1283,6 +1288,7 @@ fn Serving(comptime IO: type) type {
                 self.mail.tick(storage, now);
                 self.alert_mail.tick(storage, now);
             }
+            self.alert_hooks.tick(storage, now);
             // ESI's answers go back by their request's tag.
             var taken: u32 = 0;
             while (taken < cc.esi.queue.open_max) : (taken += 1) {
@@ -1317,7 +1323,8 @@ fn Serving(comptime IO: type) type {
                 done.tag == cc.esi.affiliation_store.job_tag or done.tag == cc.esi.names_store.job_tag or
                 done.tag == cc.esi.online_sweep.job_tag or cc.esi.character_reads_store.isJobTag(done.tag) or
                 done.tag == cc.esi.online_sweep.alerts_spec.job_tag or
-                done.tag == cc.sde.store.job_tag or done.tag == cc.alerts.mail_sweep.job_tag);
+                done.tag == cc.sde.store.job_tag or done.tag == cc.alerts.mail_sweep.job_tag or
+                done.tag == cc.alerts.hook_sweep.job_tag);
             if (cc.esi.character_reads_store.isJobTag(done.tag)) {
                 const ended = self.reads_store.onDone(done);
                 self.reads.onStored(ended.slot, ended.result, now, self.login.unixNow(now));
@@ -1333,6 +1340,8 @@ fn Serving(comptime IO: type) type {
                 self.alerts.onClaimed(self.alerts_store.onDone(done), now, self.login.unixNow(now));
             } else if (done.tag == cc.sde.store.job_tag) {
                 self.sde.onStored(self.sde_store.onDone(done), now);
+            } else if (done.tag == cc.alerts.hook_sweep.job_tag) {
+                self.alert_hooks.onDone(done, now);
             } else if (done.tag == cc.alerts.mail_sweep.job_tag) {
                 assert(self.mail_on);
                 self.alert_mail.onDone(done, now);

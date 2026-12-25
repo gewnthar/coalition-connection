@@ -245,6 +245,8 @@ const Extended = enum(u8) {
     due_affiliations,
     /// The name sweep's read of IDs with no name (src/esi/names.zig).
     due_names,
+    /// The Discord sweep's pick (src/alerts/hook.zig): nobody's turn has come.
+    due_hooks,
     /// The server's check of its role and the schema's version (src/pg/roles.zig).
     role_check,
     unknown,
@@ -261,8 +263,10 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "SELECT character_id, version, key_id, nonce, tag, ciphertext FROM esi_tokens", .kind = .sweep_batch },
         .{ .start = "SELECT user_id, confirmed_version, confirmed_key_id, confirmed_nonce, confirmed_tag, confirmed_ciphertext FROM contact_addresses", .kind = .sweep_batch },
         .{ .start = "SELECT user_id, pending_version, pending_key_id, pending_nonce, pending_tag, pending_ciphertext FROM contact_addresses", .kind = .sweep_batch },
+        .{ .start = "SELECT user_id, version, key_id, nonce, tag, ciphertext FROM alert_hooks", .kind = .sweep_batch },
         .{ .start = "SELECT character_id FROM characters WHERE affiliation_due_at <= now()", .kind = .due_affiliations },
         .{ .start = "SELECT id FROM eve_names WHERE due_at <= now()", .kind = .due_names },
+        .{ .start = "WITH stale AS (UPDATE alerts SET posting = false", .kind = .due_hooks },
         .{ .start = "SELECT user_id, owner_hash FROM characters WHERE character_id = $1", .kind = .find_character },
         .{ .start = "WITH created AS (INSERT INTO users", .kind = .create_user },
         .{ .start = "WITH linked AS (INSERT INTO characters", .kind = .link_alt },
@@ -275,7 +279,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "SELECT c.character_id, c.name, tok.scopes, EXISTS", .kind = .inventory_who },
         .{ .start = "WITH sn AS (SELECT DISTINCT ON (k.structure_id) k.structure_id, k.name", .kind = .inventory_rows },
         .{ .start = "SELECT 0::int2, u.timezone, u.alerts_seen_id", .kind = .notes_read },
-        .{ .start = "WITH before AS (SELECT kind, email FROM alert_choices WHERE user_id = $1", .kind = .alerts_choose },
+        .{ .start = "WITH before AS (SELECT kind, email, discord FROM alert_choices WHERE user_id = $1", .kind = .alerts_choose },
         .{ .start = "UPDATE users SET alerts_seen_id = greatest(alerts_seen_id, $2)", .kind = .alerts_seen },
         .{ .start = "UPDATE characters SET label = $3 WHERE user_id = $1 AND character_id = $2", .kind = .set_label },
         .{ .start = "WITH dropped AS (DELETE FROM user_features WHERE user_id = $1", .kind = .set_features },
@@ -444,6 +448,8 @@ pub const Users = struct {
         alert_kinds: i64 = 0,
         /// The kinds also by email, within `alert_kinds`.
         alert_emails: i64 = 0,
+        /// The kinds also to Discord, within `alert_kinds`.
+        alert_discord: i64 = 0,
         /// The timezone and availability as stored (migration 6); null is NULL.
         timezone: [bound_size_max]u8 = undefined,
         timezone_len: ?u8 = null,
@@ -1008,7 +1014,7 @@ pub const StandIn = struct {
                 return switch (self.extended) {
                     .migration_read => self.read(out),
                     .role_check => self.roleCheck(out),
-                    .keys_in_use, .checks, .insert_check, .sweep_batch, .due_affiliations, .due_names => self.tokens(out),
+                    .keys_in_use, .checks, .insert_check, .sweep_batch, .due_affiliations, .due_names, .due_hooks => self.tokens(out),
                     .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .inventory_who, .inventory_rows, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability => stand_in_login.login(self, out),
                     .store_token => stand_in_login.storeToken(self, out),
                     .group_change => stand_in_groups.groupChange(self, out),
@@ -1145,6 +1151,11 @@ pub const StandIn = struct {
             .sweep_batch => try out.message('T', "\x00\x06character_id" ++ column ++ int8 ++ sealed),
             .due_affiliations => try out.message('T', "\x00\x01character_id" ++ column ++ int8),
             .due_names => try out.message('T', "\x00\x01id" ++ column ++ int8),
+            .due_hooks => {
+                const text = "\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x01";
+                try out.message('T', "\x00\x0cs" ++ column ++ int2 ++ "u" ++ column ++ int8 ++ "z" ++ column ++ text ++
+                    "m" ++ column ++ int8 ++ "c" ++ column ++ int8 ++ "n" ++ column ++ int8 ++ "t" ++ column ++ int2 ++ sealed);
+            },
             .insert_check => {
                 try out.message('T', "\x00\x01key_id" ++ column ++ int2);
                 try out.begin('D');

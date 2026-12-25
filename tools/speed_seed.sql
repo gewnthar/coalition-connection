@@ -257,6 +257,16 @@ UPDATE users SET alerts_seen_id = id * 10 WHERE id % 3 = 0;
 UPDATE alert_choices SET email = true WHERE user_id % 2 = 0;
 UPDATE alerts SET mailing = true WHERE id % 50 = 0 AND user_id % 2 = 0;
 UPDATE users SET alert_marks = 1, alert_mail_due = now() + (id % 3600) * interval '1 second' WHERE id % 6 = 0;
+-- Alerts to Discord for one person in nine of those, each with a webhook (sealed bytes
+-- that never open), one alert in fifty of theirs marked, and a turn to come spread over
+-- an hour; one person in ten without one lost a webhook once.
+UPDATE alert_choices SET discord = true WHERE user_id % 9 = 0;
+INSERT INTO alert_hooks (user_id, version, key_id, nonce, tag, ciphertext, due_at, marks)
+SELECT u, 1, 1, decode(repeat('00', 24), 'hex'), decode(repeat('00', 16), 'hex'), decode(repeat('41', 40), 'hex'),
+    now() + (u % 3600) * interval '1 second', 1
+FROM generate_series(9, 25000, 9) AS u;
+UPDATE alerts SET posting = true WHERE id % 50 = 0 AND user_id % 9 = 0;
+UPDATE users SET alert_hook_lost_at = now() - interval '1 day' WHERE id % 10 = 0 AND id % 9 <> 0;
 
 COMMIT;
 

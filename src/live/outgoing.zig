@@ -40,6 +40,9 @@ const keys = @import("../sso/keys.zig");
 
 pub const requests_max = constants.outgoing_requests_max;
 pub const mail_requests_max = constants.mail_requests_max;
+pub const hook_requests_max = constants.alert_hook_requests_max;
+/// Mail and Discord posts open at once, together: one worker is always left for logins.
+pub const side_requests_max = constants.outgoing_side_requests_max;
 
 comptime {
     // One slot for the key fetch and at least one for everything else.
@@ -48,6 +51,8 @@ comptime {
     assert(requests_max == pool_type.requests_max);
     // Mail never takes the last slot before the key fetch's.
     assert(mail_requests_max >= 1 and mail_requests_max < requests_max - 1);
+    assert(hook_requests_max >= 1 and mail_requests_max + hook_requests_max < requests_max - 1);
+    assert(side_requests_max >= @max(mail_requests_max, hook_requests_max));
 }
 
 pub const SubmitError = pool_type.SubmitError;
@@ -64,6 +69,8 @@ const Owner = union(enum) {
     keys,
     request: u64,
     mail: u64,
+    /// A Discord post (src/alerts/hook_sweep.zig), under its tag.
+    hook: u64,
     stream: u64,
 };
 
@@ -85,6 +92,11 @@ pub fn Outgoing(comptime Pool: type) type {
         mail_open: u32 = 0,
         mail_ready: [mail_requests_max]Done = undefined,
         mail_ready_count: u32 = 0,
+        /// Discord posts submitted and not yet taken by `nextHookDone`, and their results
+        /// in the order they ended.
+        hook_open: u32 = 0,
+        hook_ready: [hook_requests_max]Done = undefined,
+        hook_ready_count: u32 = 0,
         /// The one stream (src/sde/stream.zig) submitted and not yet taken by
         /// `nextStreamDone`, and its result once it ends.
         stream_open: bool = false,
@@ -117,12 +129,41 @@ pub fn Outgoing(comptime Pool: type) type {
             assert(self.mail_open <= mail_requests_max);
             assert(self.mail_ready_count <= self.mail_open);
             if (self.mail_open == mail_requests_max) return error.PoolFull;
+            if (self.mail_open + self.hook_open >= side_requests_max) return error.PoolFull;
             if (self.used() == requests_max - 1) return error.PoolFull;
             const slot = try self.pool.submit(request);
             assert(slot < requests_max);
             assert(self.owners[slot] == .free);
             self.owners[slot] = .{ .mail = tag };
             self.mail_open += 1;
+        }
+
+        /// Hands a Discord post to the pool; its result comes back from `nextHookDone` under
+        /// `tag`. Refused with `error.PoolFull` while `hook_requests_max` are open, or while
+        /// mail and posts together hold `side_requests_max` workers.
+        pub fn submitHook(self: *Self, tag: u64, request: tls.Request) SubmitError!void {
+            assert(self.hook_open <= hook_requests_max);
+            assert(self.hook_ready_count <= self.hook_open);
+            if (self.hook_open == hook_requests_max) return error.PoolFull;
+            if (self.mail_open + self.hook_open >= side_requests_max) return error.PoolFull;
+            if (self.used() == requests_max - 1) return error.PoolFull;
+            const slot = try self.pool.submit(request);
+            assert(slot < requests_max);
+            assert(self.owners[slot] == .free);
+            self.owners[slot] = .{ .hook = tag };
+            self.hook_open += 1;
+        }
+
+        /// Takes the oldest Discord result waiting, or null when none is.
+        pub fn nextHookDone(self: *Self) ?Done {
+            assert(self.hook_ready_count <= self.hook_open);
+            if (self.hook_ready_count == 0) return null;
+            const done = self.hook_ready[0];
+            self.hook_ready_count -= 1;
+            @memmove(self.hook_ready[0..self.hook_ready_count], self.hook_ready[1 .. self.hook_ready_count + 1]);
+            self.hook_open -= 1;
+            assert(self.hook_ready_count <= self.hook_open);
+            return done;
         }
 
         /// Hands a request read by a sink (`tls.Sink`) to the pool; its result comes back from
@@ -154,7 +195,7 @@ pub fn Outgoing(comptime Pool: type) type {
         fn used(self: *const Self) u32 {
             assert(self.ready_count <= self.open);
             assert(self.mail_ready_count <= self.mail_open);
-            return self.open + self.mail_open + @intFromBool(self.stream_open);
+            return self.open + self.mail_open + self.hook_open + @intFromBool(self.stream_open);
         }
 
         /// Takes the oldest mail result waiting, or null when none is.
@@ -228,6 +269,11 @@ pub fn Outgoing(comptime Pool: type) type {
                     self.mail_ready[self.mail_ready_count] = .{ .tag = tag, .result = completion.result };
                     self.mail_ready_count += 1;
                 },
+                .hook => |tag| {
+                    assert(self.hook_ready_count < self.hook_open);
+                    self.hook_ready[self.hook_ready_count] = .{ .tag = tag, .result = completion.result };
+                    self.hook_ready_count += 1;
+                },
                 .stream => |tag| {
                     assert(self.stream_open and self.stream_done == null);
                     self.stream_done = .{ .tag = tag, .result = completion.result };
@@ -256,6 +302,7 @@ pub fn Outgoing(comptime Pool: type) type {
         pub fn checkInvariants(self: *const Self) void {
             var requests: u32 = 0;
             var mails: u32 = 0;
+            var hooks: u32 = 0;
             var fetches: u32 = 0;
             var streams: u32 = 0;
             for (self.owners) |owner| switch (owner) {
@@ -263,6 +310,7 @@ pub fn Outgoing(comptime Pool: type) type {
                 .keys => fetches += 1,
                 .request => requests += 1,
                 .mail => mails += 1,
+                .hook => hooks += 1,
                 .stream => streams += 1,
             };
             assert(streams + @intFromBool(self.stream_done != null) == @intFromBool(self.stream_open));
@@ -270,6 +318,9 @@ pub fn Outgoing(comptime Pool: type) type {
             assert(requests + self.ready_count == self.open);
             assert(mails + self.mail_ready_count == self.mail_open);
             assert(self.mail_open <= mail_requests_max);
+            assert(hooks + self.hook_ready_count == self.hook_open);
+            assert(self.hook_open <= hook_requests_max);
+            assert(self.mail_open + self.hook_open <= side_requests_max);
             assert(self.used() < requests_max);
         }
     };
@@ -462,6 +513,34 @@ test "outgoing: mail has its own results and at most its share of the pool" {
     outgoing.checkInvariants();
     try testing.expectError(error.PoolFull, outgoing.submit(97, .{ .host = .login, .bytes = "x", .response = &response }));
     try testing.expectError(error.PoolFull, outgoing.submitMail(103, .{ .host = .brevo, .bytes = "m", .response = &response }));
+}
+
+test "outgoing: Discord posts have their own results, and leave a worker with mail out" {
+    var pool: HeldPool = .{};
+    var cache: keys.Cache = .{};
+    var outgoing: Outgoing(HeldPool) = .{ .pool = &pool, .cache = &cache };
+    var response: [1]u8 = undefined;
+    const post: tls.Request = .{ .host = .discord, .bytes = "d", .response = &response };
+    const mail: tls.Request = .{ .host = .brevo, .bytes = "m", .response = &response };
+    for (0..hook_requests_max) |tag| try outgoing.submitHook(200 + tag, post);
+    try testing.expectError(error.PoolFull, outgoing.submitHook(299, post));
+    // Mail and posts together hold at most `side_requests_max` workers.
+    for (0..side_requests_max - hook_requests_max) |tag| try outgoing.submitMail(100 + tag, mail);
+    try testing.expectError(error.PoolFull, outgoing.submitMail(199, mail));
+    outgoing.checkInvariants();
+    pool.released = hook_requests_max;
+    outgoing.tick(1);
+    outgoing.checkInvariants();
+    // The posts' results never reach the mail's queue, nor the login's.
+    try testing.expectEqual(@as(?Done, null), outgoing.nextMailDone());
+    try testing.expectEqual(@as(?Done, null), outgoing.nextDone());
+    try testing.expectEqual(@as(u64, 200), outgoing.nextHookDone().?.tag);
+    try testing.expectEqual(@as(u64, 201), outgoing.nextHookDone().?.tag);
+    try testing.expectEqual(@as(?Done, null), outgoing.nextHookDone());
+    try outgoing.submitMail(101, mail);
+    try outgoing.submitHook(202, post);
+    try testing.expectError(error.PoolFull, outgoing.submitHook(203, post));
+    outgoing.checkInvariants();
 }
 
 fn noSink(context: *anyopaque, reader: *std.Io.Reader) tls.FetchError!u32 {

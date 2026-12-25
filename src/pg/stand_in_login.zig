@@ -412,7 +412,12 @@ pub fn readNotes(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8
     try out.int(i32, -1);
     try out.int(i32, 2);
     try out.int(i16, 0);
-    for (0..3) |_| try out.int(i32, -1);
+    // Nor any webhook: none is set.
+    try out.int(i32, 2);
+    try out.int(i16, 0);
+    try out.int(i32, 8);
+    try out.int(i64, user.alert_discord);
+    try out.int(i32, -1);
     out.finish();
     return null;
 }
@@ -435,19 +440,27 @@ pub fn chooseAlerts(self: anytype, store: *Users, out: *Output) Error!?*const [5
     } else asked;
     // Only a kind chosen is chosen by email, as the statement's callers promise.
     if ((emailed & ~set) != 0) return error.Malformed;
+    const discord_bytes = try self.boundText(3);
+    if (discord_bytes.len != 8) return error.Malformed;
+    const discord = std.mem.readInt(i64, discord_bytes[0..8], .big);
+    if (discord < 0 or (discord & ~set) != 0) return error.Malformed;
     // The foreign key: a user Postgres doesn't hold can't choose.
     const user = store.userRow(owner_of) orelse return if (set == 0) null else "23503";
     const changed: u64 = @intCast(user.alert_kinds ^ set);
     // An email choice changed on a kind kept is an entry of its own.
     const emails_changed: u64 = @intCast((user.alert_emails ^ emailed) & user.alert_kinds & set);
     const chosen_by_email: u64 = @intCast(emailed & ~user.alert_kinds);
+    const discord_changed: u64 = @intCast((user.alert_discord ^ discord) & user.alert_kinds & set);
+    const chosen_to_discord: u64 = @intCast(discord & ~user.alert_kinds);
     user.alert_kinds = set;
     user.alert_emails = emailed;
+    user.alert_discord = discord;
     assert(user.id == owner_of);
     try out.begin('D');
     try out.int(i16, 1);
     try out.int(i32, 8);
-    try out.int(i64, @popCount(changed) + @popCount(emails_changed) + @popCount(chosen_by_email));
+    try out.int(i64, @popCount(changed) + @popCount(emails_changed) + @popCount(chosen_by_email) +
+        @popCount(discord_changed) + @popCount(chosen_to_discord));
     out.finish();
     return null;
 }

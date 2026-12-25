@@ -177,6 +177,7 @@ const user_rows_fuzz = @import("user_rows.zig");
 const character_parts_fuzz = @import("character_parts.zig");
 const inventory_fuzz = @import("inventory.zig");
 const structure_fuzz = @import("structure.zig");
+const webhook_fuzz = @import("webhook.zig");
 const names_fuzz = @import("names.zig");
 const sde_fuzz = @import("sde.zig");
 const my_rows_fuzz = @import("my_rows.zig");
@@ -1252,6 +1253,7 @@ pub fn main() FuzzError!void {
     try character_parts_fuzz.run(seed);
     try inventory_fuzz.run(seed);
     try structure_fuzz.run(seed);
+    try webhook_fuzz.run(seed);
     try names_fuzz.run(seed);
     try sde_fuzz.run(seed);
     try my_rows_fuzz.run(seed);

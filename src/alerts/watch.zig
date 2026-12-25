@@ -43,6 +43,7 @@ const route = @import("../esi/route.zig");
 const kinds = @import("kinds.zig");
 const features = @import("../users/features.zig");
 const mail = @import("mail.zig");
+const hook = @import("hook.zig");
 
 pub const judge_max: u8 = constants.alerts_judge_max;
 pub const State = enum(u8) { fine = 0, ending = 1, stopped = 2 };
@@ -52,6 +53,8 @@ pub const chosen_action = "alert.chosen";
 pub const dropped_action = "alert.dropped";
 pub const email_on_action = "alert.email.on";
 pub const email_off_action = "alert.email.off";
+pub const discord_on_action = "alert.discord.on";
+pub const discord_off_action = "alert.discord.off";
 
 const day_s: u32 = 86_400;
 const hour_s: u32 = 3_600;
@@ -204,11 +207,11 @@ pub const Claim = query.Statement(std.fmt.comptimePrint(
         "ORDER BY due_at, character_id LIMIT {[judge]d} FOR UPDATE SKIP LOCKED))), " ++ seen_sql ++
         "judged AS (UPDATE alert_watches w SET state = CASE WHEN j.fresh THEN j.state ELSE w.state END, step = 0, " ++
         "due_at = " ++ next_sql ++ " FROM judging j WHERE w.character_id = j.character_id AND w.kind = j.kind RETURNING 1), " ++
-        "told AS (INSERT INTO alerts (user_id, character_id, kind, event, about_at, mailing) " ++
+        "told AS (INSERT INTO alerts (user_id, character_id, kind, event, about_at, mailing, posting) " ++
         "SELECT c.user_id, j.character_id, j.kind, j.state, j.ends, " ++ mail.emailedSql("c.user_id", "j.kind") ++
-        " FROM judging j JOIN characters c ON c.character_id = j.character_id " ++
+        ", " ++ hook.postedSql("c.user_id", "j.kind") ++ " FROM judging j JOIN characters c ON c.character_id = j.character_id " ++
         "WHERE j.fresh AND ((j.was = 0 AND j.state > 0) OR (j.was = 1 AND j.state = 2) OR (j.was IS NULL AND j.state = 1)) " ++
-        "RETURNING user_id, mailing), " ++ mail.mark_due_sql ++ ", " ++
+        "RETURNING user_id, mailing, posting), " ++ mail.mark_due_sql ++ ", " ++ hook.mark_due_sql ++ ", " ++
         "expired AS (DELETE FROM alerts WHERE id = ANY (ARRAY(SELECT id FROM alerts " ++
         "WHERE made_at < now() - interval '{[kept]d} days' ORDER BY made_at LIMIT {[expire]d}))), " ++
         "claimed AS (UPDATE alert_watches w SET step = 1, due_at = now() + interval '{[wait]d} seconds' FROM characters c " ++
@@ -249,33 +252,41 @@ pub fn decodeClaimRow(character: ?[]const u8, user: ?[]const u8, judged: ?[]cons
     return row;
 }
 
-/// Makes user $1's chosen kinds the set $2, and those also by email the set $3, within $2
-/// (bit n for kind n, checked against the table), or, when $3 is negative, keeps each kind's
-/// email choice as stored (a site that sends no email shows no such boxes). Writes an audit
-/// entry for each kind chosen or dropped and each email choice turned on or off, and
-/// returns how many entries. A choice already as asked changes nothing and logs nothing.
-/// A marked alert is unmarked unless its kind was by email before and still is: none is
-/// mailed once its choice is off, and turning the choice on never mails older alerts, even
-/// one a judging statement that read the choice before it went off marked meanwhile.
+/// Makes user $1's chosen kinds the set $2, those also by email the set $3, and those also
+/// to Discord the set $4, each within $2 (bit n for kind n, checked against the table), or,
+/// when $3 is negative, keeps each kind's email choice as stored (a site that sends no
+/// email shows no such boxes). Writes an audit entry for each kind chosen or dropped and
+/// each email or Discord choice turned on or off, and returns how many entries. A choice
+/// already as asked changes nothing and logs nothing. A marked alert is unmarked unless
+/// its kind was by email (or to Discord) before and still is: none is sent once its choice
+/// is off, and turning the choice on never sends older alerts, even one a judging
+/// statement that read the choice before it went off marked meanwhile.
 pub const SetChoices = query.Statement(
-    "WITH before AS (SELECT kind, email FROM alert_choices WHERE user_id = $1), " ++
+    "WITH before AS (SELECT kind, email, discord FROM alert_choices WHERE user_id = $1), " ++
         "wanted AS (SELECT g AS kind, CASE WHEN $3::int8 < 0 THEN coalesce((SELECT b.email FROM before b WHERE b.kind = g), false) " ++
-        "ELSE ($3::int8 >> g) & 1 = 1 END AS email FROM generate_series(1, 62) g WHERE ($2::int8 >> g) & 1 = 1), " ++
+        "ELSE ($3::int8 >> g) & 1 = 1 END AS email, ($4::int8 >> g) & 1 = 1 AS discord " ++
+        "FROM generate_series(1, 62) g WHERE ($2::int8 >> g) & 1 = 1), " ++
         "dropped AS (DELETE FROM alert_choices WHERE user_id = $1 AND ($2::int8 >> kind) & 1 = 0 RETURNING kind), " ++
-        "added AS (INSERT INTO alert_choices (user_id, kind, email) SELECT $1, kind, email FROM wanted " ++
-        "ON CONFLICT (user_id, kind) DO UPDATE SET email = EXCLUDED.email " ++
-        "WHERE alert_choices.email <> EXCLUDED.email RETURNING kind, email), " ++
+        "added AS (INSERT INTO alert_choices (user_id, kind, email, discord) SELECT $1, kind, email, discord FROM wanted " ++
+        "ON CONFLICT (user_id, kind) DO UPDATE SET email = EXCLUDED.email, discord = EXCLUDED.discord " ++
+        "WHERE (alert_choices.email, alert_choices.discord) IS DISTINCT FROM (EXCLUDED.email, EXCLUDED.discord) " ++
+        "RETURNING kind, email, discord), " ++
         "unmarked AS (UPDATE alerts a SET mailing = false WHERE a.user_id = $1 AND a.mailing " ++
         "AND NOT (EXISTS (SELECT 1 FROM wanted w WHERE w.kind = a.kind AND w.email) " ++
         "AND EXISTS (SELECT 1 FROM before b WHERE b.kind = a.kind AND b.email))), " ++
+        "unposted AS (UPDATE alerts a SET posting = false WHERE a.user_id = $1 AND a.posting " ++
+        "AND NOT (EXISTS (SELECT 1 FROM wanted w WHERE w.kind = a.kind AND w.discord) " ++
+        "AND EXISTS (SELECT 1 FROM before b WHERE b.kind = a.kind AND b.discord))), " ++
         "logged AS (INSERT INTO audit_log (actor_user_id, action, subject_user_id, detail) " ++
         "SELECT $1, '" ++ chosen_action ++ "', $1, " ++ kinds.nameCase("a.kind") ++ " FROM added a " ++
         "WHERE NOT EXISTS (SELECT 1 FROM before b WHERE b.kind = a.kind) UNION ALL " ++
         "SELECT $1, CASE WHEN a.email THEN '" ++ email_on_action ++ "' ELSE '" ++ email_off_action ++ "' END, $1, " ++
-        kinds.nameCase("a.kind") ++ " FROM added a WHERE a.email OR EXISTS (SELECT 1 FROM before b WHERE b.kind = a.kind AND b.email) UNION ALL " ++
+        kinds.nameCase("a.kind") ++ " FROM added a WHERE a.email IS DISTINCT FROM coalesce((SELECT b.email FROM before b WHERE b.kind = a.kind), false) UNION ALL " ++
+        "SELECT $1, CASE WHEN a.discord THEN '" ++ discord_on_action ++ "' ELSE '" ++ discord_off_action ++ "' END, $1, " ++
+        kinds.nameCase("a.kind") ++ " FROM added a WHERE a.discord IS DISTINCT FROM coalesce((SELECT b.discord FROM before b WHERE b.kind = a.kind), false) UNION ALL " ++
         "SELECT $1, '" ++ dropped_action ++ "', $1, " ++ kinds.nameCase("d.kind") ++ " FROM dropped d RETURNING id) " ++
         "SELECT count(*) FROM logged",
-    &.{ .int8, .int8, .int8 },
+    &.{ .int8, .int8, .int8, .int8 },
     &.{.int8},
 );
 
@@ -290,13 +301,14 @@ pub const MarkSeen = query.Statement(
 
 /// The parameters that make `user`'s chosen kinds `set`, and those by email `emailed`, or
 /// each as stored when null.
-pub fn choicesParameters(user: u64, set: kinds.Set, emailed: ?kinds.Set) error{UserIdInvalid}!SetChoices.Parameters {
+pub fn choicesParameters(user: u64, set: kinds.Set, emailed: ?kinds.Set, discord: kinds.Set) error{UserIdInvalid}!SetChoices.Parameters {
     assert(set & ~kinds.known == 0);
-    // A kind by email is a kind chosen: the form ticks both.
+    // A kind by email or to Discord is a kind chosen: the form ticks both.
     assert((emailed orelse 0) & ~set == 0);
+    assert(discord & ~set == 0);
     if (user == 0 or user > std.math.maxInt(i64)) return error.UserIdInvalid;
     const by_email: i64 = if (emailed) |chosen| @intCast(chosen) else -1;
-    const parameters: SetChoices.Parameters = .{ .{ .int8 = @intCast(user) }, .{ .int8 = @intCast(set) }, .{ .int8 = by_email } };
+    const parameters: SetChoices.Parameters = .{ .{ .int8 = @intCast(user) }, .{ .int8 = @intCast(set) }, .{ .int8 = by_email }, .{ .int8 = @intCast(discord) } };
     assert((kinds.setOf(parameters[1].?.int8) catch unreachable) == set);
     return parameters;
 }
@@ -329,8 +341,11 @@ test "alert watches: the claim judges and claims only due rows through the index
     try testing.expect(contains(Claim.text, "WHEN NOT j.fresh THEN now() + interval '10800 seconds'"));
     try testing.expect(contains(Claim.text, "CASE WHEN j.refused THEN now() + interval '86400 seconds'"));
     // An alert is marked for email while its kind is chosen by email, and its person gets a turn.
-    try testing.expect(contains(Claim.text, "j.ends, EXISTS (SELECT 1 FROM alert_choices ch WHERE ch.user_id = c.user_id AND ch.kind = j.kind AND ch.email) FROM"));
-    try testing.expect(contains(Claim.text, "RETURNING user_id, mailing), mail_due AS (UPDATE users u SET alert_marks"));
+    try testing.expect(contains(Claim.text, "j.ends, EXISTS (SELECT 1 FROM alert_choices ch WHERE ch.user_id = c.user_id AND ch.kind = j.kind AND ch.email), "));
+    // And for Discord while its kind is chosen so and a webhook is set.
+    try testing.expect(contains(Claim.text, "AND ch.discord) AND EXISTS (SELECT 1 FROM alert_hooks hk WHERE hk.user_id = c.user_id)) FROM"));
+    try testing.expect(contains(Claim.text, "RETURNING user_id, mailing, posting), mail_due AS (UPDATE users u SET alert_marks"));
+    try testing.expect(contains(Claim.text, "), hook_due AS (UPDATE alert_hooks h SET marks = h.marks + t.marked"));
 }
 
 test "alert watches: claimed rows decode with named errors" {
@@ -355,12 +370,15 @@ test "alert watches: choices log each change, and the read mark never moves to a
     try testing.expect(contains(SetChoices.text, "'alert.chosen', $1, CASE a.kind WHEN 1 THEN 'Skill queues'"));
     try testing.expect(contains(SetChoices.text, "AND EXISTS (SELECT 1 FROM before b WHERE b.kind = a.kind AND b.email))"));
     try testing.expect(contains(SetChoices.text, "CASE WHEN $3::int8 < 0 THEN coalesce((SELECT b.email FROM before b"));
-    try testing.expect(contains(SetChoices.text, "WHERE alert_choices.email <> EXCLUDED.email"));
+    try testing.expect(contains(SetChoices.text, "IS DISTINCT FROM (EXCLUDED.email, EXCLUDED.discord)"));
+    try testing.expect(contains(SetChoices.text, "AND EXISTS (SELECT 1 FROM before b WHERE b.kind = a.kind AND b.discord))"));
+    try testing.expect(contains(SetChoices.text, "WHERE a.discord IS DISTINCT FROM coalesce((SELECT b.discord FROM before b"));
     try testing.expect(contains(MarkSeen.text, "greatest(alerts_seen_id, $2)"));
     try testing.expect(contains(MarkSeen.text, "WHERE id = $2 AND user_id = $1"));
-    try testing.expectError(error.UserIdInvalid, choicesParameters(0, 2, 0));
-    const parameters = try choicesParameters(5, 2, 2);
+    try testing.expectError(error.UserIdInvalid, choicesParameters(0, 2, 0, 0));
+    const parameters = try choicesParameters(5, 2, 2, 2);
+    try testing.expectEqual(@as(i64, 2), parameters[3].?.int8);
     try testing.expectEqual(@as(i64, 2), parameters[1].?.int8);
     try testing.expectEqual(@as(i64, 2), parameters[2].?.int8);
-    try testing.expectEqual(@as(i64, -1), (try choicesParameters(5, 2, null))[2].?.int8);
+    try testing.expectEqual(@as(i64, -1), (try choicesParameters(5, 2, null, 0))[2].?.int8);
 }

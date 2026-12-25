@@ -118,6 +118,7 @@ const login_inventory = @import("login_inventory.zig");
 const inventory_type = @import("../users/inventory.zig");
 const login_notifications = @import("login_notifications.zig");
 const alert_kinds = @import("../alerts/kinds.zig");
+const alert_hook = @import("../alerts/hook.zig");
 const login_admin = @import("login_admin.zig");
 const AccountHeld = login_account.AccountHeld;
 const ViewHeld = login_admin.ViewHeld;
@@ -278,6 +279,8 @@ pub const Route = enum(u8) {
     notifications,
     notifications_seen,
     notifications_kinds,
+    /// A form about the person's Discord webhook: set, test or remove.
+    notifications_hook,
 };
 
 pub const Step = enum(u8) {
@@ -398,6 +401,8 @@ pub const Answer = enum(u8) {
     notes_page,
     /// 303 to the notifications page, after one of its forms.
     see_notifications,
+    /// 303 to the notifications page, saying the webhook pasted was refused.
+    see_notifications_refused,
 };
 
 pub const Wait = struct {
@@ -481,6 +486,13 @@ pub const Wait = struct {
     alert_kinds: alert_kinds.Set = 0,
     /// The kinds chosen also by email, within `alert_kinds`.
     alert_emails: alert_kinds.Set = 0,
+    /// The kinds chosen also to Discord, within `alert_kinds`.
+    alert_discord: alert_kinds.Set = 0,
+    /// A webhook form: what it does, and the webhook it sets, once read; and whether the
+    /// page was opened after a refused one.
+    alert_hook_change: alert_hook.Change = .test_post,
+    alert_hook: alert_hook.Webhook = .{},
+    alert_hook_refused: bool = false,
     alerts_up_to: i64 = 0,
     /// The groups page: the slot it holds once its read ended, until released.
     grouping: ?u8 = null,
@@ -983,6 +995,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (login_notifications.matches(path)) return .notifications;
             if (std.mem.eql(u8, path, login_notifications.seen_path)) return .notifications_seen;
             if (std.mem.eql(u8, path, login_notifications.kinds_path)) return .notifications_kinds;
+            if (std.mem.eql(u8, path, login_notifications.hook_path)) return .notifications_hook;
             if (admin.find(admin.pages, path)) |found| {
                 const at = found orelse return .admin;
                 return if (admin.isForm(at)) .admin_form else .admin;
@@ -1022,7 +1035,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .privacy => self.counts.privacies += 1,
                 .my_characters => self.counts.mines += 1,
                 .inventory => self.counts.inventories += 1,
-                .notifications, .notifications_seen, .notifications_kinds => self.counts.notes += 1,
+                .notifications, .notifications_seen, .notifications_kinds, .notifications_hook => self.counts.notes += 1,
             }
             wait.head = request.method == .head;
             if (!methodAllowed(route, request.method)) {
@@ -1047,7 +1060,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .privacy => self.settle(wait, .privacy_page),
                 .my_characters => login_my_characters.startMine(self, index, request, now),
                 .inventory => login_inventory.startInventory(self, index, request, now),
-                .notifications, .notifications_seen, .notifications_kinds => login_notifications.startNotes(self, index, request, body, now),
+                .notifications, .notifications_seen, .notifications_kinds, .notifications_hook => login_notifications.startNotes(self, index, request, body, now),
             }
             assert(wait.step != .free);
             return wait.step == .answered;
@@ -1140,7 +1153,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .account_page, .see_account, .admin_page, .see_login, .see_admin, .admin_notice => {},
                 .groups_page, .see_groups, .groups_notice => {},
                 .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page, .mine_page, .inventory_page => {},
-                .notes_page, .see_notifications => {},
+                .notes_page, .see_notifications, .see_notifications_refused => {},
                 .redirect_home => self.counts.sessions += 1,
             }
         }
@@ -1338,7 +1351,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 wait.route == .admin or wait.route == .admin_form or wait.route == .groups or wait.route == .group_change or
                 wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact or
                 wait.route == .set_choices or wait.route == .my_characters or wait.route == .inventory or
-                wait.route == .notifications or wait.route == .notifications_seen or wait.route == .notifications_kinds);
+                wait.route == .notifications or wait.route == .notifications_seen or wait.route == .notifications_kinds or
+                wait.route == .notifications_hook);
             assert(wait.step == .looking_up);
             assert(wait.tag == 0 and wait.listing == null);
             const found = session.holderOf(result) catch |err| switch (err) {
@@ -1358,7 +1372,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             }
             if (wait.route == .my_characters) return login_my_characters.startMining(self, index, now);
             if (wait.route == .inventory) return login_inventory.startReading(self, index, now);
-            if (wait.route == .notifications or wait.route == .notifications_seen or wait.route == .notifications_kinds) {
+            if (wait.route == .notifications or wait.route == .notifications_seen or wait.route == .notifications_kinds or
+                wait.route == .notifications_hook)
+            {
                 return login_notifications.startJob(self, index, now);
             }
             if (wait.route == .groups or wait.route == .group_change) {
@@ -1529,6 +1545,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     count += 1;
                     break :notifications .see_other;
                 },
+                .see_notifications_refused => self.seeOther(wait, &count, login_notifications.refused_path),
             };
             assert(count <= self.headers.len);
             assert((status == .ok) == (body.len > 0));
@@ -1559,7 +1576,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         /// A 303 to `location`, clearing the session's cookie when the wait found it named
         /// no session.
         fn seeOther(self: *Self, wait: *const Wait, count: *u32, location: []const u8) http_response.Status {
-            assert(wait.answer == .see_home or wait.answer == .see_login);
+            assert(wait.answer == .see_home or wait.answer == .see_login or wait.answer == .see_notifications_refused);
             assert(count.* + 2 <= self.headers.len and location[0] == '/');
             self.headers[count.*] = .{ .name = "Location", .value = location };
             count.* += 1;
@@ -1717,7 +1734,7 @@ fn methodAllowed(route: Route, method: http_request.Method) bool {
         .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters, .inventory, .notifications => method == .get or method == .head,
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => method == .post,
         .choose_features, .remove_access => method == .post,
-        .set_contact, .remove_contact, .confirm_contact, .set_choices, .notifications_seen, .notifications_kinds => method == .post,
+        .set_contact, .remove_contact, .confirm_contact, .set_choices, .notifications_seen, .notifications_kinds, .notifications_hook => method == .post,
         .unsubscribe => method == .get or method == .head or method == .post,
     };
     // A 405 names exactly the methods the route takes.
@@ -1752,7 +1769,7 @@ fn allowedMethods(route: Route) []const u8 {
         .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters, .inventory, .notifications => "GET, HEAD",
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => "POST",
         .choose_features, .remove_access => "POST",
-        .set_contact, .remove_contact, .confirm_contact, .set_choices, .notifications_seen, .notifications_kinds => "POST",
+        .set_contact, .remove_contact, .confirm_contact, .set_choices, .notifications_seen, .notifications_kinds, .notifications_hook => "POST",
         // The page opens on GET; mail apps post to the same link (RFC 8058).
         .unsubscribe => "GET, HEAD, POST",
     };
@@ -1761,7 +1778,7 @@ fn allowedMethods(route: Route) []const u8 {
         route == .label_character or route == .save_account or route == .save_leave or route == .admin_form or
         route == .choose_features or route == .remove_access or
         route == .group_change or route == .set_contact or route == .remove_contact or route == .confirm_contact or
-        route == .set_choices or route == .notifications_seen or route == .notifications_kinds;
+        route == .set_choices or route == .notifications_seen or route == .notifications_kinds or route == .notifications_hook;
     assert(route == .unsubscribe or listsMethod(methods, .get) != posted);
     assert(listsMethod(methods, .post) == (posted or route == .unsubscribe));
     return methods;
