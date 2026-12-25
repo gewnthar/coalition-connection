@@ -52,9 +52,14 @@ test "login: email boxes show and save only while the site sends email" {
     defer f.tearDown();
     const user = try plantUser(&f);
     f.login.settings.mail_daily_max = 0;
-    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, post("/notifications/kinds", "email=1")));
+    f.world.users.userRow(user).?.alert_kinds = 2;
+    f.world.users.userRow(user).?.alert_emails = 2;
+    // Saved with no boxes to show: the stored email choice stays.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, post("/notifications/kinds", "kind=1")));
     try testing.expectEqual(@as(i64, 2), f.world.users.userRow(user).?.alert_kinds);
-    try testing.expectEqual(@as(i64, 0), f.world.users.userRow(user).?.alert_emails);
+    try testing.expectEqual(@as(i64, 2), f.world.users.userRow(user).?.alert_emails);
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(0, post("/notifications/kinds", "email=1")));
+    try testing.expectEqual(@as(i64, 2), f.world.users.userRow(user).?.alert_emails);
     try testing.expectEqual(http_response.Status.ok, try f.ask(1, get("/notifications")));
     try testing.expect(std.mem.find(u8, body(&f), "This site sends no emails") != null);
     try testing.expect(std.mem.find(u8, body(&f), "name=\"email\"") == null);

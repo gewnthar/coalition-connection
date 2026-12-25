@@ -427,7 +427,12 @@ pub fn chooseAlerts(self: anytype, store: *Users, out: *Output) Error!?*const [5
     if (set < 0 or (set & 1) != 0) return error.Malformed;
     const emailed_bytes = try self.boundText(2);
     if (emailed_bytes.len != 8) return error.Malformed;
-    const emailed = std.mem.readInt(i64, emailed_bytes[0..8], .big);
+    const asked = std.mem.readInt(i64, emailed_bytes[0..8], .big);
+    // Negative keeps the stored choices, within the kinds kept.
+    const emailed = if (asked < 0) user_emails: {
+        const row = store.userRowConst(owner_of) orelse break :user_emails 0;
+        break :user_emails row.alert_emails & set;
+    } else asked;
     // Only a kind chosen is chosen by email, as the statement's callers promise.
     if ((emailed & ~set) != 0) return error.Malformed;
     // The foreign key: a user Postgres doesn't hold can't choose.

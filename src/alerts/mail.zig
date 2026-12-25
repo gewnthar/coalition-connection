@@ -105,7 +105,7 @@ const marked_where = std.fmt.comptimePrint(
 /// first: a head row (0, ID, timezone, marks counted, alerts marked, the newest of them,
 /// and their address sealed while it is confirmed and the Alerts choice is on, else NULLs),
 /// then the oldest `listed_max` marked alerts (1, ID, character's name, character, about,
-/// made, kind, event). No row: nobody's turn has come.
+/// made, kind, event), in that order. No row: nobody's turn has come.
 pub const Pick = query.Statement(std.fmt.comptimePrint(
     "WITH stale AS (UPDATE alerts SET mailing = false WHERE id = ANY (ARRAY(SELECT id FROM alerts " ++
         "WHERE mailing AND made_at < now() - interval '{[stale]d} seconds' ORDER BY made_at LIMIT {[unmark]d}))), " ++
@@ -116,7 +116,8 @@ pub const Pick = query.Statement(std.fmt.comptimePrint(
         "c.confirmed_version, c.confirmed_key_id, c.confirmed_nonce, c.confirmed_tag, c.confirmed_ciphertext FROM who w " ++
         "LEFT JOIN contact_addresses c ON c.user_id = w.id AND c.alerts AND c.confirmed_version IS NOT NULL " ++
         "UNION ALL (SELECT 1::int2, m.id, ch.name, m.character_id, extract(epoch FROM m.about_at)::int8, extract(epoch FROM m.made_at)::int8, " ++
-        "m.kind, m.event, NULL, NULL, NULL FROM marked m JOIN characters ch ON ch.character_id = m.character_id ORDER BY m.id LIMIT {[listed]d})",
+        "m.kind, m.event, NULL, NULL, NULL FROM marked m JOIN characters ch ON ch.character_id = m.character_id ORDER BY m.id LIMIT {[listed]d}) " ++
+        "ORDER BY 1, 2",
     .{ .stale = stale_s, .unmark = constants.alert_mail_unmark_max, .where = marked_where, .listed = listed_max },
 ), &.{}, &.{ .int2, .int8, .text, .int8, .int8, .int8, .int2, .int2, .bytea, .bytea, .bytea });
 
@@ -140,14 +141,20 @@ pub const Queue = query.Statement(std.fmt.comptimePrint(
     .{ .where = marked_where, .topic = @backingInt(unsubscribe.Topic.alerts), .gap = gap_s },
 ), &(mail_queue.insert_parameter_types ++ [_]query.Type{ .int8, .int8, .int8, .bytea }), &.{.int8});
 
-/// Person `$1` can't be emailed, or has nothing marked: unmarks their alerts up to `$2`
-/// and clears their turn while their marks are still `$3`, else gives one `gather_s` on.
+/// Person `$1` can't be emailed, or has nothing marked: unmarks their alerts up to `$2`,
+/// and any whose kind is no longer chosen by email, and clears their turn while their marks
+/// are still `$3`, else gives one `gather_s` on. Only while the address an email would go
+/// to is still the one read (nonce `$4`, NULL for none); otherwise no row, and nothing
+/// changed.
 pub const Drop = query.Statement(std.fmt.comptimePrint(
-    "WITH unmarked AS (UPDATE alerts SET mailing = false WHERE user_id = $1 AND mailing AND id <= $2) " ++
-        "UPDATE users SET alert_mail_due = CASE WHEN alert_marks = $3 THEN NULL ELSE now() + interval '{d} seconds' END " ++
-        "WHERE id = $1 RETURNING id",
-    .{gather_s},
-), &.{ .int8, .int8, .int8 }, &.{.int8});
+    "WITH still AS (SELECT 1 WHERE (SELECT c.confirmed_nonce FROM contact_addresses c WHERE c.user_id = $1 AND c.alerts " ++
+        "AND c.confirmed_version IS NOT NULL) IS NOT DISTINCT FROM $4::bytea), " ++
+        "unmarked AS (UPDATE alerts a SET mailing = false WHERE a.user_id = $1 AND a.mailing " ++
+        "AND (a.id <= $2 OR NOT {[emailed]s}) AND EXISTS (SELECT 1 FROM still)) " ++
+        "UPDATE users SET alert_mail_due = CASE WHEN alert_marks = $3 THEN NULL ELSE now() + interval '{[gather]d} seconds' END " ++
+        "WHERE id = $1 AND EXISTS (SELECT 1 FROM still) RETURNING id",
+    .{ .emailed = emailedSql("a.user_id", "a.kind"), .gather = gather_s },
+), &.{ .int8, .int8, .int8, .bytea }, &.{.int8});
 
 /// `mail_admit` refused person `$1`'s email: their alerts stay marked, for a turn
 /// `gap_s` on.
@@ -210,6 +217,8 @@ pub fn decodePerson(person: *Person, row: *query.Row) RowError!void {
     assert(row.columns == Pick.column_types.len);
     const user = try intOf(i64, try row.field());
     if (user < 1) return error.RowInvalid;
+    // Known first, so a row that fails after it still names whose it is.
+    person.user = @intCast(user);
     const timezone = try account.decodeTimezone(try row.field());
     const marks = try intOf(i64, try row.field());
     const marked = try intOf(i64, try row.field());
@@ -324,6 +333,8 @@ pub fn writeText(out: *[text_size_max]u8, origin: []const u8, person: *const Per
 
 /// One alert's line: when it was made, the character, and what happened.
 fn writeLine(writer: *std.Io.Writer, alert: *const Listed, zone: ?*const tz.Zone) void {
+    // Every kind `decodeListed` lets through has its words here.
+    comptime assert(kinds.all.len == 1);
     assert(alert.kind == kinds.skill_queues);
     const start = writer.end;
     var time: [32]u8 = undefined;
@@ -373,6 +384,10 @@ test "alert mail: the statements read only what is due, and check what was read 
     try testing.expect(contains(Queue.text, "$8, 2 FROM ok, mail_admit(ok.id, $2)"));
     try testing.expect(contains(Queue.text, "CASE WHEN u.alert_marks = $11 THEN NULL ELSE now() + interval '3600 seconds' END"));
     try testing.expect(contains(Drop.text, "CASE WHEN alert_marks = $3 THEN NULL ELSE now() + interval '300 seconds' END"));
+    try testing.expect(contains(Drop.text, "IS NOT DISTINCT FROM $4::bytea"));
+    try testing.expect(contains(Drop.text, "(a.id <= $2 OR NOT EXISTS (SELECT 1 FROM alert_choices ch"));
+    // Postgres keeps no order across a UNION ALL without one: the head comes first.
+    try testing.expect(std.mem.endsWith(u8, Pick.text, ") ORDER BY 1, 2"));
     try testing.expect(contains(Hold.text, "now() + interval '3600 seconds' WHERE id = $1"));
 }
 

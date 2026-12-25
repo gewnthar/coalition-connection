@@ -5,8 +5,8 @@
 //!   one Postgres job (src/users/notifications.zig) for that user, in slots of its own, and
 //!   writes the page from it; opening it changes nothing. `/notifications/seen` (posted
 //!   with `up_to=<id>`) and `/notifications/kinds` (posted with a `kind=<n>` for each box
-//!   ticked, and an `email=<n>` for each "also by email", which the site keeps only while
-//!   it sends email) get the checks the other forms have: refused unless the Origin is the site's,
+//!   ticked, and an `email=<n>` for each "also by email", taken only while the site sends
+//!   email; otherwise the stored email choices stay as they are) get the checks the other forms have: refused unless the Origin is the site's,
 //!   400 for a body the page doesn't send, home without a session; then one statement for
 //!   the session's user, and back to the page. The person is always the session's user,
 //!   never a field of the request.
@@ -19,6 +19,7 @@ const pg_driver = @import("../pg/driver.zig");
 const notes = @import("../users/notifications.zig");
 const page = @import("notifications_page.zig");
 const login = @import("login.zig");
+const alert_kinds = @import("../alerts/kinds.zig");
 
 const Wait = login.Wait;
 const index_mask = login.index_mask;
@@ -63,8 +64,7 @@ pub fn startNotes(self: anytype, index: u32, request: *const http_request.Reques
         } else {
             const choice = page.kindsOfForm(body) orelse return self.settle(wait, .refused);
             wait.alert_kinds = choice.set;
-            // A site that sends no email shows no such boxes: nothing is chosen by email.
-            wait.alert_emails = if (self.settings.mail_daily_max == 0) 0 else choice.emailed;
+            wait.alert_emails = choice.emailed;
         }
     }
     self.startUserLookup(index, request, now);
@@ -89,7 +89,9 @@ pub fn startJob(self: anytype, index: u32, now: u64) void {
         else => unreachable, // `onUserLookup` starts a job only for these.
     };
     // The person is the session's user, never a field of the request.
-    held.job.init(wait.user, action, wait.alert_kinds, wait.alert_emails, wait.alerts_up_to);
+    // A site that sends no email shows no such boxes: the stored choices stay.
+    const emailed: ?alert_kinds.Set = if (self.settings.mail_daily_max == 0) null else wait.alert_emails;
+    held.job.init(wait.user, action, wait.alert_kinds, emailed, wait.alerts_up_to);
     const tag = self.nextTag(index);
     storage.submitTimed(tag, held.job.exchange(), now, timeout_ns) catch |err| switch (err) {
         error.QueueFull => {

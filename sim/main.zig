@@ -157,7 +157,7 @@ const pinned = struct {
     /// The alerts sweep workload (sim/alerts.zig).
     const alerts: Pin = .{ .trace = 0xbb16e76a2619fb8b, .counts = 0xe8c82d4bb2516dd1 };
     /// The alert email workload (sim/alert_mail.zig).
-    const alert_mail: Pin = .{ .trace = 0x6bdbf14d60f366bf, .counts = 0x4bc2606a39695236 };
+    const alert_mail: Pin = .{ .trace = 0x5da28bee45ae24d3, .counts = 0xd039c8ffc527fa83 };
     /// The name sweep workload (sim/names.zig).
     const names: Pin = .{ .trace = 0x1f2c1eac6f3da38f, .counts = 0xaaf7b16a0297ad42 };
     /// The static data workload (sim/sde.zig).

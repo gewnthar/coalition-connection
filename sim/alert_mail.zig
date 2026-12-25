@@ -267,10 +267,14 @@ fn marked(w: *const Workload, alert: *const Alert) bool {
     return alert.live and alert.mailing and alert.made >= w.wall - stale_s and w.people[alert.user].email_on;
 }
 
-/// `Pick`: clears stale marks, then the person whose turn came first, and their alerts.
+/// `Pick`: clears stale marks, up to the statement's limit, then the person whose turn came
+/// first, and their alerts.
 fn answerPick(w: *Workload) Error!void {
+    var cleared: u32 = 0;
     for (w.alerts[0..w.alerts_len]) |*alert| {
+        if (cleared == cc.constants.alert_mail_unmark_max) break;
         if (alert.live and alert.mailing and alert.made < w.wall - stale_s) {
+            cleared += 1;
             alert.mailing = false;
             w.counts.stale += 1;
         }
@@ -346,6 +350,8 @@ fn answerQueue(w: *Workload, written: *const Written) Error!void {
         w.counts.capped += 1;
         return w.answer.refuse(mail_queue.person_cap_sqlstate);
     }
+    // Never within the gap of the last alert email.
+    if (person.mailed_at) |last| if (w.wall < last + gap_s) return error.InvariantBroken;
     try checkEmail(w, written, user, count);
     person.today += 1;
     w.queued += 1;
@@ -405,10 +411,19 @@ fn answerWrite(w: *Workload, written: *const Written) Error!void {
         if (written.count != 1) return error.InvariantBroken;
         person.due = w.wall + gap_s;
     } else {
-        if (written.count != 3) return error.InvariantBroken;
+        if (written.count != 4) return error.InvariantBroken;
+        // Only while the address an email would go to is the one read.
+        const reachable = person.confirmed and person.alerts_on;
+        const read = written.values[3];
+        const still = if (read) |nonce| reachable and std.mem.eql(u8, nonce, &person.sealed.nonce) else !reachable;
+        if (!still) {
+            w.counts.changed += 1;
+            w.answer.head(&.{20});
+            return w.answer.end();
+        }
         const newest = try int(i64, written.values[1]);
         for (w.alerts[0..w.alerts_len]) |*alert| {
-            if (alert.user == user and alert.mailing and alert.id <= newest) alert.mailing = false;
+            if (alert.user == user and alert.mailing and (alert.id <= newest or !person.email_on)) alert.mailing = false;
         }
         person.due = if (person.marks == try int(i64, written.values[2])) null else w.wall + gather_s;
         w.counts.dropped += 1;
@@ -515,10 +530,12 @@ fn runJob(w: *Workload, now: u64) Error!void {
             .queue => try answerQueue(w, &written),
             .drop, .hold => try answerWrite(w, &written),
         }
-        // The answer lost after the statement took effect.
+        // The answer lost after the statement took effect, now and then with a restart.
         if (faulty and w.percent(3)) {
             w.counts.lost_after += 1;
-            return lose(w, now);
+            lose(w, now);
+            if (w.percent(50)) restart(w, now);
+            return;
         }
         writer = .init(&w.wire_buffer);
         const last = try feed(w, exchange, &writer) orelse {
@@ -532,6 +549,14 @@ fn runJob(w: *Workload, now: u64) Error!void {
         }
     }
     return error.InvariantBroken;
+}
+
+/// A new process: its sweep starts afresh.
+fn restart(w: *Workload, now: u64) void {
+    assert(w.sweep.state != .running);
+    w.sweep.init(&w.random, &w.keys, "https://auth.example.org", day_cap, now);
+    w.storage = .{};
+    w.counts.restarts += 1;
 }
 
 fn lose(w: *Workload, now: u64) void {
@@ -567,11 +592,7 @@ fn step(w: *Workload) Error!void {
     const sending = @min(w.queued, 2);
     w.queued -= sending;
     w.sent_today += sending;
-    if (w.tick == calm_from or (w.tick < calm_from and w.percent(1))) {
-        w.sweep.init(&w.random, &w.keys, "https://auth.example.org", day_cap, now);
-        w.storage = .{};
-        w.counts.restarts += 1;
-    }
+    if (w.tick == calm_from or (w.tick < calm_from and w.percent(1))) restart(w, now);
     if (w.tick < calm_from) {
         const changes = w.prng.random().uintLessThan(u32, 3);
         for (0..changes) |_| actAny(w);

@@ -173,11 +173,11 @@ DROP TABLE picked;
 CREATE TEMP TABLE picked (shape, id, words, n, made, newest, v, k, nonce, tag, sealed) AS EXECUTE alert_mail_pick;
 SELECT id = :bob, n, made, v IS NULL, sealed IS NULL FROM picked WHERE shape = 0;
 SELECT n AS marks, newest FROM picked WHERE shape = 0 \gset
-EXECUTE alert_mail_drop(:bob, :newest, :marks);
+EXECUTE alert_mail_drop(:bob, :newest, :marks, NULL);
 SELECT (SELECT count(*) FILTER (WHERE mailing) FROM alerts WHERE user_id = :bob), (SELECT alert_mail_due IS NULL FROM users WHERE id = :bob);
 SELECT '-- a drop while a new mark came keeps a turn five minutes on';
 UPDATE users SET alert_marks = alert_marks + 1 WHERE id = :bob;
-EXECUTE alert_mail_drop(:bob, :newest, :marks);
+EXECUTE alert_mail_drop(:bob, :newest, :marks, NULL);
 SELECT round(extract(epoch FROM alert_mail_due - now()) / 60) FROM users WHERE id = :bob;
 SELECT '-- a mark older than a day is cleared unsent, and never listed; unticking the box clears the rest';
 UPDATE alerts SET made_at = now() - interval '2 days' WHERE user_id = :ann AND mailing;
@@ -188,6 +188,17 @@ SELECT shape, n, made, newest FROM picked;
 SELECT count(*) FILTER (WHERE mailing) FROM alerts WHERE user_id = :ann;
 INSERT INTO alerts (user_id, character_id, kind, event, mailing) VALUES (:ann, 90000001, 1, 2, true);
 EXECUTE alerts_choose(:ann, 2, 0);
+SELECT count(*) FILTER (WHERE mailing) FROM alerts WHERE user_id = :ann;
+SELECT '-- a mark a judging made while the box went off is cleared when it goes on again; a site without email keeps the box';
+INSERT INTO alerts (user_id, character_id, kind, event, mailing) VALUES (:ann, 90000001, 1, 2, true);
+EXECUTE alerts_choose(:ann, 2, 2);
+SELECT count(*) FILTER (WHERE mailing) FROM alerts WHERE user_id = :ann;
+EXECUTE alerts_choose(:ann, 2, -1);
+SELECT email FROM alert_choices WHERE user_id = :ann;
+SELECT '-- a drop finds Ann''s address changed since the read: nothing changes';
+INSERT INTO alerts (user_id, character_id, kind, event, mailing) VALUES (:ann, 90000001, 1, 2, true);
+EXECUTE alert_mail_drop(:ann, 999999, 0, NULL);
+EXECUTE alert_mail_drop(:ann, 999999, 0, decode(repeat('09', 24), 'hex'));
 SELECT count(*) FILTER (WHERE mailing) FROM alerts WHERE user_id = :ann;
 SELECT action, detail FROM audit_log WHERE action LIKE 'alert.email.%' ORDER BY id;
 SQL
@@ -322,9 +333,17 @@ t | 1 | 1 | t | t
 0
 1
 0
+-- a mark a judging made while the box went off is cleared when it goes on again; a site without email keeps the box
+1
+0
+0
+t
+-- a drop finds Ann's address changed since the read: nothing changes
+1
 alert.email.on | Skill queues
 alert.email.on | Skill queues
 alert.email.off | Skill queues
+alert.email.on | Skill queues
 WANT
 
 if ! diff -u "$work/want.txt" "$work/got.txt"; then

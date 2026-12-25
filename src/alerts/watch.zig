@@ -250,17 +250,24 @@ pub fn decodeClaimRow(character: ?[]const u8, user: ?[]const u8, judged: ?[]cons
 }
 
 /// Makes user $1's chosen kinds the set $2, and those also by email the set $3, within $2
-/// (bit n for kind n, checked against the table), writing an audit entry for each kind
-/// chosen or dropped and each email choice turned on or off, and returns how many entries.
-/// A choice already as asked changes nothing and logs nothing. A kind no longer by email
-/// has its alerts unmarked, so none is mailed once its choice is off.
+/// (bit n for kind n, checked against the table), or, when $3 is negative, keeps each kind's
+/// email choice as stored (a site that sends no email shows no such boxes). Writes an audit
+/// entry for each kind chosen or dropped and each email choice turned on or off, and
+/// returns how many entries. A choice already as asked changes nothing and logs nothing.
+/// A marked alert is unmarked unless its kind was by email before and still is: none is
+/// mailed once its choice is off, and turning the choice on never mails older alerts, even
+/// one a judging statement that read the choice before it went off marked meanwhile.
 pub const SetChoices = query.Statement(
     "WITH before AS (SELECT kind, email FROM alert_choices WHERE user_id = $1), " ++
+        "wanted AS (SELECT g AS kind, CASE WHEN $3::int8 < 0 THEN coalesce((SELECT b.email FROM before b WHERE b.kind = g), false) " ++
+        "ELSE ($3::int8 >> g) & 1 = 1 END AS email FROM generate_series(1, 62) g WHERE ($2::int8 >> g) & 1 = 1), " ++
         "dropped AS (DELETE FROM alert_choices WHERE user_id = $1 AND ($2::int8 >> kind) & 1 = 0 RETURNING kind), " ++
-        "added AS (INSERT INTO alert_choices (user_id, kind, email) SELECT $1, g, ($3::int8 >> g) & 1 = 1 " ++
-        "FROM generate_series(1, 62) g WHERE ($2::int8 >> g) & 1 = 1 ON CONFLICT (user_id, kind) DO UPDATE SET email = EXCLUDED.email " ++
+        "added AS (INSERT INTO alert_choices (user_id, kind, email) SELECT $1, kind, email FROM wanted " ++
+        "ON CONFLICT (user_id, kind) DO UPDATE SET email = EXCLUDED.email " ++
         "WHERE alert_choices.email <> EXCLUDED.email RETURNING kind, email), " ++
-        "unmarked AS (UPDATE alerts SET mailing = false WHERE user_id = $1 AND mailing AND ($3::int8 >> kind) & 1 = 0), " ++
+        "unmarked AS (UPDATE alerts a SET mailing = false WHERE a.user_id = $1 AND a.mailing " ++
+        "AND NOT (EXISTS (SELECT 1 FROM wanted w WHERE w.kind = a.kind AND w.email) " ++
+        "AND EXISTS (SELECT 1 FROM before b WHERE b.kind = a.kind AND b.email))), " ++
         "logged AS (INSERT INTO audit_log (actor_user_id, action, subject_user_id, detail) " ++
         "SELECT $1, '" ++ chosen_action ++ "', $1, " ++ kinds.nameCase("a.kind") ++ " FROM added a " ++
         "WHERE NOT EXISTS (SELECT 1 FROM before b WHERE b.kind = a.kind) UNION ALL " ++
@@ -281,13 +288,15 @@ pub const MarkSeen = query.Statement(
     &.{.int8},
 );
 
-/// The parameters that make `user`'s chosen kinds `set`, and those by email `emailed`.
-pub fn choicesParameters(user: u64, set: kinds.Set, emailed: kinds.Set) error{UserIdInvalid}!SetChoices.Parameters {
+/// The parameters that make `user`'s chosen kinds `set`, and those by email `emailed`, or
+/// each as stored when null.
+pub fn choicesParameters(user: u64, set: kinds.Set, emailed: ?kinds.Set) error{UserIdInvalid}!SetChoices.Parameters {
     assert(set & ~kinds.known == 0);
     // A kind by email is a kind chosen: the form ticks both.
-    assert(emailed & ~set == 0);
+    assert((emailed orelse 0) & ~set == 0);
     if (user == 0 or user > std.math.maxInt(i64)) return error.UserIdInvalid;
-    const parameters: SetChoices.Parameters = .{ .{ .int8 = @intCast(user) }, .{ .int8 = @intCast(set) }, .{ .int8 = @intCast(emailed) } };
+    const by_email: i64 = if (emailed) |chosen| @intCast(chosen) else -1;
+    const parameters: SetChoices.Parameters = .{ .{ .int8 = @intCast(user) }, .{ .int8 = @intCast(set) }, .{ .int8 = by_email } };
     assert((kinds.setOf(parameters[1].?.int8) catch unreachable) == set);
     return parameters;
 }
@@ -344,7 +353,8 @@ test "alert watches: claimed rows decode with named errors" {
 
 test "alert watches: choices log each change, and the read mark never moves to another's" {
     try testing.expect(contains(SetChoices.text, "'alert.chosen', $1, CASE a.kind WHEN 1 THEN 'Skill queues'"));
-    try testing.expect(contains(SetChoices.text, "WHERE user_id = $1 AND mailing AND ($3::int8 >> kind) & 1 = 0"));
+    try testing.expect(contains(SetChoices.text, "AND EXISTS (SELECT 1 FROM before b WHERE b.kind = a.kind AND b.email))"));
+    try testing.expect(contains(SetChoices.text, "CASE WHEN $3::int8 < 0 THEN coalesce((SELECT b.email FROM before b"));
     try testing.expect(contains(SetChoices.text, "WHERE alert_choices.email <> EXCLUDED.email"));
     try testing.expect(contains(MarkSeen.text, "greatest(alerts_seen_id, $2)"));
     try testing.expect(contains(MarkSeen.text, "WHERE id = $2 AND user_id = $1"));
@@ -352,4 +362,5 @@ test "alert watches: choices log each change, and the read mark never moves to a
     const parameters = try choicesParameters(5, 2, 2);
     try testing.expectEqual(@as(i64, 2), parameters[1].?.int8);
     try testing.expectEqual(@as(i64, 2), parameters[2].?.int8);
+    try testing.expectEqual(@as(i64, -1), (try choicesParameters(5, 2, null))[2].?.int8);
 }

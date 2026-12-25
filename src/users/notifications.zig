@@ -51,7 +51,8 @@ pub const Read = query.Statement(std.fmt.comptimePrint(
         "FROM contact_addresses c WHERE c.user_id = u.id), 0::int2), NULL::int2, NULL::int8, NULL::int8 FROM users u WHERE u.id = $1 " ++
         "UNION ALL (SELECT 1::int2, NULL, a.id, NULL, NULL, a.character_id, c.name, a.kind, a.event, " ++
         "extract(epoch FROM a.about_at)::int8, extract(epoch FROM a.made_at)::int8 " ++
-        "FROM alerts a JOIN characters c ON c.character_id = a.character_id WHERE a.user_id = $1 ORDER BY a.id DESC LIMIT {d})",
+        "FROM alerts a JOIN characters c ON c.character_id = a.character_id WHERE a.user_id = $1 ORDER BY a.id DESC LIMIT {d}) " ++
+        "ORDER BY 1, 3 DESC",
     .{shown_max},
 ), &.{.int8}, &.{ .int2, .text, .int8, .int8, .int8, .int8, .text, .int2, .int2, .int8, .int8 });
 
@@ -86,7 +87,8 @@ pub const Job = struct {
     action: Action,
     /// The kinds to choose and those also by email, or the newest alert to mark as read.
     set: kinds.Set = 0,
-    emailed_set: kinds.Set = 0,
+    /// Null keeps each kind's email choice as stored.
+    emailed_set: ?kinds.Set = 0,
     up_to: i64 = 0,
     query: query.Query = undefined,
     headed: bool = false,
@@ -106,10 +108,10 @@ pub const Job = struct {
     failure: ?Error = null,
 
     /// Sets up the job in place: it is too large to copy.
-    pub fn init(job: *Job, user: users.UserId, action: Action, set: kinds.Set, emailed_set: kinds.Set, up_to: i64) void {
+    pub fn init(job: *Job, user: users.UserId, action: Action, set: kinds.Set, emailed_set: ?kinds.Set, up_to: i64) void {
         assert(user > 0 and user <= std.math.maxInt(i64));
         assert(set & ~kinds.known == 0 and up_to >= 0);
-        assert(emailed_set & ~set == 0);
+        assert((emailed_set orelse 0) & ~set == 0);
         job.* = .{ .user = user, .action = action, .set = set, .emailed_set = emailed_set, .up_to = up_to };
         assert(job.count == 0 and job.failure == null);
     }
@@ -261,7 +263,7 @@ const testing = std.testing;
 
 test "notifications: the read filters on the person and shows the newest first, bounded" {
     try testing.expect(std.mem.find(u8, Read.text, "FROM users u WHERE u.id = $1") != null);
-    try testing.expect(std.mem.find(u8, Read.text, "WHERE a.user_id = $1 ORDER BY a.id DESC LIMIT 200)") != null);
+    try testing.expect(std.mem.find(u8, Read.text, "WHERE a.user_id = $1 ORDER BY a.id DESC LIMIT 200) ORDER BY 1, 3 DESC") != null);
     try testing.expect(std.mem.find(u8, Read.text, "WHERE a.user_id = u.id") != null);
     try testing.expect(std.mem.find(u8, Read.text, "WHERE a.user_id = u.id AND a.email)") != null);
     // A bare 1 is int4 to Postgres, which would widen the UNION's first column past int2.
