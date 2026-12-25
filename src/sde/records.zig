@@ -31,7 +31,7 @@ pub const id_max: u32 = std.math.maxInt(i32);
 pub const Error = error{
     /// Not one JSON object, or not UTF-8.
     Syntax,
-    /// The record has no key, or one that isn't a whole number from 1 to `id_max`.
+    /// The record has no key, two, or one that isn't a whole number up to `id_max`.
     KeyInvalid,
     /// A field named in the tables list holds the wrong type or a value out of range.
     FieldInvalid,
@@ -49,7 +49,11 @@ pub const SchematicType = struct {
 
 /// One record, of any table: a table fills its own fields and leaves the rest zero.
 pub const Row = struct {
+    /// Zero is CCP's placeholder ("#System", a type, a group and a category), which
+    /// nothing in the game is: whoever keeps rows drops it.
     id: u32 = 0,
+    /// The record named its key.
+    keyed: bool = false,
     name: [name_size_max]u8 = undefined,
     name_len: u32 = 0,
     group: u32 = 0,
@@ -94,7 +98,7 @@ pub fn parse(table: Table, line: []const u8, row: *Row, seen: *Seen) Error!void 
         try member(table, &reader, name[0..len], row, seen);
     } else return error.Syntax;
     reader.end() catch return error.Syntax;
-    if (row.id == 0) return error.KeyInvalid;
+    if (!row.keyed) return error.KeyInvalid;
     assert(row.id <= id_max);
     assert(row.name_len <= name_size_max);
 }
@@ -104,8 +108,9 @@ fn member(table: Table, reader: *json.Reader, text: []const u8, row: *Row, seen:
     assert(text.len <= tables.member_name_size_max);
     assert(reader.at > 0);
     if (tables.among(table.key(), text)) {
-        if (row.id != 0) return error.KeyInvalid;
-        row.id = readId(reader) catch return error.KeyInvalid;
+        if (row.keyed) return error.KeyInvalid;
+        row.id = readIdOrZero(reader) catch return error.KeyInvalid;
+        row.keyed = true;
         return;
     }
     for (table.fields()) |field| {
@@ -122,8 +127,9 @@ fn readField(field: Field, reader: *json.Reader, row: *Row) Error!void {
     assert(reader.at > 0);
     switch (field) {
         .name => row.name_len = try readName(reader, &row.name),
-        .group => row.group = readId(reader) catch return error.FieldInvalid,
-        .category => row.category = readId(reader) catch return error.FieldInvalid,
+        // Zero is the placeholder's: a few types sit in group 0, so in no group.
+        .group => row.group = readIdOrZero(reader) catch return error.FieldInvalid,
+        .category => row.category = readIdOrZero(reader) catch return error.FieldInvalid,
         .published => row.published = reader.boolean() catch return error.FieldInvalid,
         .volume => row.volume = try readMeasure(reader),
         .capacity => row.capacity = try readMeasure(reader),
@@ -142,6 +148,15 @@ fn readId(reader: *json.Reader) json.Error!u32 {
     assert(reader.at > 0);
     const value = try reader.integer();
     if (value < 1 or value > id_max) return error.Syntax;
+    assert(value <= std.math.maxInt(u32));
+    return @intCast(value);
+}
+
+/// A whole number from 0 to `id_max`.
+fn readIdOrZero(reader: *json.Reader) json.Error!u32 {
+    assert(reader.at > 0);
+    const value = try reader.integer();
+    if (value < 0 or value > id_max) return error.Syntax;
     assert(value <= std.math.maxInt(u32));
     return @intCast(value);
 }
@@ -354,6 +369,18 @@ test "records: CCP's own records give every field the app reads" {
     }
 }
 
+test "records: CCP's placeholder reads as zero, and a type may be in no group" {
+    // The export of 2026-12-17 has a type, a group and a category numbered 0, all
+    // "#System", and types 48464, 48465 and 49782 in group 0.
+    const placeholder = try expectRow(.types, "{\"typeID\":0,\"groupID\":0,\"name\":{\"en\":\"#System\"},\"published\":false}");
+    try testing.expect(placeholder.keyed and placeholder.id == 0 and placeholder.group == 0);
+    try testing.expectEqualStrings("#System", placeholder.nameSlice());
+    const group = try expectRow(.groups, "{\"groupID\":0,\"categoryID\":0,\"name\":{\"en\":\"#System\"}}");
+    try testing.expect(group.keyed and group.id == 0 and group.category == 0);
+    const loose = try expectRow(.types, "{\"typeID\":48464,\"groupID\":0,\"published\":false}");
+    try testing.expect(loose.id == 48464 and loose.group == 0);
+}
+
 test "records: the older key name and a plain string name are read too" {
     const row = try expectRow(.groups, "{\"groupID\":25,\"categoryID\":6,\"name\":\"Frigate\"}");
     try testing.expectEqual(@as(u32, 25), row.id);
@@ -381,7 +408,9 @@ test "records: a schematic's types, keyed or in an array" {
 
 test "records: each bad record gives its named error" {
     try expectRefused(.types, "{\"groupID\":1}", error.KeyInvalid);
-    try expectRefused(.types, "{\"_key\":0}", error.KeyInvalid);
+    try expectRefused(.types, "{\"_key\":0,\"typeID\":0}", error.KeyInvalid);
+    try expectRefused(.types, "{\"_key\":-1}", error.KeyInvalid);
+    try expectRefused(.types, "{\"_key\":1,\"groupID\":-1}", error.FieldInvalid);
     try expectRefused(.types, "{\"_key\":2147483648}", error.KeyInvalid);
     try expectRefused(.types, "{\"_key\":1,\"typeID\":2}", error.KeyInvalid);
     try expectRefused(.types, "{\"_key\":1.5}", error.KeyInvalid);

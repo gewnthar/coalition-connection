@@ -483,8 +483,8 @@ pub const sde_index_size_max: u32 = 1024 * 1024;
 /// Most header bytes a static data reply may send. Reason: CDN replies send under 2 KiB.
 pub const sde_header_size_max: u32 = 16 * 1024;
 
-/// Deadline for one static data stream, in milliseconds. Reason: the largest table, some
-/// tens of MiB inflated, arrives in seconds, but its 300-odd batches are stored one
+/// Deadline for one static data stream, in milliseconds. Reason: the largest table, about
+/// 150 MiB inflated, arrives in seconds, but its 340-odd batches are stored one
 /// statement at a time beside every other job; two hours leaves a slow database room. Each
 /// read on the socket also has its own step timeout.
 pub const sde_stream_timeout_ms: u32 = 2 * 60 * 60 * 1000;

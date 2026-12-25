@@ -99,14 +99,15 @@ if grep -qE 'static data: (the index lists no table|no record of) ' "$work/serve
 fi
 
 # The rows. The least counts are about a tenth under what the export of December 2026 has.
+# A type in group 0 is in CCP's placeholder, which the app doesn't keep, so in no group.
 # shellcheck disable=SC2086
 $psql -X -q -tA -v ON_ERROR_STOP=1 > "$work/problems" <<'SQL'
 SELECT format('%s has %s rows, fewer than %s', name, found, least) FROM (VALUES
-    ('types', (SELECT count(*) FROM sde_types), 40000),
-    ('groups', (SELECT count(*) FROM sde_groups), 1300),
-    ('categories', (SELECT count(*) FROM sde_categories), 40),
-    ('planetSchematics', (SELECT count(*) FROM sde_schematics), 60),
-    ('mapSolarSystems', (SELECT count(*) FROM sde_systems), 7500)
+    ('types', (SELECT count(*) FROM sde_types), 48000),
+    ('groups', (SELECT count(*) FROM sde_groups), 1450),
+    ('categories', (SELECT count(*) FROM sde_categories), 42),
+    ('planetSchematics', (SELECT count(*) FROM sde_schematics), 61),
+    ('mapSolarSystems', (SELECT count(*) FROM sde_systems), 7600)
 ) AS t (name, found, least) WHERE found < least
 UNION ALL
 SELECT 'type 587 isn''t the Rifter, a published frigate with a size' WHERE NOT EXISTS (
@@ -128,7 +129,8 @@ SELECT format('%s published types have no name', count(*)) FROM sde_types
 WHERE published AND name IS NULL HAVING count(*) > 0
 UNION ALL
 SELECT format('%s types are in a group that isn''t there', count(*)) FROM sde_types t
-WHERE NOT EXISTS (SELECT 1 FROM sde_groups g WHERE g.id = t.group_id) HAVING count(*) > 0
+WHERE t.group_id <> 0 AND NOT EXISTS (SELECT 1 FROM sde_groups g WHERE g.id = t.group_id)
+HAVING count(*) > 0
 UNION ALL
 SELECT format('%s groups are in a category that isn''t there', count(*)) FROM sde_groups g
 WHERE NOT EXISTS (SELECT 1 FROM sde_categories c WHERE c.id = g.category_id) HAVING count(*) > 0

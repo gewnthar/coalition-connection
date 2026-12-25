@@ -5,10 +5,11 @@
 //!   is, follow its redirect (only to a path under /tranquility/ on the same host), and
 //!   read that release's index with the ETag of the last index fully loaded. Then read
 //!   each table's stored version and load, one table at a time, every table whose version
-//!   changed, from the file its address redirects to (once, on the same host): one stream (src/sde/stream.zig) at a time on the outgoing pool, its batches
-//!   stored one statement at a time (src/sde/store.zig), the last with the delete of
-//!   rows the release doesn't have and the note of the version. A failure ends the look,
-//!   and the next comes an hour later; a table left half loaded is loaded whole then.
+//!   changed, from the file its address redirects to (once, on the same host): one stream
+//!   (src/sde/stream.zig) at a time on the outgoing pool, its batches stored one
+//!   statement at a time (src/sde/store.zig), the last with the delete of rows the
+//!   release doesn't have and the note of the version. A failure ends the look, and the
+//!   next comes an hour later; a table left half loaded is loaded whole then.
 //!
 //! Generic over `Out` (`submitStream(tag, tls.Request) !void`, `nextStreamDone() ?Done`)
 //! and `Store` (`submit(store.Job, now) error{Busy}!void`, `busy() bool`), so tests and
