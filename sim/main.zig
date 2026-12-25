@@ -142,10 +142,11 @@ const pinned = struct {
     const pg_loop: Pin = .{ .trace = 0x2d9cd44758b52031, .counts = 0x6c81265bbaa3fae7 };
     /// The ESI queue workload (sim/esi_queue.zig); moved when POST /universe/names joined
     /// the routes it draws from, again when GET /characters/{id}/online did, and with the
-    /// inventory routes.
-    const esi_queue: Pin = .{ .trace = 0x1ce036cb41aab121, .counts = 0x91a9a1bed6c3f29b };
-    /// The ESI rate-limit workload (sim/esi_limits.zig); moved with the queue's.
-    const esi_limits: Pin = .{ .trace = 0x693ffbea86d57442, .counts = 0x0463eeb677813fa1 };
+    /// inventory routes, and again with GET /universe/structures/{id}.
+    const esi_queue: Pin = .{ .trace = 0xce88b426fe2c699f, .counts = 0x2a66fb7b47e5335d };
+    /// The ESI rate-limit workload (sim/esi_limits.zig); moved with the queue's, and when
+    /// structures' route joined with a group of its own.
+    const esi_limits: Pin = .{ .trace = 0xd4188969ae78c411, .counts = 0x6cf9c738e81ed14c };
     /// The ESI paged-read workload (sim/esi_pages.zig).
     const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
     /// The affiliation sweep workload (sim/affiliation.zig).
@@ -163,8 +164,9 @@ const pinned = struct {
     /// The static data workload (sim/sde.zig).
     const sde: Pin = .{ .trace = 0x3fe39b95f322e71b, .counts = 0xfef7a0454bbd6d34 };
     /// The character read workload (sim/character_reads.zig); moved when a full claim of
-    /// the sweep came to send the next one at once.
-    const character_reads: Pin = .{ .trace = 0xd20ac8165a98a3f6, .counts = 0x7a4475a06f186d59 };
+    /// the sweep came to send the next one at once, and when each read came to ask for the
+    /// names of the structures its items are in.
+    const character_reads: Pin = .{ .trace = 0x6f6ea99a7b819235, .counts = 0x72859842d6763ea6 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -835,6 +837,11 @@ fn runCharacterReads(seed: u64) SimError!void {
     std.debug.print("sim: character_reads inventory switched={d} stopped={d} names={d} unticks={d}\n", .{
         r.inventory_switched, r.inventory_stopped, r.inventory_names, r.inventory_unticks,
     });
+    std.debug.print("sim: character_reads structures asked={d} named={d} refused={d} error_limited={d}\n", .{
+        r.structures_asked, r.structures_named, r.structures_refused, r.error_limited,
+    });
+    // Every way a structure's answer goes came up.
+    if (r.structures_named == 0 or r.structures_refused == 0 or r.error_limited == 0) return error.InvariantBroken;
     try checkPinned(seed, "character_reads", "trace", r.trace, pinned.character_reads.trace);
     try checkPinned(seed, "character_reads", "counts", digest(r), pinned.character_reads.counts);
     std.debug.print("sim: character_reads trace={x:0>16} ok\n", .{r.trace});

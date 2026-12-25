@@ -466,8 +466,9 @@ const privacy_page = html.markup(
     \\or one of its characters' pages and a part is due. Last time in game reads when each character was last in
     \\the game (the scope esi-location.read_online.v1), once a day for each character whose token holds that
     \\scope, while you have the feature ticked. Inventory reads everything each character owns and where it is,
-    \\and each blueprint's runs and efficiencies (the scopes esi-assets.read_assets.v1 and
-    \\esi-characters.read_blueprints.v1), only while you have it ticked and the character's token holds both, and
+    \\each blueprint's runs and efficiencies, and the names of the player structures its items are in (the scopes
+    \\esi-assets.read_assets.v1, esi-characters.read_blueprints.v1 and esi-universe.read_structures.v1), only while
+    \\you have it ticked and the character's token holds all three, and
     \\no sooner than an hour after the last read; it starts as My characters' reads do.</li>
     \\<li>For each character read for My characters: its total and unallocated skill points; each skill with its
     \\trained and active level and skill points; its skill queue, each entry's skill, level and start and finish
@@ -489,9 +490,17 @@ const privacy_page = html.markup(
     \\last read was given up if it was (too many pages, EVE's data changing while it was read, or a page that
     \\failed), when it was last read, when EVE says it may be read again, and when EVE last refused it. A new read replaces the shown one
     \\only once it is whole; what a read that didn't finish stored is deleted when the next one starts. Each read
-    \\is also kept as the inventory page lists it: for each container or ship that holds others, the place it is
-    \\finally in; and the stacks alike in item, name, place and holder summed into one row, with the static
-    \\data's names of their types, groups and solar systems as they were at the read. These go with the read.</li>
+    \\is also kept as the inventory page lists it: the stacks alike in item, name, place and holder summed into
+    \\one row, each with the place it is finally in, and the static data's names of their types, groups and solar
+    \\systems as they were at the read. These go with the read.</li>
+    \\<li>For each character read for Inventory, the player structures its items are in: once a read is shown, up
+    \\to 20 of them are asked about, one at a time, with that character's token. EVE gives a structure's name and
+    \\solar system only to a character that may dock there, and refuses the rest. For each structure asked about
+    \\is kept its ID, the name and solar system or that EVE refused, and when it was asked. A name is asked again
+    \\after 30 days and a refusal after 7, and none that another of your characters already has a name for. A name
+    \\one of your characters was given is shown on your inventory page and My characters for any of your
+    \\characters, and never to anyone else. These go with the character, its token or your tick of Inventory, as
+    \\its items do.</li>
     \\<li>The kinds of alert you turn on on your notifications page (all are off at first), each change noted in the
     \\audit log. With Skill queues on, for each character whose token holds esi-skills.read_skillqueue.v1 while you
     \\have My characters ticked, its skill queue is also read in the background about once a day, whether or not you
@@ -768,8 +777,13 @@ test "contact page: the privacy page is whole and fits a response" {
     // The names (src/esi/names.zig): looked up with no token, and kept.
     try testing.expect(std.mem.find(u8, page, "public list of names with no token") != null);
     try testing.expect(std.mem.find(u8, page, "No page asks for a read yet") == null);
-    // Inventory (src/esi/inventory_store.zig): both scopes, the hourly gap, and what is kept.
-    try testing.expect(std.mem.find(u8, page, "esi-assets.read_assets.v1 and\nesi-characters.read_blueprints.v1") != null);
+    // Inventory (src/esi/inventory_store.zig): all three scopes, the hourly gap, and what is kept.
+    try testing.expect(std.mem.find(u8, page, "esi-assets.read_assets.v1, esi-characters.read_blueprints.v1 and esi-universe.read_structures.v1") != null);
+    // Structures' names (src/esi/structures_store.zig): kept per character, shown only to its person.
+    try testing.expect(std.mem.find(u8, page, "up\nto 20 of them are asked about") != null);
+    try testing.expect(std.mem.find(u8, page, "after 30 days and a refusal after 7") != null);
+    try testing.expect(std.mem.find(u8, page, "never to anyone else") != null);
+    try testing.expect(std.mem.find(u8, page, "for each container or ship that holds others") == null);
     try testing.expect(std.mem.find(u8, page, "no sooner than an hour after the last read") != null);
     try testing.expect(std.mem.find(u8, page, "A new read replaces the shown one\nonly once it is whole") != null);
     // Alerts (src/alerts/watch.zig): the choice, the background reads, and how long alerts stay.

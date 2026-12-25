@@ -4,7 +4,7 @@
 //! runs over a scripted ESI that keeps CCP's floating windows itself: one ledger per
 //! rate-limit group and caller, each answer charging it (2 for a 2xx, 1 for a 3xx, 5 for
 //! a 4xx other than 429, none for a 5xx) and its headers telling the truth about what is
-//! left. Character routes share three groups; the affiliation route has none and reports
+//! left. Character routes share three groups, a structure's has a fourth; the affiliation route has none and reports
 //! the older error limit instead. Callers queue live and background requests for a few
 //! characters at a drawn pace, cancel some, and take every answer at once.
 //!
@@ -41,7 +41,7 @@ const ns = std.time.ns_per_s;
 const ticks_total: u32 = 9_000;
 const drain_ticks_max: u32 = 2_000;
 const characters: u64 = 4;
-const groups: u32 = 3;
+const groups: u32 = 4;
 /// Each group's limit, as the headers say it.
 const limit_text = "30/1m";
 const limit_count: u32 = 30;
@@ -53,7 +53,7 @@ const pool_slots: u32 = 32;
 const fnv_offset: u64 = 0xcbf29ce484222325;
 const fnv_prime: u64 = 0x100000001b3;
 
-const group_names = [groups][]const u8{ "char-detail", "char-location", "char-wallet" };
+const group_names = [groups][]const u8{ "char-detail", "char-location", "char-wallet", "universe" };
 const odd_waits = [_]?[]const u8{ "0", "7", "99999", "abc", null };
 
 pub const Counts = struct {
@@ -199,6 +199,9 @@ fn groupOf(r: route.Route) ?u32 {
         .affiliation => null,
         .skills, .skillqueue => 0,
         .location, .ship => 1,
+        // A route of its own: the client learns its group from its first answer, so its
+        // first request may go while another group's bucket is closed.
+        .structure => 3,
         else => 2,
     };
 }
@@ -232,6 +235,7 @@ fn enqueueOne(wl: *Workload) Error!void {
     const params: route.Params = .{
         .route = r,
         .subject = @intCast(caller),
+        .structure = if (info.subject == .structure) 1_035_466_617_946 else 0,
         .page = if (info.paged) 1 else 0,
         .ids = if (info.body and !info.items) &.{ 90000001, 90000002 } else &.{},
         .items = if (info.items) &.{1_000_000_000_001} else &.{},
