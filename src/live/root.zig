@@ -53,6 +53,9 @@ pub const group_list = @import("group_list.zig");
 pub const groups_page = @import("groups_page.zig");
 /// The inventory page: its query and its words.
 pub const inventory_page = @import("inventory_page.zig");
+/// The Build page: its address, what it works out, and its words.
+pub const build_address = @import("build_address.zig");
+pub const build_plan = @import("build_plan.zig");
 /// The notifications page: its words and forms.
 pub const notifications_page = @import("notifications_page.zig");
 /// The scripted Valkey and SSO the login's tests and simulation run against.
@@ -86,6 +89,8 @@ test {
     _ = http_response;
     _ = login;
     _ = contact_page;
+    _ = build_address;
+    _ = build_plan;
     _ = outgoing;
     _ = router;
     _ = server;
