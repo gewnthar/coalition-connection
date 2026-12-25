@@ -17,6 +17,7 @@ pub const watch = @import("watch.zig");
 pub const mail = @import("mail.zig");
 pub const mail_sweep = @import("mail_sweep.zig");
 pub const hook = @import("hook.zig");
+pub const hook_sweep = @import("hook_sweep.zig");
 
 comptime {
     assert(kinds.all.len > 0);
@@ -29,4 +30,5 @@ test {
     _ = mail;
     _ = mail_sweep;
     _ = hook;
+    _ = hook_sweep;
 }

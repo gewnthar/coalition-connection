@@ -121,6 +121,8 @@ const plain = blk: {
         entry("src/tokens/store.zig ContactSweepBatch", "tokens.store.ContactSweepBatch.pending", t.ContactSweepBatch(.pending)),
         entry("src/tokens/store.zig ContactReseal", "tokens.store.ContactReseal.confirmed", t.ContactReseal(.confirmed)),
         entry("src/tokens/store.zig ContactReseal", "tokens.store.ContactReseal.pending", t.ContactReseal(.pending)),
+        entry("src/tokens/store.zig HookSweepBatch", "tokens.store.HookSweepBatch", t.HookSweepBatch),
+        entry("src/tokens/store.zig HookReseal", "tokens.store.HookReseal", t.HookReseal),
         entry("src/tokens/store.zig Read", "tokens.store.Read", t.Read),
         entry("src/tokens/store.zig Refreshed", "tokens.store.Refreshed", t.Refreshed),
         entry("src/tokens/store.zig Forget", "tokens.store.Forget", t.Forget),
