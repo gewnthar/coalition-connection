@@ -561,7 +561,7 @@ const World = struct {
             for (inv.rows[0..inv.len]) |row| {
                 if (row.kind != .row) continue;
                 if (row.read != inv.shown or !inv.has(row.read, .item, row.item_id)) w.fail("{d}: a page row of another read than its items", .{id_base + index});
-                const page = row.item_id % 10_000 / 10;
+                const page = (row.item_id % 10_000) / 10;
                 const place = if (row.item_id % 10 == 2) structure_base + page else station_id;
                 if (row.location != place) w.fail("{d}: item {d} placed at {d}", .{ id_base + index, row.item_id, row.location });
             }
