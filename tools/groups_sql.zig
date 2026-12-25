@@ -1,6 +1,7 @@
-//! Prints, on stderr, the SQL that tools/groups_race.sh runs against a real Postgres: every
-//! migration in order, as the server applies them, then the group statements an ask races
-//! (ask, join, add, approve), each as a prepared statement named after its action.
+//! Prints, on stderr, the SQL that tools/groups_race.sh and tools/inventory_check.sh run
+//! against a real Postgres: every migration in order, as the server applies them, then the
+//! group statements an ask races (ask, join, add, approve), each as a prepared statement
+//! named after its action, and the inventory statements the check runs.
 //! Built and run by `zig build groups-sql`; never installed.
 
 const std = @import("std");
@@ -9,6 +10,8 @@ const app = @import("coalition_connection");
 const migrate = app.pg.migrate;
 const groups = app.storage.groups;
 const query = app.pg.query;
+const inventory_store = app.esi.inventory_store;
+const inventory = app.users.inventory;
 
 /// The actions an ask can race, and the ask itself.
 const raced = [_]groups.Action{ .ask, .join, .add, .approve };
@@ -26,6 +29,19 @@ pub fn main() void {
         std.debug.print("PREPARE group_{s} ({s}) AS {s};\n", .{
             @tagName(action), comptime typeNames(Statement.parameter_types), Statement.text,
         });
+    }
+    const checked = .{
+        .{ "inventory_begin", inventory_store.Begin },
+        .{ "inventory_items", inventory_store.StoreItems },
+        .{ "inventory_blueprints", inventory_store.StoreBlueprints },
+        .{ "inventory_names", inventory_store.StoreNames },
+        .{ "inventory_switch", inventory_store.Switch },
+        .{ "inventory_who", inventory.WhoList },
+        .{ "inventory_rows", inventory.Rows },
+    };
+    inline for (checked) |pair| {
+        comptime assert(std.mem.findScalar(u8, pair[1].text, '\n') == null);
+        std.debug.print("PREPARE {s} ({s}) AS {s};\n", .{ pair[0], comptime typeNames(pair[1].parameter_types), pair[1].text });
     }
 }
 

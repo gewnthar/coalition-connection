@@ -64,7 +64,8 @@ jobs:
         run: zig build sim --release=safe -Dseed=1
 
       # An ask raced against a join, an add and an approval, in both orders, on the
-      # Postgres the app runs on: one row is left each time.
+      # Postgres the app runs on: one row is left each time. Then the inventory reads and
+      # page, through their own statements.
       - name: Group statements race on a real Postgres
         run: |
           set -euo pipefail
@@ -80,6 +81,11 @@ jobs:
           test "$ready" -eq 1
           PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d postgres" \
             sh tools/groups_race.sh "$RUNNER_TEMP/groups.sql"
+          # The inventory statements, in a database of their own on the same server.
+          shellcheck tools/inventory_check.sh
+          docker exec groups-race createdb -h 127.0.0.1 -U postgres inventory
+          PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d inventory" \
+            sh tools/inventory_check.sh "$RUNNER_TEMP/groups.sql"
 
       - name: The app's image starts as its unit runs it, on epoll under the default seccomp
         run: |
