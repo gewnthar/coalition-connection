@@ -201,6 +201,9 @@ const Extended = enum(u8) {
     /// The My characters pages' reads (src/users/my_characters.zig).
     my_characters,
     my_detail,
+    /// The inventory page's reads (src/users/inventory.zig).
+    inventory_who,
+    inventory_rows,
     choose_main,
     remove_character,
     set_label,
@@ -264,6 +267,8 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "SELECT c.character_id, c.name, coalesce(c.character_id = u.main_character_id, false), c.label, coalesce(t.scopes, 0)", .kind = .list_characters },
         .{ .start = "SELECT c.character_id, c.name, c.label, c.corporation_id, nc.name", .kind = .my_characters },
         .{ .start = "SELECT 1::int2, k.skill_id, n.name", .kind = .my_detail },
+        .{ .start = "SELECT c.character_id, c.name, tok.scopes, EXISTS", .kind = .inventory_who },
+        .{ .start = "WITH n AS (SELECT r.*, c.name AS who", .kind = .inventory_rows },
         .{ .start = "UPDATE characters SET label = $3 WHERE user_id = $1 AND character_id = $2", .kind = .set_label },
         .{ .start = "WITH dropped AS (DELETE FROM user_features WHERE user_id = $1", .kind = .set_features },
         .{ .start = "WITH gone AS (DELETE FROM esi_tokens t USING characters c", .kind = .remove_access },
@@ -332,11 +337,11 @@ pub fn bindValues(body: []const u8, values: []?[]const u8) Error!u32 {
     return @intCast(count);
 }
 
-/// Parameters a statement binds at most (a group edit's six, src/storage/groups.zig), and
+/// Parameters a statement binds at most (the inventory page's ten, src/users/inventory.zig), and
 /// the bytes each may hold: 240, a leave's note or a group's description at its longest,
 /// the longest text a statement binds, and a few past it, so the checks below are what
 /// refuse one too long.
-pub const bound_max: u32 = 6;
+pub const bound_max: u32 = 10;
 pub const bound_size_max: u32 = 248;
 /// Migration 7's limits (users/leave.zig): a leave's longest run in seconds and its note's
 /// longest in bytes. Copies, since the stand-in builds as a module of its own; the leave
@@ -976,7 +981,7 @@ pub const StandIn = struct {
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .inventory_who, .inventory_rows, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
                     .store_token => try stand_in_login.bindToken(self, whole[5..]),
                     .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => try stand_in_contact.bindContact(self, whole[5..]),
                     .checkin_candidates, .checkin_queue => try stand_in_checkin.bindCheckin(self, whole[5..]),
@@ -991,7 +996,7 @@ pub const StandIn = struct {
                     .migration_read => self.read(out),
                     .role_check => self.roleCheck(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch, .due_affiliations, .due_names => self.tokens(out),
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability => stand_in_login.login(self, out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .inventory_who, .inventory_rows, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability => stand_in_login.login(self, out),
                     .store_token => stand_in_login.storeToken(self, out),
                     .group_change => stand_in_groups.groupChange(self, out),
                     .group_read => stand_in_groups.groupRead(self, out),

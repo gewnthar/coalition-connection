@@ -124,7 +124,7 @@ const list_title = html.markup(
     \\</head>
     \\<body>
     \\<h1>My characters</h1>
-    \\<p><a href="/">Home</a> | <a href="/characters">Manage characters and features</a></p>
+    \\<p><a href="/">Home</a> | <a href="/characters">Manage characters and features</a> | <a href="/inventory">Inventory</a></p>
     \\
 );
 const times_in = html.markup("<p>Times are in ");
@@ -172,7 +172,7 @@ const too_long = html.markup(
     \\
 );
 
-fn reasonText(value: Status) []const u8 {
+pub fn reasonText(value: Status) []const u8 {
     return switch (value) {
         .age => unreachable,
         .not_ticked => "not ticked",

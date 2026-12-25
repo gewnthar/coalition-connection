@@ -3,7 +3,7 @@
 // seconds a run, on GitHub's runner with the images the units pin). A run fails when it
 // is three times worse than these. Write a new one with BASELINE=none sh tools/speed.sh,
 // which prints it after the table, when a change makes the app faster or slower on
-// purpose.
+// purpose. The inventory rows are from a run in a two-core sandbox, not GitHub's runner.
 .{ .pages = .{
     .{ .name = "home", .requests_per_second = 2349, .p50_us = 3711, .p99_us = 5375 },
     .{ .name = "account", .requests_per_second = 2232, .p50_us = 5375, .p99_us = 6655 },
@@ -11,5 +11,7 @@
     .{ .name = "people", .requests_per_second = 113, .p50_us = 23551, .p99_us = 28671 },
     .{ .name = "people-search", .requests_per_second = 54, .p50_us = 49151, .p99_us = 57314 },
     .{ .name = "account-save", .requests_per_second = 6228, .p50_us = 2303, .p99_us = 3583 },
+    .{ .name = "inventory", .requests_per_second = 642, .p50_us = 5119, .p99_us = 8703 },
+    .{ .name = "inventory-search", .requests_per_second = 584, .p50_us = 5375, .p99_us = 8191 },
     .{ .name = "held-4000", .requests_per_second = 200, .p50_us = 3711, .p99_us = 4991 },
 } }

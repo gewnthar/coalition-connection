@@ -335,16 +335,15 @@ test "postgres driver: the server's role check waits for its version and refuses
     try testing.expectEqual(@as(?roles.Error, error.SchemaNewer), (try roleCheck(latest + 1, .owned)).failure);
 }
 
-test "postgres driver: a schema one step behind, as the names step left it, runs only the last-seen step" {
+test "postgres driver: a schema one step behind, as inventory reads left it, runs only the last-seen step" {
     const Migrator = migrate.Migrator(&migrate.schema);
-    // The newest step adds inventory, on top of 21, which added EVE's static data and
-    // dropped the names it now gives.
+    // The newest step adds the inventory page's places and rows, on top of 22, which added
+    // inventory reads.
     const newest = migrate.schema[migrate.schema.len - 1];
-    try testing.expectEqual(@as(u32, 22), newest.version);
-    try testing.expectEqualStrings(@import("../esi/inventory_store.zig").schema_sql, newest.sql);
+    try testing.expectEqual(@as(u32, 23), newest.version);
+    try testing.expectEqualStrings(@import("../esi/inventory_store.zig").places_sql, newest.sql);
     const before = migrate.schema[migrate.schema.len - 2].sql;
-    try testing.expect(std.mem.startsWith(u8, before, @import("../sde/store.zig").schema_sql));
-    try testing.expect(std.mem.endsWith(u8, before, @import("../sde/store.zig").names_cleanup_sql));
+    try testing.expectEqualStrings(@import("../esi/inventory_store.zig").schema_sql, before);
     var f: Fixture = undefined;
     try f.setUp(1);
     defer f.tearDown();

@@ -70,6 +70,8 @@ pub const label = @import("label.zig");
 /// saves them.
 pub const account = @import("account.zig");
 pub const my_characters = @import("my_characters.zig");
+/// What the inventory page shows: the job that reads a page of a person's stored rows.
+pub const inventory = @import("inventory.zig");
 /// The pilot's leave of absence: its stored form and the job that reads or saves it.
 pub const leave = @import("leave.zig");
 /// The pilot's contact email: migration 10, its statements and the job that runs them.
@@ -582,6 +584,7 @@ test {
     _ = link;
     _ = list;
     _ = my_characters;
+    _ = inventory;
     _ = choose;
     _ = label;
     _ = account;

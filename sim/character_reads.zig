@@ -89,8 +89,8 @@ const online_part: u32 = @backingInt(parts.Part.online);
 /// Inventory's index among the parts: the last.
 const inventory_part: u32 = @backingInt(parts.Part.inventory);
 /// Rows of every read one character's model keeps at most: two reads of at most three
-/// pages of two items and three blueprints, and three names, with room.
-const inventory_rows_max: u32 = 48;
+/// pages of two items and three blueprints, three names and three places, with room.
+const inventory_rows_max: u32 = 56;
 /// A calm's claims are checked this long after it began. Reason: the pilots' reads end
 /// within `calm_check_ticks`, then a claim a minute takes up to four characters.
 const calm_online_ticks: u32 = calm_ticks - calm_settle_ticks - 1;
@@ -145,7 +145,9 @@ pub const Counts = struct {
 
 const Row = struct { read_at: i64, expires_at: i64, refused: bool, etag: u32 };
 
-const StoredKind = enum(u8) { item, blueprint, name };
+/// A place is migration 23's: kept by the switch for each item that holds others, here
+/// each page's unpacked ship, which holds the page's other item, under the read switched to.
+const StoredKind = enum(u8) { item, blueprint, name, place };
 /// One stored row of an inventory read. An item's ID says its version and page:
 /// version * 10,000 + page * 10 + k for items (k 0, an unpacked ship, or 1), and version *
 /// 10,000 + 5,000 + page for blueprints.
@@ -168,6 +170,21 @@ const Inventory = struct {
         }
         assert(kept <= inv.len);
         inv.len = kept;
+    }
+
+    /// The switch to `read` keeps a place for each unpacked ship of the read, which holds its
+    /// page's other item, as migration 23's statement does for each item that holds others.
+    fn addPlaces(inv: *Inventory, read: u32) void {
+        assert(read >= 1 and read == inv.shown);
+        const len = inv.len;
+        for (0..len) |at| {
+            const row = inv.rows[at];
+            if (row.read != read or row.kind != .item or row.item_id % 10 != 0) continue;
+            if (inv.len == inv.rows.len) break;
+            inv.rows[inv.len] = .{ .read = read, .kind = .place, .item_id = row.item_id };
+            inv.len += 1;
+        }
+        assert(inv.len >= len);
     }
 
     fn has(inv: *const Inventory, read: u32, kind: StoredKind, item_id: u64) bool {
@@ -443,7 +460,7 @@ const World = struct {
         var versions: [2]u64 = .{ 0, 0 };
         var mixed = false;
         for (inv.rows[0..inv.len]) |row| {
-            if (row.read != read or row.kind == .name) continue;
+            if (row.read != read or row.kind == .name or row.kind == .place) continue;
             const at: u32 = @backingInt(row.kind);
             const version = row.item_id / 10_000;
             if (versions[at] == 0) versions[at] = version;
@@ -466,6 +483,11 @@ const World = struct {
             const inv = &c.inventory;
             if (inv.latest > 0 and !w.guard(@intCast(index), inventory_part)) w.fail("{d}: inventory rows without token or tick", .{id_base + index});
             if (inv.shown > 0) w.checkWhole(@intCast(index), inv.shown);
+            // Places always belong to the read whose items they place, and only to the shown one.
+            for (inv.rows[0..inv.len]) |row| {
+                if (row.kind != .place) continue;
+                if (row.read != inv.shown or !inv.has(row.read, .item, row.item_id)) w.fail("{d}: a place of another read than its items", .{id_base + index});
+            }
             // A due row only while the token and the tick are there.
             if (w.due_at[index] != null and !w.guard(@intCast(index), online_part)) w.fail("{d}: a due row without token or tick", .{id_base + index});
         }
@@ -581,8 +603,10 @@ fn inventoryReply(w: *World, index: u32, bytes: []const u8, out: []u8) u32 {
         // Now and then in a storm, a page that can't be read: the read stops, noted.
         if (w.phase == .storm and w.chance(3)) writer.writeAll("{\"item_id\":0}") catch unreachable;
         if (page <= pages and assets) {
-            for (0..2) |k| writer.print("{s}{{\"item_id\":{d},\"location_flag\":\"Hangar\",\"location_id\":60003760,\"is_singleton\":{},\"quantity\":1,\"type_id\":587}}", .{
-                if (k == 0) "" else ",", base + page * 10 + k, k == 0,
+            // The page's unpacked ship, in a hangar, holds its other item.
+            for (0..2) |k| writer.print("{s}{{\"item_id\":{d},\"location_flag\":\"{s}\",\"location_id\":{d},\"is_singleton\":{},\"quantity\":1,\"type_id\":587}}", .{
+                if (k == 0) "" else ",",                    base + page * 10 + k, if (k == 0) "Hangar" else "Cargo",
+                if (k == 0) 60003760 else base + page * 10, k == 0,
             }) catch unreachable;
         } else if (page <= pages) {
             writer.print("{{\"item_id\":{d},\"location_flag\":\"Hangar\",\"location_id\":60003760,\"runs\":-1,\"material_efficiency\":10,\"time_efficiency\":20,\"type_id\":691}}", .{base + 5_000 + page}) catch unreachable;
@@ -803,6 +827,7 @@ fn applyInventory(w: *World, job: walk.Job) u32 {
             w.checkWhole(index, @intCast(done.read));
             c.inventory.shown = @intCast(done.read);
             c.inventory.dropOthers(c.inventory.shown);
+            c.inventory.addPlaces(c.inventory.shown);
             c.rows[inventory_part] = .{ .read_at = w.wall(), .expires_at = done.expires, .refused = false, .etag = 0 };
             c.data[inventory_part] = true;
             w.counts.inventory_switched += 1;

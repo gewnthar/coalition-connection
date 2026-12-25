@@ -202,6 +202,16 @@ pub const login_mines_max: u32 = 4;
 /// under 800 KiB; src/live/login_my_characters.zig checks it at compile time.
 pub const login_mine_size_max: u32 = 800 * 1024;
 
+/// Inventory page jobs the login routes hold at once (src/live/login.zig): one per page
+/// being read from Postgres or written out. Reason: as My characters', a page holds one only
+/// for its two statements and the writing of its answer; one past them is answered 503.
+pub const login_inventories_max: u32 = 4;
+
+/// The login routes' copy of one inventory page job: 256 characters, and 500 rows with
+/// every name at its longest, and the page's question. Reason: they come to under 704 KiB;
+/// src/live/login_inventory.zig checks it at compile time.
+pub const login_inventory_size_max: u32 = 704 * 1024;
+
 /// Account settings jobs the login routes hold at once (src/live/login.zig): one per account
 /// page being read from Postgres or account form being saved. Reason: like the choices, a
 /// job takes one statement, milliseconds; 16 is more than a coalition makes in the same
@@ -251,9 +261,9 @@ pub const login_characters_page_size_max: u32 = 512 * 1024;
 /// account's timezone and availability, a leave read and a leave form, each with a note, a
 /// groups form with a group's name and description, a groups page form with its note, the
 /// people list's search, a contact address with a one-time token, and a My characters
-/// page's character and sort, come to under 3264 bytes; src/live/login.zig checks it at
-/// compile time.
-pub const login_wait_size_max: u32 = 3264;
+/// page's character and sort, and the inventory page's question (its search at its
+/// longest), come to under 3392 bytes; src/live/login.zig checks it at compile time.
+pub const login_wait_size_max: u32 = 3392;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
 /// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;
@@ -544,6 +554,18 @@ pub const inventory_name_size_max: u32 = 192;
 /// Seconds between two inventory reads of a character, at the soonest. Reason: ESI caches
 /// assets and blueprints for an hour.
 pub const inventory_read_gap_s: u32 = 3_600;
+
+/// Rows one inventory page shows (src/live/inventory_page.zig). Reason: 500 rows of names
+/// at their longest fit the page's buffer and the job's copy; the page links to the next.
+pub const inventory_list_rows_max: u32 = 500;
+
+/// Bytes of UTF-8 one inventory search may hold. Reason: a few item names' worth; a longer
+/// one is refused with a note, never cut.
+pub const inventory_search_size_max: u32 = 100;
+
+/// Words one inventory search may hold, each a parameter of the statement. Reason: five
+/// narrow any list; more is refused with a note.
+pub const inventory_search_words_max: u32 = 5;
 
 /// Highest page number a paged ESI request may name. Reason: bounds the query string;
 /// the reads that page stay well below it.
@@ -1493,6 +1515,11 @@ pub const memory_table = [_]MemoryRow{
         .size = login_mine_size_max,
     },
     .{
+        .name = "Login routes' copy of an inventory page job, one per job held",
+        .count = login_inventories_max,
+        .size = login_inventory_size_max,
+    },
+    .{
         .name = "Login routes' copy of a setup checklist read, one per read held",
         .count = login_setups_max,
         .size = login_setup_size_max,
@@ -1713,7 +1740,7 @@ comptime {
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
     assert(login_lists_max > 0 and login_choices_max > 0 and login_accounts_max > 0 and login_groups_max > 0);
     assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max + admin_views_max + login_groups_max +
-        login_contacts_max + login_mines_max + login_setups_max <= postgres_jobs_max);
+        login_contacts_max + login_mines_max + login_inventories_max + login_setups_max <= postgres_jobs_max);
     assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
@@ -1845,7 +1872,7 @@ test "constants: memoryTableFits refuses one byte over the budget" {
         .{ .name = "one of three", .count = 1, .size = 3 },
     };
     try std.testing.expect(memoryTableFits(&table, 35));
-    try std.testing.expect(memoryTableFits(&table, 36));
+    try std.testing.expect(memoryTableFits(&table, 37));
     try std.testing.expect(!memoryTableFits(&table, 34));
     const overflow = [_]MemoryRow{
         .{ .name = "count times size overflows", .count = std.math.maxInt(u64), .size = 2 },
@@ -1968,6 +1995,7 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, admin_views_max) * admin_view_size_max +
         @as(u64, login_groups_max) * login_group_size_max +
         @as(u64, login_mines_max) * login_mine_size_max +
+        @as(u64, login_inventories_max) * login_inventory_size_max +
         @as(u64, login_contacts_max) * login_contact_size_max +
         @as(u64, login_setups_max) * login_setup_size_max +
         login_characters_page_size_max +
@@ -1981,6 +2009,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 36), rows);
+    try std.testing.expectEqual(@as(u32, 37), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

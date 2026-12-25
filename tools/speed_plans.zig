@@ -123,6 +123,8 @@ const plain = blk: {
         entry("src/users/leave.zig SaveLeave", "users.leave.SaveLeave", u.leave.SaveLeave),
         entry("src/users/my_characters.zig List", "users.my_characters.List", u.my_characters.List),
         entry("src/users/my_characters.zig Detail", "users.my_characters.Detail", u.my_characters.Detail),
+        entry("src/users/inventory.zig WhoList", "users.inventory.WhoList", u.inventory.WhoList),
+        entry("src/users/inventory.zig Rows", "users.inventory.Rows", u.inventory.Rows),
         entry("src/users/root.zig Find", "users.Find", u.Find),
         entry("src/users/root.zig CreateUser", "users.CreateUser", u.CreateUser),
         entry("src/users/root.zig LinkAlt", "users.LinkAlt", u.LinkAlt),

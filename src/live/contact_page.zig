@@ -487,7 +487,10 @@ const privacy_page = html.markup(
     \\containers, as EVE gives them for the character's token. With them: when the shown read was made, why the
     \\last read was given up if it was (too many pages, EVE's data changing while it was read, or a page that
     \\failed), when it was last read, when EVE says it may be read again, and when EVE last refused it. A new read replaces the shown one
-    \\only once it is whole; what a read that didn't finish stored is deleted when the next one starts.</li>
+    \\only once it is whole; what a read that didn't finish stored is deleted when the next one starts. Each read
+    \\is also kept as the inventory page lists it: for each container or ship that holds others, the place it is
+    \\finally in; and the stacks alike in item, name, place and holder summed into one row, with the static
+    \\data's names of their types, groups and solar systems as they were at the read. These go with the read.</li>
     \\<li>When you last logged in here, noted at each login.</li>
     \\<li>The names EVE gives the skills, ship types, solar systems and stations those reads store, and the
     \\corporations and alliances of linked characters, looked up at EVE's public list of names with no token, and
