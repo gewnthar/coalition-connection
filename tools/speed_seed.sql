@@ -155,6 +155,29 @@ INSERT INTO sde_tables (name, version, release, loaded_at)
 VALUES ('types', 'v1', '1', now()), ('groups', 'v1', '1', now()), ('categories', 'v1', '1', now()),
     ('planetSchematics', 'v1', '1', now()), ('mapSolarSystems', 'v1', '1', now());
 
+-- Inventory for 2,500 characters (people 21 to 2,520), 200 items each, a tenth of them
+-- blueprints: one read shown, its rows and names, and the token's two scopes.
+INSERT INTO user_features (user_id, feature)
+SELECT DISTINCT user_id, 3 FROM characters WHERE character_id BETWEEN 90001001 AND 90003500;
+UPDATE esi_tokens SET scopes = 255 WHERE character_id BETWEEN 90001001 AND 90003500;
+INSERT INTO character_inventory (character_id, shown, latest, shown_at)
+SELECT 90000000 + c, 1, 1, now() - (c % 60) * interval '1 minute' FROM generate_series(1001, 3500) AS c;
+INSERT INTO character_items (character_id, read, item_id, type_id, quantity, location_id, flag, singleton)
+SELECT 90000000 + c, 1, 1000000000000 + c * 1000 + i, 1 + (c + i) % 50000, 1 + i % 100,
+    CASE WHEN i % 10 = 0 THEN 60000000 + c % 400 ELSE 1000000000000 + c * 1000 + i - i % 10 END,
+    CASE WHEN i % 10 = 0 THEN 'Hangar' ELSE 'Cargo' END, i % 10 = 0
+FROM generate_series(1001, 3500) AS c, generate_series(1, 180) AS i;
+INSERT INTO character_blueprints (character_id, read, item_id, type_id, location_id, flag, runs,
+    material_efficiency, time_efficiency)
+SELECT 90000000 + c, 1, 1000000000000 + c * 1000 + 500 + b, 1 + (c + b) % 50000, 60000000 + c % 400, 'Hangar',
+    CASE WHEN b % 2 = 0 THEN -1 ELSE b END, b % 11, (b % 11) * 2
+FROM generate_series(1001, 3500) AS c, generate_series(1, 20) AS b;
+INSERT INTO character_item_names (character_id, read, item_id, name)
+SELECT 90000000 + c, 1, 1000000000000 + c * 1000 + i, 'Box ' || i
+FROM generate_series(1001, 3500) AS c, generate_series(10, 180, 10) AS i;
+INSERT INTO esi_reads (route, subject, page, expires_at, read_at)
+SELECT 9, 90000000 + c, 0, now() + (c % 3600) * interval '1 second', now() FROM generate_series(1001, 3500) AS c;
+
 COMMIT;
 
 ANALYZE;

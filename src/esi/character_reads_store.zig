@@ -413,3 +413,73 @@ test "character reads store: busy while stopping or with the line full" {
     run.storage.stopping = true;
     try testing.expectError(error.Busy, run.store.submit(2, job, 1));
 }
+
+/// Feeds a head and `count` rows of item IDs from 100 on, in backends of 300 rows.
+fn feedRows(run: *Run, first: u32, count: u32) error{ExchangeFailed}!driver.Exchange.Step {
+    var step: driver.Exchange.Step = .pending;
+    var at: u32 = first;
+    while (at < count) {
+        var backend: Backend = .{};
+        if (at == 0) backend.head(&.{@backingInt(query.Type.int8)});
+        const end = @min(count, at + 300);
+        while (at < end) : (at += 1) backend.idRow(100 + at);
+        step = try run.feed(&backend);
+    }
+    return step;
+}
+
+test "character reads store: inventory steps go with their lists, a read number and a batch of items read back" {
+    const static = struct {
+        var run: Run = .{};
+        var read: u64 = 0;
+        var wanted: [inventory_store.wanted_max]u64 = undefined;
+    };
+    const run = &static.run;
+    run.store.init(&run.storage);
+    var item: @import("inventory.zig").Item = .{ .item_id = 5, .location_id = 60003760, .type_id = 587, .quantity = 3, .singleton = true, .flag = .{} };
+    @memcpy(item.flag.bytes[0..6], "Hangar");
+    item.flag.len = 6;
+    const steps = [_]struct { job: walk.Job, text: []const u8 }{
+        .{ .job = .{ .items = .{ .character_id = 9, .user_id = 4, .read = 2, .rows = &.{item} } }, .text = "Hangar" },
+        .{ .job = .{ .switch_read = .{ .character_id = 9, .user_id = 4, .read = 2, .expires = 100 } }, .text = "SET shown = $3" },
+        .{ .job = .{ .stop = .{ .character_id = 9, .user_id = 4, .failure = .changed, .expires = 100 } }, .text = "SET failure = $3" },
+        .{ .job = .{ .refused = .{ .character_id = 9, .user_id = 4 } }, .text = "refused_at = now()" },
+    };
+    for (steps) |case| {
+        try run.begin(0, .{ .inventory = case.job });
+        try testing.expect(run.written(case.text));
+        var backend: Backend = .{};
+        backend.head(&.{@backingInt(query.Type.int8)});
+        backend.idRow(9);
+        backend.end("INSERT 0 1\x00");
+        try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try run.feed(&backend));
+        try testing.expectEqual(@as(u32, 1), try run.done({}));
+    }
+    try run.begin(1, .{ .inventory = .{ .begin = .{ .character_id = 9, .user_id = 4, .out = &static.read } } });
+    var backend: Backend = .{};
+    backend.head(&.{@backingInt(query.Type.int8)});
+    backend.idRow(12);
+    backend.end("SELECT 1\x00");
+    _ = try run.feed(&backend);
+    try testing.expectEqual(@as(u32, 1), try run.done({}));
+    try testing.expectEqual(@as(u64, 12), static.read);
+    // A batch of wanted items: every row is read back, one past the batch fails.
+    const wanted_job: reads.Job = .{ .inventory = .{ .wanted = .{ .character_id = 9, .read = 2, .after = 0, .out = &static.wanted } } };
+    try run.begin(1, wanted_job);
+    try testing.expectEqual(driver.Exchange.Step.pending, try feedRows(run, 0, inventory_store.wanted_max));
+    backend = .{};
+    backend.end("SELECT 500\x00");
+    _ = try run.feed(&backend);
+    try testing.expectEqual(inventory_store.wanted_max, try run.done({}));
+    try testing.expectEqual(@as(u64, 100 + inventory_store.wanted_max - 1), static.wanted[inventory_store.wanted_max - 1]);
+    try run.begin(1, wanted_job);
+    try testing.expectError(error.ExchangeFailed, feedRows(run, 0, inventory_store.wanted_max + 1));
+    try testing.expectError(error.StoreFailed, run.done(error.ExchangeFailed));
+    // A begin whose read number isn't positive fails.
+    try run.begin(1, .{ .inventory = .{ .begin = .{ .character_id = 9, .user_id = 4, .out = &static.read } } });
+    backend = .{};
+    backend.head(&.{@backingInt(query.Type.int8)});
+    backend.idRow(0);
+    try testing.expectError(error.ExchangeFailed, run.feed(&backend));
+    try testing.expectError(error.StoreFailed, run.done(error.ExchangeFailed));
+}

@@ -142,6 +142,15 @@ const Run = struct {
         run.done(1);
     }
 
+    /// Answers slot 0's plan with a token holding `held` and the features `ticked`, nothing
+    /// stored.
+    fn planTicked(run: *Run, held: scopes.Mask, ticked: u64) void {
+        const out = run.store.take(0).plan.out;
+        out.* = .{ .version = 1, .ciphertext_len = 1, .stored_at_us = 5, .scopes = held, .ticked = ticked };
+        out.ciphertext[0] = 9;
+        run.done(1);
+    }
+
     /// Ends slot 0's store job with `rows`.
     fn done(run: *Run, rows: u32) void {
         run.store.jobs[0] = null;
@@ -404,4 +413,81 @@ test "character reads: sweep jobs take at most their share, and never ahead of a
     other.reads.tick(1, wall);
     try testing.expectEqual(@as(u32, reads.sweep_max), other.reads.sweepRoom());
     other.check();
+}
+
+fn inventoryReply(esi: *FakeEsi, status: u16, body: []const u8, pages: ?[]const u8) queue.Answer {
+    return .{ .tag = esi.last.?.tag, .ticket = .{ .index = 0, .generation = esi.generation }, .result = answer.Response{
+        .status = status,
+        .body = body,
+        .headers = .{ .expires = "Thu, 24 Dec 2026 12:00:00 GMT", .pages = pages, .last_modified = "Thu, 24 Dec 2026 10:00:00 GMT" },
+    } };
+}
+
+test "character reads: an inventory read walks its pages under one read number, and ends the job" {
+    var run: Run = .{};
+    run.init();
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    // Only Inventory ticked and granted: no other part is asked for.
+    run.planTicked(parts.Part.inventory.scope(), 0b1000);
+    _ = run.reads.onFetched(reads.refreshTag(0), 100, 1, wall);
+    // The store is busy for the first step: it goes again on the next tick.
+    run.store.jobs[0] = null;
+    run.store.busy = true;
+    run.reads.onStored(0, 1, 1, wall);
+    try testing.expectEqual(@as(?reads.Job, null), run.store.jobs[0]);
+    run.store.busy = false;
+    run.reads.tick(1, wall);
+    const begin = run.store.take(0).inventory.begin;
+    try testing.expectEqual(character, begin.character_id);
+    begin.out.* = 4;
+    run.done(1);
+    const asked = run.esi.last.?;
+    try testing.expectEqual(@import("route.zig").Route.assets, asked.params.route);
+    try testing.expectEqual(@as(u16, 1), asked.params.page);
+    try testing.expectEqual(queue.Lane.live, asked.lane);
+    // No ETag goes: a read is stored whole or not at all.
+    try testing.expectEqual(@as(?[]const u8, null), asked.params.etag);
+    run.reads.onAnswer(inventoryReply(&run.esi, 200, "[]", "1"), 1, wall);
+    try testing.expectEqual(@as(i64, 4), run.store.take(0).inventory.items.read);
+    // The queue is full for the blueprints: asked again on the next tick.
+    run.esi.full = true;
+    run.done(1);
+    run.reads.tick(1, wall);
+    try testing.expectEqual(@import("route.zig").Route.assets, run.esi.last.?.params.route);
+    run.esi.full = false;
+    run.reads.tick(1, wall);
+    try testing.expectEqual(@import("route.zig").Route.blueprints, run.esi.last.?.params.route);
+    run.reads.onAnswer(inventoryReply(&run.esi, 200, "[]", "1"), 1, wall);
+    _ = run.store.take(0).inventory.blueprints;
+    run.done(1);
+    _ = run.store.take(0).inventory.wanted;
+    run.done(0);
+    try testing.expectEqual(@as(i64, 4), run.store.take(0).inventory.switch_read.read);
+    run.check();
+    run.done(1);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.stored[@backingInt(parts.Part.inventory)]);
+    try testing.expectEqual(@as(u64, 2), run.reads.counts.asked[@backingInt(parts.Part.inventory)]);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.done)]);
+    try testing.expectEqual(@as(u32, 2), run.esi.released);
+    try testing.expect(std.mem.allEqual(u8, &run.reads.slots[0].access, 0));
+    run.check();
+}
+
+test "character reads: an inventory store that finds nothing ends the job as gone, one token scope short reads nothing" {
+    var run: Run = .{};
+    run.init();
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    run.planTicked(scopes.bitOf("esi-assets.read_assets.v1").?, 0b1000);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.nothing_due)]);
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    run.planTicked(parts.Part.inventory.scope(), 0b1000);
+    _ = run.reads.onFetched(reads.refreshTag(0), 100, 1, wall);
+    run.done(1);
+    _ = run.store.take(0).inventory.begin;
+    run.done(0);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.gone)]);
+    run.check();
 }
