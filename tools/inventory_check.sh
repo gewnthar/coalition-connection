@@ -2,13 +2,15 @@
 # Stores two people's inventory reads on a real Postgres through the app's own statements,
 # switches to them, and checks what the inventory page reads back: containers four deep,
 # a loop, asset safety, a ship in space, a structure, a blueprint in a job, stacks alike
-# summed, and names in other alphabets; no query shows another person's item, and a new
-# read replaces the old one only once it is whole (src/esi/inventory_store.zig, migration
+# summed, and names in other alphabets; no query shows another person's item, a new read
+# replaces the old one only once it is whole, and one of 20,000 stacks is switched to
+# within the app's 5 seconds (src/esi/inventory_store.zig, migration
 # 23, and src/users/inventory.zig).
 #
 # Usage: zig build groups-sql 2> groups.sql && sh tools/inventory_check.sh groups.sql
 # $1 is what `zig build groups-sql` prints. psql connects as the PG* variables say, to an
-# empty database it may change; $PSQL replaces the plain `psql`.
+# empty database it may change, of locale C.UTF-8, whose order the rows below are in; $PSQL
+# replaces the plain `psql`.
 set -eu
 
 sql=$1
@@ -40,12 +42,12 @@ SELECT c, 1, 1, decode(repeat('00', 24), 'hex'), decode(repeat('00', 16), 'hex')
 INSERT INTO user_features (user_id, feature) VALUES (:ann, 3), (:bob, 3);
 EXECUTE inventory_begin(90000001, :ann) \gset
 EXECUTE inventory_items(90000001, :ann, :latest,
-    '1001,1002,1003,1004,1005,2001,2002,2003,3001,4001,4002,5001,7001,7002,8001,1006,9100',
-    '3465,3465,3465,3465,34,3465,3465,34,34,34,34,34,34,34,34,691,587',
-    '1,1,1,1,100,1,1,7,3,1,2,4,5,6,1,-1,1',
-    '60003760,1001,1002,1003,1004,2002,2001,2001,2004,9000000000001,9000000000001,1035466617946,60003760,60003760,30000142,1001,60003760',
-    'Hangar,Unlocked,Unlocked,Unlocked,Unlocked,Hangar,Unlocked,Unlocked,AssetSafety,HiSlot0,Cargo,Hangar,Hangar,Hangar,Hangar,Unlocked,Hangar',
-    't,t,t,t,f,t,t,f,f,f,f,f,f,f,f,t,t');
+    '1001,1002,1003,1004,1005,2001,2002,2003,3001,4001,4002,4003,5001,7001,7002,8001,1006,9100',
+    '3465,3465,3465,3465,34,3465,3465,34,34,34,34,34,34,34,34,34,691,587',
+    '1,1,1,1,100,1,1,7,3,1,2,1,4,5,6,1,-1,1',
+    '60003760,1001,1002,1003,1004,2002,2001,2001,2004,9000000000001,9000000000001,9000000000001,1035466617946,60003760,60003760,30000142,1001,60003760',
+    'Hangar,Unlocked,Unlocked,Unlocked,Unlocked,Hangar,Unlocked,Unlocked,AssetSafety,HiSlot0,Cargo,FleetHangar,Hangar,Hangar,Hangar,Hangar,Unlocked,Hangar',
+    't,t,t,t,f,t,t,f,f,f,f,f,f,f,f,f,t,t');
 EXECUTE inventory_blueprints(90000001, :ann, :latest, '1006,6001', '691,691', '1001,60003760', 'Unlocked,Hangar', '-1,10', '10,4', '20,8');
 EXECUTE inventory_names(90000001, :ann, :latest, '1001,1002,9100', E'Ящик «один»\x1f箱\x1fRifter <b>');
 -- Before the switch, nothing of this read is shown.
@@ -74,6 +76,15 @@ EXECUTE inventory_items(90000001, :ann, :latest, '1', '34', '1', '60003760', 'Ha
 SELECT count(*) FROM character_item_rows WHERE character_id = 90000001 AND read = :latest;
 EXECUTE inventory_rows(:ann, 0, '', '', '', '', '', 0, 0, 0) \g /dev/null
 SELECT count(*) FROM (SELECT 1 FROM character_item_rows r JOIN character_inventory i ON i.character_id = r.character_id AND r.read = i.shown WHERE r.character_id = 90000001) x;
+SELECT '-- 20,000 stacks in 200 containers, within the app''s 5 seconds';
+EXECUTE inventory_begin(90000002, :bob) \gset
+INSERT INTO character_items (character_id, read, item_id, type_id, quantity, location_id, flag, singleton)
+SELECT 90000002, :latest, 100000 + n, CASE WHEN n <= 200 THEN 3465 ELSE 34 END, 1, CASE WHEN n <= 200 THEN 60003760 ELSE 100001 + n % 200 END,
+    'Hangar', n <= 200 FROM generate_series(1, 20000) n;
+SET statement_timeout = '5s';
+EXECUTE inventory_switch(90000002, :bob, :latest, 2000000000);
+RESET statement_timeout;
+SELECT count(*), sum(stacks) FROM character_item_rows WHERE character_id = 90000002;
 SELECT '-- the tick goes, and everything read with it';
 DELETE FROM user_features WHERE user_id = :ann AND feature = 3;
 SELECT (SELECT count(*) FROM character_item_rows WHERE character_id = 90000001) + (SELECT count(*) FROM character_item_places WHERE character_id = 90000001);
@@ -105,7 +116,7 @@ cat > "$work/want.txt" <<'WANT'
 34 | Tritanium | Mineral |  | 90000001 | 2 | 30000142 | Jita | 0 |  |  | f |  |  |  | f | 1 | 1 | 15
 34 | Tritanium | Mineral |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container |  | t |  |  |  | f | 100 | 1 | 15
 34 | Tritanium | Mineral |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f |  |  |  | f | 11 | 2 | 15
-34 | Tritanium | Mineral |  | 90000001 | 5 | 0 |  | 0 |  |  | f |  |  |  | f | 3 | 2 | 15
+34 | Tritanium | Mineral |  | 90000001 | 5 | 0 |  | 0 |  |  | f |  |  |  | f | 4 | 3 | 15
 -- Bob's character, asked for by Ann
 -- a search in other alphabets and any case, by place, and copies
 691 | Rifter Blueprint | Frigate Blueprint |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container | Ящик «один» | f | -1 | 10 | 20 | f | 1 | 1 | 1
@@ -117,13 +128,16 @@ cat > "$work/want.txt" <<'WANT'
 34 | Tritanium | Mineral |  | 90000001 | 2 | 30000142 | Jita | 0 |  |  | f |  |  |  | f | 1 | 1 | 15
 34 | Tritanium | Mineral |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container |  | t |  |  |  | f | 100 | 1 | 15
 34 | Tritanium | Mineral |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f |  |  |  | f | 11 | 2 | 15
-34 | Tritanium | Mineral |  | 90000001 | 5 | 0 |  | 0 |  |  | f |  |  |  | f | 3 | 2 | 15
+34 | Tritanium | Mineral |  | 90000001 | 5 | 0 |  | 0 |  |  | f |  |  |  | f | 4 | 3 | 15
 -- characters
 90000001 | Ann Bee | 192 | t
 -- a new read that never switches leaves the old one shown
 90000001
 0
 15
+-- 20,000 stacks in 200 containers, within the app's 5 seconds
+90000002
+2 | 20000
 -- the tick goes, and everything read with it
 0
 WANT

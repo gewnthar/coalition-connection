@@ -103,6 +103,8 @@ fn parseSearch(encoded: []const u8, ask: *Ask) bool {
     ask.word_count = 0;
     const decoded = form.decode(encoded, &ask.search) catch return false;
     if (!std.unicode.utf8ValidateSlice(decoded)) return false;
+    // Postgres takes no zero byte in a text.
+    if (std.mem.findScalar(u8, decoded, 0) != null) return false;
     var at: u32 = 0;
     var count: u8 = 0;
     while (at < decoded.len) {
@@ -528,6 +530,7 @@ test "inventory page: a search past 100 bytes or 5 words, or not UTF-8, is refus
     try testing.expectEqual(@as(u8, 0), ask.search_len);
     try testing.expect(!parseQuery(long[0 .. 2 + 100], &ask));
     try testing.expect(parseQuery("q=%FF", &ask));
+    try testing.expect(parseQuery("q=a%00b", &ask));
     try testing.expect(parseQuery("q=%G1", &ask));
 }
 

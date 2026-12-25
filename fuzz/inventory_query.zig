@@ -108,7 +108,7 @@ fn judge(search: []const u8, escape_broken: bool) Outcome {
     assert(search.len <= query_max);
     if (escape_broken) return .escape;
     if (search.len > search_max) return .too_long;
-    if (!std.unicode.utf8ValidateSlice(search)) return .not_utf8;
+    if (!std.unicode.utf8ValidateSlice(search) or std.mem.findScalar(u8, search, 0) != null) return .not_utf8;
     if (wordsOf(search) > inv.words_max) return .too_many_words;
     return .accepted;
 }
