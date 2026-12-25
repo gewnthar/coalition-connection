@@ -71,6 +71,7 @@ const alerts_workload = @import("alerts.zig");
 const sde_workload = @import("sde.zig");
 const contact_keys_workload = @import("contact_keys.zig");
 const alert_mail_workload = @import("alert_mail.zig");
+const alert_hooks_workload = @import("alert_hooks.zig");
 const grants_workload = @import("grants.zig");
 const character_reads_workload = @import("character_reads.zig");
 
@@ -151,14 +152,17 @@ const pinned = struct {
     const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
     /// The affiliation sweep workload (sim/affiliation.zig).
     const affiliation: Pin = .{ .trace = 0x30fd5f53032d57f2, .counts = 0x4f7ff77790c603c5 };
-    /// The key-rotation workload (sim/contact_keys.zig).
-    const contact_keys: Pin = .{ .trace = 0x2f1aec51a81e5aea, .counts = 0xddc80424db85ee40 };
+    /// The key-rotation workload (sim/contact_keys.zig); moved when Discord webhooks joined
+    /// the sweep.
+    const contact_keys: Pin = .{ .trace = 0x4186fdfa7cccc0ad, .counts = 0xc552aed24122dadc };
     /// The scope-grant workload (sim/grants.zig); moved when Inventory added two scopes.
     const grants: Pin = .{ .trace = 0xb9a8fd360788dd03, .counts = 0x51377061ef1ef849 };
     /// The alerts sweep workload (sim/alerts.zig).
     const alerts: Pin = .{ .trace = 0xbb16e76a2619fb8b, .counts = 0xe8c82d4bb2516dd1 };
     /// The alert email workload (sim/alert_mail.zig).
     const alert_mail: Pin = .{ .trace = 0x5da28bee45ae24d3, .counts = 0xd039c8ffc527fa83 };
+    /// The Discord alert workload (sim/alert_hooks.zig).
+    const alert_hooks: Pin = .{ .trace = 0x16a5d98cfd65696a, .counts = 0x066f9be6622328a7 };
     /// The name sweep workload (sim/names.zig).
     const names: Pin = .{ .trace = 0x1f2c1eac6f3da38f, .counts = 0xaaf7b16a0297ad42 };
     /// The static data workload (sim/sde.zig).
@@ -404,6 +408,7 @@ pub fn main() SimError!void {
     try runCharacterReads(seed);
     try runAlerts(seed);
     try runAlertMail(seed);
+    try runAlertHooks(seed);
 }
 
 /// Runs the placeholder send workload above on its own table and prints what it did.
@@ -779,6 +784,25 @@ fn runAlertMail(seed: u64) SimError!void {
     try checkPinned(seed, "alert mail", "trace", m.trace, pinned.alert_mail.trace);
     try checkPinned(seed, "alert mail", "counts", digest(m), pinned.alert_mail.counts);
     std.debug.print("sim: alert mail trace={x:0>16} ok\n", .{m.trace});
+}
+
+/// Runs the Discord alert workload (sim/alert_hooks.zig) and prints what it did.
+fn runAlertHooks(seed: u64) SimError!void {
+    const h = alert_hooks_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the Discord alert workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: alert hooks jobs={d} picks={d} posts={d} tests={d} taken={d} posted={d} failed={d} limited={d} globals={d} gone={d} lost={d} changed={d} dropped={d} made={d} offs={d} webhooks={d} failures={d} restarts={d}\n", .{
+        h.jobs, h.picks, h.posts, h.tests, h.alerts_taken, h.posted, h.failed, h.limited, h.globals, h.gone, h.lost, h.changed, h.dropped, h.made, h.choices_off, h.webhooks, h.failures, h.restarts,
+    });
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ h.posts, h.tests, h.alerts_taken, h.posted, h.failed, h.limited, h.globals, h.gone, h.lost, h.changed, h.dropped, h.choices_off, h.webhooks, h.failures, h.restarts };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "alert hooks", "trace", h.trace, pinned.alert_hooks.trace);
+    try checkPinned(seed, "alert hooks", "counts", digest(h), pinned.alert_hooks.counts);
+    std.debug.print("sim: alert hooks trace={x:0>16} ok\n", .{h.trace});
 }
 
 /// Runs the key-rotation workload (sim/contact_keys.zig) and prints what it did.
