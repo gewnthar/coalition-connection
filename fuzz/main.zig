@@ -109,6 +109,11 @@
 //!                  escapes, refused bytes and padding, at and past a name's length, pages
 //!                  and IDs at their edges, fields named twice, checked against a model, with
 //!                  every outcome required to come up (see fuzz/user_query.zig).
+//!   inventory_query the inventory page's query: searches from pieces with escapes, wide
+//!                  and broken bytes, at and past 100 bytes and 5 words, filters, sorts,
+//!                  characters and first rows at their edges, fields named twice, checked
+//!                  against a model, with every outcome required to come up (see
+//!                  fuzz/inventory_query.zig).
 //!   user_rows      a person's page's rows from the backend: parts, numbers, NULLs, names,
 //!                  flags and leaves near and past what Postgres sends, each taken row
 //!                  checked for consistency, with every refusal required to come up (see
@@ -163,6 +168,7 @@ const account_form_fuzz = @import("account_form.zig");
 const contact_form_fuzz = @import("contact_form.zig");
 const group_text_fuzz = @import("group_text.zig");
 const user_query_fuzz = @import("user_query.zig");
+const inventory_query_fuzz = @import("inventory_query.zig");
 const user_rows_fuzz = @import("user_rows.zig");
 const character_parts_fuzz = @import("character_parts.zig");
 const inventory_fuzz = @import("inventory.zig");
@@ -1236,6 +1242,7 @@ pub fn main() FuzzError!void {
     try contact_form_fuzz.run(seed);
     try group_text_fuzz.run(seed);
     try user_query_fuzz.run(seed);
+    try inventory_query_fuzz.run(seed);
     try user_rows_fuzz.run(seed);
     try character_parts_fuzz.run(seed);
     try inventory_fuzz.run(seed);

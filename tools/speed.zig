@@ -78,6 +78,8 @@ pub const pages = [_]Page{
         .status = 303,
         .connections = busy(constants.login_accounts_max),
     },
+    .{ .name = "inventory", .method = "GET", .target = "/inventory", .status = 200, .connections = busy(constants.login_inventories_max) },
+    .{ .name = "inventory-search", .method = "GET", .target = "/inventory?q=box+type&sort=place", .status = 200, .connections = busy(constants.login_inventories_max) },
 };
 
 fn busy(route_jobs: u32) u32 {

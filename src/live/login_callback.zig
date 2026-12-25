@@ -636,6 +636,7 @@ const page_links = html.markup(
     \\<form method="post" action="/logout"><button type="submit">Log out</button></form>
     \\<p><a href="/characters">Your characters</a></p>
     \\<p><a href="/my-characters">My characters: skills, places, ships and wallets</a></p>
+    \\<p><a href="/inventory">Inventory: everything your characters own, and where</a></p>
     \\<p><a href="/account">Your account: timezone and when you play</a></p>
     \\<p><a href="/groups">Your groups</a></p>
     \\

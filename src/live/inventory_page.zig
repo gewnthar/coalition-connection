@@ -68,7 +68,8 @@ pub fn parseQuery(query: []const u8, ask: *Ask) bool {
     while (fields.next()) |field| : (count += 1) {
         assert(count <= query.len);
         if (std.mem.startsWith(u8, field, "q=")) {
-            refused = refused or !parseSearch(field["q=".len..], ask);
+            // The last search named counts, as any other field's.
+            refused = !parseSearch(field["q=".len..], ask);
         } else if (std.mem.startsWith(u8, field, "filter=")) {
             ask.filter = std.meta.stringToEnum(inv.Filter, field["filter=".len..]) orelse .all;
         } else if (std.mem.startsWith(u8, field, "sort=")) {
@@ -123,15 +124,16 @@ fn parseSearch(encoded: []const u8, ask: *Ask) bool {
     return true;
 }
 
-/// The character's status, in the order My characters checks its reasons.
+/// The character's status, in the order My characters checks its reasons, except that a
+/// read shown is shown whatever came after it: its rows are in the table.
 pub fn status(who: *const Who, held: bool, now: i64) Status {
     assert(who.id > 0);
     assert(who.name_len > 0);
     if (!who.ticked) return .not_ticked;
+    if (who.shown_at) |at| return .{ .age = @max(now - at, 0) };
     const granted = who.scopes orelse return .needs_grant;
     if (!parts.wanted(.inventory, true, granted & scopes.known)) return .needs_grant;
     if (who.stored.refused) return .refused;
-    if (who.shown_at) |at| return .{ .age = @max(now - at, 0) };
     return if (held) .not_read_yet else .not_answering;
 }
 
@@ -529,8 +531,9 @@ test "inventory page: a search past 100 bytes or 5 words, or not UTF-8, is refus
     try testing.expect(parseQuery("q=%G1", &ask));
 }
 
-fn blankRow() Row {
-    return .{
+fn fillBlank(row: *Row) void {
+    assert(@intFromPtr(row) != 0);
+    row.* = .{
         .type_id = 1,
         .type_name = .{},
         .group_name = .{},
@@ -550,6 +553,7 @@ fn blankRow() Row {
         .quantity = 1,
         .stacks = 1,
     };
+    assert(row.place.hasId());
 }
 
 fn testJob(job: *Job, ask: *const Ask, rows: u32) void {
@@ -569,7 +573,7 @@ fn testJob(job: *Job, ask: *const Ask, rows: u32) void {
         @memcpy(who.name[0..name.len], name);
     }
     for (job.rows[0..rows], 0..) |*row, index| {
-        row.* = blankRow();
+        fillBlank(row);
         row.type_id = 34;
         row.quantity = @intCast(index + 1);
         row.stacks = 1;
@@ -621,7 +625,8 @@ test "inventory page: a page that fills its buffer ends after a whole row, and n
 
 test "inventory page: each place in words, the holder after it, and blueprints" {
     var buffer: [512]u8 = undefined;
-    var row = blankRow();
+    var row: Row = undefined;
+    fillBlank(&row);
     const cases = [_]struct { inv.Place, u64, []const u8 }{
         .{ .asset_safety, 0, "Asset safety" },
         .{ .structure, 1035466617946, "A player structure 1035466617946" },
@@ -665,11 +670,15 @@ test "inventory page: a character's reasons come in My characters' order" {
     try testing.expectEqual(Status.needs_grant, status(&who, true, 10));
     who.scopes = parts.Part.inventory.scope();
     who.stored.refused = true;
-    who.shown_at = 5;
     try testing.expectEqual(Status.refused, status(&who, true, 10));
     try testing.expect(!due(&who, 10));
-    who.stored.refused = false;
+    // A read shown is in the table, refused since or not.
+    who.shown_at = 5;
     try testing.expectEqual(Status{ .age = 5 }, status(&who, true, 10));
+    who.scopes = 0;
+    try testing.expectEqual(Status{ .age = 5 }, status(&who, true, 10));
+    who.scopes = parts.Part.inventory.scope();
+    who.stored.refused = false;
     who.shown_at = null;
     try testing.expectEqual(Status.not_answering, status(&who, false, 10));
     try testing.expect(due(&who, 10));

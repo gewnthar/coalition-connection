@@ -132,7 +132,7 @@ fn askReads(self: anytype, held: *InventoryHeld, user: u64) void {
             holds.* = hook.request(hook.context, who.id, user);
         } else holds.* = hook.holds(hook.context, who.id);
     }
-    assert(count <= held.held.len);
+    assert(user <= std.math.maxInt(i64));
 }
 
 /// Frees the job in `slot`, leaving none of its rows behind.

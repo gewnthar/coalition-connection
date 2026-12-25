@@ -219,7 +219,8 @@ fn placeOf(comptime at: []const u8, comptime flag: []const u8) []const u8 {
 /// `place_steps_max` steps, or a loop. And the read's rows as the inventory page shows them
 /// (src/users/inventory.zig): stacks alike in item, own name, place, holder and blueprint
 /// as one, with the static data's names and the lower-cased words a search looks in, so
-/// the page neither walks nor groups. `Switch` fills both in.
+/// the page neither walks nor groups. `Switch` fills both in. A read shown before has
+/// neither, so none is shown and each is due at once: the next read has both.
 pub const places_sql = std.fmt.comptimePrint(
     \\CREATE TABLE character_item_places (
     \\    character_id int8 NOT NULL REFERENCES characters (character_id) ON DELETE CASCADE,
@@ -263,7 +264,9 @@ pub const places_sql = std.fmt.comptimePrint(
     \\    DELETE FROM character_items WHERE character_id = ANY (ids);
     \\    DELETE FROM character_inventory WHERE character_id = ANY (ids);
     \\    DELETE FROM esi_reads WHERE route = {[route]d} AND subject = ANY (ids);
-    \\$forget$
+    \\$forget$;
+    \\UPDATE character_inventory SET shown = 0, shown_at = NULL;
+    \\DELETE FROM esi_reads WHERE route = {[route]d}
 , .{ .flag = inventory.flag_size_max, .steps = place_steps_max, .route = route_number, .name = inventory.name_size_max });
 
 /// The lock every store takes first, as src/esi/character_store.zig's: the character's
@@ -368,7 +371,7 @@ const fill_places = std.fmt.comptimePrint("held AS (SELECT h.item_id, h.location
     "placed AS (INSERT INTO character_item_places (character_id, read, item_id, place_id, flag, steps) " ++
     "SELECT DISTINCT ON (w.item) $1, $3, w.item, CASE WHEN w.steps <= {[steps]d} THEN w.at END, " ++
     "CASE WHEN w.steps <= {[steps]d} THEN w.flag END, CASE WHEN w.steps <= {[steps]d} THEN w.steps END " ++
-    "FROM walk w ORDER BY w.item, w.steps DESC RETURNING item_id, place_id, flag, steps), ", .{ .steps = place_steps_max });
+    "FROM walk w ORDER BY w.item, w.steps DESC ON CONFLICT (character_id, read, item_id) DO NOTHING RETURNING item_id, place_id, flag, steps), ", .{ .steps = place_steps_max });
 
 /// Read $3's rows for the page: every item, and every blueprint that isn't one (it may be
 /// in a running job), at its holder's place when a holder has it, grouped, with names.
@@ -397,7 +400,8 @@ const fill_rows = "src AS (SELECT it.item_id, it.type_id, it.location_id, it.fla
     "SELECT $1, $3, g.first_id, g.type_id, t.name, gr.name, g.own, g.place, g.place_id, sy.name, g.holder_type, ht.name, g.holder_name, " ++
     "g.deeper, g.runs, g.me, g.te, g.in_job, g.quantity, g.stacks, lower(concat_ws(' ', coalesce(t.name, 'Type ' || g.type_id), gr.name, " ++
     "g.own, ht.name, g.holder_name)) FROM grouped g LEFT JOIN sde_types t ON t.id = g.type_id LEFT JOIN sde_groups gr ON gr.id = t.group_id " ++
-    "LEFT JOIN sde_types ht ON ht.id = g.holder_type LEFT JOIN sde_systems sy ON g.place = 2 AND sy.id = g.place_id), ";
+    "LEFT JOIN sde_types ht ON ht.id = g.holder_type LEFT JOIN sde_systems sy ON g.place = 2 AND sy.id = g.place_id " ++
+    "ON CONFLICT (character_id, read, first_id) DO NOTHING), ";
 
 /// The last statement of a whole read $3: it is shown from now, every other read's rows
 /// go, the places of its items that hold others are filled in, and its Expires is $4.
@@ -628,6 +632,7 @@ test "inventory store: migration 23 keeps places, and forgets them with the rest
     try testing.expect(contains(places_sql, "steps int2 CHECK (steps BETWEEN 1 AND 8)"));
     try testing.expect(contains(places_sql, "DELETE FROM character_item_places WHERE character_id = ANY (ids);"));
     try testing.expect(contains(places_sql, "DELETE FROM esi_reads WHERE route = 9 AND subject = ANY (ids);"));
+    try testing.expect(std.mem.endsWith(u8, places_sql, "UPDATE character_inventory SET shown = 0, shown_at = NULL;\nDELETE FROM esi_reads WHERE route = 9"));
 }
 
 test "inventory store: migration 22 lets esi_reads hold the read, and forgets it with the rest" {

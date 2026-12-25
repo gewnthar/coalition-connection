@@ -268,8 +268,8 @@ pub const Job = struct {
     pub fn init(job: *Job, user: users.UserId, ask: *const Ask, with_rows: bool) void {
         assert(user > 0 and user <= std.math.maxInt(i64));
         assert(ask.character <= id_max and ask.word_count <= words_max);
+        assert(ask.search_len <= search_size_max and ask.start <= std.math.maxInt(i64));
         job.* = .{ .user = user, .ask = ask, .with_rows = with_rows };
-        assert(job.phase == .who and job.failure == null);
     }
 
     /// The job to submit. `job` must stay put until the driver ends it.
@@ -602,6 +602,19 @@ test "inventory: bad values are named, and a row of another character than asked
     testWhoRow(&buffer, 0, "Ann Bee", null, null);
     row = buffer.row();
     try testing.expectError(error.ValueInvalid, job.takeWho(&row));
+    buffer = .{};
+    buffer.int(i64, 90000001);
+    buffer.text("Ann Bee");
+    buffer.null_();
+    buffer.boolean(true);
+    buffer.int(i64, 1_800_000_000);
+    buffer.null_(); // read, with no Expires
+    buffer.boolean(false);
+    buffer.null_();
+    buffer.null_();
+    row = buffer.row();
+    try testing.expectError(error.ValueInvalid, job.takeWho(&row));
+    try testing.expectEqual(@as(u32, 0), job.who_count);
 }
 
 test "inventory: a station row without its ID, or a name for a place that has none, is refused" {
