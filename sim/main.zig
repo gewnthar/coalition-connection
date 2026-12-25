@@ -153,7 +153,7 @@ const pinned = struct {
     const sde: Pin = .{ .trace = 0x3fe39b95f322e71b, .counts = 0xfef7a0454bbd6d34 };
     /// The character read workload (sim/character_reads.zig); moved when inventory reads
     /// joined it.
-    const character_reads: Pin = .{ .trace = 0x12e9d367f2b94fbe, .counts = 0xd5ba605630a56af3 };
+    const character_reads: Pin = .{ .trace = 0x805c8ce94b9c44db, .counts = 0xea9ec8f604da0d96 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
