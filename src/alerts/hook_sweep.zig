@@ -694,6 +694,7 @@ test "hook sweep: a test post, one post a person, and a global 429 that stops th
     // The same person again (their hold ran out): left for later, the job ends.
     const again = pickAnswer(test_user, &run.sealed, 2, 8, 1, &.{});
     try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try run.feed(&again));
+    try testing.expectEqual(SlotState.free, run.sweep.slots[1].state);
     run.finish(2);
     run.sweep.tick(&run.storage, 3);
     try testing.expect(std.mem.find(u8, run.outgoing.requests[0], hook.test_text) != null);
