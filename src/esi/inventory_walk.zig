@@ -20,8 +20,10 @@
 //!   the rest of the names out: the read is still whole. A store that writes nothing means
 //!   the character, its token or its tick went.
 //!
-//!   A structure's 403 is a refusal, stored as such; it fails nothing. Any other failure
-//!   of a structure's request leaves it and the rest for the next read, and a store that
+//!   A structure's 403 is a refusal, stored as such; it fails nothing. A 404, or an answer
+//!   that can't be read, skips that structure alone; any other failure of a structure's
+//!   request (ESI down, the error limit, a token run out) leaves it and the rest for the
+//!   next read, and a store that
 //!   fails after the switch leaves the read switched: it is whole.
 //!
 //!   The walk never calls the queue or the store: `next` says what to do, and the job
@@ -360,15 +362,23 @@ pub const Walk = struct {
             walk.step = .store_structure;
             return;
         }
+        // A 404, or a name that can't be read, is about this structure alone: the rest go
+        // on, so one that always fails never holds up the others.
+        if (got.status == 404) return walk.skipStructure();
         if (got.status != 200) return walk.finish(.switched);
         walk.data = .{ .structure = .{} };
-        inventory.parseStructure(got.body, &walk.data.structure) catch {
-            walk.structure_at += 1;
-            if (walk.structure_at == walk.structures_count) return walk.finish(.switched);
-            return;
-        };
+        inventory.parseStructure(got.body, &walk.data.structure) catch return walk.skipStructure();
         walk.structure_refused = false;
         walk.step = .store_structure;
+    }
+
+    /// Nothing is kept about this structure, which the next read asks about again: on to
+    /// the next one, or the read is done.
+    fn skipStructure(walk: *Walk) void {
+        assert(walk.step == .structure);
+        assert(walk.structure_at < walk.structures_count);
+        walk.structure_at += 1;
+        if (walk.structure_at == walk.structures_count) return walk.finish(.switched);
     }
 
     fn toSwitch(walk: *Walk) void {

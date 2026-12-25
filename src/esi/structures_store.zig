@@ -120,10 +120,9 @@ pub const Keep = query.Statement(
 );
 
 pub fn wantedParameters(character_id: u32, read: i64) Wanted.Parameters {
-    const parameters: Wanted.Parameters = .{ inventory_store.characterValue(character_id), inventory_store.readValue(read) };
-    assert(parameters.len == Wanted.parameter_types.len);
-    assert(parameters[1].?.int8 == read);
-    return parameters;
+    assert(character_id >= 1 and character_id <= inventory.id_max);
+    assert(read >= 1);
+    return .{ inventory_store.characterValue(character_id), inventory_store.readValue(read) };
 }
 
 /// `name` empty and `system_id` 0 for a refusal; otherwise a kept name and a system.

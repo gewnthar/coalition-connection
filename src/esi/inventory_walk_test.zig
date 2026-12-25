@@ -278,7 +278,7 @@ test "inventory walk: structures are asked one at a time in the background lane,
 
 test "inventory walk: any other failure of a structure leaves the rest for the next read" {
     var walk: Walk = .{};
-    const failures = [_]u16{ 401, 404, 420, 500, 503 };
+    const failures = [_]u16{ 401, 420, 429, 500, 503 };
     for (failures) |status| {
         try switched(&walk);
         structures(&walk, &.{ 5, 6 });
@@ -297,6 +297,20 @@ test "inventory walk: any other failure of a structure leaves the rest for the n
     structures(&walk, &.{ 5, 6 });
     _ = walk.next(wall).ask;
     walk.onRefusedAsk();
+    try testing.expectEqual(walk_mod.Result.switched, walk.result);
+}
+
+test "inventory walk: a 404 skips that structure alone, so the next is still asked" {
+    var walk: Walk = .{};
+    try switched(&walk);
+    structures(&walk, &.{ 5, 6 });
+    _ = walk.next(wall).ask;
+    const gone: answer.Response = .{ .status = 404, .body = "", .headers = .{} };
+    walk.onAnswer(&gone, wall);
+    const action = walk.next(wall);
+    try testing.expectEqual(@as(u64, 6), action.ask.structure);
+    walk.onAnswer(&gone, wall);
+    try testing.expect(!walk.running());
     try testing.expectEqual(walk_mod.Result.switched, walk.result);
 }
 

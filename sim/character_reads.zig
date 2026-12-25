@@ -516,6 +516,7 @@ const World = struct {
         const structure = std.fmt.parseInt(u64, between(bytes, "/universe/structures/", " "), 10) catch unreachable;
         const index = id - id_base;
         assert(index < characters_max);
+        assert(structure > structure_base);
         w.counts.structures_asked += 1;
         if (!w.snapshots[index].live) return w.fail("{d} asked about a structure with no plan", .{id});
         if (w.snapshots[index].due & (@as(u8, 1) << @intCast(inventory_part)) == 0) w.fail("{d} asked about a structure without an inventory read", .{id});
@@ -964,7 +965,15 @@ fn applyInventory(w: *World, job: walk.Job) u32 {
             c.wanted_len = count;
             return count;
         },
-        .structure => |k| return keepStructure(w, k.character_id - id_base, k.user_id, k.structure_id, k.name.len > 0),
+        .structure => |k| {
+            // The name and system kept must be ESI's answer about this very structure.
+            if (k.name.len > 0) {
+                var expected: [32]u8 = undefined;
+                const name = std.fmt.bufPrint(&expected, "S{d}", .{k.structure_id}) catch unreachable;
+                if (!std.mem.eql(u8, name, k.name) or k.system_id != 30000142) w.fail("{d}: structure {d} kept with another's answer", .{ k.character_id, k.structure_id });
+            }
+            return keepStructure(w, k.character_id - id_base, k.user_id, k.structure_id, k.name.len > 0);
+        },
     }
 }
 
@@ -1006,6 +1015,8 @@ fn structureSkipped(w: *World, index: u32, structure: u64) bool {
 
 /// Keeps one structure's answer for the character, under the inventory guard.
 fn keepStructure(w: *World, index: u32, user: u64, structure: u64, named: bool) u32 {
+    assert(index < characters_max);
+    assert(structure > structure_base and structure <= structure_base + 3);
     if (!inventoryGuard(w, index, user)) return 0;
     const inv = &w.characters[index].inventory;
     if (named) w.counts.structures_named += 1 else w.counts.structures_refused += 1;

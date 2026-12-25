@@ -3,9 +3,11 @@
 //! A path is built only from the table and checked numbers, so no input can name another
 //! path or add a header: a subject ID is 1 to 2^31 - 1 (ESI's IDs are 32-bit signed), a
 //! page is 1 to `esi_pages_max`, an access token holds only base64url characters and
-//! dots, and a structure ID is 1 to 2^63 - 1. ESI dropped most static-data /universe routes at compatibility date 2026-11-19;
-//! POST /universe/names, which turns up to 1,000 IDs into names, is the one kept here. Paths are written as ESI's current published spec writes them, with
-//! no slash at the end.
+//! dots, and a structure ID is 1 to 2^63 - 1. ESI dropped most static-data /universe routes
+//! at compatibility date 2026-11-19; POST /universe/names, which turns up to 1,000 IDs into
+//! names, is kept here, and GET /universe/structures/{structure_id}, which tells a character
+//! that may dock there a player structure's name. Paths are written as ESI's current
+//! published spec writes them, with no slash at the end.
 //!
 //! Limits (src/constants.zig):
 //!   esi_request_size_max, esi_access_token_size_max, esi_affiliation_ids_max,
