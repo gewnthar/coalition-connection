@@ -54,10 +54,10 @@ const cell = html.markup("</td><td>");
 const link_end = html.markup("</a>");
 const new_mark = html.markup("</td><td>New</td></tr>\n");
 const row_end = html.markup("</td><td></td></tr>\n");
-const ending_text = html.markup("Skill queue ends within a day, at ");
-const stopped_text = html.markup("Skill queue has stopped");
-const stopped_at = html.markup(" (it ended ");
-const stopped_at_end = html.markup(")");
+const ending_text = html.markup(kinds.queue_ending);
+const stopped_text = html.markup(kinds.queue_stopped);
+const stopped_at = html.markup(kinds.queue_stopped_at);
+const stopped_at_end = html.markup(kinds.queue_stopped_at_end);
 const kinds_start = html.markup("<h2>Alerts to keep</h2>\n<form method=\"post\" action=\"" ++ kinds_path ++ "\">\n");
 const kinds_end = html.markup("<p><button type=\"submit\">Save</button></p>\n</form>\n</body>\n</html>\n");
 const too_long = html.markup("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Notifications - Coalition Connection</title>\n</head>\n<body>\n<p>This page is too long to show.</p>\n</body>\n</html>\n");
@@ -153,7 +153,7 @@ fn writeAlert(writer: *html.Writer, alert: *const Alert, seen_id: i64, zone: ?*c
     switch (alert.event) {
         .ending => {
             try writer.raw(ending_text);
-            try writer.text(if (alert.about) |about| mine_page.timeText(&time, zone, about) else "an unknown time");
+            try writer.text(if (alert.about) |about| mine_page.timeText(&time, zone, about) else kinds.queue_ending_unknown);
         },
         .stopped => {
             try writer.raw(stopped_text);

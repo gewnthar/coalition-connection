@@ -26,6 +26,23 @@ pub fn load(name: []const u8, zone: *Zone) LoadError!void {
     assert(zone.type_count >= 1);
 }
 
+/// Writes `time` (UTC seconds) as "YYYY-MM-DD HH:MM" in `zone`, or in UTC when there is
+/// none or the zone can't place it; a time outside the calendar's range is clamped.
+pub fn minuteText(out: *[32]u8, zone: ?*const Zone, time: i64) []const u8 {
+    const clamped = std.math.clamp(time, civil.time_min + civil.seconds_per_day, civil.time_max - civil.seconds_per_day);
+    const offset: i64 = if (zone) |z| (if (convert.localType(z, clamped)) |local| local.utoff else |_| 0) else 0;
+    const local = clamped + offset;
+    const days = @divFloor(local, civil.seconds_per_day);
+    const date = civil.civilFromDays(days);
+    const second = local - days * civil.seconds_per_day;
+    assert(second >= 0 and second < civil.seconds_per_day);
+    const written = std.fmt.bufPrint(out, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
+        @as(u32, @intCast(date.year)), date.month, date.day, @as(u32, @intCast(@divFloor(second, 3600))), @as(u32, @intCast(@divFloor(@mod(second, 3600), 60))),
+    }) catch unreachable;
+    assert(written.len == 16);
+    return written;
+}
+
 test {
     _ = civil;
     _ = posix;
