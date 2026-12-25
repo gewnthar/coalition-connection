@@ -103,7 +103,7 @@ SELECT '-- a 429 waits as long as it says';
 EXECUTE hook_limited(:ann, 120, decode(repeat('02', 24), 'hex'));
 SELECT round(extract(epoch FROM due_at - now())), round(extract(epoch FROM not_before - now())) FROM alert_hooks;
 SELECT '-- a test asked for during a wait waits too';
-UPDATE alert_hooks SET tested_at = NULL;
+UPDATE users SET alert_hook_tested_at = NULL WHERE id = :ann;
 EXECUTE hook_change(:ann, 3, NULL, NULL, NULL, NULL, NULL);
 SELECT round(extract(epoch FROM due_at - now())) FROM alert_hooks;
 SELECT '-- nothing marked and no test: a drop clears the turn; with marks made since, a turn stays';
@@ -131,11 +131,13 @@ SELECT count(*) FROM alert_hooks;
 SELECT count(*) FROM alerts WHERE posting;
 CREATE TEMP TABLE nr3 (a, b, c, d, e, f, g, h, i, j, k) AS EXECUTE notes_read(:ann);
 SELECT d, f, i, j FROM nr3 WHERE a = 0;
-SELECT '-- setting one again clears the note; removing it is an audit entry, and nothing to remove changes nothing';
+SELECT '-- setting one again clears the note; removing it is an audit entry, and nothing to remove changes nothing; setting it again makes no room for another test within the minute';
 EXECUTE hook_change(:ann, 1, 1, 1, decode(repeat('03', 24), 'hex'), decode(repeat('00', 16), 'hex'), decode(repeat('41', 30), 'hex'));
 SELECT alert_hook_lost_at IS NULL FROM users WHERE id = :ann;
 EXECUTE hook_change(:ann, 2, NULL, NULL, NULL, NULL, NULL);
 EXECUTE hook_change(:ann, 2, NULL, NULL, NULL, NULL, NULL);
+EXECUTE hook_change(:ann, 1, 1, 1, decode(repeat('04', 24), 'hex'), decode(repeat('00', 16), 'hex'), decode(repeat('41', 30), 'hex'));
+EXECUTE hook_change(:ann, 3, NULL, NULL, NULL, NULL, NULL);
 SELECT action FROM audit_log WHERE action LIKE 'alert.discord%' ORDER BY id;
 SQL
 } > "$work/run.sql"
@@ -220,9 +222,11 @@ t
 0
 0
 2 | 0 | 2 | 2
--- setting one again clears the note; removing it is an audit entry, and nothing to remove changes nothing
+-- setting one again clears the note; removing it is an audit entry, and nothing to remove changes nothing; setting it again makes no room for another test within the minute
 1
 t
+1
+0
 1
 0
 alert.discord.set
@@ -233,6 +237,7 @@ alert.discord.off
 alert.discord.on
 alert.discord.set
 alert.discord.removed
+alert.discord.set
 WANT
 
 if ! diff -u "$work/want.txt" "$work/got.txt"; then

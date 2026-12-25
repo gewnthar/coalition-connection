@@ -545,17 +545,20 @@ const privacy_page = html.markup(
     \\notifications page and to stop alert emails. A mark goes when its email is queued, when you untick the box
     \\or the kind, when an email can't reach you, or unsent after a day; the alert stays on your page.</li>
     \\<li>If you set a Discord webhook on your notifications page: only its number and token, encrypted, never
-    \\shown again; when it was set, when you last asked for a test and when a post last went; and how many times a
-    \\failing post was tried. It is kept until you remove it or set another, or Discord says it is gone. Setting
-    \\and removing it are noted in the audit log, without the webhook.</li>
+    \\shown again; when it was set and when a post to it last went; a count of the alerts marked for it; and how
+    \\many times a failing post was tried. It is kept until you remove it or set another, or Discord says it is
+    \\gone. When you last asked for a test is kept with your account, and so is when Discord last said a webhook
+    \\of yours was gone, until you set or remove one. Setting and removing it are noted in the audit log, without
+    \\the webhook.</li>
     \\<li>If you tick "also to Discord" for a kind of alert (off at first; ticking it turns the kind on too, and
     \\each change is noted in the audit log): each alert of that kind made while it is ticked and a webhook is set
     \\is marked to be posted, and when your next post may go is kept. One goes about five minutes after your
     \\oldest marked alert, later if Discord asks this site to wait. Each lists up to 20 of your alerts, oldest
-    \\first, with when each was made, the character's name and what happened, in your timezone, says how many
-    \\more there are, and links to your notifications page; nothing else about your characters. It goes to
+    \\first, with when each was made, the character's name and what happened, in your timezone, which it names,
+    \\says how many more there are, and links to your notifications page; nothing else about your characters. It goes to
     \\Discord, which posts it in the channel of your webhook. A test posts one line naming this site, at most one
-    \\a minute. A mark goes when its post goes, when you untick the box or the kind or remove the webhook, after
+    \\a minute. A mark goes when its post goes, when you untick the box or the kind, remove the webhook or set
+    \\another, when Discord says it is gone, after
     \\a failing post was tried again 1, 5 and 30 minutes later, or unsent after a day; the alert stays on your
     \\page. If Discord's answer to a post is lost, the post is tried again, so it may show twice.</li>
     \\<li>While you are logged in: a session, holding your account's number and your main's name, which ends

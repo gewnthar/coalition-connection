@@ -107,7 +107,7 @@ pub const Webhook = struct {
     pub fn wipe(webhook: *Webhook) void {
         std.crypto.secureZero(u8, &webhook.bytes);
         webhook.len = 0;
-        assert(webhook.bytes[0] == 0);
+        assert(webhook.len <= stored_size_max);
     }
 };
 
@@ -120,9 +120,9 @@ pub const WebhookError = error{
 /// Takes the ID and token out of a pasted address, outer spaces trimmed, into `out`.
 pub fn parseWebhook(pasted: []const u8, out: *Webhook) WebhookError!void {
     out.wipe();
-    assert(out.len == 0);
+    assert(url_size_max > stored_size_max);
     if (pasted.len > url_size_max) return error.WebhookInvalid;
-    const text = std.mem.trim(u8, pasted, " ");
+    const text = std.mem.trim(u8, pasted, " \t\r\n");
     if (!std.mem.startsWith(u8, text, "https://")) return error.WebhookInvalid;
     const rest = text["https://".len..];
     const host_end = std.mem.findScalar(u8, rest, '/') orelse return error.WebhookInvalid;
@@ -185,7 +185,6 @@ pub const SealedHook = struct {
         @memcpy(&held.nonce, row.nonce);
         @memcpy(&held.tag, row.tag);
         @memcpy(held.ciphertext[0..len], row.ciphertext);
-        assert(held.len == len);
         assert(held.len > id_digits_min);
         return held;
     }
@@ -222,7 +221,7 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\ALTER TABLE alerts ADD COLUMN posting boolean NOT NULL DEFAULT false;
     \\CREATE INDEX alerts_posting ON alerts (user_id, id) WHERE posting;
     \\CREATE INDEX alerts_posting_age ON alerts (made_at) WHERE posting;
-    \\ALTER TABLE users ADD COLUMN alert_hook_lost_at timestamptz;
+    \\ALTER TABLE users ADD COLUMN alert_hook_lost_at timestamptz, ADD COLUMN alert_hook_tested_at timestamptz;
     \\CREATE TABLE alert_hooks (
     \\    user_id int8 PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
     \\    version int2 NOT NULL,
@@ -236,7 +235,6 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\    marks int8 NOT NULL DEFAULT 0 CHECK (marks >= 0),
     \\    tries int2 NOT NULL DEFAULT 0 CHECK (tries BETWEEN 0 AND {[tries]d}),
     \\    testing boolean NOT NULL DEFAULT false,
-    \\    tested_at timestamptz,
     \\    posted_at timestamptz
     \\);
     \\CREATE INDEX alert_hooks_due ON alert_hooks (due_at, user_id) WHERE due_at IS NOT NULL;
@@ -302,7 +300,7 @@ const left_sql = "NOT (marks = $3 AND $4 = 0 AND NOT (testing AND $2 > 0))";
 /// The webhook's row changes only while it holds nonce $5.
 pub const Posted = query.Statement(std.fmt.comptimePrint(
     "WITH unmarked AS (UPDATE alerts SET posting = false WHERE user_id = $1 AND posting AND id <= $2) " ++
-        "UPDATE alert_hooks SET posted_at = now(), tries = 0, testing = testing AND $2 > 0, " ++
+        "UPDATE alert_hooks SET posted_at = now(), tries = CASE WHEN $2 > 0 THEN 0 ELSE tries END, testing = testing AND $2 > 0, " ++
         "not_before = CASE WHEN $6 > 0 THEN now() + $6 * interval '1 second' END, " ++
         "due_at = CASE WHEN {[left]s} THEN greatest(now() + interval '{[gather]d} seconds', now() + $6 * interval '1 second') END " ++
         "WHERE user_id = $1 AND nonce = $5 RETURNING user_id",
@@ -367,18 +365,21 @@ pub const Change = enum(u8) { set = 1, remove = 2, test_post = 3 };
 /// Person $1's webhook, by $2 (`Change`): set to the one sealed in $3 to $7, replacing any
 /// (its state and marks start afresh, and a lost note is cleared); removed (with its
 /// marks); or a test asked for, at most one every `alert_hook_test_gap_s`, due at once
-/// unless Discord asked for a wait. Setting and removing write an audit entry, without
+/// unless Discord asked for a wait; the time of the last test is kept with the person, so
+/// removing and setting a webhook again never makes room for another. Setting and removing write an audit entry, without
 /// the address. Returns how many rows changed: 0 when there was nothing to remove or the
 /// test came too soon.
 pub const ChangeHook = query.Statement(std.fmt.comptimePrint(
     "WITH set AS (INSERT INTO alert_hooks (user_id, version, key_id, nonce, tag, ciphertext) " ++
         "SELECT $1, $3, $4, $5, $6, $7 WHERE $2 = 1 ON CONFLICT (user_id) DO UPDATE SET version = EXCLUDED.version, " ++
         "key_id = EXCLUDED.key_id, nonce = EXCLUDED.nonce, tag = EXCLUDED.tag, ciphertext = EXCLUDED.ciphertext, set_at = now(), " ++
-        "due_at = NULL, not_before = NULL, tries = 0, testing = false RETURNING user_id), " ++
+        "due_at = NULL, not_before = NULL, tries = 0, testing = false, posted_at = NULL RETURNING user_id), " ++
         "removed AS (DELETE FROM alert_hooks WHERE user_id = $1 AND $2 = 2 RETURNING user_id), " ++
-        "tested AS (UPDATE alert_hooks SET testing = true, tested_at = now(), " ++
+        "tested AS (UPDATE alert_hooks SET testing = true, " ++
         "due_at = least(coalesce(due_at, now()), greatest(now(), not_before)) WHERE user_id = $1 AND $2 = 3 " ++
-        "AND (tested_at IS NULL OR tested_at <= now() - interval '{[gap]d} seconds') RETURNING user_id), " ++
+        "AND EXISTS (SELECT 1 FROM users WHERE id = $1 AND (alert_hook_tested_at IS NULL " ++
+        "OR alert_hook_tested_at <= now() - interval '{[gap]d} seconds')) RETURNING user_id), " ++
+        "tested_at AS (UPDATE users SET alert_hook_tested_at = now() WHERE id = (SELECT user_id FROM tested)), " ++
         "unmarked AS (UPDATE alerts SET posting = false WHERE user_id = $1 AND posting AND $2 <> 3), " ++
         "found AS (UPDATE users SET alert_hook_lost_at = NULL WHERE id = $1 AND $2 <> 3 AND alert_hook_lost_at IS NOT NULL), " ++
         "logged AS (INSERT INTO audit_log (actor_user_id, action, subject_user_id, detail) " ++
@@ -428,9 +429,7 @@ pub const Person = struct {
 pub fn decodeShape(field: ?[]const u8) RowError!u1 {
     const shape = try intOf(i16, field);
     if (shape != 0 and shape != 1) return error.RowInvalid;
-    const result: u1 = @intCast(shape);
-    assert(result == shape);
-    return result;
+    return @intCast(shape);
 }
 
 /// The head row's columns after its first.
@@ -498,7 +497,6 @@ pub fn decodeWritten(field: ?[]const u8, user: u64) RowError!void {
     assert(user > 0);
     const id = try intOf(i64, field);
     if (id != user) return error.RowInvalid;
-    assert(id > 0);
 }
 
 fn intOf(comptime T: type, field: ?[]const u8) RowError!T {
@@ -725,9 +723,7 @@ pub fn classify(result: tls.FetchError!u32, response: []u8) Answer {
 }
 
 fn clampWait(seconds: u32) u32 {
-    const clamped = std.math.clamp(seconds, wait_min_s, wait_max_s);
-    assert(clamped >= wait_min_s and clamped <= wait_max_s);
-    return clamped;
+    return std.math.clamp(seconds, wait_min_s, wait_max_s);
 }
 
 /// Reads the rate-limit headers from a reply's head; a header that doesn't parse counts as
@@ -750,7 +746,7 @@ fn readLimits(bytes: []const u8) Limits {
         if (std.ascii.eqlIgnoreCase(name, "x-ratelimit-global") and std.ascii.eqlIgnoreCase(value, "true")) limits.global = true;
         if (std.ascii.eqlIgnoreCase(name, "x-ratelimit-scope") and std.ascii.eqlIgnoreCase(value, "global")) limits.global = true;
     }
-    assert(count <= bytes.len);
+    assert(limits.remaining == null or limits.remaining.? <= wait_max_s * 10 + 1);
     return limits;
 }
 
@@ -955,7 +951,7 @@ test "hook: the migration and the statements read only what is due, and guard wh
     try testing.expect(contains(Failed.text, "CASE tries WHEN 0 THEN 60 WHEN 1 THEN 300 ELSE 1800 END"));
     try testing.expect(contains(Failed.text, "AND (SELECT tries FROM h) >= 3)"));
     try testing.expect(contains(Gone.text, "DELETE FROM alert_hooks WHERE user_id = $1 AND nonce = $2"));
-    try testing.expect(contains(ChangeHook.text, "tested_at <= now() - interval '60 seconds'"));
+    try testing.expect(contains(ChangeHook.text, "alert_hook_tested_at <= now() - interval '60 seconds'"));
     try testing.expect(contains(ChangeHook.text, "'alert.discord.set', $1, ''"));
     const held: SealedHook = .{ .version = 1, .key_id = 2, .len = 20 };
     const set = changeParameters(5, .set, &held);

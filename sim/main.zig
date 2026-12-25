@@ -162,7 +162,7 @@ const pinned = struct {
     /// The alert email workload (sim/alert_mail.zig).
     const alert_mail: Pin = .{ .trace = 0x5da28bee45ae24d3, .counts = 0xd039c8ffc527fa83 };
     /// The Discord alert workload (sim/alert_hooks.zig).
-    const alert_hooks: Pin = .{ .trace = 0x16a5d98cfd65696a, .counts = 0x066f9be6622328a7 };
+    const alert_hooks: Pin = .{ .trace = 0xf7c3f70304c170d7, .counts = 0x571d07ae7cf4841b };
     /// The name sweep workload (sim/names.zig).
     const names: Pin = .{ .trace = 0x1f2c1eac6f3da38f, .counts = 0xaaf7b16a0297ad42 };
     /// The static data workload (sim/sde.zig).

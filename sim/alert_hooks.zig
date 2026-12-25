@@ -417,7 +417,7 @@ fn answerAfterPost(w: *Workload, written: *const Written, user: u32) Error!bool 
         unmark(w, user, newest);
         if (!same) return false;
         const wait = try int(i64, written.values[5]);
-        person.tries = 0;
+        if (newest > 0) person.tries = 0;
         person.testing = person.testing and newest > 0;
         person.not_before = if (wait > 0) w.wall + wait else null;
         person.due = if (left(person, marks, keep, newest)) @max(w.wall + gather_s, w.wall + wait) else null;
@@ -532,7 +532,7 @@ fn answerPosts(w: *Workload) Error!void {
             continue;
         }
         const draw = if (w.tick >= calm_from) 0 else w.prng.random().uintLessThan(u32, 100);
-        const which: ?usize = if (draw < 60) 0 else if (draw < 64) 1 else if (draw < 69) 2 else if (draw < 71) 3 else if (draw < 73) 4 else if (draw < 74) 5 else if (draw < 84) 6 else null;
+        const which: ?usize = if (draw < 59) 0 else if (draw < 63) 1 else if (draw < 68) 2 else if (draw < 71) 3 else if (draw < 73) 4 else if (draw < 74) 5 else if (draw < 84) 6 else null;
         var result: cc.net.tls.FetchError!u32 = error.ConnectionFailed;
         if (which) |index| {
             @memcpy(post.reply[0..replies[index].len], replies[index]);

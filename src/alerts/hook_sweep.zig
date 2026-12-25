@@ -9,8 +9,8 @@
 //!   (`Posted`, `Failed`, `Limited` or `Gone`), then takes up to `alert_hook_people_max`
 //!   people whose turn came (`Pick`), one for each free slot: a person with nothing marked
 //!   and no test waiting has their turn cleared (`Drop`); one whose webhook doesn't open
-//!   under the key file has it forgotten (`Gone`); one whose rows don't decode waits
-//!   (`Hold`), with a warning, so one person's trouble never holds up anyone else's posts;
+//!   under the key file, or whose rows don't decode, waits (`Hold`), with a warning (only
+//!   Discord's answer forgets a webhook), so one person's trouble never holds up anyone else's posts;
 //!   anyone else's post is written into a free slot, the webhook opened only to write it.
 //!   A person already in a slot is left for the next look: one post at a time a person.
 //!
@@ -60,10 +60,12 @@ pub const Error = hook.RowError || query.Error || error{
     RowsTooMany,
     /// Postgres refused a statement (its SQLSTATE in `sqlstate`).
     QueryRefused,
+    /// The person's webhook didn't open under the key file.
+    WebhookUnopened,
 };
 
 pub const State = enum(u8) { idle, running };
-pub const Phase = enum(u8) { write, pick, drop, gone, hold, done };
+pub const Phase = enum(u8) { write, pick, drop, hold, done };
 
 const SlotState = enum(u8) {
     free,
@@ -94,7 +96,7 @@ const Slot = struct {
         std.crypto.secureZero(u8, &slot.request);
         std.crypto.secureZero(u8, &slot.reply);
         slot.request_len = 0;
-        assert(slot.request[0] == 0 and slot.reply[0] == 0);
+        assert(slot.state == .posting);
     }
 };
 
@@ -157,7 +159,7 @@ pub fn Sweep(comptime Outgoing: type) type {
             assert(self.state != .idle or self.phase == .done);
             assert(self.writing < slots_max);
             self.takeAnswers(now);
-            self.post();
+            self.post(now);
             if (self.state != .idle or storage.stopping or now < self.next_at) return;
             const answers = self.holds(.answered);
             const picking = now >= self.paused_until and self.holds(.free);
@@ -191,14 +193,14 @@ pub fn Sweep(comptime Outgoing: type) type {
 
         fn holds(self: *const Self, state: SlotState) bool {
             assert(self.writing < slots_max);
-            for (self.slots) |slot| if (slot.state == state) return true;
+            for (&self.slots) |*slot| if (slot.state == state) return true;
             assert(state != .free or self.picks <= people_max);
             return false;
         }
 
         fn holdsUser(self: *const Self, user: u64) bool {
             assert(user > 0);
-            for (self.slots) |slot| if (slot.state != .free and slot.user == user) return true;
+            for (&self.slots) |*slot| if (slot.state != .free and slot.user == user) return true;
             assert(self.slots.len == slots_max);
             return false;
         }
@@ -211,7 +213,7 @@ pub fn Sweep(comptime Outgoing: type) type {
                 const done = self.outgoing.nextHookDone() orelse break;
                 assert(done.tag < slots_max);
                 const slot = &self.slots[@intCast(done.tag)];
-                assert(slot.state == .posting);
+                assert(slot.state == .posting and slot.request_len > 0);
                 slot.answer = hook.classify(done.result, &slot.reply);
                 slot.wipe();
                 slot.state = .answered;
@@ -219,12 +221,13 @@ pub fn Sweep(comptime Outgoing: type) type {
                     self.paused_until = @max(self.paused_until, now + @as(u64, slot.answer.wait_s) * std.time.ns_per_s);
                 }
             }
-            assert(taken <= slots_max);
         }
 
         /// Hands each claimed post to the pool; one refused tries again at the next tick.
-        fn post(self: *Self) void {
+        fn post(self: *Self, now: u64) void {
             assert(self.writing < slots_max);
+            // A wait for the app as a whole holds back the posts already written too.
+            if (now < self.paused_until) return;
             for (&self.slots, 0..) |*slot, index| {
                 if (slot.state != .claimed) continue;
                 assert(slot.request_len > 0 and slot.user > 0);
@@ -317,13 +320,16 @@ pub fn Sweep(comptime Outgoing: type) type {
                     // One post at a time a person: the next look takes them again.
                     if (self.holdsUser(self.person.user)) return self.end();
                     if (self.listed_count > self.person.marked) return self.startHold(error.RowsTooMany, writer);
-                    if (self.person.marked == 0 and !self.person.testing) return self.startSingle(.drop, writer);
-                    self.claim() catch {
-                        std.log.warn("alerts to Discord: user {d}'s webhook doesn't open: forgotten", .{self.person.user});
-                        return self.startSingle(.gone, writer);
-                    };
+                    // Alerts counted marked come listed, up to the limit: a head without them is
+                    // a row that doesn't hold together.
+                    const expected = @min(self.person.marked, hook.listed_max);
+                    if (!self.person.testing and self.listed_count < expected) return self.startHold(error.RowsTooMany, writer);
+                    if (self.person.marked == 0 and !self.person.testing) return self.startDrop(writer);
+                    // A webhook that doesn't open under the key file waits, as an address
+                    // does: the key may come back, and only Discord forgets a webhook.
+                    self.claim() catch |err| return self.startHold(err, writer);
                 },
-                .drop, .gone, .hold => if (!self.written) {
+                .drop, .hold => if (!self.written) {
                     self.counts.changed += 1;
                 },
                 .done => unreachable,
@@ -338,7 +344,7 @@ pub fn Sweep(comptime Outgoing: type) type {
             assert(self.picks <= people_max);
             self.written = false;
             self.sqlstate = null;
-            for (self.slots, 0..) |slot, index| {
+            for (&self.slots, 0..) |*slot, index| {
                 if (slot.state != .answered) continue;
                 self.writing = @intCast(index);
                 self.phase = .write;
@@ -383,19 +389,16 @@ pub fn Sweep(comptime Outgoing: type) type {
             };
         }
 
-        /// A drop or a forgetting for the person read.
-        fn startSingle(self: *Self, phase: Phase, writer: *wire.Writer) Error!driver.Exchange.Step {
-            assert(phase == .drop or phase == .gone);
+        /// The person read has nothing to post: their turn is cleared.
+        fn startDrop(self: *Self, writer: *wire.Writer) Error!driver.Exchange.Step {
             assert(self.headed and self.person.user > 0);
+            assert(self.person.marked == 0 and !self.person.testing);
             const user: i64 = @intCast(self.person.user);
             const nonce: []const u8 = &self.person.webhook.nonce;
-            if (phase == .drop) self.counts.dropped += 1 else self.counts.gone += 1;
-            self.phase = phase;
+            self.counts.dropped += 1;
+            self.phase = .drop;
             self.written = false;
-            self.query = try switch (phase) {
-                .drop => query.startExtended(writer, hook.Drop, &.{ .{ .int8 = user }, .{ .int8 = self.person.marks }, .{ .bytea = nonce } }),
-                else => query.startExtended(writer, hook.Gone, &.{ .{ .int8 = user }, .{ .bytea = nonce } }),
-            };
+            self.query = try query.startExtended(writer, hook.Drop, &.{ .{ .int8 = user }, .{ .int8 = self.person.marks }, .{ .bytea = nonce } });
             return .pending;
         }
 
@@ -416,7 +419,7 @@ pub fn Sweep(comptime Outgoing: type) type {
         fn claim(self: *Self) error{WebhookUnopened}!void {
             assert(self.phase == .pick and self.headed);
             assert(self.person.marked > 0 or self.person.testing);
-            const index = for (self.slots, 0..) |slot, at| {
+            const index = for (&self.slots, 0..) |*slot, at| {
                 if (slot.state == .free) break at;
             } else unreachable; // A pick runs only while a slot is free.
             const slot = &self.slots[index];
@@ -457,11 +460,11 @@ pub fn Sweep(comptime Outgoing: type) type {
         /// Checks the slots against the pool's lane. Tests and the simulator call it.
         pub fn checkInvariants(self: *const Self) void {
             var out: u32 = 0;
-            for (self.slots) |slot| {
+            for (&self.slots) |*slot| {
                 assert((slot.state == .free) == (slot.user == 0));
                 if (slot.state == .posting) out += 1;
             }
-            assert(out <= slots_max);
+            assert(self.writing < slots_max);
             assert(self.state == .running or self.phase == .done);
         }
     };
@@ -649,7 +652,7 @@ test "hook sweep: a post is written from the pick, posted, and its answer writte
     try run.init();
     try run.begin(1);
     try testing.expect(run.wrote("WITH stale AS (UPDATE alerts SET posting = false"));
-    const pick = pickAnswer(test_user, &run.sealed, 3, 12, 0, &.{ 9, 11 });
+    const pick = pickAnswer(test_user, &run.sealed, 2, 12, 0, &.{ 9, 11 });
     try testing.expectEqual(driver.Exchange.Step.pending, try run.feed(&pick));
     // A second pick, for the second slot.
     try testing.expect(run.wrote("WITH stale AS"));
@@ -665,7 +668,7 @@ test "hook sweep: a post is written from the pick, posted, and its answer writte
     const request = run.outgoing.requests[0];
     try testing.expect(std.mem.startsWith(u8, request, "POST /api/webhooks/123456789012345678/tok HTTP/1.1\r\n"));
     try testing.expect(std.mem.find(u8, request, "Ann \\\\*Bee\\\\*: Skill queue ends within a day") != null);
-    try testing.expect(std.mem.find(u8, request, "And 1 more on the page.") != null);
+    try testing.expect(std.mem.find(u8, request, "more on the page") == null);
     try testing.expect(std.mem.find(u8, request, "\"allowed_mentions\":{\"parse\":[]}") != null);
     // Discord's answer, written at the next look, with what the pick read.
     run.outgoing.answer("HTTP/1.1 204 No Content\r\n\r\n");
@@ -711,7 +714,7 @@ test "hook sweep: a test post, one post a person, and a global 429 that stops th
     try testing.expect(run.wrote("WITH stale AS"));
 }
 
-test "hook sweep: nothing marked drops, a webhook that doesn't open is forgotten, a bad row waits" {
+test "hook sweep: nothing marked drops; a webhook that doesn't open, and a bad row, wait" {
     var run: Run = .{};
     try run.init();
     try run.begin(1);
@@ -723,11 +726,11 @@ test "hook sweep: nothing marked drops, a webhook that doesn't open is forgotten
     // Another person's webhook, sealed for user 5, doesn't open for user 6.
     const other = pickAnswer(6, &run.sealed, 1, 3, 0, &.{3});
     try testing.expectEqual(driver.Exchange.Step.pending, try run.feed(&other));
-    try testing.expect(run.wrote("WITH gone AS (DELETE FROM alert_hooks"));
-    const gone = written(6);
-    try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try run.feed(&gone));
+    try testing.expect(run.wrote("UPDATE alert_hooks SET due_at = now() + interval '3600 seconds'"));
+    const held = written(6);
+    try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try run.feed(&held));
     try testing.expectEqual(@as(u64, 1), run.sweep.counts.dropped);
-    try testing.expectEqual(@as(u64, 1), run.sweep.counts.gone);
+    try testing.expectEqual(@as(u64, 0), run.sweep.counts.gone);
     run.finish(2);
     try testing.expect(!run.sweep.holds(.claimed));
     // An alert newer than the head's newest: the person waits an hour.
@@ -735,7 +738,13 @@ test "hook sweep: nothing marked drops, a webhook that doesn't open is forgotten
     const bad = pickAnswer(test_user, &run.sealed, 1, 3, 0, &.{4});
     try testing.expectEqual(driver.Exchange.Step.pending, try run.feed(&bad));
     try testing.expect(run.wrote("UPDATE alert_hooks SET due_at = now() + interval '3600 seconds'"));
-    try testing.expectEqual(@as(u64, 1), run.sweep.counts.troubled);
+    try testing.expectEqual(@as(u64, 2), run.sweep.counts.troubled);
+    const held_again = written(test_user);
+    try testing.expectEqual(driver.Exchange.Step.pending, try run.feed(&held_again));
+    // Marked alerts counted but none listed: the head doesn't hold together, and waits.
+    const unlisted = pickAnswer(test_user, &run.sealed, 2, 3, 0, &.{});
+    try testing.expectEqual(driver.Exchange.Step.pending, try run.feed(&unlisted));
+    try testing.expectEqual(@as(u64, 3), run.sweep.counts.troubled);
     // A write that returns another person's row fails the job; its answer stays.
     const wrong = written(9);
     try testing.expectError(error.ExchangeFailed, run.feed(&wrong));

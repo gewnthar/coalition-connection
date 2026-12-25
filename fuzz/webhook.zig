@@ -3,7 +3,7 @@
 //!
 //! Each iteration draws an address as a pilot might paste it, with at most a few faults,
 //! and checks the answer against a model that knows the rules from the doc comments: after
-//! outer spaces are trimmed, "https://", then discord.com, ptb.discord.com or
+//! outer spaces, tabs and line ends are trimmed, "https://", then discord.com, ptb.discord.com or
 //! canary.discord.com, then "/api/webhooks/", an ID of 17 to 20 digits with no leading
 //! zero that fits in 64 bits, "/", and a token of 1 to 100 letters, digits, - and _, and
 //! nothing after; at most 256 bytes in all. A taken address keeps exactly "id/token". The
@@ -65,7 +65,7 @@ fn tokenByte(byte: u8) bool {
 /// The model's verdict: the "id/token" a pasted address gives, or null.
 fn model(pasted: []const u8) ?[]const u8 {
     if (pasted.len > url_max) return null;
-    const text = std.mem.trim(u8, pasted, " ");
+    const text = std.mem.trim(u8, pasted, " \t\r\n");
     if (!std.mem.startsWith(u8, text, "https://")) return null;
     const rest = text[8..];
     const prefix = for (hosts) |host| {
