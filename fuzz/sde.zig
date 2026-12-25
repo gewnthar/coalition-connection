@@ -213,7 +213,7 @@ fn same(a: *const records.Row, b: *const records.Row) bool {
 }
 
 fn withinBounds(row: *const records.Row) bool {
-    return row.id >= 1 and row.id <= records.id_max and row.name_len <= records.name_size_max and
+    return row.keyed and row.id <= records.id_max and row.name_len <= records.name_size_max and
         row.types_len <= records.schematic_types_max;
 }
 

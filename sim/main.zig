@@ -154,8 +154,9 @@ const pinned = struct {
     const alerts: Pin = .{ .trace = 0xbb16e76a2619fb8b, .counts = 0xe8c82d4bb2516dd1 };
     /// The name sweep workload (sim/names.zig).
     const names: Pin = .{ .trace = 0x1f2c1eac6f3da38f, .counts = 0xaaf7b16a0297ad42 };
-    /// The static data workload (sim/sde.zig).
-    const sde: Pin = .{ .trace = 0x3fe39b95f322e71b, .counts = 0xfef7a0454bbd6d34 };
+    /// The static data workload (sim/sde.zig); moved when a table's address began to
+    /// redirect to its file, as CCP's does, which adds a request to most loads.
+    const sde: Pin = .{ .trace = 0x25a1263ca606b3a9, .counts = 0xc7bc5c989c1c2dca };
     /// The character read workload (sim/character_reads.zig); moved when a full claim of
     /// the sweep came to send the next one at once.
     const character_reads: Pin = .{ .trace = 0xd20ac8165a98a3f6, .counts = 0x7a4475a06f186d59 };

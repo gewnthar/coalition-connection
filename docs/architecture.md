@@ -299,8 +299,8 @@ systems come from CCP's static data export at sde.evetech.net, loaded into Postg
 `src/sde/`. A minute after start and then once a day (an hour after a failure) the loader
 asks `/tranquility/latest/`, follows its redirect only to a path under `/tranquility/` on
 the same host, and reads that release's index with the ETag of the last index whose tables
-all loaded. A table whose version changed is read again whole; one whose version didn't
-isn't read at all.
+all loaded. A table whose version changed is read again whole, from the file its address
+redirects to, under `/blobs/` on the same host; one whose version didn't isn't read at all.
 
 A table is far larger than an answer's 4 MiB, so it is streamed: the outgoing pool runs at
 most one stream at a time, leaving its other workers free. That worker inflates the gzip in
@@ -315,6 +315,13 @@ list (`src/sde/tables.zig`), and a load logs by name any field it never found.
 
 Skills, ship types and systems take their names from these tables; `eve_names` keeps
 corporations, alliances and stations.
+
+Once a week, and on a pull request that changes `src/sde/`, `static-data.yml` runs
+`tools/static_data_check.sh`: the real server, on an empty database, reads CCP's real
+export, and the test checks what it stored. It fails when a table or a field the app reads
+is gone, when a table has far fewer rows than it had, when a known row reads wrong, or when
+a row points at one that isn't there. It is not required for merging, since CCP's server may
+be down.
 
 ## SRP skill checks
 

@@ -227,7 +227,10 @@ pub const Stream = struct {
             const line = (try nextLine(reader, &stream.line, check)) orelse break;
             if (line.len == 0) continue;
             if (stream.records == records_max) return error.RecordsTooMany;
-            try records.parse(stream.table, line, &stream.rows[stream.rows_len], &stream.seen);
+            const row = &stream.rows[stream.rows_len];
+            try records.parse(stream.table, line, row, &stream.seen);
+            // CCP's placeholder: no table keeps it.
+            if (row.id == 0) continue;
             stream.rows_len += 1;
             stream.records += 1;
             if (stream.rows_len == batch_rows_max) try stream.hand(false);
@@ -674,11 +677,30 @@ test "stream: each bad reply gives its named error" {
         .{ .text = "HTTP/1.1 200 OK\r\n\r\n\x1f\x8bnot gzip", .err = error.GzipInvalid },
         .{ .text = "HTTP/1.1 200 OK\r\n\r\n", .err = error.TableEmpty },
         .{ .text = "HTTP/1.1 200 OK\r\n\r\n\n\n", .err = error.TableEmpty },
+        // CCP's placeholder alone is no table.
+        .{ .text = "HTTP/1.1 200 OK\r\n\r\n{\"_key\":0}\n", .err = error.TableEmpty },
     };
     for (cases) |case| {
         stream.begin(.table, .categories, 1);
         var reader: std.Io.Reader = .fixed(case.text);
         try testing.expectError(case.err, stream.consume(&reader));
+    }
+}
+
+test "stream: CCP's placeholder, numbered zero, is dropped wherever it stands" {
+    const stream = try testStream();
+    defer testing.allocator.destroy(stream);
+    const bodies = [_][]const u8{
+        "{\"_key\":0,\"name\":\"#System\"}\n{\"_key\":6}\n{\"_key\":7}\n",
+        "{\"_key\":6}\n{\"_key\":7}\n{\"_key\":0,\"name\":\"#System\"}\n",
+    };
+    for (bodies) |body| {
+        stream.begin(.table, .categories, 1);
+        Taker.reset();
+        var text: [256]u8 = undefined;
+        var reader: std.Io.Reader = .fixed(try std.fmt.bufPrint(&text, ok_head ++ "{s}", .{body}));
+        try testing.expectEqual(@as(u32, 2), try stream.consume(&reader));
+        try testing.expectEqualSlices(u32, &.{ 6, 7 }, Taker.ids[0..Taker.count]);
     }
 }
 

@@ -5,10 +5,11 @@
 //!   is, follow its redirect (only to a path under /tranquility/ on the same host), and
 //!   read that release's index with the ETag of the last index fully loaded. Then read
 //!   each table's stored version and load, one table at a time, every table whose version
-//!   changed: one stream (src/sde/stream.zig) at a time on the outgoing pool, its batches
-//!   stored one statement at a time (src/sde/store.zig), the last with the delete of
-//!   rows the release doesn't have and the note of the version. A failure ends the look,
-//!   and the next comes an hour later; a table left half loaded is loaded whole then.
+//!   changed, from the file its address redirects to (once, on the same host): one stream
+//!   (src/sde/stream.zig) at a time on the outgoing pool, its batches stored one
+//!   statement at a time (src/sde/store.zig), the last with the delete of rows the
+//!   release doesn't have and the note of the version. A failure ends the look, and the
+//!   next comes an hour later; a table left half loaded is loaded whole then.
 //!
 //! Generic over `Out` (`submitStream(tag, tls.Request) !void`, `nextStreamDone() ?Done`)
 //! and `Store` (`submit(store.Job, now) error{Busy}!void`, `busy() bool`), so tests and
@@ -84,8 +85,10 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
         stream_ended: bool,
         last_sent: bool,
         last_stored: bool,
+        /// `table`'s address redirected to its file: a second redirect isn't followed.
+        redirected: bool,
         table: Table,
-        /// The path the index came from, and its index.
+        /// The path last asked for, and the index read from one.
         base: index.Path,
         index: index.Index,
         /// The ETag of the last index whose tables all loaded, and of the one now loading.
@@ -113,6 +116,7 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
                 .stream_ended = false,
                 .last_sent = false,
                 .last_stored = false,
+                .redirected = false,
                 .table = .types,
                 .base = .{},
                 .index = .{},
@@ -194,8 +198,10 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
             switch (self.phase) {
                 .latest, .release => self.onIndex(now),
                 .table => {
+                    const status = self.stream.head.status;
+                    if (redirects(status) and !self.redirected) return self.followTable(now);
+                    if (status != 200) return self.refused("a table's status isn't 200", now);
                     // A whole body hands its last batch over before the stream ends.
-                    if (self.stream.head.status != 200) return self.fail("a table's status isn't 200", now);
                     assert(self.last_sent or self.stream.batch() != null);
                     self.stream_ended = true;
                     self.tableEnded(now);
@@ -208,7 +214,7 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
             assert(self.phase == .latest or self.phase == .release);
             const head = &self.stream.head;
             assert(head.status >= 100);
-            if (self.phase == .latest and (head.status == 301 or head.status == 302 or head.status == 307 or head.status == 308)) {
+            if (self.phase == .latest and redirects(head.status)) {
                 var path: index.Path = .{};
                 index.resolve(index.latest_path, head.location[0..head.location_len], &path) catch
                     return self.fail("latest/ redirects outside /tranquility/", now);
@@ -220,7 +226,7 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
                 self.counts.unchanged += 1;
                 return self.succeed(now);
             }
-            if (head.status != 200) return self.fail("the index's status isn't 200", now);
+            if (head.status != 200) return self.refused("the index's status isn't 200", now);
             self.etag_next = head.etag;
             const base = baseOf(self.base.slice());
             index.parse(self.stream.index_text[0..self.stream.index_len], base, &self.index) catch |err| {
@@ -264,6 +270,7 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
                 const entry = &self.index.entries[@backingInt(table)];
                 if (!entry.found or entry.version.eql(&self.versions[@backingInt(table)])) continue;
                 self.phase = .table;
+                self.redirected = false;
                 self.table = table;
                 self.stream_ended = false;
                 self.last_sent = false;
@@ -274,6 +281,19 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
                 return;
             }
             self.succeed(now);
+        }
+
+        /// Reads the table from the file its address redirects to.
+        fn followTable(self: *Self, now: u64) void {
+            assert(self.phase == .table and !self.redirected);
+            assert(self.stream.records == 0 and !self.last_sent);
+            const head = &self.stream.head;
+            var path: index.Path = .{};
+            index.resolveFile(baseOf(self.base.slice()), head.location[0..head.location_len], &path) catch
+                return self.fail("a table redirects outside /tranquility/ and /blobs/", now);
+            self.redirected = true;
+            self.base = path;
+            self.startStream(.table, self.table, null, now);
         }
 
         /// Hands a waiting batch to the store, then back to the worker.
@@ -327,6 +347,8 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
         fn startStream(self: *Self, mode: stream_type.Mode, table: Table, etag: ?[]const u8, now: u64) void {
             assert(!self.stream_open);
             assert(self.base.len > 0);
+            // A redirect's answer may come after `stop`: it isn't followed.
+            if (self.stopped) return self.fail("the server is stopping", now);
             var writer: std.Io.Writer = .fixed(&self.request);
             // `request_size_max` holds the fixed text, a path and an ETag at their longest.
             writer.print("GET {s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: {s}\r\nAccept-Encoding: gzip\r\n", .{
@@ -341,6 +363,14 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
                 error.PoolFull => return self.fail("the outgoing pool is full", now),
             };
             self.stream_open = true;
+        }
+
+        /// Fails the look on an answer the app can't use, naming the path and the status.
+        fn refused(self: *Self, reason: []const u8, now: u64) void {
+            assert(self.stream.head.status >= 100);
+            assert(self.base.len > 0);
+            std.log.warn("static data: {s} answered {d}", .{ self.base.slice(), self.stream.head.status });
+            self.fail(reason, now);
         }
 
         fn fail(self: *Self, reason: []const u8, now: u64) void {
@@ -380,7 +410,17 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
     };
 }
 
-/// The directory an index path names: itself when it ends in '/', else up to its last '/'.
+/// An answer that sends the app to another address.
+fn redirects(status: u16) bool {
+    assert(status >= 100);
+    assert(status <= 599);
+    return switch (status) {
+        301, 302, 307, 308 => true,
+        else => false,
+    };
+}
+
+/// The directory a path names: itself when it ends in '/', else up to its last '/'.
 fn baseOf(path: []const u8) []const u8 {
     assert(path.len > 0 and path[0] == '/');
     const slash = std.mem.findScalarLast(u8, path, '/').?;
@@ -578,6 +618,63 @@ test "loader: a table whose status isn't 200 fails the look" {
     try testing.expectEqual(Phase.idle, h.loader.phase);
     try testing.expectEqual(@as(u64, 1), h.loader.counts.failures);
     try testing.expectEqual(@as(u32, 0), h.job.rows);
+}
+
+test "loader: a table is read from the file its address redirects to" {
+    const h = &harness;
+    h.* = .{};
+    h.loader.init(&h.out, &h.job, &h.stream, 1);
+    try lookToVersions(h, first_wait_ns + 1, "");
+    h.out.answer(reply("HTTP/1.1 302 Moved Temporarily\r\nLocation: /blobs/d186.jsonl", ""));
+    h.loader.tick(first_wait_ns + 1);
+    try testing.expectEqual(Phase.table, h.loader.phase);
+    try testing.expect(std.mem.startsWith(u8, h.out.request.?.bytes, "GET /blobs/d186.jsonl HTTP/1.1\r\nHost: sde.evetech.net\r\n"));
+    h.out.answer(reply("HTTP/1.1 200 OK", "{\"_key\":1,\"name\":\"A\"}\n"));
+    h.loader.tick(first_wait_ns + 1);
+    try testing.expect(h.job.last);
+    h.job.job = null;
+    h.loader.onStored(1, first_wait_ns + 1);
+    h.loader.checkInvariants();
+    try testing.expectEqual(Phase.idle, h.loader.phase);
+    try testing.expectEqual(@as(u64, 1), h.loader.counts.tables_loaded);
+    try testing.expectEqual(@as(u64, 0), h.loader.counts.failures);
+}
+
+test "loader: a table's second redirect, or one that leaves the export, fails the look" {
+    const h = &harness;
+    const answers = [_][2][]const u8{
+        .{ "/blobs/a.jsonl", "/blobs/b.jsonl" },
+        .{ "https://elsewhere.example/blobs/a.jsonl", "" },
+        .{ "/elsewhere/a.jsonl", "" },
+    };
+    for (answers) |answer| {
+        h.* = .{};
+        h.loader.init(&h.out, &h.job, &h.stream, 1);
+        try lookToVersions(h, first_wait_ns + 1, "");
+        for (answer) |location| {
+            if (location.len == 0) break;
+            var text: [256]u8 = undefined;
+            h.out.answer(try std.fmt.bufPrint(&text, "HTTP/1.1 302 Found\r\nLocation: {s}\r\n\r\n", .{location}));
+            h.loader.tick(first_wait_ns + 1);
+        }
+        h.loader.checkInvariants();
+        try testing.expectEqual(Phase.idle, h.loader.phase);
+        try testing.expectEqual(@as(u64, 1), h.loader.counts.failures);
+        try testing.expectEqual(@as(?tls.Request, null), h.out.request);
+        try testing.expectEqual(@as(u32, 0), h.job.rows);
+    }
+}
+
+test "loader: a redirect that comes after stop isn't followed" {
+    const h = &harness;
+    h.* = .{};
+    h.loader.init(&h.out, &h.job, &h.stream, 1);
+    h.loader.tick(first_wait_ns + 1);
+    h.out.answer(reply("HTTP/1.1 302 Found\r\nLocation: /tranquility/9/", ""));
+    h.loader.stop();
+    h.loader.tick(first_wait_ns + 1);
+    try testing.expectEqual(Phase.idle, h.loader.phase);
+    try testing.expectEqual(@as(?tls.Request, null), h.out.request);
 }
 
 test "loader: after stop no look starts, and a load in progress ends at its table" {
