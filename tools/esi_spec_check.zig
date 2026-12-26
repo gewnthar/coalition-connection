@@ -94,6 +94,9 @@ fn checkFields(root: Value, entry: *const spec.Entry, operation: Value, out: *st
         if (fieldOf(root, schema, field) == null) {
             try out.print("FAILED: {t}: the answer has no field {s}\n", .{ entry.route, field });
             breaches += 1;
+        } else if (!requiredIn(root, schema, field)) {
+            // Not a breach: ESI's spec leaves many fields optional that it always sends.
+            try out.print("Note: {t}: the spec doesn't mark {s} required, and the parser requires it\n", .{ entry.route, field });
         }
     }
     assert(breaches <= entry.fields.len);
@@ -131,6 +134,21 @@ pub fn fieldOf(root: Value, schema: Value, field: []const u8) ?Value {
     }
     assert(depth >= 1);
     return at;
+}
+
+/// Whether the object holding `field`'s last part lists it as required.
+fn requiredIn(root: Value, schema: Value, field: []const u8) bool {
+    assert(field.len > 0);
+    const dot = std.mem.findScalarLast(u8, field, '.');
+    const holder = if (dot) |at| fieldOf(root, schema, field[0..at]) orelse return false else elementsOf(root, schema) orelse return false;
+    const name = if (dot) |at| field[at + 1 ..] else field;
+    assert(name.len > 0);
+    const required = objectField(holder, "required") orelse return false;
+    if (required != .array) return false;
+    for (required.array.items) |item| {
+        if (item == .string and std.mem.eql(u8, item.string, name)) return true;
+    }
+    return false;
 }
 
 /// `schema` with its references followed and, for an array, its elements'.
@@ -194,7 +212,7 @@ const testing = std.testing;
 const test_spec =
     \\{"paths": {"/characters/{character_id}/skills": {"get": {"security": [{"OAuth2": ["esi-skills.read_skills.v1"]}],
     \\  "responses": {"200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Skills"}}}}}}}},
-    \\ "components": {"schemas": {"Skills": {"type": "object", "properties": {"total_sp": {"type": "integer"},
+    \\ "components": {"schemas": {"Skills": {"type": "object", "required": ["total_sp"], "properties": {"total_sp": {"type": "integer"},
     \\  "skills": {"type": "array", "items": {"type": "object", "properties": {"skill_id": {"type": "integer"}}}}}}}}}
 ;
 
@@ -210,6 +228,22 @@ test "esi spec: a field is found through references and arrays, and a missing on
     try testing.expect(fieldOf(root, schema, "unallocated_sp") == null);
     try testing.expect(takesScope(operation, "esi-skills.read_skills.v1"));
     try testing.expect(!takesScope(operation, "esi-skills.read_skillqueue.v1"));
+    try testing.expect(requiredIn(root, schema, "total_sp"));
+    try testing.expect(!requiredIn(root, schema, "skills.skill_id"));
+}
+
+test "esi spec: a route with the wrong method, or without the scope, is a breach" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const wrong =
+        \\{"paths": {"/characters/{character_id}/skills": {"get": {"security": [{"OAuth2": ["esi-skills.read_skillqueue.v1"]}]}},
+        \\ "/universe/names": {"get": {}}}}
+    ;
+    const root = try std.json.parseFromSliceLeaky(Value, arena.allocator(), wrong, .{});
+    var output: std.Io.Writer.Allocating = .init(arena.allocator());
+    _ = try check(root, &output.writer);
+    try testing.expect(std.mem.find(u8, output.written(), "FAILED: skills: get /characters/{character_id}/skills doesn't take the scope esi-skills.read_skills.v1\n") != null);
+    try testing.expect(std.mem.find(u8, output.written(), "FAILED: names: post /universe/names isn't in the spec\n") != null);
 }
 
 test "esi spec: every route missing is a breach, and the skills route as given has three" {

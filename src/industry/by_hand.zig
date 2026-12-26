@@ -193,7 +193,6 @@ pub const PlanetType = enum(u8) {
     pub fn holdsHighTech(planet: PlanetType) bool {
         const holds = planet == .barren or planet == .temperate;
         assert(!holds or planet.raws() & planetRawBit("Microorganisms").? != 0);
-        assert(holds or planet != .temperate);
         return holds;
     }
 };

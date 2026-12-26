@@ -39,6 +39,7 @@ pub const planets_all: u8 = 0xff;
 
 comptime {
     assert(by_hand.planet_types_count == 8);
+    assert(week_hours == 168 and week_seconds == week_hours * 3600);
     assert(@as(u64, daily_max) * 7 <= planner_type.quantity_max);
     assert(products_max <= std.math.maxInt(u16) and tiers_max >= tier_high_tech);
 }
@@ -295,6 +296,8 @@ pub fn lineOf(book: *const Book, ask: *const planner_type.Ask, part: *const plan
     if (part.how == .made and part.runs > 0) {
         const recipe = part.recipe(book).?;
         const busy = try cost.times(part.runs, recipe.time);
+        // A cycle of no time, which the book allows, needs no factory.
+        if (busy == 0) return line;
         line.factories = busy / week_seconds + @intFromBool(busy % week_seconds != 0);
         line.busy_bp = @intCast(@as(u128, busy) * by_hand.whole_bp / (@as(u128, line.factories) * week_seconds));
         assert(line.busy_bp <= by_hand.whole_bp);
@@ -305,7 +308,6 @@ pub fn lineOf(book: *const Book, ask: *const planner_type.Ask, part: *const plan
 /// `week` a week, times `unit`, an hour: rounded half up.
 fn perHour(week: u64, unit: u64) cost.Error!u64 {
     assert(unit > 0);
-    assert(week_hours == 168);
     const scaled = try cost.times(week, unit);
     const hour = scaled / week_hours + @intFromBool(scaled % week_hours >= week_hours / 2);
     assert(hour <= scaled);
@@ -461,6 +463,21 @@ test "planets: a raw material no planet has, and a loop, are named" {
     try testing.expectEqual(@as(u8, 0), survey.of(2).?.alone());
     try testing.expect(!survey.of(2).?.madeBy(planets_all));
     try testing.expectEqual(@as(u8, 0), planetsOfRaw(book, 1));
+}
+
+test "planets: a cycle of no time needs no factory" {
+    const book = &static.book;
+    const planner = &static.planner;
+    try testBook(book, &.{
+        .{ .id = 2267, .name = "Base Metals" },
+        .{ .id = 2398, .name = "Reactive Metals", .per_run = 20, .time = 0, .inputs = "2267:3000" },
+    });
+    const ask = chainAsk(2398, 20);
+    try planner.plan(book, &ask);
+    const line = try lineOf(book, &ask, planner.partOf(2398).?);
+    try testing.expectEqual(@as(u64, 0), line.factories);
+    try testing.expectEqual(@as(u32, 0), line.busy_bp);
+    try testing.expectEqual(@as(?u64, null), valuePerHour(book.recipeOf(2398).?, 100));
 }
 
 test "planets: the most a day fits, and a factory's value an hour" {

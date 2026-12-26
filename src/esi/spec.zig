@@ -63,6 +63,17 @@ comptime {
         if (entry.scope) |scope| assert(scopes.bitOf(scope) != null);
         assert((entry.scope != null) == entry.route.info().token);
     }
+    // Each scope is one the app asks for the part that reads the route; Inventory's routes
+    // (assets, blueprints, their names and structures) share its scopes.
+    for (std.enums.values(character_parts.Part)) |part| {
+        const asked = part.scope();
+        assert(scopes.bitOf(entries[@backingInt(part.routeOf())].scope.?).? & asked != 0);
+        if (part == .inventory) {
+            for ([_]Route{ .blueprints, .asset_names, .structure }) |shared| {
+                assert(scopes.bitOf(entries[@backingInt(shared)].scope.?).? & asked != 0);
+            }
+        }
+    }
 }
 
 /// The route's path as the spec writes it, its IDs named as the spec names them.

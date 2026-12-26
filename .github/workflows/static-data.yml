@@ -15,7 +15,7 @@ name: Static data
 on:
   pull_request:
     paths: ['src/sde/**', 'src/industry/**', 'tools/static_data_check.sh', '.github/workflows/static-data.yml',
-            'src/esi/**', 'src/alerts/**', 'tools/esi_spec_check.sh', 'tools/esi_spec_check.zig']
+            'src/esi/**', 'src/alerts/**', 'src/sso/scopes.zig', 'tools/esi_spec_check.sh', 'tools/esi_spec_check.zig']
   schedule:
     - cron: "17 6 * * 3"
   workflow_dispatch:

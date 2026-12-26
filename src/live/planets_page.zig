@@ -136,7 +136,7 @@ fn write(buffer: []u8, ask: *const Ask, view: *const View) Error![]const u8 {
         var survey: planets.Survey = .{};
         const surveyed = if (survey.fill(book)) |_| true else |_| false;
         try writeFound(&writer, book, &survey, ask);
-        if (ask.product != 0) try writeChain(&writer, book, &survey, ask, view.planner.?);
+        if (ask.product != 0) try writeChain(&writer, book, if (surveyed) &survey else null, ask, view.planner.?);
         try writeKinds(&writer, ask);
         if (surveyed) try writeMade(&writer, book, &survey, ask) else try writeRefused(&writer, book, &survey);
     } else {
@@ -208,7 +208,9 @@ fn writeRefused(writer: *Writer, book: *const Book, survey: *const planets.Surve
 
 // ---- The chain ---------------------------------------------------------------------------
 
-fn writeChain(writer: *Writer, book: *const Book, survey: *const planets.Survey, ask: *const Ask, planner: *Planner) Error!void {
+/// The chain of the ask's thing; `survey` is null when it was refused, and the kinds that
+/// make the thing alone are left out.
+fn writeChain(writer: *Writer, book: *const Book, survey: ?*const planets.Survey, ask: *const Ask, planner: *Planner) Error!void {
     assert(ask.product > 0);
     assert(writer.context == .text);
     const recipe = book.recipeOf(ask.product) orelse return writer.raw(not_planet);
@@ -226,8 +228,8 @@ fn writeChain(writer: *Writer, book: *const Book, survey: *const planets.Survey,
         _ = planets.lineOf(book, &chain_ask, part) catch |err| return writeChainRefused(writer, book, err, part.type_id);
     }
     try writer.raw(p_start);
-    try writer.text("A week's worth, everything made and nothing held, with each factory running all week.");
-    if (survey.of(ask.product)) |product| {
+    try writer.text("A week's worth, everything made and nothing held: factories are rounded up, and Busy says how much of the week they run.");
+    if (if (survey) |surveyed| surveyed.of(ask.product) else null) |product| {
         try writer.text(" Made alone on: ");
         try writeKindsOf(writer, product.alone());
         try writer.text(".");
@@ -488,6 +490,20 @@ test "planets page: a search lists things made on planets, and a thing made othe
     const alone = render(&static.buffer, &ask, &.{ .book = null, .planner = null });
     try testing.expect(has(alone, "The game's data isn't loaded yet."));
     try testing.expect(has(alone, "name=\"have\" value=\"temperate\">"));
+}
+
+test "planets page: a survey that loops is named, and the chain is still shown" {
+    try planets.testBook(&static.book, &.{
+        .{ .id = 1, .name = "Base Metals" },
+        .{ .id = 2, .name = "Reactive Metals", .per_run = 20, .time = 1800, .inputs = "1:3000" },
+        .{ .id = 3, .name = "Loop A", .per_run = 1, .time = 60, .inputs = "4:1" },
+        .{ .id = 4, .name = "Loop B", .per_run = 1, .time = 60, .inputs = "3:1" },
+    });
+    const page = try renderTarget("/planets/plan?p=2&have=gas");
+    try testing.expect(has(page, "or a chain that loops, at Loop A."));
+    try testing.expect(has(page, "<h3>1 Reactive Metals a day</h3>"));
+    try testing.expect(!has(page, "Made alone on"));
+    try testing.expect(has(page, "<tr><td>Base Metals</td><td>17.86</td>"));
 }
 
 test "planets page: the largest page, every thing a planet makes listed, fits and is timed" {
