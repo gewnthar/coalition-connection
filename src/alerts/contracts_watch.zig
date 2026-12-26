@@ -15,7 +15,9 @@
 //!   once, however many watch it: a claim takes every due watch of the corporations it
 //!   reaches, and returns one character of each, one whose read was not refused first.
 //!
-//!   A watch is judged only against a list read whole since it was claimed. What may be
+//!   A watch is judged only against a list read whole since it was claimed, on the
+//!   contracts that read saw (a contract a later read stored again before it failed
+//!   counts as seen; one gone from the list is never judged again). What may be
 //!   told of a contract, each once: a new one made out to the character (or corporation);
 //!   one it issued that was accepted, finished, rejected or failed; one still open that
 //!   expires within a day; and a courier contract it took that is due within a day.
@@ -160,7 +162,7 @@ fn claimSql(comptime kind: u8) []const u8 {
             "ev AS (SELECT s.character_id, s.user_id, s.noting, s.mailing, s.posting, ct.contract_id, ct.expires_at, ct.accepted_at + ct.days_to_complete * interval '1 day' AS due_by, " ++
             "{[mask]s} AS mask, coalesce((SELECT st.told FROM contract_alert_states st WHERE st.character_id = s.character_id AND st.kind = {[kind]d} " ++
             "AND st.contract_id = ct.contract_id), 0) AS told FROM seen s JOIN contracts ct ON ct.corporation = {[corp]s} AND ct.owner_id = s.owner " ++
-            "AND ct.read = s.shown WHERE s.fresh), " ++
+            "AND ct.read >= s.shown WHERE s.fresh), " ++
             "judged AS (UPDATE alert_watches w SET state = CASE WHEN s.fresh THEN 0 ELSE w.state END, step = 0, due_at = now() + " ++
             "CASE WHEN s.refused THEN interval '{[day]d} seconds' ELSE interval '{[gap]d} seconds' END FROM seen s " ++
             "WHERE w.character_id = s.character_id AND w.kind = {[kind]d} RETURNING 1), " ++
@@ -261,7 +263,7 @@ test "contract alerts: each event's test names its side, and nobody is told what
     try testing.expect(std.mem.find(u8, own, "THEN 512 ELSE 0 END)") != null);
     try testing.expect(std.mem.find(u8, own, "WHERE NOT e.noting AND e.mask & ~e.told & (1 << x.event) <> 0") != null);
     try testing.expect(std.mem.find(u8, own, "aged AS (DELETE FROM contracts") != null);
-    try testing.expect(std.mem.find(u8, own, "AND ct.read = s.shown WHERE s.fresh") != null);
+    try testing.expect(std.mem.find(u8, own, "AND ct.read >= s.shown WHERE s.fresh") != null);
     try testing.expect(std.mem.find(u8, own, "ELSE interval '300 seconds' END") != null);
     const corp = ClaimCorp.text;
     try testing.expect(std.mem.find(u8, corp, "ct.issuer_corporation_id = s.owner AND ct.for_corporation") != null);

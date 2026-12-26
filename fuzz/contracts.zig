@@ -259,7 +259,7 @@ fn step(random: std.Random, state: *State, counts: *Counts) Error!void {
     writePage(random, &w, state, fault) catch return error.Mismatch;
     const body = w.buffered();
     if (fault) |f| {
-        counts.faults[@intFromEnum(f)] += 1;
+        counts.faults[@backingInt(f)] += 1;
         if (contracts.parsePage(body, &state.out)) |_| return error.Mismatch else |err| if (err != expectedError(f)) return error.Mismatch;
         return;
     }
