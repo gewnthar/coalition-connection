@@ -429,3 +429,48 @@ test "build chain page: the whole page holds the chain inside its form" {
     try testing.expect(std.mem.find(u8, text[form_open..chain], "</form>") == null);
     try testing.expect(has(text, "value=\"buy\""));
 }
+
+fn monotonicNs() u64 {
+    var time: std.os.linux.timespec = undefined;
+    const rc = std.os.linux.clock_gettime(.MONOTONIC, &time);
+    assert(std.os.linux.errno(rc) == .SUCCESS);
+    assert(time.sec >= 0 and time.nsec >= 0);
+    return @as(u64, @intCast(time.sec)) * std.time.ns_per_s + @as(u64, @intCast(time.nsec));
+}
+
+const large = struct {
+    var buffer: [@import("../constants.zig").login_characters_page_size_max]u8 = undefined;
+};
+
+test "build chain page: the largest chain, 512 named and priced items, fits the page and is timed" {
+    const fixture = &static.fixture;
+    fixture.* = .{};
+    try fixture.setUp("/build/1?make=all&cargo=1000");
+    fixture.book.clear();
+    var text: [32 * 22]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&text);
+    for (0..30) |n| try w.print("{s}{d}:1000", .{ if (n == 0) "" else ",", 2 + n });
+    try w.writeAll(",900000:7");
+    _ = try fixture.book.addRecipe(&.{ .product = 1, .source = 100_000, .activity = .manufacturing, .per_run = 1, .time = 3600, .inputs = w.buffered(), .skills = "" });
+    for (2..32) |n| {
+        var raws: std.Io.Writer = .fixed(&text);
+        for (0..16) |r| try raws.print("{s}{d}:{d}", .{ if (r == 0) "" else ",", 1000 + n * 16 + r, 1 + r });
+        _ = try fixture.book.addRecipe(&.{ .product = @intCast(n), .source = @intCast(100_000 + n), .activity = .manufacturing, .per_run = 10, .time = 600, .inputs = raws.buffered(), .skills = "" });
+    }
+    var type_id: u32 = 1;
+    while (type_id < 2000) : (type_id += 1) try fixture.book.addItem(&book_type.testItem(type_id, 18, "An item with a long enough name", 12_345, 123_456, 100_000));
+    try fixture.book.addItem(&book_type.testItem(900_000, 18, "A raw material", 10_000, 99, 99));
+    fixture.job.inventory_ticked = true;
+    var snapshot: plan_type.Snapshot = undefined;
+    snapshot.take(&fixture.book, fixture.book.recipeOf(1).?);
+    snapshot.askOf(&fixture.ask, &fixture.mine_ask);
+    const view: page.View = .{ .book = &fixture.book, .snapshot = &snapshot, .job = &fixture.job, .planner = &fixture.planner };
+    const started = monotonicNs();
+    const written = page.render(&large.buffer, &fixture.ask, &view);
+    const took = monotonicNs() - started;
+    try testing.expectEqual(@as(u32, planner_type.parts_max), fixture.planner.count);
+    try testing.expect(has(written, "2 steps, 512 different items."));
+    try testing.expect(std.mem.endsWith(u8, written, "</html>\n"));
+    // Well under a second even in Debug; the real server builds ReleaseSafe.
+    try testing.expect(took < std.time.ns_per_s);
+}
