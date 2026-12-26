@@ -58,6 +58,7 @@ pub const structures_store = @import("structures_store.zig");
 pub const online_sweep = @import("online_sweep.zig");
 pub const affiliation_store = @import("affiliation_store.zig");
 pub const character_parts = @import("character_parts.zig");
+pub const spec = @import("spec.zig");
 pub const character_store = @import("character_store.zig");
 pub const character_reads = @import("character_reads.zig");
 pub const character_reads_store = @import("character_reads_store.zig");
@@ -92,6 +93,7 @@ test {
     _ = online_sweep;
     _ = affiliation_store;
     _ = character_parts;
+    _ = spec;
     _ = character_store;
     _ = character_reads;
     _ = character_reads_store;

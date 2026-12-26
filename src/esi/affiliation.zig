@@ -67,6 +67,10 @@ pub const ParseError = error{
     MembersTooMany,
 };
 
+/// The fields this parser requires, for tools/esi_spec_check.zig: a dot goes into an
+/// object's field, and an array is looked into for its elements.
+pub const spec_fields = [_][]const u8{ "character_id", "corporation_id" };
+
 /// Reads ESI's answer for `asked`, in ascending order with no repeats, into `out`, in the
 /// answer's order, and returns how many there are. `seen` is the caller's scratch, one
 /// flag per asked ID. A character asked about may be missing; nothing else is let through.

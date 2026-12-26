@@ -208,10 +208,18 @@ fn parsePage(comptime Row: type, comptime parseRow: fn (*json.Reader, *Row) Pars
     return count;
 }
 
+/// The fields this parser requires, for tools/esi_spec_check.zig: a dot goes into an
+/// object's field, and an array is looked into for its elements.
+pub const assets_spec_fields = [_][]const u8{ "item_id", "location_id", "type_id", "quantity", "is_singleton", "location_flag" };
+
 /// Reads one page of a character's assets into `out`; returns how many rows.
 pub fn parseAssets(body: []const u8, out: *[page_rows_max]Item) ParseError!u32 {
     return parsePage(Item, parseItem, body, out);
 }
+
+/// The fields this parser requires, for tools/esi_spec_check.zig: a dot goes into an
+/// object's field, and an array is looked into for its elements.
+pub const blueprints_spec_fields = [_][]const u8{ "item_id", "location_id", "type_id", "runs", "material_efficiency", "time_efficiency", "location_flag" };
 
 /// Reads one page of a character's blueprints into `out`; returns how many rows.
 pub fn parseBlueprints(body: []const u8, out: *[page_rows_max]Blueprint) ParseError!u32 {
@@ -315,6 +323,10 @@ pub fn nameKept(text: []const u8) bool {
     return true;
 }
 
+/// The fields this parser requires, for tools/esi_spec_check.zig: a dot goes into an
+/// object's field, and an array is looked into for its elements.
+pub const names_spec_fields = [_][]const u8{ "item_id", "name" };
+
 /// Reads a names answer for `asked` (ascending, each once) into `out`; returns how many
 /// names are kept.
 pub fn parseNames(body: []const u8, asked: []const u64, out: *[names_ids_max]Name) ParseError!u32 {
@@ -389,6 +401,10 @@ pub const Structure = struct {
         return structure.bytes[0..structure.len];
     }
 };
+
+/// The fields this parser requires, for tools/esi_spec_check.zig: a dot goes into an
+/// object's field, and an array is looked into for its elements.
+pub const structure_spec_fields = [_][]const u8{ "name", "solar_system_id" };
 
 /// Reads the answer of GET /universe/structures/{id} into `out`.
 pub fn parseStructure(body: []const u8, out: *Structure) ParseError!void {

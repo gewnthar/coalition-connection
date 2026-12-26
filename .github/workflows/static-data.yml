@@ -7,10 +7,15 @@ name: Static data
 # Once a week, the day after EVE's usual patch day, so a change in the export's layout
 # shows up here first and not in an install; and on a pull request that changes how the app
 # reads it. Not required for merging: CCP's server may be down.
+#
+# The second job checks ESI's published spec against the app's routes, the scopes it asks
+# for and the fields its parsers require (tools/esi_spec_check.sh), weekly and on a pull
+# request that changes how the app talks to ESI.
 
 on:
   pull_request:
-    paths: ['src/sde/**', 'src/industry/**', 'tools/static_data_check.sh', '.github/workflows/static-data.yml']
+    paths: ['src/sde/**', 'src/industry/**', 'tools/static_data_check.sh', '.github/workflows/static-data.yml',
+            'src/esi/**', 'src/alerts/**', 'tools/esi_spec_check.sh', 'tools/esi_spec_check.zig']
   schedule:
     - cron: "17 6 * * 3"
   workflow_dispatch:
@@ -82,3 +87,33 @@ jobs:
       - name: Stop Postgres and Valkey
         if: always()
         run: docker rm -f static-postgres static-valkey > /dev/null 2>&1 || true
+
+  esi-spec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: Install minisign
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q minisign
+
+      - name: Install Zig ${{ env.ZIG_VERSION }} (signature and SHA-256 checked)
+        run: bash .github/install-zig.sh
+
+      - name: Check ESI's spec
+        run: |
+          set -euo pipefail
+          shellcheck tools/esi_spec_check.sh
+          status=0
+          sh tools/esi_spec_check.sh "$RUNNER_TEMP/esi" > "$RUNNER_TEMP/esi.out" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/esi.out"
+          {
+            echo "## ESI's published spec"
+            echo
+            grep -E '^(FAILED|ESI.s spec|[0-9]+ routes checked)' "$RUNNER_TEMP/esi.out" || echo "The check stopped early."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

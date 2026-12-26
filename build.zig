@@ -44,14 +44,15 @@ pub fn build(b: *std.Build) void {
     addStartupTrip(b, target, test_step);
     addRules(b, test_step);
     addSpeedPlans(b, root, target, optimize, test_step);
+    addEsiSpec(b, root, target, optimize, test_step);
     addSpeed(b, root, target, optimize, server, test_step);
     // The unit tests, the server's tests and its two starts (one per I/O type), one run per
     // refused server command line, the range generator's tests and its three runs, one per
     // trip case and one per bad argument list, the rules check's tests and its run, and the
-    // speed plans' tests and their check that the statement list is complete, and the speed
-    // test's own tests.
+    // speed plans' tests and their check that the statement list is complete, the ESI spec
+    // check's tests, and the speed test's own tests.
     assert(test_step.dependencies.items.len ==
-        4 + server_refusals.len + 4 + trip.cases.len + trip.bad_arguments.len + 2 + 2 + 1);
+        4 + server_refusals.len + 4 + trip.cases.len + trip.bad_arguments.len + 2 + 2 + 1 + 1);
 }
 
 /// A command line the server must refuse, what it must log and the status it must exit with.
@@ -413,6 +414,36 @@ fn addSpeedPlans(
 /// `zig build test` runs its tests and then the check itself, which must pass silently.
 /// Always safe, on the host, and run every time: it reads the whole tree, which the build's
 /// cache doesn't track. Never installed.
+/// The check of ESI's published spec (tools/esi_spec_check.zig). `zig build esi-spec --
+/// <openapi.json>` checks a downloaded spec (tools/esi_spec_check.sh downloads it); `zig
+/// build test` runs its tests. Never installed.
+fn addEsiSpec(
+    b: *std.Build,
+    root: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    test_step: *std.Build.Step,
+) void {
+    const dependencies_before = test_step.dependencies.items.len;
+    const steps_before = b.top_level_steps.count();
+    const module = b.createModule(.{
+        .root_source_file = b.path("tools/esi_spec_check.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "coalition_connection", .module = root }},
+    });
+    const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = module }));
+    test_step.dependOn(&run_tests.step);
+    const exe = b.addExecutable(.{ .name = "esi_spec_check", .root_module = module });
+    const step = b.step("esi-spec", "Check a downloaded ESI spec against the app's routes (-- <openapi.json>)");
+    const shown = b.addRunArtifact(exe);
+    shown.addPassthruArgs();
+    shown.has_side_effects = true;
+    step.dependOn(&shown.step);
+    assert(test_step.dependencies.items.len == dependencies_before + 1);
+    assert(b.top_level_steps.count() == steps_before + 1);
+}
+
 fn addRules(b: *std.Build, test_step: *std.Build.Step) void {
     const dependencies_before = test_step.dependencies.items.len;
     const steps_before = b.top_level_steps.count();
