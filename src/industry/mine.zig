@@ -339,10 +339,9 @@ pub const Job = struct {
         if (count < 0) return error.ValueInvalid;
         const at = std.mem.findScalar(u32, job.ask.materials[0..job.ask.material_count], type_id) orelse return error.ValueInvalid;
         if (job.held[at] != 0) return error.ValueInvalid;
-        // A type may be named twice in a recipe: each takes the same count.
-        for (job.ask.materials[0..job.ask.material_count], 0..) |material, index| {
-            if (material == type_id) job.held[index] = @intCast(count);
-        }
+        // A type named twice in a recipe counts what is held once: on its first line.
+        job.held[at] = @intCast(count);
+        assert(job.held[at] == count);
         assert(row.taken == Held.column_types.len);
     }
 
@@ -410,7 +409,7 @@ fn intOf(comptime T: type, field: ?[]const u8) Error!T {
 fn idOf(field: ?[]const u8) Error!u32 {
     const value = try intOf(i64, field);
     if (value < 1 or value > id_max) return error.ValueInvalid;
-    assert(value <= std.math.maxInt(u32));
+    assert(field.?.len == 8);
     return @intCast(value);
 }
 

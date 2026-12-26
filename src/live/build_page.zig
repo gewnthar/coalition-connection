@@ -101,7 +101,6 @@ fn writeName(writer: *Writer, book: *const Book, type_id: u32) Error!void {
 /// `value` with a comma every three digits.
 fn writeCount(writer: *Writer, value: u64) Error!void {
     assert(writer.context == .text);
-    assert(value <= std.math.maxInt(u64));
     var digits: [20]u8 = undefined;
     const plain = std.fmt.bufPrint(&digits, "{d}", .{value}) catch unreachable;
     var out: [27]u8 = undefined;
@@ -114,16 +113,18 @@ fn writeCount(writer: *Writer, value: u64) Error!void {
         out[len] = digit;
         len += 1;
     }
+    assert(len >= plain.len and len <= plain.len + plain.len / 3);
     try writer.text(out[0..len]);
 }
 
 /// Hundredths as a number with two decimals: cents as ISK.
 fn writeHundredths(writer: *Writer, value: u64) Error!void {
     assert(writer.context == .text);
-    assert(value <= std.math.maxInt(u64));
     try writeCount(writer, value / 100);
     var buffer: [3]u8 = undefined;
-    try writer.text(std.fmt.bufPrint(&buffer, ".{d:0>2}", .{value % 100}) catch unreachable);
+    const decimals = std.fmt.bufPrint(&buffer, ".{d:0>2}", .{value % 100}) catch unreachable;
+    assert(decimals.len == buffer.len);
+    try writer.text(decimals);
 }
 
 fn writeIsk(writer: *Writer, cents: u64) Error!void {
@@ -134,8 +135,8 @@ fn writeIsk(writer: *Writer, cents: u64) Error!void {
 /// Millionths of a m³ as m³ with two decimals, rounded up so a size is never shown as 0.
 fn writeVolume(writer: *Writer, micro: u64) Error!void {
     assert(writer.context == .text);
-    assert(micro <= std.math.maxInt(u64));
     const hundredths = micro / 10_000 + @intFromBool(micro % 10_000 != 0);
+    assert(hundredths >= micro / 10_000);
     try writeHundredths(writer, hundredths);
     try writer.text(" m³");
 }
@@ -327,11 +328,14 @@ fn writeWhere(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask
     const needs = by_hand.needsOf(activity, group);
     if (needs != .any) try sentence(writer, needs.sentence());
     if (activity == .planet) return sentence(writer, "A planet schematic has no efficiency, structure or fee.");
-    if (!plan.structure_fits or !needs.allows(ask.structure)) {
+    if (!plan.structure_fits) {
         try writer.raw(p_start);
         try writer.text(ask.structure.label());
         try writer.text(" can't hold this job, so the amounts below have no structure or rig saving.");
         try writer.raw(p_end);
+    }
+    if (plan.structure_fits and ask.structure == .npc_station and ask.rigs_bp > 0) {
+        try sentence(writer, "An NPC station has no rigs, so their saving is left out.");
     }
     if (ask.system_refused) try sentence(writer, "A solar system's name is at most 64 bytes of text.");
     if (ask.system_len == 0) return;
@@ -471,6 +475,7 @@ fn writeWho(writer: *Writer, snapshot: *const Snapshot, job: *const mine.Job) Er
     try writer.raw(h3_start);
     try writer.text("Who can build it");
     try writer.raw(h3_end);
+    if (job.who_count == 0) return sentence(writer, "You have no characters yet.");
     if (snapshot.recipe.skills_len > 0 and !job.mine_ticked) return writer.raw(tick_mine);
     try writer.raw(p_start);
     var count: u32 = 0;

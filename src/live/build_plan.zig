@@ -73,8 +73,9 @@ pub const Line = struct {
 
     pub fn missing(line: *const Line) u64 {
         assert(line.type_id > 0);
-        assert(line.needed <= std.math.maxInt(u64));
-        return line.needed -| line.held;
+        const short = line.needed -| line.held;
+        assert(short <= line.needed);
+        return short;
     }
 };
 
@@ -111,7 +112,8 @@ pub fn compute(book: *const Book, snapshot: *const Snapshot, ask: *const address
     plan.* = .{};
     plan.runs = cost.runsFor(ask.quantity, recipe.per_run);
     plan.made = try cost.times(plan.runs, recipe.per_run);
-    const savings = savingsOf(snapshot, ask, job, plan);
+    const group = if (book.itemOf(recipe.product)) |item| book.groupName(item.group_id) else "";
+    const savings = savingsOf(snapshot, by_hand.needsOf(recipe.activity, group), ask, job, plan);
     var value_per_run: u64 = 0;
     for (snapshot.inputSlice(), 0..) |input, at| {
         const needed = try cost.materialAmount(plan.runs, input.quantity, savings);
@@ -140,12 +142,13 @@ pub fn compute(book: *const Book, snapshot: *const Snapshot, ask: *const address
     assert(plan.count == recipe.inputs_len);
 }
 
-fn savingsOf(snapshot: *const Snapshot, ask: *const address.Ask, job: *const mine.Job, plan: *Plan) cost.Savings {
+fn savingsOf(snapshot: *const Snapshot, needs: by_hand.Needs, ask: *const address.Ask, job: *const mine.Job, plan: *Plan) cost.Savings {
     const activity = snapshot.recipe.activity;
     assert(ask.rigs_bp <= by_hand.rig_saving_max_bp);
     assert(plan.runs >= 1);
     if (activity == .planet) return .{};
-    plan.structure_fits = ask.structure.runs(activity);
+    // A structure that can't run the job, or can't hold this thing, saves nothing.
+    plan.structure_fits = ask.structure.runs(activity) and needs.allows(ask.structure);
     if (activity == .manufacturing) {
         if (ask.efficiency) |typed| {
             plan.efficiency = typed;
@@ -156,7 +159,9 @@ fn savingsOf(snapshot: *const Snapshot, ask: *const address.Ask, job: *const min
         } else plan.from = .none_owned;
     }
     if (!plan.structure_fits) return .{ .efficiency = plan.efficiency };
-    return .{ .efficiency = plan.efficiency, .structure_bp = ask.structure.materialSavingBp(), .rigs_bp = ask.rigs_bp };
+    // An NPC station has no rigs.
+    const rigs = if (ask.structure == .npc_station) 0 else ask.rigs_bp;
+    return .{ .efficiency = plan.efficiency, .structure_bp = ask.structure.materialSavingBp(), .rigs_bp = rigs };
 }
 
 fn feeOf(snapshot: *const Snapshot, ask: *const address.Ask, job: *const mine.Job, plan: *Plan, value_per_run: u64) cost.Error!void {
@@ -306,4 +311,35 @@ test "build plan: who can build has every skill at its level" {
     fixture.job.levels[1][0] = 3;
     try testing.expect(!canBuild(&fixture.snapshot, &fixture.job, 0));
     try testing.expect(canBuild(&fixture.snapshot, &fixture.job, 1));
+}
+
+test "build plan: rigs save nothing at an NPC station, nor a structure that can't hold the thing" {
+    const fixture = &static.fixture;
+    fixture.* = .{};
+    try fixture.setUp(&book_type.rifter_row);
+    fixture.ask.efficiency = 10;
+    fixture.ask.rigs_bp = 200;
+    try compute(&fixture.book, &fixture.snapshot, &fixture.ask, &fixture.job, &fixture.plan);
+    try testing.expectEqual(@as(u64, 28_800), fixture.plan.lines[0].needed);
+    // As if the Rifter were a Dreadnought: a Raitaru can't hold it, an Azbel can.
+    try fixture.book.addGroup(25, "Dreadnought");
+    fixture.ask.structure = .raitaru;
+    try compute(&fixture.book, &fixture.snapshot, &fixture.ask, &fixture.job, &fixture.plan);
+    try testing.expect(!fixture.plan.structure_fits);
+    try testing.expectEqual(@as(u64, 28_800), fixture.plan.lines[0].needed);
+    fixture.ask.structure = .azbel;
+    try compute(&fixture.book, &fixture.snapshot, &fixture.ask, &fixture.job, &fixture.plan);
+    try testing.expect(fixture.plan.structure_fits);
+    // 32,000 × 0.9 × 0.99 × 0.98 = 27,941.76 → 27,942.
+    try testing.expectEqual(@as(u64, 27_942), fixture.plan.lines[0].needed);
+}
+
+test "build plan: a material named twice counts what is held once" {
+    const fixture = &static.fixture;
+    fixture.* = .{};
+    try fixture.setUp(&.{ .product = 587, .source = 691, .activity = .manufacturing, .per_run = 1, .time = 1, .inputs = "34:10,34:10", .skills = "" });
+    fixture.job.held[0] = 15;
+    try compute(&fixture.book, &fixture.snapshot, &fixture.ask, &fixture.job, &fixture.plan);
+    try testing.expectEqual(@as(u64, 0), fixture.plan.lines[0].missing());
+    try testing.expectEqual(@as(u64, 10), fixture.plan.lines[1].missing());
 }

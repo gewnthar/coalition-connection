@@ -173,7 +173,7 @@ const pinned = struct {
     /// The price read workload (sim/industry.zig).
     const industry: Pin = .{ .trace = 0x77d01fcf9051d88d, .counts = 0x5aa96a7d0ba74dc3 };
     /// The industry book workload (sim/book.zig).
-    const book: Pin = .{ .trace = 0xdda406f488cc7eda, .counts = 0x8100ca28e26d13ef };
+    const book: Pin = .{ .trace = 0x101d32c2d14e82cf, .counts = 0x8194e115ba2481b7 };
     const sde: Pin = .{ .trace = 0x73d4e6eee280c191, .counts = 0x7833726afa5dc02a };
     /// The character read workload (sim/character_reads.zig); moved when a full claim of
     /// the sweep came to send the next one at once, and when each read came to ask for the
@@ -807,12 +807,12 @@ fn runBook(seed: u64) SimError!void {
             error.OutOfBounds => error.InvariantBroken,
         };
     };
-    std.debug.print("sim: book releases={d} fills={d} unchanged={d} failures={d} dropped={d} bad rows={d} pages={d} while filling={d} swaps while held={d} checks={d}\n", .{
-        s.releases, s.fills, s.unchanged, s.failures, s.dropped, s.bad_rows, s.pages, s.pages_while_filling, s.swaps_while_held, s.checks,
+    std.debug.print("sim: book releases={d} fills={d} unchanged={d} failures={d} dropped={d} bad rows={d} pages={d} while filling={d} swaps while held={d} queue full={d} checks={d}\n", .{
+        s.releases, s.fills, s.unchanged, s.failures, s.dropped, s.bad_rows, s.pages, s.pages_while_filling, s.swaps_while_held, s.queue_full, s.checks,
     });
     if (seed == pinned_seed) {
         // The pinned run reaches every outcome.
-        const reached = [_]u64{ s.releases, s.fills, s.unchanged, s.failures, s.dropped, s.bad_rows, s.pages_while_filling, s.swaps_while_held };
+        const reached = [_]u64{ s.releases, s.fills, s.unchanged, s.failures, s.dropped, s.bad_rows, s.pages_while_filling, s.swaps_while_held, s.queue_full };
         for (reached) |count| if (count == 0) return error.InvariantBroken;
     }
     try checkPinned(seed, "book", "trace", s.trace, pinned.book.trace);

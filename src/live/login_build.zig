@@ -37,7 +37,7 @@ pub const BuildHeld = struct {
     ended: ?pg_driver.JobError!void = null,
     owned: bool = false,
     ask: address.Ask = .{},
-    /// The recipe was copied and the job ran.
+    /// The recipe was copied and the job submitted.
     ran: bool = false,
     snapshot: plan.Snapshot = undefined,
     mine_ask: mine.Ask = .{},
@@ -71,6 +71,11 @@ pub fn startReading(self: anytype, index: u32, now: u64) void {
     const wait = &self.waits[index];
     assert(wait.step == .looking_up and wait.tag == 0);
     assert(wait.user != 0 and wait.route == .build);
+    const book = bookOf(self);
+    const recipe = if (book != null and wait.build_ask.product != 0) book.?.recipeOf(wait.build_ask.product) else null;
+    // The search page, or a thing nothing makes: written from the book and the address
+    // alone, with no slot and no Postgres.
+    if (recipe == null) return self.finish(index, .build_page);
     const storage = self.storage orelse return self.finish(index, .unavailable);
     if (storage.stopping) return self.finish(index, .unavailable);
     const slot = for (self.builds, 0..) |*held, at| {
@@ -78,14 +83,6 @@ pub fn startReading(self: anytype, index: u32, now: u64) void {
     } else return self.finish(index, .unavailable);
     const held = &self.builds[slot];
     held.ask = wait.build_ask;
-    const book = bookOf(self);
-    const recipe = if (book != null and held.ask.product != 0) book.?.recipeOf(held.ask.product) else null;
-    if (recipe == null) {
-        held.ran = false;
-        held.owned = true;
-        wait.build = @intCast(slot);
-        return self.finish(index, .build_page);
-    }
     held.snapshot.take(book.?, recipe.?);
     held.snapshot.askOf(&held.ask, &held.mine_ask);
     // The person is the session's user, never a field of the request.
@@ -153,6 +150,8 @@ pub fn freeBuild(self: anytype, slot: usize) void {
     assert(held.tag == null and held.ended == null);
     std.crypto.secureZero(u8, std.mem.asBytes(&held.job));
     std.crypto.secureZero(u8, std.mem.asBytes(&held.ask));
+    std.crypto.secureZero(u8, std.mem.asBytes(&held.mine_ask));
+    std.crypto.secureZero(u8, std.mem.asBytes(&held.snapshot));
     held.* = .{};
     assert(held.free());
 }
@@ -160,17 +159,21 @@ pub fn freeBuild(self: anytype, slot: usize) void {
 /// Renders the wait's page, with its headers, into the characters page's buffer.
 pub fn buildPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     assert(wait.route == .build and count.* == 1);
-    const held = &self.builds[wait.build.?];
-    assert(held.owned and held.tag == null);
     self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
     count.* = 2;
+    const slot = wait.build orelse {
+        const alone: page.View = .{ .book = bookOf(self), .snapshot = null, .job = null };
+        return page.render(self.characters_buffer, &wait.build_ask, &alone);
+    };
+    const held = &self.builds[slot];
+    assert(held.owned and held.tag == null and held.ran);
     const view: page.View = .{
         .book = bookOf(self),
-        .snapshot = if (held.ran) &held.snapshot else null,
-        .job = if (held.ran) &held.job else null,
+        .snapshot = &held.snapshot,
+        .job = &held.job,
     };
-    // The book may be gone only if none was ever filled; a recipe copied stays.
-    if (view.book == null) return page.render(self.characters_buffer, &held.ask, &.{ .book = null, .snapshot = null, .job = null });
+    // A recipe was copied from a book, and a book once filled is never taken away.
+    assert(view.book != null);
     return page.render(self.characters_buffer, &held.ask, &view);
 }
 

@@ -7,8 +7,8 @@
 //!   there with `unchanged`. Otherwise it empties the spare book and reads `Recipes`: each
 //!   published blueprint's manufacturing and reaction products and each planet schematic's
 //!   output, with its inputs and skills as "type:amount" lists, sorted by product, then by
-//!   source, so the lower ID comes first; a later source of the same product is logged by
-//!   name and left out. `Items` then reads each item any of them names (a material the
+//!   source, so the lower ID comes first; a later source of the same product is logged
+//!   with both IDs and left out. `Items` then reads each item any of them names (a material the
 //!   types table hasn't got is no error: it has no row), sorted by type, with its group's
 //!   name and the current prices; a price past any real one reads as missing.
 //!
@@ -265,7 +265,7 @@ fn intOf(comptime T: type, field: ?[]const u8) Error!T {
 fn idOf(field: ?[]const u8) Error!u32 {
     const value = try intOf(i64, field);
     if (value < 1 or value > book_type.id_max) return error.ValueInvalid;
-    assert(value <= std.math.maxInt(u32));
+    assert(field.?.len == 8);
     return @intCast(value);
 }
 
@@ -273,6 +273,6 @@ fn optionalAmount(field: ?[]const u8) Error!?u64 {
     const bytes = field orelse return null;
     const value = try query.decodeInt(i64, bytes);
     if (value < 0) return error.ValueInvalid;
-    assert(value <= std.math.maxInt(i64));
+    assert(bytes.len == 8);
     return @intCast(value);
 }

@@ -24,6 +24,9 @@ const book_type = cc.industry.book;
 const fill = cc.industry.fill;
 const shelf_type = cc.industry.shelf;
 const plan_type = cc.live.build_plan;
+const page = cc.live.build_page;
+const address = cc.live.build_address;
+const mine = cc.industry.mine;
 
 pub const Error = error{ InvariantBroken, OutOfBounds };
 
@@ -38,6 +41,7 @@ pub const Counts = struct {
     pages: u64 = 0,
     pages_while_filling: u64 = 0,
     swaps_while_held: u64 = 0,
+    queue_full: u64 = 0,
     checks: u64 = 0,
     trace: u64 = 0xcbf29ce484222325,
 };
@@ -132,12 +136,18 @@ const Backend = struct {
 
 const Storage = struct {
     stopping: bool = false,
+    /// The driver's line is full for the next submit.
+    full: bool = false,
     exchange: ?driver.Exchange = null,
 
     pub fn submit(s: *Storage, tag: u64, exchange: driver.Exchange, now: u64) driver.SubmitError!void {
         assert(tag == shelf_type.job_tag);
         assert(now > 0);
         assert(s.exchange == null);
+        if (s.full) {
+            s.full = false;
+            return error.QueueFull;
+        }
         s.exchange = exchange;
     }
 };
@@ -160,6 +170,9 @@ const Workload = struct {
     writer_buffer: [64 * 1024]u8 = undefined,
     writer: wire.Writer = undefined,
     held: [held_max]?Held = @splat(null),
+    mine_ask: mine.Ask = .{},
+    job: mine.Job = undefined,
+    page_buffer: [64 * 1024]u8 = undefined,
     counts: Counts = .{},
 };
 
@@ -300,15 +313,35 @@ fn check(w: *Workload, before: ?*const book_type.Book, stamp_before: u64) Error!
             return error.InvariantBroken;
         }
     }
-    for (w.held) |held| {
-        const copy = held orelse continue;
-        const at = copy.snapshot.recipe.product - 1000;
-        for (copy.snapshot.inputSlice(), 0..) |input, index| {
-            if (input.quantity != quantityOf(copy.release, at, @intCast(index))) {
-                std.debug.print("sim book: a page's copy changed under it\n", .{});
-                return error.InvariantBroken;
-            }
-        }
+    for (&w.held) |*held| {
+        if (held.* != null) try writePage(w, &held.*.?);
+    }
+}
+
+/// Writes a held page as the Build page does, from its copy and the current book: the
+/// amounts must be its own release's, whatever book is current now.
+fn writePage(w: *Workload, held: *const Held) Error!void {
+    const book = w.shelf.book() orelse return error.InvariantBroken;
+    assert(held.snapshot.recipe.product >= 1000);
+    var ask: address.Ask = .{ .product = held.snapshot.recipe.product };
+    ask.efficiency = 0;
+    held.snapshot.askOf(&ask, &w.mine_ask);
+    w.job.init(1, &w.mine_ask);
+    w.job.done = true;
+    const view: page.View = .{ .book = book, .snapshot = &held.snapshot, .job = &w.job };
+    const written = page.render(&w.page_buffer, &ask, &view);
+    const at = held.snapshot.recipe.product - 1000;
+    var expected: [48]u8 = undefined;
+    const quantity = quantityOf(held.release, at, 0);
+    // The page writes a comma every three digits; the quantity is under ten million.
+    assert(quantity < 10_000_000);
+    const cell = if (quantity >= 1_000_000)
+        std.fmt.bufPrint(&expected, "<td>Mineral</td><td>{d},{d:0>3},{d:0>3}</td>", .{ quantity / 1_000_000, quantity / 1000 % 1000, quantity % 1000 }) catch unreachable
+    else
+        std.fmt.bufPrint(&expected, "<td>Mineral</td><td>{d},{d:0>3}</td>", .{ quantity / 1000, quantity % 1000 }) catch unreachable;
+    if (std.mem.find(u8, written, cell) == null) {
+        std.debug.print("sim book: a page held across a fill shows another release's amounts\n", .{});
+        return error.InvariantBroken;
     }
 }
 
@@ -325,7 +358,11 @@ fn step(w: *Workload) Error!void {
             w.counts.dropped += 1;
             finish(w, error.ExchangeFailed);
         },
-        5...30 => openPage(w),
+        5 => if (!w.shelf.filling) {
+            w.storage.full = true;
+            w.counts.queue_full += 1;
+        },
+        6...30 => openPage(w),
         31...40 => w.held[w.random.uintLessThan(u32, held_max)] = null,
         else => {},
     }

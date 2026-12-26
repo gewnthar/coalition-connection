@@ -93,16 +93,18 @@ pub fn fee(input: Fee) Error!u64 {
 
 /// `count` × `each`, refused past 64 bits.
 pub fn times(count: u64, each: u64) Error!u64 {
-    assert(count <= std.math.maxInt(u64));
-    assert(each <= std.math.maxInt(u64));
-    return std.math.mul(u64, count, each) catch error.AmountTooLarge;
+    const product = std.math.mul(u64, count, each) catch return error.AmountTooLarge;
+    assert(count == 0 or product / count == each);
+    assert(product >= count or each == 0);
+    return product;
 }
 
 /// `sum` + `more`, refused past 64 bits.
 pub fn plus(sum: u64, more: u64) Error!u64 {
-    assert(sum <= std.math.maxInt(u64));
-    assert(more <= std.math.maxInt(u64));
-    return std.math.add(u64, sum, more) catch error.AmountTooLarge;
+    const total = std.math.add(u64, sum, more) catch return error.AmountTooLarge;
+    assert(total >= sum and total >= more);
+    assert(total - sum == more);
+    return total;
 }
 
 /// Trips to haul `volume_micro` in a hold of `cargo_m3`: rounded up; 0 for nothing.
