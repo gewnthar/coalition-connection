@@ -213,9 +213,9 @@ pub const login_inventories_max: u32 = 4;
 pub const login_builds_max: u32 = 4;
 
 /// The login routes' copy of one Build page job: 256 characters with their skill levels,
-/// the recipe and the address. Reason: they come to under 32 KiB; src/live/login_build.zig
-/// checks it at compile time.
-pub const login_build_size_max: u32 = 32 * 1024;
+/// the recipe, the address, and the whole chain's blueprints and holdings, 512 of each.
+/// Reason: they come to under 64 KiB; src/live/login_build.zig checks it at compile time.
+pub const login_build_size_max: u32 = 64 * 1024;
 
 /// The login routes' copy of one inventory page job: 256 characters, and 500 rows with
 /// every name at its longest, and the page's question. Reason: they come to under 704 KiB;
