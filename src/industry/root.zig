@@ -6,6 +6,8 @@
 //!   fill.zig     the Postgres job that fills a book
 //!   shelf.zig    the book's two copies: pages read one while the other fills
 //!   mine.zig     the Postgres job that reads what one person has for the page
+//!   planner.zig  the whole chain of one thing, down to the raw materials
+//!   planets.zig  the planet planners: tiers, factories, and what planets can make
 
 pub const by_hand = @import("by_hand.zig");
 pub const cost = @import("cost.zig");
@@ -14,6 +16,7 @@ pub const fill = @import("fill.zig");
 pub const shelf = @import("shelf.zig");
 pub const mine = @import("mine.zig");
 pub const planner = @import("planner.zig");
+pub const planets = @import("planets.zig");
 
 test {
     _ = by_hand;
@@ -23,4 +26,5 @@ test {
     _ = shelf;
     _ = mine;
     _ = planner;
+    _ = planets;
 }

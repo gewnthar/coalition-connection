@@ -7,6 +7,7 @@
 //!   since the current copy was filled, and if so fills the spare one. When it ends well the spare becomes current, at once and
 //!   whole, and the log says how many things, items and products two make there are.
 //!   Then every thing in it is worked out once, made all the way down (planner.zig), and
+//!   what each kind of planet can make alone is counted (planets.zig), and
 //!   the log says how many worked out, the longest and the widest chain, how many loop,
 //!   and names each one refused. A
 //!   failed or refused fill leaves the current copy and is logged; the next look comes
@@ -26,6 +27,8 @@ const driver = @import("../pg/driver.zig");
 const book_type = @import("book.zig");
 const fill = @import("fill.zig");
 const planner_type = @import("planner.zig");
+const planets = @import("planets.zig");
+const by_hand = @import("by_hand.zig");
 
 const Book = book_type.Book;
 pub const look_ns = constants.industry_book_look_ns;
@@ -133,9 +136,26 @@ pub fn Shelf(comptime Storage: type) type {
                 found.worked, found.refused,                       found.looping, found.longest, nameOrNone(filled, found.longest_of),
                 found.widest, nameOrNone(filled, found.widest_of),
             });
+            logPlanets(filled);
             assert(self.book().? == filled);
         }
     };
+}
+
+/// Logs how many things made on planets each kind of planet can make alone, or why they
+/// can't be worked out.
+fn logPlanets(book: *const Book) void {
+    assert(book.recipe_count <= book_type.recipes_max);
+    assert(by_hand.planet_types_count == 8);
+    var survey: planets.Survey = .{};
+    survey.fill(book) catch |err| {
+        std.log.warn("industry book: things made on planets are not worked out: {t} at {s} ({d})", .{ err, nameOrNone(book, survey.refused_at), survey.refused_at });
+        return;
+    };
+    const counts = planets.aloneCounts(&survey);
+    std.log.info("industry book: {d} things made on planets; made alone on Barren {d}, Gas {d}, Ice {d}, Lava {d}, Oceanic {d}, Plasma {d}, Storm {d}, Temperate {d}", .{
+        survey.count, counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7],
+    });
 }
 
 fn nameOrNone(book: *const Book, type_id: u32) []const u8 {
