@@ -143,6 +143,9 @@
 //!                  whose records reach the loop in order or not at all (see fuzz/sde.zig).
 //!   industry       ESI's prices and cost indexes drawn from a model, read back sorted
 //!                  and exact, refused by name when broken (see fuzz/industry.zig).
+//!   planets_address  the planet planners' address, every field at its limits and past
+//!                  them, written back and parsed again, and the page rendered from it
+//!                  (see fuzz/planets_address.zig).
 //!   planner        the whole chain over made-up books with loops, at and past every
 //!                  limit, each need checked against the jobs that take it (see
 //!                  fuzz/planner.zig).
@@ -181,6 +184,7 @@ const group_text_fuzz = @import("group_text.zig");
 const user_query_fuzz = @import("user_query.zig");
 const inventory_query_fuzz = @import("inventory_query.zig");
 const build_address_fuzz = @import("build_address.zig");
+const planets_address_fuzz = @import("planets_address.zig");
 const user_rows_fuzz = @import("user_rows.zig");
 const character_parts_fuzz = @import("character_parts.zig");
 const inventory_fuzz = @import("inventory.zig");
@@ -1260,6 +1264,7 @@ pub fn main() FuzzError!void {
     try user_query_fuzz.run(seed);
     try inventory_query_fuzz.run(seed);
     try build_address_fuzz.run(seed);
+    try planets_address_fuzz.run(seed);
     try user_rows_fuzz.run(seed);
     try character_parts_fuzz.run(seed);
     try inventory_fuzz.run(seed);

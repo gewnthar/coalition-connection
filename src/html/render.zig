@@ -335,6 +335,38 @@ pub const Writer = struct {
         assert(self.context == .text and self.len <= self.buffer.len);
     }
 
+    /// Opens a link to one of the site's own paths with a query the code built,
+    /// `<a href="/path?a=1&amp;b=x">`, from text. The path is checked when it compiles; the
+    /// query may hold only lowercase letters, digits, `=`, `&`, `_` and `-`, so it can name
+    /// no other site or scheme and end no attribute, and each `&` is written escaped.
+    pub fn queryLink(self: *Writer, comptime path: []const u8, query: []const u8) Error!void {
+        comptime {
+            assert(path.len >= 2 and path[0] == '/' and path[1] != '/');
+            for (path) |byte| assert(std.ascii.isLower(byte) or std.ascii.isDigit(byte) or byte == '/' or byte == '-');
+        }
+        assert(self.context == .text);
+        assert(query.len <= std.math.maxInt(u16));
+        var ampersands: u32 = 0;
+        for (query) |byte| {
+            assert(std.ascii.isLower(byte) or std.ascii.isDigit(byte) or byte == '=' or byte == '&' or byte == '_' or byte == '-');
+            ampersands += @intFromBool(byte == '&');
+        }
+        const head = "<a href=\"" ++ path ++ "?";
+        const start = self.len;
+        try self.reserve(head.len + query.len + 4 * ampersands + 2);
+        @memcpy(self.buffer[start..][0..head.len], head);
+        var at: u32 = start + @as(u32, head.len);
+        for (query) |byte| {
+            const piece: []const u8 = if (byte == '&') "&amp;" else &.{byte};
+            @memcpy(self.buffer[at..][0..piece.len], piece);
+            at += @intCast(piece.len);
+        }
+        @memcpy(self.buffer[at..][0..2], "\">");
+        self.len = at + 2;
+        assert(self.len - start == head.len + query.len + 4 * ampersands + 2);
+        assert(self.context == .text and self.len <= self.buffer.len);
+    }
+
     /// Checks that `length` more bytes fit; writes nothing.
     fn reserve(self: *const Writer, length: u64) Error!void {
         assert(self.len <= self.buffer.len);
@@ -429,6 +461,18 @@ test "html: text and values that aren't UTF-8 are refused, nothing written" {
     }
     try testing.expectEqualStrings("ok", writer.written());
     try testing.expectEqualStrings("<p", tag.written());
+}
+
+test "html: a query link escapes each ampersand and leaves the page in text" {
+    var buffer: [64]u8 = undefined;
+    var writer: Writer = .init(&buffer);
+    try writer.queryLink("/planets/plan", "p=12&n=3&have=gas");
+    try writer.text("x");
+    try std.testing.expectEqualStrings("<a href=\"/planets/plan?p=12&amp;n=3&amp;have=gas\">x", writer.written());
+    var small: [24]u8 = undefined;
+    var full: Writer = .init(&small);
+    try std.testing.expectError(error.BufferFull, full.queryLink("/planets/plan", "p=12&n=3"));
+    try std.testing.expectEqual(@as(u32, 0), full.len);
 }
 
 test "html: a numbered link opens in text and leaves the page in text" {

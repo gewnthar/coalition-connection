@@ -86,6 +86,14 @@ pub const ParseError = error{
 /// The longest member or activity name compared; a longer one matches none.
 const name_size_max: u32 = 40;
 
+/// The fields this parser requires, for tools/esi_spec_check.zig: a dot goes into an
+/// object's field, and an array is looked into for its elements.
+pub const prices_spec_fields = [_][]const u8{"type_id"};
+
+/// The fields this parser requires, for tools/esi_spec_check.zig: a dot goes into an
+/// object's field, and an array is looked into for its elements.
+pub const systems_spec_fields = [_][]const u8{ "solar_system_id", "cost_indices", "cost_indices.activity", "cost_indices.cost_index" };
+
 /// Reads `body` as `kind`'s answer into `out`, sorted by ID; returns the row count.
 pub fn parse(kind: Kind, body: []const u8, out: []Row) ParseError!u32 {
     assert(out.len >= kind.rows_max());

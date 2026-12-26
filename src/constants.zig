@@ -514,6 +514,14 @@ pub const industry_planner_size_max: u32 = 64 * 1024;
 /// page asks for more letters instead.
 pub const industry_found_max: u32 = 50;
 
+/// Things made on planets the planners (src/industry/planets.zig) know. Reason: CCP's
+/// export of 2026-12-25 has 68 planet schematics; more is refused by name.
+pub const planet_products_max: u32 = 256;
+
+/// Tiers a thing made on planets may be. Reason: the game's go up to 4; a deeper chain,
+/// or one that loops, is refused by name.
+pub const planet_tiers_max: u8 = 8;
+
 /// Time between looks at whether a table the book reads has changed. Reason: one look is
 /// a read of two small tables; a release or new prices show within a minute.
 pub const industry_book_look_ns: u64 = 60 * std.time.ns_per_s;

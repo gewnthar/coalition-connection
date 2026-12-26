@@ -267,6 +267,10 @@ fn readLevel(reader: *json.Reader) ParseError!u8 {
     return @intCast(value);
 }
 
+/// The fields this parser requires, for tools/esi_spec_check.zig: a dot goes into an
+/// object's field, and an array is looked into for its elements.
+pub const skills_spec_fields = [_][]const u8{ "skills", "total_sp", "skills.skill_id", "skills.trained_skill_level", "skills.active_skill_level", "skills.skillpoints_in_skill" };
+
 /// Reads `{"skills": [...], "total_sp": n, "unallocated_sp": n}` into `out`; the skills
 /// come in the answer's order, each skill once.
 pub fn parseSkills(body: []const u8, out: *[skills_max]Skill) ParseError!Skills {
@@ -345,6 +349,10 @@ fn parseSkill(reader: *json.Reader) ParseError!Skill {
     assert(skill.skill_id >= 1);
     return skill;
 }
+
+/// The fields this parser requires, for tools/esi_spec_check.zig: a dot goes into an
+/// object's field, and an array is looked into for its elements.
+pub const queue_spec_fields = [_][]const u8{ "queue_position", "skill_id", "finished_level" };
 
 /// Reads the skill queue, an array of entries, into `out`; each position once.
 pub fn parseQueue(body: []const u8, out: *[queue_max]QueueEntry) ParseError!u32 {
@@ -450,6 +458,10 @@ fn digits(text: []const u8) i64 {
     return value;
 }
 
+/// The fields this parser requires, for tools/esi_spec_check.zig: a dot goes into an
+/// object's field, and an array is looked into for its elements.
+pub const location_spec_fields = [_][]const u8{"solar_system_id"};
+
 /// Reads `{"solar_system_id": n, "station_id": n, "structure_id": n}`; the last two may be
 /// missing.
 pub fn parseLocation(body: []const u8) ParseError!Location {
@@ -481,6 +493,10 @@ pub fn parseLocation(body: []const u8) ParseError!Location {
     assert(location.system_id >= 1);
     return location;
 }
+
+/// The fields this parser requires, for tools/esi_spec_check.zig: a dot goes into an
+/// object's field, and an array is looked into for its elements.
+pub const ship_spec_fields = [_][]const u8{ "ship_type_id", "ship_name" };
 
 /// Reads `{"ship_type_id": n, "ship_name": "...", "ship_item_id": n}` into `out`; the item
 /// ID isn't kept.
@@ -533,6 +549,10 @@ pub const Online = struct {
     }
 };
 
+/// The fields this parser requires, for tools/esi_spec_check.zig: a dot goes into an
+/// object's field, and an array is looked into for its elements.
+pub const online_spec_fields = [_][]const u8{"online"};
+
 /// Reads `{"online": b, "last_login": "...", "last_logout": "...", "logins": n}`; only
 /// `online` is required.
 pub fn parseOnline(body: []const u8) ParseError!Online {
@@ -572,6 +592,9 @@ const wallet_digits_max: u32 = 15;
 comptime {
     assert(std.math.pow(i64, 10, wallet_digits_max + 2) < std.math.maxInt(i64));
 }
+
+/// The wallet is a bare number: no field.
+pub const wallet_spec_fields = [_][]const u8{};
 
 /// Reads the wallet, a bare JSON number, as hundredths of ISK, from its digits. Decimals
 /// past the second are cut toward zero; an exponent, a leading zero or a sign other than

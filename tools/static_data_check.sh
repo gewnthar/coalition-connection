@@ -104,7 +104,7 @@ done
 waited=0
 while [ "$waited" -lt 24 ]; do
     kill -0 "$server" 2> /dev/null || break
-    things=$(sed -n 's/.*industry book: \([0-9]*\) things.*/\1/p' "$work/server.log" | tail -n 1)
+    things=$(sed -n 's/.*industry book: \([0-9]*\) things, .*/\1/p' "$work/server.log" | tail -n 1)
     [ "${things:-0}" -lt 3900 ] || break
     sleep 5
     waited=$((waited + 1))
@@ -196,7 +196,32 @@ UNION ALL
 SELECT format('group %s, which src/industry/by_hand.zig names, is gone from the export', n) FROM (VALUES
     ('Dreadnought'), ('Lancer Dreadnought'), ('Carrier'), ('Force Auxiliary'), ('Capital Industrial Ship'),
     ('Titan'), ('Supercarrier')
-) AS g (n) WHERE NOT EXISTS (SELECT 1 FROM sde_groups WHERE name = g.n);
+) AS g (n) WHERE NOT EXISTS (SELECT 1 FROM sde_groups WHERE name = g.n)
+UNION ALL
+-- The raw materials src/industry/by_hand.zig gives the kinds of planet, by their English
+-- names: each is a type, each is taken by a schematic, and every raw material a schematic
+-- takes (an input no schematic makes) is one of them.
+(WITH named (n) AS (VALUES
+    ('Aqueous Liquids'), ('Autotrophs'), ('Base Metals'), ('Carbon Compounds'), ('Complex Organisms'),
+    ('Felsic Magma'), ('Heavy Metals'), ('Ionic Solutions'), ('Microorganisms'), ('Noble Gas'),
+    ('Noble Metals'), ('Non-CS Crystals'), ('Planktic Colonies'), ('Reactive Gas'), ('Suspended Plasma')
+), parts AS (
+    SELECT (e ->> 'type_id')::int4 AS type_id, (e ->> 'input')::bool AS input
+    FROM sde_schematics s, jsonb_array_elements(s.types) AS e
+), raws AS (
+    SELECT DISTINCT p.type_id FROM parts p
+    WHERE p.input AND NOT EXISTS (SELECT 1 FROM parts m WHERE m.type_id = p.type_id AND NOT m.input)
+)
+SELECT format('raw material %s, which src/industry/by_hand.zig names, isn''t a type in the export', n)
+FROM named WHERE NOT EXISTS (SELECT 1 FROM sde_types WHERE name = named.n)
+UNION ALL
+SELECT format('raw material %s, which src/industry/by_hand.zig names, is taken by no schematic', n)
+FROM named WHERE NOT EXISTS (SELECT 1 FROM raws r JOIN sde_types t ON t.id = r.type_id WHERE t.name = named.n)
+UNION ALL
+SELECT format('a schematic takes %s (%s), a raw material no kind of planet has in src/industry/by_hand.zig',
+    coalesce(t.name, 'a type without a name'), r.type_id)
+FROM raws r LEFT JOIN sde_types t ON t.id = r.type_id
+WHERE t.name IS NULL OR t.name NOT IN (SELECT n FROM named));
 SQL
 if [ -s "$work/problems" ]; then
     sed 's/^/FAILED: /' "$work/problems"
@@ -218,6 +243,13 @@ refused=${chains#* }
 echo "The industry book's chains: ${worked:-none} worked out, ${refused:-none} refused"
 if [ "${worked:-0}" -lt 4000 ] || [ "${refused:-1}" != 0 ]; then
     echo "FAILED: fewer than 4000 chains worked out, or one was refused; the messages above name it"
+    status=1
+fi
+# How many things made on planets each kind of planet can make alone, after that fill.
+planets=$(grep -o 'industry book: [0-9]* things made on planets; .*' "$work/server.log" | tail -n 1)
+echo "The planet planners: ${planets#industry book: }"
+if [ -z "$planets" ] || grep -q 'things made on planets are not worked out' "$work/server.log"; then
+    echo "FAILED: what each kind of planet can make wasn't worked out; the messages above say why"
     status=1
 fi
 if grep -qE 'industry book: (refused|[A-Z][A-Za-z]+$|the fill)' "$work/server.log"; then

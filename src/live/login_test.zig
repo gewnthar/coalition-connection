@@ -1092,6 +1092,7 @@ test {
     _ = @import("my_characters_page.zig");
     _ = @import("login_inventory.zig");
     _ = @import("login_inventory_test.zig");
+    _ = @import("login_planets_test.zig");
     _ = @import("inventory_page.zig");
     _ = @import("login_notifications.zig");
     _ = @import("login_notifications_test.zig");

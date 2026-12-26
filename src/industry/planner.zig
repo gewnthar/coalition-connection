@@ -34,6 +34,9 @@ const Recipe = book_type.Recipe;
 pub const Activity = by_hand.Activity;
 pub const parts_max = constants.industry_chain_items_max;
 pub const steps_max = constants.industry_chain_steps_max;
+/// Most a chain is asked for: a week of the planet planner's most a day
+/// (src/industry/planets.zig); the Build page asks for at most `cost.quantity_max`.
+pub const quantity_max: u32 = 7 * cost.quantity_max;
 /// Slots of the type-to-part table: a power of two, at least twice the parts.
 const slots_count: u32 = 2 * parts_max;
 const none: u16 = std.math.maxInt(u16);
@@ -161,7 +164,7 @@ pub const Planner = struct {
 
     /// Works out the chain of `ask` over `book`. On an error `refused_at` names the item.
     pub fn plan(planner: *Planner, book: *const Book, ask: *const Ask) Error!void {
-        assert(ask.quantity >= 1 and ask.quantity <= cost.quantity_max);
+        assert(ask.quantity >= 1 and ask.quantity <= quantity_max);
         assert(ask.efficiency_unowned <= cost.efficiency_max and ask.rigs_bp <= by_hand.rig_saving_max_bp);
         planner.reset();
         planner.refused_at = ask.product;

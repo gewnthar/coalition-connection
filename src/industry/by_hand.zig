@@ -4,7 +4,9 @@
 //!   The structures a job can be put in, what each saves, and what each may build; the
 //!   tax at an NPC station and the most a structure may charge; the SCC surcharge; and the
 //!   groups whose ships need a particular shipyard, by the group's English name.
-//!   tools/static_data_check.sh fails when one of those groups is gone from the export.
+//!   The raw materials each kind of planet has, by their English names.
+//!   tools/static_data_check.sh fails when one of those groups or raw materials is gone
+//!   from the export.
 //!
 //! Units: savings and rates in basis points (1/100 of a percent), so 1% is 100.
 
@@ -152,12 +154,116 @@ pub fn needsOf(activity: Activity, group_name: []const u8) Needs {
     return .any;
 }
 
+/// The kinds of planet, in the game's order of their names.
+pub const PlanetType = enum(u8) {
+    barren,
+    gas,
+    ice,
+    lava,
+    oceanic,
+    plasma,
+    storm,
+    temperate,
+
+    pub fn label(planet: PlanetType) []const u8 {
+        const text = switch (planet) {
+            .barren => "Barren",
+            .gas => "Gas",
+            .ice => "Ice",
+            .lava => "Lava",
+            .oceanic => "Oceanic",
+            .plasma => "Plasma",
+            .storm => "Storm",
+            .temperate => "Temperate",
+        };
+        assert(text.len > 0);
+        assert(std.ascii.isUpper(text[0]));
+        return text;
+    }
+
+    /// The raw materials its surface has, as bits of `planet_raw_names`.
+    pub fn raws(planet: PlanetType) u16 {
+        const mask = planet_raw_masks[@backingInt(planet)];
+        assert(@popCount(mask) == planet_raws_each);
+        assert(mask < (@as(u32, 1) << planet_raw_names.len));
+        return mask;
+    }
+
+    /// Whether it can hold a High-Tech Production Plant, which makes tier 4.
+    pub fn holdsHighTech(planet: PlanetType) bool {
+        const holds = planet == .barren or planet == .temperate;
+        assert(!holds or planet.raws() & planetRawBit("Microorganisms").? != 0);
+        return holds;
+    }
+};
+
+pub const planet_types_count: u32 = std.enums.values(PlanetType).len;
+/// Raw materials each kind of planet has.
+pub const planet_raws_each: u32 = 5;
+
+/// Checked on 2026-12-25: every raw material a planet's surface has, by its English name,
+/// sorted. A bit of a `PlanetType.raws` mask is its place here.
+pub const planet_raw_names = [_][]const u8{
+    "Aqueous Liquids", "Autotrophs",      "Base Metals",       "Carbon Compounds", "Complex Organisms",
+    "Felsic Magma",    "Heavy Metals",    "Ionic Solutions",   "Microorganisms",   "Noble Gas",
+    "Noble Metals",    "Non-CS Crystals", "Planktic Colonies", "Reactive Gas",     "Suspended Plasma",
+};
+
+/// Checked on 2026-12-25: what each kind of planet has, in `PlanetType`'s order.
+const planet_raws = [planet_types_count][planet_raws_each][]const u8{
+    .{ "Aqueous Liquids", "Base Metals", "Carbon Compounds", "Microorganisms", "Noble Metals" },
+    .{ "Aqueous Liquids", "Base Metals", "Ionic Solutions", "Noble Gas", "Reactive Gas" },
+    .{ "Aqueous Liquids", "Heavy Metals", "Microorganisms", "Noble Gas", "Planktic Colonies" },
+    .{ "Base Metals", "Felsic Magma", "Heavy Metals", "Non-CS Crystals", "Suspended Plasma" },
+    .{ "Aqueous Liquids", "Carbon Compounds", "Complex Organisms", "Microorganisms", "Planktic Colonies" },
+    .{ "Base Metals", "Heavy Metals", "Noble Metals", "Non-CS Crystals", "Suspended Plasma" },
+    .{ "Aqueous Liquids", "Base Metals", "Ionic Solutions", "Noble Gas", "Suspended Plasma" },
+    .{ "Aqueous Liquids", "Autotrophs", "Carbon Compounds", "Complex Organisms", "Microorganisms" },
+};
+
+const planet_raw_masks: [planet_types_count]u16 = masks: {
+    @setEvalBranchQuota(20_000);
+    var masks: [planet_types_count]u16 = undefined;
+    for (planet_raws, 0..) |names, at| {
+        var mask: u16 = 0;
+        for (names) |name| mask |= planetRawBit(name).?;
+        masks[at] = mask;
+    }
+    break :masks masks;
+};
+
+/// The bit of the raw material named `name` (English), or null for none.
+pub fn planetRawBit(name: []const u8) ?u16 {
+    assert(name.len <= 1024);
+    assert(planet_raw_names.len <= 16);
+    for (planet_raw_names, 0..) |raw, at| {
+        if (std.mem.eql(u8, raw, name)) return @as(u16, 1) << @intCast(at);
+    }
+    return null;
+}
+
+/// The kinds of planet that have the raw materials of `raws`, as bits of `PlanetType`.
+pub fn planetsWith(raws: u16) u8 {
+    assert(raws < (@as(u32, 1) << planet_raw_names.len));
+    assert(planet_types_count <= 8);
+    var planets: u8 = 0;
+    for (std.enums.values(PlanetType)) |planet| {
+        if (planet.raws() & raws == raws) planets |= @as(u8, 1) << @intCast(@backingInt(planet));
+    }
+    return planets;
+}
+
 comptime {
     assert(scc_surcharge_bp < whole_bp and tax_max_bp < whole_bp and npc_tax_bp <= tax_max_bp);
     assert(rig_saving_max_bp < whole_bp);
     for (std.enums.values(Structure)) |structure| {
         assert(structure.materialSavingBp() < whole_bp and structure.feeSavingBp() < whole_bp);
     }
+    // Every raw material is on some planet, and the names are sorted and distinct.
+    var every: u16 = 0;
+    for (planet_raw_masks) |mask| every |= mask;
+    assert(@popCount(every) == planet_raw_names.len);
+    for (planet_raw_names[1..], 0..) |name, at| assert(std.mem.order(u8, planet_raw_names[at], name) == .lt);
 }
 
 const testing = std.testing;
@@ -183,4 +289,18 @@ test "by hand: what a thing needs goes by its group's name and its activity" {
     try testing.expect(!Needs.capital_shipyard.allows(.raitaru));
     try testing.expect(Needs.supercapital_shipyard.allows(.sotiyo));
     try testing.expect(!Needs.supercapital_shipyard.allows(.azbel));
+}
+
+test "by hand: each kind of planet has five raw materials, and Plasma has Robotics' four" {
+    const four = planetRawBit("Base Metals").? | planetRawBit("Noble Metals").? | planetRawBit("Heavy Metals").? | planetRawBit("Non-CS Crystals").?;
+    try testing.expectEqual(@as(u8, 1) << @backingInt(PlanetType.plasma), planetsWith(four));
+    try testing.expectEqual(@as(?u16, null), planetRawBit("Robotics"));
+    try testing.expectEqual(@as(u8, 0xff), planetsWith(0));
+    // Aqueous Liquids is on every kind but Lava and Plasma.
+    const aqueous = planetsWith(planetRawBit("Aqueous Liquids").?);
+    try testing.expectEqual(@as(u32, 6), @popCount(aqueous));
+    try testing.expect(aqueous & (@as(u8, 1) << @backingInt(PlanetType.lava)) == 0);
+    try testing.expect(PlanetType.barren.holdsHighTech() and PlanetType.temperate.holdsHighTech());
+    try testing.expect(!PlanetType.gas.holdsHighTech());
+    try testing.expectEqualStrings("Temperate", PlanetType.temperate.label());
 }
