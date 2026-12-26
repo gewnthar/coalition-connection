@@ -5,7 +5,10 @@
 //!   `industry_book_first_wait_ns` after the start and every `industry_book_look_ns`
 //!   after, one fill job (fill.zig) looks at whether a table the book reads changed
 //!   since the current copy was filled, and if so fills the spare one. When it ends well the spare becomes current, at once and
-//!   whole, and the log says how many things, items and products two make there are. A
+//!   whole, and the log says how many things, items and products two make there are.
+//!   Then every thing in it is worked out once, made all the way down (planner.zig), and
+//!   the log says how many worked out, the longest and the widest chain, how many loop,
+//!   and names each one refused. A
 //!   failed or refused fill leaves the current copy and is logged; the next look comes
 //!   at the usual time. Before the first fill ends well there is no book, and the page
 //!   says so.
@@ -22,6 +25,7 @@ const constants = @import("../constants.zig");
 const driver = @import("../pg/driver.zig");
 const book_type = @import("book.zig");
 const fill = @import("fill.zig");
+const planner_type = @import("planner.zig");
 
 const Book = book_type.Book;
 pub const look_ns = constants.industry_book_look_ns;
@@ -54,6 +58,8 @@ pub fn Shelf(comptime Storage: type) type {
 
         storage: *Storage,
         books: *[2]Book,
+        /// Works out the survey of each fill; allocated at startup, shared with the page.
+        planner: *planner_type.Planner,
         /// The copy pages read; null before the first fill ends well.
         current: ?u1,
         filling: bool,
@@ -63,8 +69,8 @@ pub fn Shelf(comptime Storage: type) type {
 
         /// `books` are allocated at startup and stay put; the first look is due after
         /// `first_wait_ns`.
-        pub fn init(self: *Self, storage: *Storage, books: *[2]Book, now: u64) void {
-            self.* = .{ .storage = storage, .books = books, .current = null, .filling = false, .due_ns = now + first_wait_ns, .job = undefined, .counts = .{} };
+        pub fn init(self: *Self, storage: *Storage, books: *[2]Book, planner: *planner_type.Planner, now: u64) void {
+            self.* = .{ .storage = storage, .books = books, .planner = planner, .current = null, .filling = false, .due_ns = now + first_wait_ns, .job = undefined, .counts = .{} };
             books[0].clear();
             books[1].clear();
             assert(self.book() == null);
@@ -121,9 +127,21 @@ pub fn Shelf(comptime Storage: type) type {
             std.log.info("industry book: {d} things, {d} items, {d} groups; {d} made by two sources", .{
                 filled.recipe_count, filled.item_count, filled.group_count, filled.duplicates,
             });
+            const found = planner_type.survey(self.planner, filled);
+            std.log.info("industry book: {d} chains worked out, {d} refused, {d} with a loop; longest {d} steps ({s}), widest {d} items ({s})", .{
+                found.worked, found.refused,                       found.looping, found.longest, nameOrNone(filled, found.longest_of),
+                found.widest, nameOrNone(filled, found.widest_of),
+            });
             assert(self.book().? == filled);
         }
     };
+}
+
+fn nameOrNone(book: *const Book, type_id: u32) []const u8 {
+    assert(book.recipe_count <= book_type.recipes_max);
+    assert(book.item_count <= book_type.items_max);
+    if (type_id == 0) return "none";
+    return book.nameOf(type_id);
 }
 
 // ---- Tests -------------------------------------------------------------------------------
@@ -191,6 +209,7 @@ const Run = struct {
     storage: TestStorage = .{},
     shelf: Shelf(TestStorage) = undefined,
     books: [2]Book = .{ .{}, .{} },
+    planner: planner_type.Planner = .{},
     buffer: [64 * 1024]u8 = undefined,
     writer: wire.Writer = undefined,
 
@@ -233,7 +252,7 @@ const static = struct {
 test "shelf: a fill becomes current whole, and an unchanged stamp leaves it" {
     const run = &static.run;
     run.* = .{};
-    run.shelf.init(&run.storage, &run.books, 1);
+    run.shelf.init(&run.storage, &run.books, &run.planner, 1);
     try testing.expect(run.shelf.book() == null);
     // Not before the first wait.
     run.shelf.tick(first_wait_ns);
@@ -270,7 +289,7 @@ test "shelf: a fill becomes current whole, and an unchanged stamp leaves it" {
 test "shelf: a fill that fails leaves the current copy" {
     const run = &static.run;
     run.* = .{};
-    run.shelf.init(&run.storage, &run.books, 1);
+    run.shelf.init(&run.storage, &run.books, &run.planner, 1);
     var backend: Backend = .{};
     stampRow(&backend, "a", 1);
     fillRows(&backend);
@@ -300,7 +319,7 @@ test "shelf: a fill that fails leaves the current copy" {
 test "shelf: a stamp missing fails the fill and leaves no book" {
     const run = &static.run;
     run.* = .{};
-    run.shelf.init(&run.storage, &run.books, 1);
+    run.shelf.init(&run.storage, &run.books, &run.planner, 1);
     var backend: Backend = .{};
     backend.head(&oids(fill.Stamp));
     backend.end("SELECT 0\x00");

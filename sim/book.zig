@@ -162,6 +162,7 @@ const Workload = struct {
     storage: Storage = .{},
     shelf: shelf_type.Shelf(Storage) = undefined,
     books: [2]book_type.Book = undefined,
+    planner: cc.industry.planner.Planner = undefined,
     backend: Backend = .{},
     /// The statement the backend holds: 0 stamp, 1 recipes, 2 items, 3 none.
     statement: u8 = 3,
@@ -394,7 +395,7 @@ pub fn run(seed: u64) Error!Counts {
     var prng = std.Random.DefaultPrng.init(seed ^ 0x1d84_0000_1d84_0000);
     const w = &static.workload;
     w.* = .{ .random = prng.random() };
-    w.shelf.init(&w.storage, &w.books, w.now);
+    w.shelf.init(&w.storage, &w.books, &w.planner, w.now);
     var steps: u32 = 0;
     while (steps < steps_max) : (steps += 1) try step(w);
     try settle(w);

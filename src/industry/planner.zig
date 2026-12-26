@@ -43,6 +43,7 @@ comptime {
     assert(std.math.isPowerOfTwo(slots_count) and slots_count >= 2 * parts_max);
     assert(parts_max < none);
     assert(steps_max < std.math.maxInt(u8));
+    assert(@sizeOf(Planner) <= constants.industry_planner_size_max);
 }
 
 pub const Error = cost.Error || error{

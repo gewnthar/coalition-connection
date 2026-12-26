@@ -14,6 +14,7 @@ const constants = @import("../constants.zig");
 const http_request = @import("http_request.zig");
 const pg_driver = @import("../pg/driver.zig");
 const book_type = @import("../industry/book.zig");
+const planner_type = @import("../industry/planner.zig");
 const mine = @import("../industry/mine.zig");
 const address = @import("build_address.zig");
 const plan = @import("build_plan.zig");
@@ -28,6 +29,8 @@ const list_timeout_ns = constants.postgres_query_timeout_ns;
 pub const BookHook = struct {
     context: *anyopaque,
     book: *const fn (context: *anyopaque) ?*const book_type.Book,
+    /// Works out the whole chain; shared with the book's fill, used only within one call.
+    planner: *planner_type.Planner,
 };
 
 /// One page's job, held from its submission until the driver hands its end back and, for

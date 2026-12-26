@@ -1164,6 +1164,8 @@ fn Serving(comptime IO: type) type {
         /// The industry book's two copies, allocated at startup, and the fill that keeps
         /// them; the Build page reads the current one.
         books: *[2]cc.industry.book.Book,
+        /// Works out whole chains: the fill's survey and the Build page share it.
+        planner: *cc.industry.planner.Planner,
         shelf: Shelf,
         /// Read jobs for pilots' own characters, their refreshes and their store, asked for
         /// by the My characters pages.
@@ -1238,8 +1240,8 @@ fn Serving(comptime IO: type) type {
             self.sde_store.init(&self.storage);
             self.sde_stream.init();
             self.sde.init(&outbound.outgoing, &self.sde_store, &self.sde_stream, self.io.now());
-            self.shelf.init(&self.storage, self.books, self.io.now());
-            self.login.attachBooks(.{ .context = self, .book = currentBook });
+            self.shelf.init(&self.storage, self.books, self.planner, self.io.now());
+            self.login.attachBooks(.{ .context = self, .book = currentBook, .planner = self.planner });
             self.login.attachReads(.{ .context = self, .request = readsRequest, .holds = readsHolds, .busy = readsBusy });
             self.server.attachStorageJobs(self.storageJobs());
             announceReady(self.listener.socket, self.listener.path()) catch |err| {
@@ -1435,6 +1437,11 @@ fn Serving(comptime IO: type) type {
             errdefer self.storage.deinit(gpa);
             self.books = gpa.create([2]cc.industry.book.Book) catch |err| {
                 std.log.err("industry book: {t}", .{err});
+                return err;
+            };
+            self.planner = gpa.create(cc.industry.planner.Planner) catch |err| {
+                std.log.err("industry planner: {t}", .{err});
+                gpa.destroy(self.books);
                 return err;
             };
             assert(self.server.accepting and self.server.login != null);
@@ -1734,6 +1741,7 @@ fn Serving(comptime IO: type) type {
             self.server.deinit(self.gpa);
             self.storage.deinit(self.gpa);
             self.gpa.destroy(self.books);
+            self.gpa.destroy(self.planner);
             self.login.deinit(self.gpa);
             self.driver.deinit(self.gpa);
             self.table.deinit(self.gpa);

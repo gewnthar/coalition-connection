@@ -506,6 +506,10 @@ pub const industry_chain_items_max: u32 = 512;
 /// 10.
 pub const industry_chain_steps_max: u8 = 16;
 
+/// Bytes of the one planner the fill's survey and the Build page share. Reason: some 100
+/// bytes a part for 512 parts, with its tables; the planner checks its own size.
+pub const industry_planner_size_max: u32 = 64 * 1024;
+
 /// Things one search on the Build page lists. Reason: more is a list nobody reads; the
 /// page asks for more letters instead.
 pub const industry_found_max: u32 = 50;
@@ -1747,6 +1751,11 @@ pub const memory_table = [_]MemoryRow{
         .size = login_build_size_max,
     },
     .{
+        .name = "The industry chain planner",
+        .count = 1,
+        .size = industry_planner_size_max,
+    },
+    .{
         .name = "The industry book's two copies",
         .count = 2,
         .size = industry_book_size_max,
@@ -2240,6 +2249,7 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, login_inventories_max) * login_inventory_size_max +
         @as(u64, login_builds_max) * login_build_size_max +
         2 * @as(u64, industry_book_size_max) +
+        industry_planner_size_max +
         @as(u64, login_notes_max) * login_note_size_max +
         @as(u64, login_contacts_max) * login_contact_size_max +
         @as(u64, login_setups_max) * login_setup_size_max +
@@ -2254,6 +2264,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 40), rows);
+    try std.testing.expectEqual(@as(u32, 41), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }
