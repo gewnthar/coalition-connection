@@ -77,7 +77,7 @@ comptime {
     assert((esi_tag_base & queue.tag_marker) == 0 and (refresh_tag_base & queue.tag_marker) == 0);
     assert(esi_tag_base + running_max <= refresh_tag_base);
     assert(sweep_max > 0 and sweep_max < running_max);
-    assert(parts.all.len <= 8); // One bit a part in `Slot.due`.
+    assert(parts.all.len <= 16); // One bit a part in `Slot.due`.
     // An ended inventory read ends its job: nothing comes after it.
     assert(@backingInt(parts.Part.inventory) == parts.all.len - 1);
     // An ended planets read goes on to the inventory, the part after it.
@@ -128,7 +128,7 @@ const sweep_parts = [_]Part{ .online, .skillqueue, .planets };
 pub const SweepShare = struct {
     turn: Part = .online,
     /// One bit a part: its sweep wants room.
-    wanting: u8 = 0,
+    wanting: u16 = 0,
     /// Room held by each sweep's claim that is out, in `sweep_parts`' order.
     held: [sweep_parts.len]u32 = @splat(0),
 
@@ -180,9 +180,9 @@ pub const SweepShare = struct {
         return index;
     }
 
-    fn bitOf(part: Part) u8 {
+    fn bitOf(part: Part) u16 {
         assert(isSweepPart(part));
-        return @as(u8, 1) << @intCast(@backingInt(part));
+        return @as(u16, 1) << @intCast(@backingInt(part));
     }
 };
 
@@ -271,7 +271,7 @@ const Slot = struct {
     sweep: bool = false,
     sweep_part: Part = .online,
     /// Parts wanted and due, one bit per part, as planned.
-    due: u8 = 0,
+    due: u16 = 0,
     /// The part asked for or being stored.
     part: Part = .skills,
     planned: Planned = .{},
@@ -297,25 +297,25 @@ const Slot = struct {
 const Waiting = struct { character_id: u32, user_id: u64 };
 
 /// One bit for each of My characters' parts, as in `Slot.due`.
-const mine_bits: u8 = bits: {
-    var bits: u8 = 0;
-    for (parts.mine) |part| bits |= @as(u8, 1) << @backingInt(part);
+const mine_bits: u16 = bits: {
+    var bits: u16 = 0;
+    for (parts.mine) |part| bits |= @as(u16, 1) << @backingInt(part);
     break :bits bits;
 };
 
 comptime {
-    assert(mine_bits != 0 and (mine_bits & (@as(u8, 1) << @backingInt(Part.inventory))) == 0);
+    assert(mine_bits != 0 and (mine_bits & (@as(u16, 1) << @backingInt(Part.inventory))) == 0);
 }
 
 /// Whether the job in `slot` may still read one of My characters' parts: it isn't planned
 /// yet, or such a part at or after the one it is on is due. Parts go in order, so once it
 /// is on a later part the earlier ones are done.
 fn readsMine(slot: *const Slot) bool {
-    assert(@as(u16, slot.due) >> parts.all.len == 0);
+    assert(@as(u32, slot.due) >> parts.all.len == 0);
     if (slot.phase == .free) return false;
     if (slot.phase == .plan) return true;
-    const from: u3 = @intCast(@backingInt(slot.part));
-    const ahead: u8 = @as(u8, 0xff) << from;
+    const from: u4 = @intCast(@backingInt(slot.part));
+    const ahead: u16 = @as(u16, 0xffff) << from;
     const result = (slot.due & mine_bits & ahead) != 0;
     assert(!result or slot.part != .inventory);
     return result;
@@ -577,7 +577,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
         fn planned(self: *Self, index: u8, wall: i64) void {
             const slot = &self.slots[index];
             assert(slot.phase == .plan);
-            var due: u8 = 0;
+            var due: u16 = 0;
             for (parts.all) |part| {
                 const row = &slot.planned.parts[@backingInt(part)];
                 // A sweep's job reads only its part; a pilot's, all but last time in game.
@@ -586,7 +586,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 } else if (part == .online) continue;
                 const ticked = (slot.planned.ticked & (@as(u64, 1) << part.feature())) != 0;
                 if (parts.wanted(part, ticked, slot.planned.scopes) and parts.due(part, row.stored, wall)) {
-                    due |= @as(u8, 1) << @intCast(@backingInt(part));
+                    due |= @as(u16, 1) << @intCast(@backingInt(part));
                 }
             }
             slot.due = due;
@@ -634,7 +634,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             assert(!slot.submitted);
             var at: u8 = @backingInt(slot.part);
             while (at < parts.all.len) : (at += 1) {
-                if (slot.due & (@as(u8, 1) << @intCast(at)) == 0) continue;
+                if (slot.due & (@as(u16, 1) << @intCast(at)) == 0) continue;
                 const part: Part = @fromBackingInt(@intCast(at));
                 slot.part = part;
                 if (part == .planets) {

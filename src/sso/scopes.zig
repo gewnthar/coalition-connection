@@ -41,6 +41,8 @@ pub const all = [_]Scope{
     .{ .bit = 7, .name = "esi-characters.read_blueprints.v1" },
     .{ .bit = 8, .name = "esi-universe.read_structures.v1" },
     .{ .bit = 9, .name = "esi-planets.manage_planets.v1" },
+    .{ .bit = 10, .name = "esi-contracts.read_character_contracts.v1" },
+    .{ .bit = 11, .name = "esi-contracts.read_corporation_contracts.v1" },
 };
 
 /// Every known scope's bit.
@@ -51,6 +53,7 @@ pub const known: Mask = mask: {
 };
 
 comptime {
+    @setEvalBranchQuota(20_000);
     assert(all.len > 0 and all.len <= 63);
     assert(all.len <= constants.sso_scopes_max);
     for (all, 0..) |scope, index| {

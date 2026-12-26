@@ -701,7 +701,7 @@ test "login: chosen features show on every character, a grant asks for them, and
     try testing.expectEqual(@as(u32, 2), f.world.users.audits);
 
     // A form naming anything but known features, once each, is refused; another site too.
-    for ([_][]const u8{ "feature=5", "feature=1&feature=1", "x=1", "feature=", "feature=01x", "feature=1&" }) |form| {
+    for ([_][]const u8{ "feature=6", "feature=1&feature=1", "x=1", "feature=", "feature=01x", "feature=1&" }) |form| {
         try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, try featuresText(&buffer, "/characters/features", site_origin, form)));
     }
     try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, try featuresText(&buffer, "/characters/features", "Origin: https://evil.example\r\n", "")));
@@ -721,7 +721,7 @@ test "login: the features form's body is read field by field" {
     try testing.expectEqual(@as(?u64, 0), characters.featuresOfForm(""));
     try testing.expectEqual(@as(?u64, 0b10), characters.featuresOfForm("feature=1"));
     try testing.expectEqual(@as(?u64, 0b110), characters.featuresOfForm("feature=1&feature=2"));
-    for ([_][]const u8{ "feature=0", "feature=5", "feature=63", "feature=100", "feature=1&feature=1", "&", "feature=1&x=2", "Feature=1" }) |text| {
+    for ([_][]const u8{ "feature=0", "feature=6", "feature=63", "feature=100", "feature=1&feature=1", "&", "feature=1&x=2", "Feature=1" }) |text| {
         try testing.expectEqual(@as(?u64, null), characters.featuresOfForm(text));
     }
 }

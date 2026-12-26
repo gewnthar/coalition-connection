@@ -34,7 +34,7 @@ pub const Method = enum(u8) { get, post };
 /// What a route's path names: nothing, the character (`Params.subject`), a structure
 /// (`Params.structure`), read with the token of character `Params.subject`, or one of the
 /// character's colonies: its ID, then `after`, then the planet's (`Params.planet`).
-pub const Subject = enum(u8) { none, character, structure, colony };
+pub const Subject = enum(u8) { none, character, structure, colony, corporation };
 
 pub const Info = struct {
     method: Method,
@@ -79,6 +79,12 @@ pub const Route = enum(u8) {
     /// GET /characters/{character_id}/planets/{planet_id}: one colony's pins, links and
     /// routes (esi-planets.manage_planets.v1).
     colony,
+    /// GET /characters/{character_id}/contracts: what the character issued, accepted or
+    /// was made out (esi-contracts.read_character_contracts.v1). Paged.
+    character_contracts,
+    /// GET /corporations/{corporation_id}/contracts: the same for a corporation, with a
+    /// member's token (esi-contracts.read_corporation_contracts.v1). Paged.
+    corporation_contracts,
 
     pub fn info(route: Route) Info {
         return switch (route) {
@@ -99,6 +105,8 @@ pub const Route = enum(u8) {
             .industry_systems => public("/industry/systems"),
             .planets => character("/planets", false),
             .colony => .{ .method = .get, .before = "/characters/", .after = "/planets/", .subject = .colony, .token = true, .paged = false, .body = false },
+            .character_contracts => character("/contracts", true),
+            .corporation_contracts => .{ .method = .get, .before = "/corporations/", .after = "/contracts", .subject = .corporation, .token = true, .paged = true, .body = false },
         };
     }
 };
@@ -245,7 +253,7 @@ pub fn write(buffer: *[request_size_max]u8, params: Params) u32 {
     w.text(row.before);
     switch (row.subject) {
         .none => {},
-        .character, .colony => w.number(params.subject),
+        .character, .colony, .corporation => w.number(params.subject),
         .structure => w.number(params.structure),
     }
     w.text(row.after);
@@ -373,6 +381,16 @@ test "route: assets and blueprints page, and names go as item IDs in a body" {
     const too_many: [items_max + 1]u64 = @splat(1);
     try testing.expectError(error.IdsInvalid, check(.{ .route = .asset_names, .subject = 7, .items = &too_many, .token = "t" }));
     try testing.expectError(error.PageInvalid, check(.{ .route = .assets, .subject = 7, .token = "t" }));
+}
+
+test "route: contracts page, a corporation's by its ID with a member's token" {
+    try expectWrite(.{ .route = .character_contracts, .subject = 7, .page = 2, .token = "t" }, "GET /characters/7/contracts?page=2 HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    try expectWrite(.{ .route = .corporation_contracts, .subject = 98_000_001, .page = 1, .token = "t" }, "GET /corporations/98000001/contracts?page=1 HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    try testing.expectError(error.TokenMissing, check(.{ .route = .corporation_contracts, .subject = 98_000_001, .page = 1 }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .corporation_contracts, .page = 1, .token = "t" }));
+    try testing.expectError(error.PageInvalid, check(.{ .route = .character_contracts, .subject = 7, .token = "t" }));
 }
 
 test "route: a colony's path names the character, then the planet" {
