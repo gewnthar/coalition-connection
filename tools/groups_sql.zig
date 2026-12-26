@@ -32,6 +32,8 @@ const checked = .{
     .{ "inventory_rows", inventory.Rows },
     .{ "alerts_claim", watch.Claim },
     .{ "planet_alerts_claim", app.alerts.planets_watch.Claim },
+    .{ "contract_alerts_claim", app.alerts.contracts_watch.ClaimOwn },
+    .{ "corp_contract_alerts_claim", app.alerts.contracts_watch.ClaimCorp },
     .{ "planets_begin", app.esi.planets_store.Begin },
     .{ "planets_colony", app.esi.planets_store.StoreColony },
     .{ "planets_switch", app.esi.planets_store.Switch },

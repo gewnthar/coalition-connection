@@ -45,6 +45,8 @@ const plain = blk: {
     break :blk [_]Entry{
         entry("src/alerts/watch.zig Claim", "alerts.watch.Claim", app.alerts.watch.Claim),
         entry("src/alerts/planets_watch.zig Claim", "alerts.planets_watch.Claim", app.alerts.planets_watch.Claim),
+        entry("src/alerts/contracts_watch.zig ClaimOwn", "alerts.contracts_watch.ClaimOwn", app.alerts.contracts_watch.ClaimOwn),
+        entry("src/alerts/contracts_watch.zig ClaimCorp", "alerts.contracts_watch.ClaimCorp", app.alerts.contracts_watch.ClaimCorp),
         entry("src/alerts/watch.zig SetChoices", "alerts.watch.SetChoices", app.alerts.watch.SetChoices),
         entry("src/alerts/watch.zig MarkSeen", "alerts.watch.MarkSeen", app.alerts.watch.MarkSeen),
         entry("src/alerts/mail.zig Pick", "alerts.mail.Pick", app.alerts.mail.Pick),

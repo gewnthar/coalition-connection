@@ -44,6 +44,7 @@ const route = @import("route.zig");
 const contracts = @import("contracts.zig");
 const inventory_store = @import("inventory_store.zig");
 const planets_store = @import("planets_store.zig");
+const names = @import("names.zig");
 
 pub const batch_rows_max = constants.contracts_batch_rows_max;
 pub const kept_days = constants.contracts_kept_days;
@@ -238,7 +239,9 @@ pub const StoreBatch = query.Statement(
         "assignee_id = EXCLUDED.assignee_id, acceptor_id = EXCLUDED.acceptor_id, title = EXCLUDED.title, price_cents = EXCLUDED.price_cents, " ++
         "reward_cents = EXCLUDED.reward_cents, collateral_cents = EXCLUDED.collateral_cents, volume = EXCLUDED.volume, " ++
         "days_to_complete = EXCLUDED.days_to_complete, issued_at = EXCLUDED.issued_at, expires_at = EXCLUDED.expires_at, " ++
-        "accepted_at = EXCLUDED.accepted_at, completed_at = EXCLUDED.completed_at, seen_at = now()) SELECT character_id FROM cur",
+        "accepted_at = EXCLUDED.accepted_at, completed_at = EXCLUDED.completed_at, seen_at = now()), named AS (" ++
+        names.addDue("SELECT x FROM cur, unnest(string_to_array($10, ',')::int8[] || string_to_array($14, ',')::int8[]) AS x") ++
+        ") SELECT character_id FROM cur",
     &.{ .int8, .int8, .bool, .int8, .int8, .text, .text, .text, .text, .text, .text, .text, .text, .text, .text, .text, .text, .text, .text, .text, .text, .text, .text, .text },
     &.{.int8},
 );

@@ -21,6 +21,7 @@ const features = @import("../users/features.zig");
 const scopes = @import("../sso/scopes.zig");
 const parts = @import("../esi/character_parts.zig");
 const planets = @import("../esi/planets.zig");
+const contracts = @import("../esi/contracts.zig");
 
 /// A set of kinds: bit `n` is the kind numbered `n`. Bit 0 is never used.
 pub const Set = u64;
@@ -57,12 +58,96 @@ pub const all = [_]Kind{
         .scope = parts.Part.planets.scope(),
         .part = .planets,
     },
+    .{
+        .id = 3,
+        .name = "Contracts",
+        .tells = "When a contract is made out to a character, when one it issued is accepted, finished, rejected or failed, and a day before one expires or a courier contract it took is due.",
+        .feature = parts.Part.contracts.feature(),
+        .scope = parts.Part.contracts.scope(),
+        .part = .contracts,
+    },
+    .{
+        .id = 4,
+        .name = "Corporation contracts",
+        .tells = "The same for the contracts of a character's corporation.",
+        .feature = parts.Part.corp_contracts.feature(),
+        .scope = parts.Part.corp_contracts.scope(),
+        .part = .corp_contracts,
+    },
 };
 
 /// Kind 1's number, which the judging statement knows.
 pub const skill_queues: u6 = 1;
 /// Kind 2's number, which its judging statement knows (src/alerts/planets_watch.zig).
 pub const planet_extractors: u6 = 2;
+/// Kinds 3 and 4, a character's own contracts and its corporation's
+/// (src/alerts/contracts_watch.zig).
+pub const contracts_own: u6 = 3;
+pub const contracts_corp: u6 = 4;
+
+/// What happened, as stored in an alert's event: a queue or extractor ending soon or
+/// stopped (kinds 1 and 2), or what became of a contract (kinds 3 and 4).
+pub const Event = enum(u8) {
+    ending = 1,
+    stopped = 2,
+    /// A contract made out to the character or its corporation.
+    new = 3,
+    /// One it issued was accepted (a courier contract taken).
+    accepted = 4,
+    finished = 5,
+    rejected = 6,
+    failed = 7,
+    /// One still open expires within a day.
+    expiring = 8,
+    /// A courier contract it took is due within a day.
+    courier_due = 9,
+};
+
+/// Whether an alert of `kind` may say `event`, a number read back from storage.
+pub fn eventFits(kind: u6, event: i64) bool {
+    assert(kind >= 1 and kind <= all.len);
+    assert(event == event);
+    if (isContracts(kind)) return event >= @backingInt(Event.new) and event <= @backingInt(Event.courier_due);
+    return event == @backingInt(Event.ending) or event == @backingInt(Event.stopped);
+}
+
+pub fn isContracts(kind: u6) bool {
+    assert(kind >= 1);
+    assert(kind <= all.len);
+    return kind == contracts_own or kind == contracts_corp;
+}
+
+/// Whether an alert of `kind` carries words of its own from storage (the planet, or the
+/// contract), which every one of those kinds does.
+pub fn hasWords(kind: u6) bool {
+    assert(kind >= 1);
+    assert(kind <= all.len);
+    return kind == planet_extractors or isContracts(kind);
+}
+
+/// What a contract alert says before the contract's words, by event; an expiring or due
+/// one puts its time and `contract_at_end` between.
+const contract_prefixes = [_][]const u8{
+    "New contract from ",
+    "Contract accepted by ",
+    "Contract finished by ",
+    "Contract rejected by ",
+    "Contract failed, taken by ",
+    "Contract expires within a day, at ",
+    "Courier contract due within a day, at ",
+};
+pub const contract_at_end = ": ";
+
+fn contractPrefix(event: Event) []const u8 {
+    assert(@backingInt(event) >= @backingInt(Event.new));
+    const prefix = contract_prefixes[@backingInt(event) - @backingInt(Event.new)];
+    assert(prefix.len > 0);
+    return prefix;
+}
+
+comptime {
+    assert(contract_prefixes.len == @backingInt(Event.courier_due) - @backingInt(Event.new) + 1);
+}
 
 /// What a planet extractors alert says, after the planet: an extractor stops within 4
 /// hours, at a time; or one has stopped, at a time.
@@ -72,11 +157,18 @@ pub const extractor_on = " on ";
 /// Writes what an alert of `kind` says: by `stopped` its event, its time `about` if it has
 /// one, and for a planet's alert the planet's words, as they are (escape them first where
 /// that is needed). Every line fits `words_size_max`.
-pub fn writeWords(writer: *std.Io.Writer, kind: u6, stopped: bool, about: ?[]const u8, planet: []const u8) void {
-    assert(kind == skill_queues or kind == planet_extractors);
-    assert((planet.len > 0) == (kind == planet_extractors));
+pub fn writeWords(writer: *std.Io.Writer, kind: u6, event: Event, about: ?[]const u8, planet: []const u8) void {
+    assert(eventFits(kind, @backingInt(event)));
+    assert((planet.len > 0) == hasWords(kind));
     const start = writer.end;
-    if (kind == skill_queues) {
+    const stopped = event == .stopped;
+    if (isContracts(kind)) {
+        writer.writeAll(contractPrefix(event)) catch unreachable;
+        if (event == .expiring or event == .courier_due) {
+            writer.print("{s}" ++ contract_at_end, .{about orelse queue_ending_unknown}) catch unreachable;
+        }
+        writer.writeAll(planet) catch unreachable;
+    } else if (kind == skill_queues) {
         if (stopped) {
             writer.writeAll(queue_stopped) catch unreachable;
             if (about) |at| writer.print(queue_stopped_at ++ "{s}" ++ queue_stopped_at_end, .{at}) catch unreachable;
@@ -87,7 +179,7 @@ pub fn writeWords(writer: *std.Io.Writer, kind: u6, stopped: bool, about: ?[]con
     } else {
         writer.print(extractor_ending ++ "{s}" ++ extractor_on ++ "{s}", .{ about orelse queue_ending_unknown, planet }) catch unreachable;
     }
-    assert(writer.end - start <= wordsSize(@max(planet_words_size_max, @as(u32, @intCast(planet.len)))));
+    assert(writer.end - start <= wordsSize(@max(about_words_size_max, @as(u32, @intCast(planet.len)))));
 }
 
 /// Characters of a system's name a planet's words keep. Reason: EVE's longest are under
@@ -98,20 +190,42 @@ pub const planet_system_chars_max: u32 = 20;
 /// `planet_system_chars_max` characters of up to 4 bytes, a comma, and the type (32 bytes
 /// hold ", Temperate planet").
 pub const planet_words_size_max: u32 = 4 * planet_system_chars_max + 32;
-/// The longest words an alert says, with a time of up to 32 bytes and a planet's words of
-/// up to `planet` bytes.
+/// The longest words from storage an alert of any kind carries: a planet's at their
+/// longest. A contract's (a name, its title and its amount) may be longer, and are cut
+/// to fit by `cutWords`, so an email of alerts stays within `mail_text_size_max`.
+pub const about_words_size_max: u32 = planet_words_size_max;
+/// Characters of a contract's words `wordsSql` writes at most: `cutWords` then cuts them
+/// to `about_words_size_max` bytes.
+pub const contract_words_chars_max: u32 = about_words_size_max;
+
+/// The longest start of `bytes`, UTF-8 read back from storage, that fits
+/// `about_words_size_max` and ends at a character's edge.
+pub fn cutWords(bytes: []const u8) []const u8 {
+    assert(bytes.len <= 4 * contract_words_chars_max);
+    var len: usize = @min(bytes.len, about_words_size_max);
+    // Back off past at most three continuation bytes to a character's start.
+    var steps: u8 = 0;
+    while (steps < 4 and len < bytes.len and len > 0 and bytes[len] & 0xc0 == 0x80) : (steps += 1) len -= 1;
+    assert(len <= about_words_size_max);
+    assert(len == bytes.len or bytes[len] & 0xc0 != 0x80);
+    return bytes[0..len];
+}
+
+/// The longest words an alert says, with a time of up to 32 bytes and words from storage
+/// of up to `planet` bytes.
 pub fn wordsSize(planet: u32) u32 {
-    assert(planet >= planet_words_size_max);
-    assert(planet <= 2 * planet_words_size_max);
+    assert(planet >= about_words_size_max);
+    assert(planet <= 2 * about_words_size_max);
     return @intCast(@max(
+        contract_prefixes[contract_prefixes.len - 1].len + 32 + contract_at_end.len + planet,
         queue_ending.len + @max(32, queue_ending_unknown.len),
         queue_stopped.len + queue_stopped_at.len + 32 + queue_stopped_at_end.len,
         extractor_ending.len + @max(32, queue_ending_unknown.len) + extractor_on.len + planet,
         extractor_stopped.len + extractor_on.len + planet + queue_stopped_at.len + 32 + queue_stopped_at_end.len,
     ));
 }
-/// The longest words, a planet's as they are.
-pub const words_size_max: u32 = wordsSize(planet_words_size_max);
+/// The longest words, those from storage as they are.
+pub const words_size_max: u32 = wordsSize(about_words_size_max);
 
 /// What a skill queue alert says, on the notifications page and in its emails alike: the
 /// queue ends within a day, at a time; or it has stopped, ended at a time when it has one.
@@ -134,7 +248,46 @@ pub fn wordsSql(comptime a: []const u8) []const u8 {
         const result = std.fmt.comptimePrint("CASE WHEN {[a]s}.kind = {[kind]d} THEN coalesce((SELECT coalesce(left(sy.name, {[chars]d}), 'System ' || pc.system_id) || ', ' || " ++
             "{[types]s} END || ' planet' FROM character_planets cp JOIN planet_colonies pc ON pc.character_id = cp.character_id " ++
             "AND pc.read = cp.shown AND pc.planet_id = {[a]s}.about_id LEFT JOIN sde_systems sy ON sy.id = pc.system_id " ++
-            "WHERE cp.character_id = {[a]s}.character_id), 'Planet ' || {[a]s}.about_id) END", .{ .a = a, .kind = planet_extractors, .types = types, .chars = planet_system_chars_max });
+            "WHERE cp.character_id = {[a]s}.character_id), 'Planet ' || {[a]s}.about_id) " ++ contractWordsSql(a) ++ " END", .{ .a = a, .kind = planet_extractors, .types = types, .chars = planet_system_chars_max });
+        assert(result.len > a.len);
+        break :words result;
+    };
+}
+
+/// The WHEN of `wordsSql` for a contract's alert: who (for what someone did), the title or
+/// else the type, and the price (a courier contract's reward), from the contract as last
+/// read; "Contract <ID>" once it is gone, or the character left the corporation. A name
+/// not yet known is its ID.
+fn contractWordsSql(comptime a: []const u8) []const u8 {
+    return comptime words: {
+        assert(a.len > 0);
+        var types: []const u8 = "CASE ct.type";
+        for (std.enums.values(contracts.Type)) |t| {
+            const label = switch (t) {
+                .unknown => "Contract",
+                .item_exchange => "Item exchange",
+                .auction => "Auction",
+                .courier => "Courier",
+                .loan => "Loan",
+            };
+            types = types ++ std.fmt.comptimePrint(" WHEN {d} THEN '{s}'", .{ @backingInt(t), label });
+        }
+        const result = std.fmt.comptimePrint("WHEN {[a]s}.kind IN ({[own]d}, {[corp]d}) THEN left(coalesce((SELECT CASE WHEN {[a]s}.event BETWEEN {[new]d} AND {[failed]d} " ++
+            "THEN coalesce(n.name, '#' || CASE WHEN {[a]s}.event = {[new]d} THEN ct.issuer_id ELSE ct.acceptor_id END) || ': ' ELSE '' END || " ++
+            "CASE WHEN ct.title = '' THEN {[types]s} END ELSE ct.title END || ', ' || to_char(CASE WHEN ct.type = {[courier]d} THEN ct.reward_cents " ++
+            "ELSE ct.price_cents END / 100, 'FM999,999,999,999,999,990') || ' ISK' FROM contracts ct LEFT JOIN eve_names n " ++
+            "ON n.id = CASE WHEN {[a]s}.event = {[new]d} THEN ct.issuer_id ELSE ct.acceptor_id END WHERE ct.corporation = ({[a]s}.kind = {[corp]d}) " ++
+            "AND ct.owner_id = CASE WHEN {[a]s}.kind = {[own]d} THEN {[a]s}.character_id ELSE (SELECT oc.corporation_id FROM characters oc " ++
+            "WHERE oc.character_id = {[a]s}.character_id) END AND ct.contract_id = {[a]s}.about_id), 'Contract ' || {[a]s}.about_id), {[chars]d})", .{
+            .chars = contract_words_chars_max,
+            .a = a,
+            .own = contracts_own,
+            .corp = contracts_corp,
+            .new = @backingInt(Event.new),
+            .failed = @backingInt(Event.failed),
+            .types = types,
+            .courier = @backingInt(contracts.Type.courier),
+        });
         assert(result.len > a.len);
         break :words result;
     };
@@ -148,6 +301,7 @@ pub const known: Set = set: {
 };
 
 comptime {
+    @setEvalBranchQuota(10_000);
     assert(all.len > 0 and all.len <= 62);
     assert(all[skill_queues - 1].part == .skillqueue);
     assert(all[planet_extractors - 1].part == .planets);
@@ -216,8 +370,9 @@ test "kinds: the table maps numbers to features and parts, and unknown numbers a
     try testing.expectError(error.KindUnknown, setOf(-1));
     try testing.expectError(error.KindUnknown, setOf(1));
     try testing.expectEqual(@as(Set, 6), try setOf(6));
-    try testing.expectError(error.KindUnknown, setOf(8));
-    try testing.expectEqualStrings("CASE kind WHEN 1 THEN 'Skill queues' WHEN 2 THEN 'Planet extractors' ELSE 'kind ' || kind END", nameCase("kind"));
+    try testing.expectEqual(@as(Set, 30), try setOf(30));
+    try testing.expectError(error.KindUnknown, setOf(32));
+    try testing.expectEqualStrings("CASE kind WHEN 1 THEN 'Skill queues' WHEN 2 THEN 'Planet extractors' WHEN 3 THEN 'Contracts' WHEN 4 THEN 'Corporation contracts' ELSE 'kind ' || kind END", nameCase("kind"));
     const extractors = try byId(2);
     try testing.expectEqual(parts.Part.planets, extractors.part);
     try testing.expectEqual(@as(u6, 4), extractors.feature);

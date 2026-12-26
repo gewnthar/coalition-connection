@@ -59,7 +59,7 @@ pub const Read = query.Statement(std.fmt.comptimePrint(
     .{shown_max},
 ), &.{.int8}, &.{ .int2, .text, .int8, .int8, .int8, .int8, .text, .int2, .int2, .int8, .int8 });
 
-pub const Event = enum(u8) { ending = 1, stopped = 2 };
+pub const Event = kinds.Event;
 
 pub const Alert = struct {
     id: i64,
@@ -71,9 +71,10 @@ pub const Alert = struct {
     /// Unix seconds: the queue's or extractor's end; null for a queue with none.
     about: ?i64,
     made: i64,
-    /// A planet's alert: the planet's words (src/alerts/kinds.zig); empty for another kind.
-    planet_len: u8 = 0,
-    planet: [kinds.planet_words_size_max]u8 = undefined,
+    /// A planet's or a contract's alert: its words (src/alerts/kinds.zig); empty for another
+    /// kind.
+    planet_len: u16 = 0,
+    planet: [kinds.about_words_size_max]u8 = undefined,
 
     pub fn nameSlice(alert: *const Alert) []const u8 {
         assert(alert.name_len > 0 and alert.name_len <= name_size_max);
@@ -82,8 +83,8 @@ pub const Alert = struct {
     }
 
     pub fn planetSlice(alert: *const Alert) []const u8 {
-        assert(alert.planet_len <= kinds.planet_words_size_max);
-        assert((alert.planet_len > 0) == (alert.kind == kinds.planet_extractors));
+        assert(alert.planet_len <= kinds.about_words_size_max);
+        assert((alert.planet_len > 0) == kinds.hasWords(alert.kind));
         return alert.planet[0..alert.planet_len];
     }
 };
@@ -262,7 +263,7 @@ fn decodeAlert(alert: *Alert, id: i64, row: *query.Row, planet: ?[]const u8) Err
     const name = try users.decodeName(try row.field());
     const kind = try kinds.byId(std.math.cast(u64, try intOf(i16, try row.field())) orelse return error.ValueInvalid);
     const event = try intOf(i16, try row.field());
-    if (event < 1 or event > 2) return error.ValueInvalid;
+    if (!kinds.eventFits(kind.id, event)) return error.ValueInvalid;
     const about = try optionalInt(try row.field());
     const made = try intOf(i64, try row.field());
     alert.* = .{
@@ -276,11 +277,13 @@ fn decodeAlert(alert: *Alert, id: i64, row: *query.Row, planet: ?[]const u8) Err
         .made = made,
     };
     @memcpy(alert.name[0..name.len], name);
-    if ((planet != null) != (kind.id == kinds.planet_extractors)) return error.ValueInvalid;
+    if ((planet != null) != kinds.hasWords(kind.id)) return error.ValueInvalid;
     if (planet) |bytes| {
-        if (bytes.len == 0 or bytes.len > kinds.planet_words_size_max or !std.unicode.utf8ValidateSlice(bytes)) return error.ValueInvalid;
-        @memcpy(alert.planet[0..bytes.len], bytes);
-        alert.planet_len = @intCast(bytes.len);
+        if (bytes.len == 0 or bytes.len > 4 * kinds.contract_words_chars_max or !std.unicode.utf8ValidateSlice(bytes)) return error.ValueInvalid;
+        // A contract's words may run longer than a line holds: cut at a character's edge.
+        const words = kinds.cutWords(bytes);
+        @memcpy(alert.planet[0..words.len], words);
+        alert.planet_len = @intCast(words.len);
     }
     assert(alert.nameSlice().len == name.len);
 }
@@ -367,7 +370,7 @@ test "notifications: rows decode with named errors" {
     try testing.expectError(error.ValueInvalid, job.takeRow(&bad_character));
     var bad_row = testRow(&buffer, &.{ &int(i16, 4), null, &int(i64, 9), null, null, null, null, null, null, null, null });
     try testing.expectError(error.ValueInvalid, job.takeRow(&bad_row));
-    var other = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 8), &int(i64, 2), &int(i64, 0), null, &int(i16, 0), &int(i16, 0), &int(i64, 0), null });
+    var other = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 32), &int(i64, 2), &int(i64, 0), null, &int(i16, 0), &int(i16, 0), &int(i64, 0), null });
     var fresh: Job = undefined;
     fresh.init(5, .read, 0, 0, 0, 0);
     try testing.expectError(error.KindUnknown, fresh.takeRow(&other));
