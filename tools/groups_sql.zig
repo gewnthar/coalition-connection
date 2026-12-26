@@ -62,6 +62,8 @@ pub fn main() void {
         .{ "build_held", app.industry.mine.Held },
         .{ "build_skills", app.industry.mine.Skills },
         .{ "build_system", app.industry.mine.System },
+        .{ "build_owned", app.industry.mine.Owned },
+        .{ "build_stock", app.industry.mine.Stock },
     };
     inline for (checked) |pair| {
         comptime assert(std.mem.findScalar(u8, pair[1].text, '\n') == null);
