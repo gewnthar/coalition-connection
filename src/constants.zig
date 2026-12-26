@@ -497,6 +497,15 @@ pub const industry_items_max: u32 = 12_288;
 /// Groups those items fall in. Reason: the export has some 1,600 groups in all.
 pub const industry_groups_max: u32 = 2_048;
 
+/// Different items one chain (src/industry/planner.zig) may name, the product included.
+/// Reason: the longest chains in CCP's export of 2026-12-25 name 224; a chain past it is
+/// refused by name and never cut short.
+pub const industry_chain_items_max: u32 = 512;
+
+/// Steps one chain may take, from raw materials up. Reason: the longest real chains take
+/// 10.
+pub const industry_chain_steps_max: u8 = 16;
+
 /// Things one search on the Build page lists. Reason: more is a list nobody reads; the
 /// page asks for more letters instead.
 pub const industry_found_max: u32 = 50;

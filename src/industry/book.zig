@@ -268,6 +268,15 @@ pub const Book = struct {
         return null;
     }
 
+    /// The index in `recipes` of the product's recipe, if the book has one.
+    pub fn recipeIndex(book: *const Book, product: u32) ?u32 {
+        assert(book.recipe_count <= recipes_max);
+        const at = lowerBound(Recipe, book.recipes[0..book.recipe_count], product, recipeKey);
+        if (at < book.recipe_count and book.recipes[at].product == product) return at;
+        assert(at <= book.recipe_count);
+        return null;
+    }
+
     pub fn itemOf(book: *const Book, type_id: u32) ?*const Item {
         assert(book.item_count <= items_max);
         const at = lowerBound(Item, book.items[0..book.item_count], type_id, itemKey);
