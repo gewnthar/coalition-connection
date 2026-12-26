@@ -8,10 +8,10 @@
 //!   want room), claim that many due characters in one statement (the spec's: online's
 //!   `Claim`, or src/alerts/watch.zig's, which also judges) and start a sweep job reading
 //!   the spec's part for each. When a claim comes back full the next goes as soon as there
-//!   is room, not an interval later. A claimed character whose job can't start after all
-//!   (its pilot's own job took it meanwhile) waits as a failed read does. A failed claim
-//!   is tried again at the next interval. Nothing is held across a restart: a claimed row
-//!   comes due again by itself.
+//!   is room, not an interval later. A claimed character that has a job already (its
+//!   pilot's own, or another sweep's) is read as soon as that job ends; one the read jobs
+//!   refuse waits as a failed read does. A failed claim is tried again at the next
+//!   interval. Nothing is held across a restart: a claimed row comes due again by itself.
 //!
 //! Generic over the spec, the store (`Store` below on the driver, or a test's) and the read
 //! jobs (`sweepRoom`, `sweepClaiming` and `requestSweep`), so the simulator drives the same

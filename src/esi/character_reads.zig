@@ -21,10 +21,12 @@
 //!
 //!   A pilot's job reads My characters' parts. The sweeps (src/esi/online_sweep.zig's,
 //!   for last times in game and for alerts' skill queues) start jobs of their own that
-//!   read only the one part each sweep names, in the background lane: they never wait, and
-//!   at most `sweep_max` run at once, so a pilot's own page always finds room. When both
-//!   sweeps want room they take turns: the one whose turn it isn't gets none until the
-//!   other has claimed.
+//!   read only the one part each sweep names, in the background lane. At most `sweep_max`
+//!   run at once, so a pilot's own page always finds room. A claimed character that has a
+//!   job already (another sweep's, or its pilot's) is read as soon as that job ends: until
+//!   then its job waits, counted among the `sweep_max`, so no claim is ever lost to
+//!   another. When both sweeps want room they take turns: the one whose turn it isn't gets
+//!   none until the other has claimed.
 //!
 //! Generic over the store (`submit(*Store, slot: u8, Job, now: u64) error{Busy}!void`, its
 //! result handed back through `onStored`), the refresher (src/tokens/refresh.zig's
@@ -320,6 +322,9 @@ const Slot = struct {
 
 const Waiting = struct { character_id: u32, user_id: u64 };
 
+/// A sweep's job that waits: its character has a job already, or no slot was free for it.
+const SweepWaiting = struct { part: Part, character_id: u32, user_id: u64 };
+
 /// One bit for each of My characters' parts, as in `Slot.due`.
 const mine_bits: u16 = bits: {
     var bits: u16 = 0;
@@ -356,6 +361,9 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
         waiting: [waiting_max]Waiting,
         waiting_head: u16,
         waiting_len: u16,
+        /// The sweeps' jobs that wait, the oldest first.
+        sweeps_waiting: [sweep_max]SweepWaiting,
+        sweeps_waiting_len: u8,
         /// How the two sweeps share their jobs.
         sweep_share: SweepShare,
         counts: Counts,
@@ -367,6 +375,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             for (&self.slots) |*slot| slot.* = .{};
             self.waiting_head = 0;
             self.waiting_len = 0;
+            self.sweeps_waiting_len = 0;
             self.sweep_share = .{};
             self.counts = .{};
             assert(self.running() == 0);
@@ -395,23 +404,43 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             return .queued;
         }
 
-        /// Starts a sweep's job reading only `part` for `character_id` of person `user_id` in
-        /// a free slot, unless one is waiting or running for it already, `sweep_max` sweep
-        /// jobs run, or no slot is free: a sweep's job never waits.
+        /// Takes a sweep's job reading only `part` for `character_id` of person `user_id`,
+        /// unless `sweep_max` sweep jobs run or wait already. It starts at once if it can,
+        /// or else waits until its character has no other job and a slot is free.
         pub fn requestSweep(self: *Self, part: Part, character_id: u32, user_id: u64, now: u64, wall: i64) error{ Busy, CharacterIdInvalid, UserIdInvalid }!void {
             assert(self.sweeping() <= sweep_max);
             assert(isSweepPart(part));
             if (character_id == 0 or character_id > route.id_max) return error.CharacterIdInvalid;
             if (user_id == 0 or user_id > std.math.maxInt(i64)) return error.UserIdInvalid;
-            const index = self.sweepSlot(character_id) orelse {
+            if (self.sweeping() == sweep_max) {
                 self.counts.sweep_refused += 1;
                 return error.Busy;
-            };
-            self.slots[index] = .{ .phase = .plan, .character_id = character_id, .user_id = user_id, .sweep = true, .sweep_part = part };
-            self.counts.started += 1;
-            self.counts.sweep_started += 1;
-            self.advance(index, now, wall);
+            }
+            self.sweeps_waiting[self.sweeps_waiting_len] = .{ .part = part, .character_id = character_id, .user_id = user_id };
+            self.sweeps_waiting_len += 1;
+            self.startSweeps(now, wall);
             assert(self.sweeping() <= sweep_max);
+        }
+
+        /// Starts each waiting sweep job that can start now, the oldest first; the others
+        /// keep their order.
+        fn startSweeps(self: *Self, now: u64, wall: i64) void {
+            assert(self.sweeps_waiting_len <= sweep_max);
+            const waiting = self.sweeps_waiting;
+            const count = self.sweeps_waiting_len;
+            self.sweeps_waiting_len = 0;
+            for (waiting[0..count]) |next| {
+                const index = self.sweepSlot(next.character_id) orelse {
+                    self.sweeps_waiting[self.sweeps_waiting_len] = next;
+                    self.sweeps_waiting_len += 1;
+                    continue;
+                };
+                self.slots[index] = .{ .phase = .plan, .character_id = next.character_id, .user_id = next.user_id, .sweep = true, .sweep_part = next.part };
+                self.counts.started += 1;
+                self.counts.sweep_started += 1;
+                self.advance(index, now, wall);
+            }
+            assert(self.sweeps_waiting_len <= count);
         }
 
         /// A free slot for a sweep's job, or null when it may not start now.
@@ -450,15 +479,16 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             self.sweep_share.claimed(part, limit);
         }
 
-        /// Sweep jobs running.
+        /// Sweep jobs running or waiting.
         pub fn sweeping(self: *const Self) u32 {
-            var count: u32 = 0;
+            var count: u32 = self.sweeps_waiting_len;
             for (&self.slots) |*slot| count += @intFromBool(slot.phase != .free and slot.sweep);
             assert(count <= running_max);
             return count;
         }
 
-        /// Whether a job for the character is waiting or running.
+        /// Whether a job for the character is running, or a pilot's waits for it. A sweep's
+        /// that waits doesn't count: it never keeps a pilot's job out.
         pub fn holds(self: *const Self, character_id: u32) bool {
             assert(character_id > 0);
             for (&self.slots) |*slot| if (slot.phase != .free and slot.character_id == character_id) return true;
@@ -499,6 +529,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 }
                 if (slot.phase != .free and !slot.submitted) self.advance(@intCast(index), now, wall);
             }
+            self.startSweeps(now, wall);
             assert(self.running() <= running_max);
         }
 
@@ -990,6 +1021,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             for (self.counts.ended) |count| ended += count;
             assert(ended + self.running() == self.counts.started);
             assert(self.sweeping() <= sweep_max);
+            for (self.sweeps_waiting[0..self.sweeps_waiting_len]) |*next| assert(next.character_id > 0 and isSweepPart(next.part));
             assert(self.counts.sweep_started <= self.counts.started);
             assert(self.counts.started - self.counts.sweep_started + self.waiting_len + self.counts.already + self.counts.refused_full == self.counts.requested);
             for (&self.slots, 0..) |*slot, at| {
