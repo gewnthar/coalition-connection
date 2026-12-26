@@ -824,6 +824,35 @@ pub const planets_lines_max: u32 = 1_000;
 /// colonies for ten minutes, and EVE works one out again only when its pilot opens it.
 pub const planets_read_gap_s: u32 = 3_600;
 
+/// Contracts one page of ESI's contracts holds. Reason: ESI gives up to a thousand a page.
+pub const contracts_page_rows_max: u32 = 1_000;
+
+/// Pages one read of a contracts list may take. Reason: a list holds only the last 30 days
+/// and what is still in progress; five thousand contracts is far past a busy buyback
+/// corporation's, and more is a named error the notifications page tells.
+pub const contracts_pages_max: u16 = 5;
+
+/// Bytes of a contract's title kept. Reason: EVE's titles are short; this is room for
+/// one written in four-byte characters, and a longer one is cut at a character's edge.
+pub const contracts_title_size_max: u32 = 200;
+
+/// The largest ISK amount a contract may name, in whole ISK. Reason: past every wallet in
+/// EVE, and its cents still fit an int8.
+pub const contracts_isk_max: u64 = 1_000_000_000_000_000;
+
+/// Contracts stored in one statement. Reason: a contract's lists take some 300 bytes at
+/// their longest, so a hundred fit one Postgres send with room to spare.
+pub const contracts_batch_rows_max: u32 = 100;
+
+/// Seconds between two reads of a contracts list, at the soonest. Reason: ESI caches
+/// contracts for five minutes, and a 15-minute sweep keeps well inside its 600 requests
+/// in 15 minutes for each token.
+pub const contracts_read_gap_s: u32 = 900;
+
+/// Days a contract is kept after it was last seen in a list. Reason: ESI lists a contract
+/// for 30 days; ten more cover a list that couldn't be read for a while.
+pub const contracts_kept_days: u32 = 40;
+
 /// Rows one inventory page shows (src/live/inventory_page.zig). Reason: 500 rows of names
 /// at their longest fit the page's buffer and the job's copy; the page links to the next.
 pub const inventory_list_rows_max: u32 = 500;

@@ -13,6 +13,7 @@ const names = @import("names.zig");
 const inventory = @import("inventory.zig");
 const industry = @import("industry.zig");
 const planets = @import("planets.zig");
+const contracts = @import("contracts.zig");
 
 const Route = route.Route;
 
@@ -45,6 +46,8 @@ pub const entries = [_]Entry{
     .{ .route = .industry_systems, .scope = null, .fields = &industry.systems_spec_fields },
     .{ .route = .planets, .scope = planets_scope, .fields = &planets.colonies_spec_fields },
     .{ .route = .colony, .scope = planets_scope, .fields = &planets.layout_spec_fields },
+    .{ .route = .character_contracts, .scope = "esi-contracts.read_character_contracts.v1", .fields = &contracts.spec_fields },
+    .{ .route = .corporation_contracts, .scope = "esi-contracts.read_corporation_contracts.v1", .fields = &contracts.spec_fields },
 };
 
 const planets_scope = "esi-planets.manage_planets.v1";
@@ -52,8 +55,6 @@ const planets_scope = "esi-planets.manage_planets.v1";
 /// Routes the app means to read next: their whole spec text is printed. A path ending in
 /// "/" names every route below it too.
 pub const coming = [_][]const u8{
-    "/characters/{character_id}/contracts",
-    "/corporations/{corporation_id}/contracts",
     "/corporations/{corporation_id}/projects",
     "/corporations/{corporation_id}/projects/",
 };
@@ -87,6 +88,7 @@ pub fn pathOf(entry: *const Entry, buffer: *[128]u8) []const u8 {
         .character => "{character_id}",
         .structure => "{structure_id}",
         .colony => "{character_id}",
+        .corporation => "{corporation_id}",
     };
     const planet: []const u8 = if (info.subject == .colony) "{planet_id}" else "";
     const path = std.fmt.bufPrint(buffer, "{s}{s}{s}{s}", .{ info.before, id, info.after, planet }) catch unreachable;

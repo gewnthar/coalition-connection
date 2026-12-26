@@ -74,7 +74,11 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\CREATE OR REPLACE FUNCTION alert_watches_person() RETURNS trigger LANGUAGE plpgsql AS $person$
     \\{[person]s}
     \\$person$
-, .{ .kind = kind, .sync = watch.syncSql(&kinds.all), .person = watch.personSql(&kinds.all) });
+, .{ .kind = kind, .sync = watch.syncSql(migration29_kinds), .person = watch.personSql(migration29_kinds) });
+
+/// The kinds there were when migration 29 ran: its text never changes, and migration 30
+/// replaces its functions with ones that know every kind (src/alerts/contracts_watch.zig).
+const migration29_kinds = kinds.all[0..2];
 
 /// Whether each due watch's planets were read whole and shown since it was claimed (its due
 /// time less the wait): a read given up shows nothing new, so it never counts. And whether
@@ -172,5 +176,5 @@ test "planet alerts: migration 29 knows every kind, and the planet's words come 
     try testing.expect(std.mem.find(u8, words, "CASE WHEN a.kind = 2 THEN") != null);
     try testing.expect(std.mem.find(u8, words, "WHEN 5 THEN 'Plasma'") != null);
     try testing.expect(std.mem.find(u8, words, "pc.read = cp.shown AND pc.planet_id = a.about_id") != null);
-    try testing.expect(std.mem.find(u8, words, "'Planet ' || a.about_id) END") != null);
+    try testing.expect(std.mem.find(u8, words, "'Planet ' || a.about_id) WHEN a.kind IN (3, 4)") != null);
 }

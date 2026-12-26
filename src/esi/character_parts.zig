@@ -53,6 +53,13 @@ pub const Part = enum(u8) {
     wallet,
     /// Last time in game: read once a day by the sweep, never for the pilot's own page.
     online,
+    /// A character's own contracts, every page as one read (src/esi/contracts_walk.zig):
+    /// read by the contract alerts' sweep alone. Its route's esi_reads row vouches for the
+    /// whole read.
+    contracts,
+    /// The contracts of a character's corporation, with its token, as one read: read by
+    /// the corporation contract alerts' sweep alone.
+    corp_contracts,
     /// Planets: the list of colonies and each colony's layout, as one read
     /// (src/esi/planets_walk.zig). Its route is the list's, whose esi_reads row vouches for
     /// the whole read.
@@ -70,6 +77,8 @@ pub const Part = enum(u8) {
             .ship => .ship,
             .wallet => .wallet,
             .online => .online,
+            .contracts => .character_contracts,
+            .corp_contracts => .corporation_contracts,
             .planets => .planets,
             .inventory => .assets,
         };
@@ -82,6 +91,7 @@ pub const Part = enum(u8) {
             .online => 2,
             .inventory => 3,
             .planets => 4,
+            .contracts, .corp_contracts => 5,
         };
         assert(result >= 1);
         assert((result == 1) == (@backingInt(part) < 5));
@@ -98,6 +108,8 @@ pub const Part = enum(u8) {
             .wallet => comptime scopes.bitOf("esi-wallet.read_character_wallet.v1").?,
             .online => comptime scopes.bitOf("esi-location.read_online.v1").?,
             .planets => comptime scopes.bitOf("esi-planets.manage_planets.v1").?,
+            .contracts => comptime scopes.bitOf("esi-contracts.read_character_contracts.v1").?,
+            .corp_contracts => comptime scopes.bitOf("esi-contracts.read_corporation_contracts.v1").?,
             .inventory => comptime scopes.bitOf("esi-assets.read_assets.v1").? | scopes.bitOf("esi-characters.read_blueprints.v1").? |
                 scopes.bitOf("esi-universe.read_structures.v1").?,
         };
@@ -111,6 +123,9 @@ pub const Part = enum(u8) {
             .online => constants.character_online_gap_s,
             .inventory => constants.inventory_read_gap_s,
             .planets => constants.planets_read_gap_s,
+            // The sweep's round less the judge's wait, so a list is always due when its watch
+            // is, however late its last read started within the wait.
+            .contracts, .corp_contracts => constants.contracts_read_gap_s - constants.alerts_judge_wait_s,
         };
         assert(result > 0);
         assert(result >= constants.character_read_fast_gap_s);

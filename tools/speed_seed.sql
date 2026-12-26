@@ -322,3 +322,45 @@ UPDATE users SET alert_hook_lost_at = now() - interval '1 day' WHERE id % 10 = 0
 COMMIT;
 
 ANALYZE;
+
+-- Contracts for the same 3,000 characters: each one's own list of 40 contracts and its
+-- corporation's of 200, with both alert kinds watched (their watches come by the
+-- triggers), spread over the sweep's round at both steps, what each watch was told and
+-- which list it noted, and an alert for each of a tenth of the contracts.
+INSERT INTO user_features (user_id, feature)
+SELECT DISTINCT user_id, 5 FROM characters WHERE character_id BETWEEN 90001001 AND 90004000;
+UPDATE esi_tokens SET scopes = scopes | 3072 WHERE character_id BETWEEN 90001001 AND 90004000;
+UPDATE characters SET corporation_id = 98000000 + character_id % 300 WHERE character_id BETWEEN 90001001 AND 90004000;
+INSERT INTO contract_lists (corporation, owner_id, latest, shown, shown_at)
+SELECT false, 90000000 + c, 1, 1, now() - (c % 15) * interval '1 minute' FROM generate_series(1001, 4000) AS c
+UNION ALL SELECT true, 98000000 + k, 1, 1, now() - (k % 15) * interval '1 minute' FROM generate_series(0, 299) AS k;
+INSERT INTO contracts (corporation, owner_id, contract_id, read, type, status, availability, issuer_id, issuer_corporation_id,
+    for_corporation, assignee_id, acceptor_id, title, price_cents, reward_cents, collateral_cents, volume, days_to_complete,
+    issued_at, expires_at, accepted_at, seen_at)
+SELECT false, 90000000 + c, 100000000 + c * 100 + k, 1, 1 + k % 4, k % 10, k % 4, 90000000 + c, 98000000 + c % 300, false,
+    CASE WHEN k % 2 = 0 THEN 90000000 + c ELSE 0 END, CASE WHEN k % 3 = 0 THEN 2112000000 + k ELSE 0 END, 'Seed ' || k,
+    k * 100000, k * 1000, 0, k, k % 4, now() - interval '2 days', now() + (k % 30) * interval '1 day',
+    CASE WHEN k % 3 = 0 THEN now() - interval '1 day' END, now() - (k % 45) * interval '1 day'
+FROM generate_series(1001, 4000) AS c, generate_series(1, 40) AS k
+UNION ALL
+SELECT true, 98000000 + m, 200000000 + m * 1000 + k, 1, 1 + k % 4, k % 10, 2, 2112000000 + k, 98000000 + m, k % 2 = 0,
+    CASE WHEN k % 2 = 1 THEN 98000000 + m ELSE 0 END, 0, 'Corp ' || k, k * 100000, k * 1000, 0, k, k % 4,
+    now() - interval '2 days', now() + (k % 30) * interval '1 day', NULL, now() - (k % 45) * interval '1 day'
+FROM generate_series(0, 299) AS m, generate_series(1, 200) AS k;
+INSERT INTO esi_reads (route, subject, page, expires_at, read_at)
+SELECT r, 90000000 + c, 0, now() + (c % 300) * interval '1 second', now() FROM generate_series(1001, 4000) AS c, (VALUES (17), (18)) AS v(r);
+INSERT INTO alert_choices (user_id, kind)
+SELECT DISTINCT user_id, k FROM characters, (VALUES (3), (4)) AS v(k) WHERE character_id BETWEEN 90001001 AND 90004000;
+UPDATE alert_watches SET due_at = now() + (character_id % 900) * interval '1 second', step = character_id % 2, state = 0
+WHERE kind IN (3, 4);
+INSERT INTO contract_watch_lists (character_id, kind, owner_id)
+SELECT w.character_id, w.kind, CASE WHEN w.kind = 3 THEN w.character_id ELSE c.corporation_id END FROM alert_watches w
+JOIN characters c ON c.character_id = w.character_id WHERE w.kind IN (3, 4);
+INSERT INTO contract_alert_states (character_id, kind, contract_id, told)
+SELECT w.character_id, w.kind, ct.contract_id, 8 FROM alert_watches w JOIN characters c ON c.character_id = w.character_id
+JOIN contracts ct ON ct.corporation = (w.kind = 4) AND ct.owner_id = CASE WHEN w.kind = 3 THEN w.character_id ELSE c.corporation_id END
+WHERE w.kind IN (3, 4);
+INSERT INTO alerts (user_id, character_id, kind, event, about_at, about_id, made_at)
+SELECT c.user_id, ct.owner_id, 3, 3 + ct.contract_id % 7, NULL, ct.contract_id, now() - interval '2 hours'
+FROM contracts ct JOIN characters c ON c.character_id = ct.owner_id
+JOIN alert_watches w ON w.character_id = ct.owner_id AND w.kind = 3 WHERE NOT ct.corporation AND ct.contract_id % 10 = 0;

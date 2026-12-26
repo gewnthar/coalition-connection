@@ -258,6 +258,15 @@ pub const mark_due_sql = std.fmt.comptimePrint(
     .{gather_s},
 );
 
+/// `mark_due_sql` for a judge that may tell many alerts at once: each person's row is
+/// found through its key, whatever the planner guesses of `told`.
+pub const mark_due_keyed_sql = std.fmt.comptimePrint(
+    "hook_due AS (UPDATE alert_hooks h SET marks = h.marks + (SELECT count(*) FROM told t WHERE t.user_id = h.user_id AND t.posting), " ++
+        "due_at = coalesce(h.due_at, greatest(now() + interval '{d} seconds', h.not_before)) " ++
+        "WHERE h.user_id = ANY (ARRAY(SELECT DISTINCT user_id FROM told WHERE posting)))",
+    .{gather_s},
+);
+
 /// The person's alerts that are marked, under a kind still chosen for Discord, and not
 /// stale.
 const marked_where = std.fmt.comptimePrint(
@@ -476,7 +485,7 @@ pub fn decodeListed(listed: *mail.Listed, row: *query.Row, previous: i64, person
     const made = try intOf(i64, try row.field());
     const kind = try kinds.byId(std.math.cast(u64, try intOf(i16, try row.field())) orelse return error.RowInvalid);
     const event = try intOf(i16, try row.field());
-    if (event < 1 or event > 2) return error.RowInvalid;
+    if (!kinds.eventFits(kind.id, event)) return error.RowInvalid;
     if (try row.field() != null) return error.RowInvalid;
     const planet = try row.field();
     for (0..2) |_| if (try row.field() != null) return error.RowInvalid;
@@ -563,15 +572,15 @@ pub fn writeContent(out: *[content_max]u8, origin: []const u8, person: *const Pe
 
 /// One alert's line at its longest: a time, the name escaped two bytes to one, and the
 /// longest words with their time.
-const line_size_max: u32 = 16 + between.len + 2 * users.name_size_max + colon.len + kinds.wordsSize(2 * kinds.planet_words_size_max) + 1;
+const line_size_max: u32 = 16 + between.len + 2 * users.name_size_max + colon.len + kinds.wordsSize(2 * kinds.about_words_size_max) + 1;
 
 comptime {
     assert(head_size_max + line_size_max + tail_size_max <= content_max);
 }
 
 fn writeLine(out: *[line_size_max]u8, alert: *const mail.Listed, zone: ?*const tz.Zone) []const u8 {
-    comptime assert(kinds.all.len == 2);
-    assert(alert.kind == kinds.skill_queues or alert.kind == kinds.planet_extractors);
+    comptime assert(kinds.all.len == 4);
+    assert(kinds.eventFits(alert.kind, @backingInt(alert.event)));
     var writer: std.Io.Writer = .fixed(out);
     var time: [32]u8 = undefined;
     writer.print("{s}" ++ between, .{tz.minuteText(&time, zone, alert.made)}) catch unreachable;
@@ -579,11 +588,11 @@ fn writeLine(out: *[line_size_max]u8, alert: *const mail.Listed, zone: ?*const t
     writer.writeAll(colon) catch unreachable;
     // The planet's words are the static data's, escaped as a pilot's text is: they can
     // neither mention anyone nor make a link.
-    var planet: [2 * kinds.planet_words_size_max]u8 = undefined;
+    var planet: [2 * kinds.about_words_size_max]u8 = undefined;
     var escaped: std.Io.Writer = .fixed(&planet);
     writeEscaped(&escaped, alert.planetSlice());
     const about = if (alert.about) |at| tz.minuteText(&time, zone, at) else null;
-    kinds.writeWords(&writer, alert.kind, alert.event == .stopped, about, escaped.buffered());
+    kinds.writeWords(&writer, alert.kind, alert.event, about, escaped.buffered());
     writer.writeAll("\n") catch unreachable;
     assert(writer.end <= line_size_max);
     return writer.buffered();
@@ -593,7 +602,7 @@ fn writeLine(out: *[line_size_max]u8, alert: *const mail.Listed, zone: ?*const t
 /// which Discord shows as the mark itself, and a space for any control byte. At most two
 /// bytes to one; the caller sized the room.
 pub fn writeEscaped(writer: *std.Io.Writer, text: []const u8) void {
-    assert(text.len <= @max(2 * users.name_size_max, kinds.planet_words_size_max));
+    assert(text.len <= @max(2 * users.name_size_max, kinds.about_words_size_max));
     const start = writer.end;
     for (text) |byte| {
         if (byte < 0x20 or byte == 0x7f) {

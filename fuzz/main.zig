@@ -136,6 +136,9 @@
 //!   planets        lists of colonies and colonies' layouts drawn from a model, read back
 //!                  exactly; named faults give their errors, and a cut or a changed byte
 //!                  gives an error or a result inside every bound (see fuzz/planets.zig).
+//!   contracts      pages of contracts drawn from a model, read back exactly with titles cut
+//!                  and cleaned; named faults give their errors, and a cut or a changed byte
+//!                  gives an error or a result inside every bound (see fuzz/contracts.zig).
 //!   names          POST /universe/names answers drawn from a model, kept or left out by
 //!                  category and name, read back exactly; named faults give their errors,
 //!                  and a cut or a changed byte gives an error or a result inside every
@@ -193,6 +196,7 @@ const character_parts_fuzz = @import("character_parts.zig");
 const inventory_fuzz = @import("inventory.zig");
 const structure_fuzz = @import("structure.zig");
 const planets_fuzz = @import("planets.zig");
+const contracts_fuzz = @import("contracts.zig");
 const webhook_fuzz = @import("webhook.zig");
 const names_fuzz = @import("names.zig");
 const sde_fuzz = @import("sde.zig");
@@ -1274,6 +1278,7 @@ pub fn main() FuzzError!void {
     try inventory_fuzz.run(seed);
     try structure_fuzz.run(seed);
     try planets_fuzz.run(seed);
+    try contracts_fuzz.run(seed);
     try webhook_fuzz.run(seed);
     try names_fuzz.run(seed);
     try sde_fuzz.run(seed);

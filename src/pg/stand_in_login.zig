@@ -416,7 +416,9 @@ pub fn readNotes(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8
     try out.int(i16, 0);
     try out.int(i32, 8);
     try out.int(i64, user.alert_discord);
-    try out.int(i32, -1);
+    // Nor any contracts list: none was given up.
+    try out.int(i32, 8);
+    try out.int(i64, 0);
     out.finish();
     return null;
 }

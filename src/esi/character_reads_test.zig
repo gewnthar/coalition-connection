@@ -352,8 +352,7 @@ test "character reads: a sweep's job reads only last time in game, in the backgr
     try testing.expectEqual(@as(u32, reads.sweep_max), run.reads.sweepRoom(.online));
     try run.reads.requestSweep(.online, character, user, 1, wall);
     try testing.expectEqual(@as(u32, 1), run.reads.sweeping());
-    // One job a character: neither a second sweep's nor a pilot's runs beside it.
-    try testing.expectError(error.Busy, run.reads.requestSweep(.online, character, user, 1, wall));
+    // One job a character: a pilot's never runs beside it.
     try testing.expectEqual(reads.Requested.already, try run.reads.request(character, user));
     // Every part due, both features ticked: only last time in game is wanted.
     run.plan(scopes.known, true, &.{});
@@ -406,15 +405,54 @@ test "character reads: sweep jobs take at most their share, and never ahead of a
     // Every slot taken: the pilots' jobs filled the rest.
     try testing.expectEqual(@as(u32, reads.running_max), run.reads.running());
     run.check();
-    // A pilot's job that waits keeps the sweep out of a free slot.
+    // A pilot's job that waits keeps the sweep out of a free slot: its job goes after.
     var other: Run = .{};
     other.init();
     _ = try other.reads.request(character, user);
     try testing.expectEqual(@as(u32, 0), other.reads.sweepRoom(.online));
-    try testing.expectError(error.Busy, other.reads.requestSweep(.online, character + 1, user, 1, wall));
+    try other.reads.requestSweep(.online, character + 1, user, 1, wall);
+    try testing.expectEqual(@as(u32, 0), other.reads.running());
     other.reads.tick(1, wall);
-    try testing.expectEqual(@as(u32, reads.sweep_max), other.reads.sweepRoom(.online));
+    try testing.expectEqual(character, other.reads.slots[0].character_id);
+    try testing.expect(!other.reads.slots[0].sweep and other.reads.slots[1].sweep);
+    try testing.expectEqual(@as(u32, reads.sweep_max - 1), other.reads.sweepRoom(.online));
     other.check();
+}
+
+test "character reads: a second sweep's job for a character waits for the first, never lost" {
+    var run: Run = .{};
+    run.init();
+    try run.reads.requestSweep(.planets, character, user, 1, wall);
+    try run.reads.requestSweep(.contracts, character, user, 1, wall);
+    try run.reads.requestSweep(.corp_contracts, character, user, 1, wall);
+    // One runs and two wait, each holding a sweep job's place.
+    try testing.expectEqual(@as(u32, 1), run.reads.running());
+    try testing.expectEqual(@as(u32, reads.sweep_max - 3), run.reads.sweepRoom(.online));
+    // Another character's starts at once; past `sweep_max` a job is refused.
+    try run.reads.requestSweep(.online, character + 1, user, 1, wall);
+    try testing.expectEqual(@as(u32, 2), run.reads.running());
+    try testing.expectError(error.Busy, run.reads.requestSweep(.online, character + 2, user, 1, wall));
+    run.check();
+    // Nothing ticked, so each job ends after its plan, and the next one waiting starts.
+    for ([_]parts.Part{ .planets, .contracts, .corp_contracts }) |part| {
+        run.reads.tick(1, wall);
+        try testing.expectEqual(part, run.reads.slots[0].sweep_part);
+        try testing.expectEqual(character, run.reads.slots[0].character_id);
+        const job = run.store.take(0);
+        job.plan.out.* = .{ .version = 1, .ciphertext_len = 1, .stored_at_us = 5, .scopes = scopes.known, .ticked = 0 };
+        run.done(1);
+        run.check();
+    }
+    run.reads.tick(1, wall);
+    try testing.expectEqual(@as(u32, 1), run.reads.sweeping());
+    try testing.expectEqual(@as(u64, 4), run.reads.counts.sweep_started);
+    // A sweep's job that waits keeps no pilot's out: the pilot's goes first, in its place.
+    _ = try run.reads.request(character + 5, user);
+    try run.reads.requestSweep(.skillqueue, character + 5, user, 1, wall);
+    run.reads.tick(1, wall);
+    try testing.expect(!run.reads.slots[0].sweep and run.reads.slots[0].character_id == character + 5);
+    try testing.expectEqual(@as(u32, 2), run.reads.sweeping());
+    run.check();
 }
 
 test "character reads: the sweeps never claim the same slots, and take turns while both want room" {

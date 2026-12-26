@@ -35,7 +35,7 @@ test "login: the notifications page shows the kinds, and its form saves them for
     try testing.expectEqual(http_response.Status.see_other, try f.ask(1, post("/notifications/kinds", "kind=1")));
     try testing.expectEqualStrings("/notifications", f.field("Location: ").?);
     try testing.expectEqual(@as(i64, 2), f.world.users.userRow(user).?.alert_kinds);
-    f.world.users.userRow(user).?.features = 2 | 16;
+    f.world.users.userRow(user).?.features = 2 | 16 | 32;
     try testing.expectEqual(http_response.Status.ok, try f.ask(2, get("/notifications")));
     try testing.expect(std.mem.find(u8, body(&f), "value=\"1\" checked> Skill queues</label>") != null);
     try testing.expect(std.mem.find(u8, body(&f), "It needs") == null);

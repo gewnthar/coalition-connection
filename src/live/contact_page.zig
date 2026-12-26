@@ -533,7 +533,22 @@ const privacy_page = html.markup(
     \\about once a day (more often, at most once an hour, as an extractor nears its end, and every three hours while
     \\reading them fails), and kept as the planets page keeps them; with them is kept what each colony was last
     \\found to be (running, an extractor stopping within 4 hours, or stopped). An alert about a colony keeps its
-    \\planet's ID too. These go as the Skill queues' do, when you turn the kind off or untick Planets.</li>
+    \\planet's ID too. These go as the Skill queues' do, when you turn the kind off or untick Planets.
+    \\With Contracts or Corporation contracts on, while you have Contracts ticked and the character's token holds
+    \\esi-contracts.read_character_contracts.v1 or esi-contracts.read_corporation_contracts.v1 (which this site only
+    \\reads with), the character's own contracts, or its corporation's, are read in the background about every 15
+    \\minutes (a day on after EVE refuses them); a corporation's are read once with the token of one of its members
+    \\who turned the kind on, and another's when that one is refused. For each contract: its ID, type, status and
+    \\availability; who issued it, for which corporation, to whom it is made out and who accepted it; its title;
+    \\its price, reward, collateral and volume; its days to complete; when it was issued, expires, was accepted and
+    \\was completed; and when it was last seen, until 40 days after that. For each list: when it was last read
+    \\whole, why the last read was given up if it was (more than 5 pages, or a page that failed), and, as above,
+    \\when it was last read, when EVE says it may be read again, and when EVE last refused it. For each character
+    \\watched: which contracts it was told about and which list it last looked at. The names of who issued and
+    \\accepted each contract are looked up as the names below are. A character's own contracts go with the
+    \\character, its token or your tick of Contracts; a corporation's go once nobody is left who may see them: a
+    \\character of the corporation now, whose token holds the corporation scope, of someone with Contracts ticked.
+    \\An alert about a contract keeps the contract's ID too, and goes as the others do.</li>
     \\<li>When you last logged in here, noted at each login.</li>
     \\<li>The names EVE gives the skills, ship types, solar systems and stations those reads store, and the
     \\corporations and alliances of linked characters, looked up at EVE's public list of names with no token, and
@@ -834,6 +849,10 @@ test "contact page: the privacy page is whole and fits a response" {
     try testing.expect(std.mem.find(u8, page, "esi-planets.manage_planets.v1, which this site only reads with") != null);
     try testing.expect(std.mem.find(u8, page, "Links, routes, positions and extractor heads are not kept.") != null);
     try testing.expect(std.mem.find(u8, page, "With Planet extractors on") != null);
+    // Contracts (src/esi/contracts_store.zig, src/alerts/contracts_watch.zig): the scopes, what is kept, how long.
+    try testing.expect(std.mem.find(u8, page, "esi-contracts.read_corporation_contracts.v1 (which this site only\nreads with)") != null);
+    try testing.expect(std.mem.find(u8, page, "until 40 days after that") != null);
+    try testing.expect(std.mem.find(u8, page, "a corporation's go once nobody is left who may see them") != null);
     // Alerts (src/alerts/watch.zig): the choice, the background reads, and how long alerts stay.
     try testing.expect(std.mem.find(u8, page, "its skill queue is also read in the background about once a day") != null);
     try testing.expect(std.mem.find(u8, page, "deleted\nafter 30 days") != null);

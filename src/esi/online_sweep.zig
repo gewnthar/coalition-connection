@@ -8,10 +8,10 @@
 //!   want room), claim that many due characters in one statement (the spec's: online's
 //!   `Claim`, or src/alerts/watch.zig's, which also judges) and start a sweep job reading
 //!   the spec's part for each. When a claim comes back full the next goes as soon as there
-//!   is room, not an interval later. A claimed character whose job can't start after all
-//!   (its pilot's own job took it meanwhile) waits as a failed read does. A failed claim
-//!   is tried again at the next interval. Nothing is held across a restart: a claimed row
-//!   comes due again by itself.
+//!   is room, not an interval later. A claimed character that has a job already (its
+//!   pilot's own, or another sweep's) is read as soon as that job ends; one the read jobs
+//!   refuse waits as a failed read does. A failed claim is tried again at the next
+//!   interval. Nothing is held across a restart: a claimed row comes due again by itself.
 //!
 //! Generic over the spec, the store (`Store` below on the driver, or a test's) and the read
 //! jobs (`sweepRoom`, `sweepClaiming` and `requestSweep`), so the simulator drives the same
@@ -28,6 +28,7 @@ const driver = @import("../pg/driver.zig");
 const online = @import("online.zig");
 const watch = @import("../alerts/watch.zig");
 const planets_watch = @import("../alerts/planets_watch.zig");
+const contracts_watch = @import("../alerts/contracts_watch.zig");
 const Part = @import("character_parts.zig").Part;
 
 pub const claim_max = online.claim_max;
@@ -53,11 +54,15 @@ pub const online_spec: Spec = .{ .name = "online sweep", .part = .online, .job_t
 pub const alerts_spec: Spec = .{ .name = "alerts sweep", .part = .skillqueue, .job_tag = 0x0a12, .Claim = watch.Claim, .judges = true };
 /// Alerts' planet extractors (src/alerts/planets_watch.zig).
 pub const planets_spec: Spec = .{ .name = "planet alerts sweep", .part = .planets, .job_tag = 0x0a13, .Claim = planets_watch.Claim, .judges = true };
+/// Alerts' contracts, a character's own (src/alerts/contracts_watch.zig).
+pub const contracts_spec: Spec = .{ .name = "contract alerts sweep", .part = .contracts, .job_tag = 0x0a14, .Claim = contracts_watch.ClaimOwn, .judges = true };
+/// Alerts' contracts, a corporation's, each read once however many watch it.
+pub const corp_contracts_spec: Spec = .{ .name = "corporation contract alerts sweep", .part = .corp_contracts, .job_tag = 0x0a15, .Claim = contracts_watch.ClaimCorp, .judges = true };
 /// The online claim's tag, as before.
 pub const job_tag: u64 = online_spec.job_tag;
 
 comptime {
-    for (.{ online_spec, alerts_spec, planets_spec }) |spec| {
+    for (.{ online_spec, alerts_spec, planets_spec, contracts_spec, corp_contracts_spec }) |spec| {
         assert(spec.job_tag < 1 << 16);
         assert(spec.Claim.column_types.len == @as(usize, if (spec.judges) 3 else 2));
         for (.{

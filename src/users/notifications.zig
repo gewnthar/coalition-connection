@@ -27,6 +27,7 @@ const query = @import("../pg/query.zig");
 const driver = @import("../pg/driver.zig");
 const route = @import("../esi/route.zig");
 const kinds = @import("../alerts/kinds.zig");
+const contracts_store = @import("../esi/contracts_store.zig");
 const watch = @import("../alerts/watch.zig");
 const hook = @import("../alerts/hook.zig");
 
@@ -42,6 +43,18 @@ pub const Error = users.Error || account.Error || query.Error || kinds.Error || 
     QueryRefused,
 };
 
+/// How many contracts lists the person's watches read whose last read was given up for
+/// too many pages (src/esi/contracts_store.zig): their own characters', and each
+/// corporation's once, through the keys.
+const stopped_lists_sql = std.fmt.comptimePrint("((SELECT count(*) FROM characters c JOIN alert_watches w ON w.character_id = c.character_id AND w.kind = {[own]d} " ++
+    "JOIN contract_lists l ON NOT l.corporation AND l.owner_id = c.character_id WHERE c.user_id = u.id AND l.failure = {[too_many]d}) + " ++
+    "(SELECT count(DISTINCT l.owner_id) FROM characters c JOIN alert_watches w ON w.character_id = c.character_id AND w.kind = {[corp]d} " ++
+    "JOIN contract_lists l ON l.corporation AND l.owner_id = c.corporation_id WHERE c.user_id = u.id AND l.failure = {[too_many]d}))::int8", .{
+    .own = kinds.contracts_own,
+    .corp = kinds.contracts_corp,
+    .too_many = @backingInt(contracts_store.Failure.too_many),
+});
+
 /// The head row, then the alerts, newest first.
 pub const Read = query.Statement(std.fmt.comptimePrint(
     "SELECT 0::int2, u.timezone, u.alerts_seen_id, " ++
@@ -51,7 +64,7 @@ pub const Read = query.Statement(std.fmt.comptimePrint(
         "coalesce((SELECT CASE WHEN c.confirmed_version IS NULL THEN 0 WHEN NOT c.alerts THEN 1 ELSE 2 END::int2 " ++
         "FROM contact_addresses c WHERE c.user_id = u.id), 0::int2), " ++
         "(CASE WHEN EXISTS (SELECT 1 FROM alert_hooks h WHERE h.user_id = u.id) THEN 1 WHEN u.alert_hook_lost_at IS NOT NULL THEN 2 ELSE 0 END)::int2, " ++
-        "(SELECT coalesce(bit_or(1::int8 << a.kind), 0) FROM alert_choices a WHERE a.user_id = u.id AND a.discord), NULL::int8 FROM users u WHERE u.id = $1 " ++
+        "(SELECT coalesce(bit_or(1::int8 << a.kind), 0) FROM alert_choices a WHERE a.user_id = u.id AND a.discord), " ++ stopped_lists_sql ++ " FROM users u WHERE u.id = $1 " ++
         "UNION ALL (SELECT 1::int2, " ++ kinds.wordsSql("a") ++ ", a.id, NULL, NULL, a.character_id, c.name, a.kind, a.event, " ++
         "extract(epoch FROM a.about_at)::int8, extract(epoch FROM a.made_at)::int8 " ++
         "FROM alerts a JOIN characters c ON c.character_id = a.character_id WHERE a.user_id = $1 ORDER BY a.id DESC LIMIT {d}) " ++
@@ -59,7 +72,7 @@ pub const Read = query.Statement(std.fmt.comptimePrint(
     .{shown_max},
 ), &.{.int8}, &.{ .int2, .text, .int8, .int8, .int8, .int8, .text, .int2, .int2, .int8, .int8 });
 
-pub const Event = enum(u8) { ending = 1, stopped = 2 };
+pub const Event = kinds.Event;
 
 pub const Alert = struct {
     id: i64,
@@ -71,9 +84,10 @@ pub const Alert = struct {
     /// Unix seconds: the queue's or extractor's end; null for a queue with none.
     about: ?i64,
     made: i64,
-    /// A planet's alert: the planet's words (src/alerts/kinds.zig); empty for another kind.
-    planet_len: u8 = 0,
-    planet: [kinds.planet_words_size_max]u8 = undefined,
+    /// A planet's or a contract's alert: its words (src/alerts/kinds.zig); empty for another
+    /// kind.
+    planet_len: u16 = 0,
+    planet: [kinds.about_words_size_max]u8 = undefined,
 
     pub fn nameSlice(alert: *const Alert) []const u8 {
         assert(alert.name_len > 0 and alert.name_len <= name_size_max);
@@ -82,8 +96,8 @@ pub const Alert = struct {
     }
 
     pub fn planetSlice(alert: *const Alert) []const u8 {
-        assert(alert.planet_len <= kinds.planet_words_size_max);
-        assert((alert.planet_len > 0) == (alert.kind == kinds.planet_extractors));
+        assert(alert.planet_len <= kinds.about_words_size_max);
+        assert((alert.planet_len > 0) == kinds.hasWords(alert.kind));
         return alert.planet[0..alert.planet_len];
     }
 };
@@ -123,6 +137,8 @@ pub const Job = struct {
     discord: kinds.Set = 0,
     hook: Hook = .none,
     ticked: features.Set = 0,
+    /// Contracts lists whose last read was given up for more pages than a read takes.
+    lists_stopped: u16 = 0,
     alerts: [shown_max]Alert = undefined,
     count: u32 = 0,
     /// A form's statement returned its row: the choice was saved, or the mark moved.
@@ -228,7 +244,8 @@ pub const Job = struct {
                 job.hook = @fromBackingInt(@intCast(webhook));
                 job.discord = try kinds.setOf(try intOf(i64, try row.field()));
                 if (job.discord & ~job.chosen != 0) return error.ValueInvalid;
-                _ = try row.field();
+                const stopped = try intOf(i64, try row.field());
+                job.lists_stopped = std.math.cast(u16, stopped) orelse return error.ValueInvalid;
                 job.headed = true;
             },
             1 => {
@@ -262,7 +279,7 @@ fn decodeAlert(alert: *Alert, id: i64, row: *query.Row, planet: ?[]const u8) Err
     const name = try users.decodeName(try row.field());
     const kind = try kinds.byId(std.math.cast(u64, try intOf(i16, try row.field())) orelse return error.ValueInvalid);
     const event = try intOf(i16, try row.field());
-    if (event < 1 or event > 2) return error.ValueInvalid;
+    if (!kinds.eventFits(kind.id, event)) return error.ValueInvalid;
     const about = try optionalInt(try row.field());
     const made = try intOf(i64, try row.field());
     alert.* = .{
@@ -276,11 +293,13 @@ fn decodeAlert(alert: *Alert, id: i64, row: *query.Row, planet: ?[]const u8) Err
         .made = made,
     };
     @memcpy(alert.name[0..name.len], name);
-    if ((planet != null) != (kind.id == kinds.planet_extractors)) return error.ValueInvalid;
+    if ((planet != null) != kinds.hasWords(kind.id)) return error.ValueInvalid;
     if (planet) |bytes| {
-        if (bytes.len == 0 or bytes.len > kinds.planet_words_size_max or !std.unicode.utf8ValidateSlice(bytes)) return error.ValueInvalid;
-        @memcpy(alert.planet[0..bytes.len], bytes);
-        alert.planet_len = @intCast(bytes.len);
+        if (bytes.len == 0 or bytes.len > 4 * kinds.contract_words_chars_max or !std.unicode.utf8ValidateSlice(bytes)) return error.ValueInvalid;
+        // A contract's words may run longer than a line holds: cut at a character's edge.
+        const words = kinds.cutWords(bytes);
+        @memcpy(alert.planet[0..words.len], words);
+        alert.planet_len = @intCast(words.len);
     }
     assert(alert.nameSlice().len == name.len);
 }
@@ -344,9 +363,12 @@ test "notifications: rows decode with named errors" {
     try testing.expectError(error.ValueInvalid, job.takeRow(&hookless));
     var far = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 2), &int(i64, 2), &int(i64, 2), null, &int(i16, 3), &int(i16, 0), &int(i64, 0), null });
     try testing.expectError(error.ValueInvalid, job.takeRow(&far));
-    var head = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 2), &int(i64, 2), &int(i64, 2), null, &int(i16, 1), &int(i16, 1), &int(i64, 2), null });
+    var stopped = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 2), &int(i64, 2), &int(i64, 2), null, &int(i16, 1), &int(i16, 1), &int(i64, 2), &int(i64, -1) });
+    try testing.expectError(error.ValueInvalid, job.takeRow(&stopped));
+    var head = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 2), &int(i64, 2), &int(i64, 2), null, &int(i16, 1), &int(i16, 1), &int(i64, 2), &int(i64, 1) });
     try job.takeRow(&head);
     try testing.expect(job.headed);
+    try testing.expectEqual(@as(u16, 1), job.lists_stopped);
     try testing.expectEqual(@as(kinds.Set, 2), job.chosen);
     try testing.expectEqual(@as(kinds.Set, 2), job.emailed);
     try testing.expectEqual(Reach.alerts_off, job.reach);
@@ -367,7 +389,7 @@ test "notifications: rows decode with named errors" {
     try testing.expectError(error.ValueInvalid, job.takeRow(&bad_character));
     var bad_row = testRow(&buffer, &.{ &int(i16, 4), null, &int(i64, 9), null, null, null, null, null, null, null, null });
     try testing.expectError(error.ValueInvalid, job.takeRow(&bad_row));
-    var other = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 8), &int(i64, 2), &int(i64, 0), null, &int(i16, 0), &int(i16, 0), &int(i64, 0), null });
+    var other = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 32), &int(i64, 2), &int(i64, 0), null, &int(i16, 0), &int(i16, 0), &int(i64, 0), null });
     var fresh: Job = undefined;
     fresh.init(5, .read, 0, 0, 0, 0);
     try testing.expectError(error.KindUnknown, fresh.takeRow(&other));

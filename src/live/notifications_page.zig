@@ -18,6 +18,7 @@
 //!   it. Opening the page changes nothing. Character names are escaped as any other text.
 
 const std = @import("std");
+const constants = @import("../constants.zig");
 const assert = std.debug.assert;
 const html = @import("../html/root.zig");
 const tz = @import("../tz/root.zig");
@@ -56,6 +57,8 @@ const times_in = html.markup("<p>Times are in ");
 const times_end = html.markup(".</p>\n");
 const times_utc = html.markup("<p>Times are in UTC. Set a timezone on <a href=\"/account\">your account page</a> to see your own.</p>\n");
 const none = html.markup("<p>No alerts yet.</p>\n");
+const lists_stopped = html.markup("<p>Some of your characters' or their corporations' contracts run to more than " ++
+    std.fmt.comptimePrint("{d}", .{constants.contracts_pages_max}) ++ " pages at EVE, more than this site reads: no alert is told about them until there are fewer.</p>\n");
 const seen_start = html.markup("<form method=\"post\" action=\"" ++ seen_path ++ "\"><input type=\"hidden\" name=\"up_to\"");
 const seen_end = html.markup("><button type=\"submit\">Mark all as read</button></form>\n");
 const table_start = html.markup("<table>\n<thead><tr><th>When</th><th>Character</th><th>What happened</th><th></th></tr></thead>\n<tbody>\n");
@@ -139,7 +142,7 @@ const emails_note = html.markup("<p>Emails gather a few minutes of alerts, at mo
 pub const page_size_max: u32 = size: {
     var fixed: u32 = head.trusted_bytes.len + times_utc.trusted_bytes.len + seen_start.trusted_bytes.len + 40 +
         seen_end.trusted_bytes.len + table_start.trusted_bytes.len + table_end.trusted_bytes.len +
-        kinds_start.trusted_bytes.len + kinds_end.trusted_bytes.len + page_end.trusted_bytes.len + 64 +
+        kinds_start.trusted_bytes.len + kinds_end.trusted_bytes.len + page_end.trusted_bytes.len + 64 + lists_stopped.trusted_bytes.len +
         hook_head.trusted_bytes.len + hook_refused.trusted_bytes.len + @max(hook_none.trusted_bytes.len, hook_lost.trusted_bytes.len) +
         hook_set.trusted_bytes.len + hook_form.trusted_bytes.len + hook_note.trusted_bytes.len;
     for (kind_boxes[0..], kind_needs[0..], email_boxes[0..], discord_boxes[0..]) |boxes, needs, email, discord| {
@@ -182,6 +185,7 @@ fn write(buffer: []u8, job: *const Job, zone: ?*const tz.Zone, mail_on: bool, re
         try writer.text(job.timezone.slice());
         try writer.raw(times_end);
     }
+    if (job.lists_stopped > 0) try writer.raw(lists_stopped);
     const alerts = job.shown();
     if (alerts.len == 0) try writer.raw(none) else {
         // The newest shown, which the button marks up to: never one that came since.
@@ -210,13 +214,13 @@ fn writeAlert(writer: *html.Writer, alert: *const Alert, seen_id: i64, zone: ?*c
     try writer.text(alert.nameSlice());
     try writer.raw(link_end);
     try writer.raw(cell);
-    comptime assert(kinds.all.len == 2);
-    assert(alert.kind == kinds.skill_queues or alert.kind == kinds.planet_extractors);
+    comptime assert(kinds.all.len == 4);
+    assert(kinds.eventFits(alert.kind, @backingInt(alert.event)));
     // The words go in as text, escaped: a planet's carry a system's name.
     var words: [kinds.words_size_max]u8 = undefined;
     var said: std.Io.Writer = .fixed(&words);
     const about = if (alert.about) |at| mine_page.timeText(&time, zone, at) else null;
-    kinds.writeWords(&said, alert.kind, alert.event == .stopped, about, alert.planetSlice());
+    kinds.writeWords(&said, alert.kind, alert.event, about, alert.planetSlice());
     try writer.text(said.buffered());
     if (alert.id > seen_id) try writer.raw(new_mark) else try writer.raw(row_end);
 }
@@ -359,11 +363,15 @@ test "notifications page: alerts newest first, new ones marked, names escaped, t
     try testing.expect(contains(page, "value=\"1\" checked> Skill queues</label>"));
     try testing.expect(contains(page, "It needs My characters ticked on <a href=\"/characters\">"));
     // The feature ticked and nothing chosen: no note, an empty box; no alerts: none listed.
-    job.ticked = 2 | 16;
+    job.ticked = 2 | 16 | 32;
     job.chosen = 0;
     job.count = 0;
     const empty = render(&static.buffer, job, false, false);
     try testing.expect(contains(empty, "<p>No alerts yet.</p>"));
+    try testing.expect(!contains(empty, "more than this site reads"));
+    job.lists_stopped = 1;
+    try testing.expect(contains(render(&static.buffer, job, false, false), "more than 5 pages at EVE, more than this site reads"));
+    job.lists_stopped = 0;
     try testing.expect(!contains(empty, "up_to"));
     try testing.expect(contains(empty, "value=\"1\"> Skill queues</label>"));
     try testing.expect(!contains(empty, "It needs"));
@@ -462,13 +470,13 @@ test "notifications page: forms parse only what the page sends" {
     try testing.expectEqual(@as(?Choice, .{ .set = 2, .emailed = 2 }), kindsOfForm("email=1"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind=1&kind=1"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("email=1&email=1"));
-    try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind=3"));
-    try testing.expectEqual(@as(?Choice, null), kindsOfForm("email=3"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind=5"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("email=5"));
     try testing.expectEqual(@as(?Choice, .{ .set = 6, .emailed = 4 }), kindsOfForm("kind=1&email=2"));
     try testing.expectEqual(@as(?Choice, .{ .set = 2, .emailed = 2, .discord = 2 }), kindsOfForm("kind=1&email=1&discord=1"));
     try testing.expectEqual(@as(?Choice, .{ .set = 2, .discord = 2 }), kindsOfForm("discord=1"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("discord=1&discord=1"));
-    try testing.expectEqual(@as(?Choice, null), kindsOfForm("discord=3"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("discord=5"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind="));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("other=1"));
     try testing.expectEqual(@as(?i64, 42), upToOfForm("up_to=42"));

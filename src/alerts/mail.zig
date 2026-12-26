@@ -95,6 +95,16 @@ pub const mark_due_sql = std.fmt.comptimePrint(
     .{ .gather = gather_s, .gap = gap_s },
 );
 
+/// `mark_due_sql` for a judge that may tell many alerts at once: each person's row is
+/// found through its key, whatever the planner guesses of `told`.
+pub const mark_due_keyed_sql = std.fmt.comptimePrint(
+    "mail_due AS (UPDATE users u SET alert_marks = u.alert_marks + (SELECT count(*) FROM told t WHERE t.user_id = u.id AND t.mailing), " ++
+        "alert_mail_due = coalesce(u.alert_mail_due, greatest(now() + interval '{[gather]d} seconds', " ++
+        "u.alert_mailed_at + interval '{[gap]d} seconds')) " ++
+        "WHERE u.id = ANY (ARRAY(SELECT DISTINCT user_id FROM told WHERE mailing)))",
+    .{ .gather = gather_s, .gap = gap_s },
+);
+
 /// The person's alerts that are marked, under a kind still chosen by email, and not stale.
 const marked_where = std.fmt.comptimePrint(
     "a.mailing AND a.made_at >= now() - interval '{d} seconds' AND " ++ emailedSql("a.user_id", "a.kind"),
@@ -182,7 +192,7 @@ pub const Person = struct {
     address: ?contact.SealedAddress,
 };
 
-pub const Event = enum(u8) { ending = 1, stopped = 2 };
+pub const Event = kinds.Event;
 
 /// One alert `Pick` read.
 pub const Listed = struct {
@@ -195,9 +205,10 @@ pub const Listed = struct {
     /// UTC seconds: the queue's or extractor's end; null for a queue with none.
     about: ?i64,
     made: i64,
-    /// A planet's alert: the planet's words (src/alerts/kinds.zig); empty for another kind.
-    planet_len: u8 = 0,
-    planet: [kinds.planet_words_size_max]u8 = undefined,
+    /// A planet's or a contract's alert: its words (src/alerts/kinds.zig); empty for another
+    /// kind.
+    planet_len: u16 = 0,
+    planet: [kinds.about_words_size_max]u8 = undefined,
 
     pub fn nameSlice(listed: *const Listed) []const u8 {
         assert(listed.name_len > 0 and listed.name_len <= users.name_size_max);
@@ -206,8 +217,8 @@ pub const Listed = struct {
     }
 
     pub fn planetSlice(listed: *const Listed) []const u8 {
-        assert(listed.planet_len <= kinds.planet_words_size_max);
-        assert((listed.planet_len > 0) == (listed.kind == kinds.planet_extractors));
+        assert(listed.planet_len <= kinds.about_words_size_max);
+        assert((listed.planet_len > 0) == kinds.hasWords(listed.kind));
         return listed.planet[0..listed.planet_len];
     }
 };
@@ -217,13 +228,15 @@ pub const Listed = struct {
 pub fn decodePlanet(listed: *Listed, field: ?[]const u8) error{RowInvalid}!void {
     assert(listed.kind >= 1);
     listed.planet_len = 0;
-    const planet = listed.kind == kinds.planet_extractors;
+    const planet = kinds.hasWords(listed.kind);
     const bytes = field orelse return if (planet) error.RowInvalid else {};
-    if (!planet or bytes.len == 0 or bytes.len > kinds.planet_words_size_max) return error.RowInvalid;
+    if (!planet or bytes.len == 0 or bytes.len > 4 * kinds.contract_words_chars_max) return error.RowInvalid;
     if (!std.unicode.utf8ValidateSlice(bytes)) return error.RowInvalid;
-    @memcpy(listed.planet[0..bytes.len], bytes);
-    listed.planet_len = @intCast(bytes.len);
-    assert(listed.planetSlice().len == bytes.len);
+    // A contract's words may run longer than a line holds: cut at a character's edge.
+    const words = kinds.cutWords(bytes);
+    @memcpy(listed.planet[0..words.len], words);
+    listed.planet_len = @intCast(words.len);
+    assert(listed.planetSlice().len == words.len);
 }
 
 /// The first column of a `Pick` row: 0 for the head, 1 for an alert.
@@ -278,7 +291,7 @@ pub fn decodeListed(listed: *Listed, row: *query.Row, previous: i64, person: *co
     const made = try intOf(i64, try row.field());
     const kind = try kinds.byId(std.math.cast(u64, try intOf(i16, try row.field())) orelse return error.RowInvalid);
     const event = try intOf(i16, try row.field());
-    if (event < 1 or event > 2) return error.RowInvalid;
+    if (!kinds.eventFits(kind.id, event)) return error.RowInvalid;
     const planet = try row.field();
     for (0..2) |_| if (try row.field() != null) return error.RowInvalid;
     listed.* = .{
@@ -358,13 +371,13 @@ pub fn writeText(out: *[text_size_max]u8, origin: []const u8, person: *const Per
 /// One alert's line: when it was made, the character, and what happened.
 fn writeLine(writer: *std.Io.Writer, alert: *const Listed, zone: ?*const tz.Zone) void {
     // Every kind `decodeListed` lets through has its words here.
-    comptime assert(kinds.all.len == 2);
-    assert(alert.kind == kinds.skill_queues or alert.kind == kinds.planet_extractors);
+    comptime assert(kinds.all.len == 4);
+    assert(kinds.eventFits(alert.kind, @backingInt(alert.event)));
     const start = writer.end;
     var time: [32]u8 = undefined;
     writer.print("{s}" ++ text_between ++ "{s}" ++ text_colon, .{ tz.minuteText(&time, zone, alert.made), alert.nameSlice() }) catch unreachable;
     const about = if (alert.about) |at| tz.minuteText(&time, zone, at) else null;
-    kinds.writeWords(writer, alert.kind, alert.event == .stopped, about, alert.planetSlice());
+    kinds.writeWords(writer, alert.kind, alert.event, about, alert.planetSlice());
     writer.writeAll("\n") catch unreachable;
     assert(writer.end - start <= line_size_max);
 }
@@ -511,8 +524,16 @@ test "alert mail: a planet's alert names the planet, and its words are present e
     try testing.expectError(error.RowInvalid, decodePlanet(&listed[0], null));
     try testing.expectError(error.RowInvalid, decodePlanet(&listed[0], ""));
     try testing.expectError(error.RowInvalid, decodePlanet(&listed[0], "\xff"));
-    const long: [kinds.planet_words_size_max + 1]u8 = @splat('a');
-    try testing.expectError(error.RowInvalid, decodePlanet(&listed[0], &long));
+    const too_long: [4 * kinds.contract_words_chars_max + 1]u8 = @splat('a');
+    try testing.expectError(error.RowInvalid, decodePlanet(&listed[0], &too_long));
+    // A contract's words longer than a line holds are cut at a character's edge.
+    listed[0].kind = kinds.contracts_own;
+    const long = "\u{20ac}" ++ @as([kinds.about_words_size_max]u8, @splat('a'));
+    try decodePlanet(&listed[0], long);
+    try testing.expectEqual(@as(usize, kinds.about_words_size_max), listed[0].planetSlice().len);
+    const cut = @as([kinds.about_words_size_max - 1]u8, @splat('a')) ++ "\u{20ac}";
+    try decodePlanet(&listed[0], cut);
+    try testing.expectEqual(@as(usize, kinds.about_words_size_max - 1), listed[0].planetSlice().len);
     listed[0].kind = kinds.skill_queues;
     try testing.expectError(error.RowInvalid, decodePlanet(&listed[0], "Jita, Plasma planet"));
     try decodePlanet(&listed[0], null);

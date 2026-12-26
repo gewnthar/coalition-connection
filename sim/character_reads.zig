@@ -50,8 +50,9 @@
 //!   - in a calm, a read asked for every character reads every part that was wanted and
 //!     due at the calm's start, within a bound;
 //!   - in a calm, a character the sweep claimed while its last time in game was wanted
-//!     and due has it read by the calm's end (two people tick the feature as each calm
-//!     starts, since a character read once is not due again for 20 hours);
+//!     and due has it read by the calm's end, also when a pilot's job held it as the claim
+//!     came back (two people tick the feature as each calm starts, since a character read
+//!     once is not due again for 20 hours);
 //!   - the jobs' and the queue's own counts agree every tick;
 //!   - a read is switched to only when it holds every page of one version of the assets
 //!     and of the blueprints: nobody is ever shown half a set, or a mix of two; the shown
@@ -106,13 +107,19 @@ const reply_ticks_max: u32 = 3;
 const store_ticks_max: u32 = 2;
 const lost_ticks: u32 = queue.live_deadline_ns / tick_ns + 5;
 const parts_count: u32 = parts.all.len;
-const all_scopes: u16 = scopes.known;
+/// The scopes a grant here may hold: every one but the contracts lists', whose parts are
+/// never due here.
+const all_scopes: u16 = scopes.known & ~@as(u16, @intCast(parts.Part.contracts.scope() | parts.Part.corp_contracts.scope()));
 /// Last time in game's index among the parts.
 const online_part: u32 = @backingInt(parts.Part.online);
 /// Inventory's index among the parts: the last.
 const inventory_part: u32 = @backingInt(parts.Part.inventory);
 /// Planets' index among the parts: before inventory.
 const planets_part: u32 = @backingInt(parts.Part.planets);
+/// The contracts lists' indexes: read by the contract alerts' sweep alone, which
+/// sim/contract_alerts.zig drives; never due here.
+const contracts_part: u32 = @backingInt(parts.Part.contracts);
+const corp_contracts_part: u32 = @backingInt(parts.Part.corp_contracts);
 /// The planets the model's colonies are on: this plus 1, and plus 2 in an even version.
 const planet_base: u32 = 40_000_000;
 /// Colony rows one character's model keeps at most: two reads of two colonies, with room.
@@ -134,7 +141,8 @@ comptime {
     assert(calm_settle_ticks > lost_ticks + 10 * (reply_ticks_max + store_ticks_max + 2));
     assert(id_base + characters_max <= parts.id_max);
     assert(characters_max % users_max == 0);
-    assert(online_part == parts_count - 3 and planets_part == parts_count - 2 and inventory_part == parts_count - 1);
+    assert(online_part == parts_count - 5 and planets_part == parts_count - 2 and inventory_part == parts_count - 1);
+    assert(contracts_part == online_part + 1 and corp_contracts_part == online_part + 2);
     assert(scopes.known <= std.math.maxInt(u16));
     assert(calm_check_ticks < calm_online_ticks);
 }
@@ -168,6 +176,8 @@ pub const Counts = struct {
     online_unticks: u64 = 0,
     claims: u64 = 0,
     claimed: u64 = 0,
+    /// Of those, characters a pilot's job held as the claim came back.
+    claimed_held: u64 = 0,
     online_stored: u64 = 0,
     online_checked: u64 = 0,
     inventory_switched: u64 = 0,
@@ -334,7 +344,7 @@ fn docks(id: u32, structure: u64) bool {
 }
 
 /// What a job's plan found, kept by slot for the checks.
-const Snapshot = struct { character: u32 = 0, due: u8 = 0, live: bool = false };
+const Snapshot = struct { character: u32 = 0, due: u16 = 0, live: bool = false };
 
 /// Who started a character's job: a pilot's request or the sweep.
 const Kind = enum(u8) { pilot, sweep };
@@ -456,15 +466,14 @@ const World = struct {
     ticked_planets: [users_max]bool,
     /// Each character's character_online row: when it is due, or null with none.
     due_at: [characters_max]?i64,
-    /// Who started each character's job, and whether its last time in game was wanted and
-    /// due when the sweep claimed it in a calm.
-    kind: [characters_max]Kind,
+    /// Whether each character's last time in game was wanted and due when the sweep claimed
+    /// it in a calm, and when that was.
     claim_due: [characters_max]bool,
     claimed_at: [characters_max]?i64,
     /// Each character's last plan: one job a character runs at a time.
     snapshots: [characters_max]Snapshot,
     /// What was wanted and due for each character at a calm's start.
-    calm_due: [characters_max]u8,
+    calm_due: [characters_max]u16,
     calm_start: u32,
     calm_checked: bool,
     broken: bool,
@@ -541,16 +550,17 @@ const World = struct {
 
     /// Parts wanted and due at `wall` for a job of `kind`, by the rules, worked out here
     /// on their own.
-    fn wantedDue(w: *const World, index: u32, at: i64, kind: Kind) u8 {
+    fn wantedDue(w: *const World, index: u32, at: i64, kind: Kind) u16 {
         const c = &w.characters[index];
         if (!c.linked or !c.token) return 0;
-        var due: u8 = 0;
+        var due: u16 = 0;
         for (0..parts_count) |p| {
+            if (p == contracts_part or p == corp_contracts_part) continue;
             if ((p == online_part) != (kind == .sweep) or !w.tickedFor(index, p)) continue;
             if (!grants(c.scopes, p)) continue;
             const gap: i64 = if (p == inventory_part or p == planets_part) 3_600 else if (p == online_part) 72_000 else if (p == 2 or p == 3) 60 else 300;
             const ok = if (c.rows[p]) |row| !row.refused and at >= row.expires_at and at >= row.read_at + gap else true;
-            if (ok) due |= @as(u8, 1) << @intCast(p);
+            if (ok) due |= @as(u16, 1) << @intCast(p);
         }
         return due;
     }
@@ -564,7 +574,7 @@ const World = struct {
         const index = id - id_base;
         const snapshot = w.snapshots[index];
         if (!snapshot.live) return w.fail("{d} asked with no plan", .{id});
-        if (snapshot.due & (@as(u8, 1) << @intCast(part)) == 0) w.fail("{d} part {d} asked, not wanted and due at plan", .{ id, part });
+        if (snapshot.due & (@as(u16, 1) << @intCast(part)) == 0) w.fail("{d} part {d} asked, not wanted and due at plan", .{ id, part });
         var expected: [32]u8 = undefined;
         const token = std.fmt.bufPrint(&expected, "Bearer tok{d}\r\n", .{id}) catch unreachable;
         if (std.mem.find(u8, bytes, token) == null) w.fail("{d} asked without its own token", .{id});
@@ -581,7 +591,7 @@ const World = struct {
         assert(structure > structure_base);
         w.counts.structures_asked += 1;
         if (!w.snapshots[index].live) return w.fail("{d} asked about a structure with no plan", .{id});
-        if (w.snapshots[index].due & (@as(u8, 1) << @intCast(inventory_part)) == 0) w.fail("{d} asked about a structure without an inventory read", .{id});
+        if (w.snapshots[index].due & (@as(u16, 1) << @intCast(inventory_part)) == 0) w.fail("{d} asked about a structure without an inventory read", .{id});
         const c = &w.characters[index];
         if (std.mem.findScalar(u64, c.wanted[0..c.wanted_len], structure) == null) w.fail("{d} asked about structure {d}, not wanted", .{ id, structure });
         w.fold(structure *% 7 +% id);
@@ -939,6 +949,11 @@ fn apply(w: *World, job: reads.Job) u32 {
         },
         .inventory => |inventory_step| return applyInventory(w, inventory_step),
         .planets => |planets_step| return applyPlanets(w, planets_step),
+        // No contracts part is ever due here: a job that asks to store one is a fault.
+        .contracts => {
+            w.fail("a contracts store with no contracts part due", .{});
+            return 0;
+        },
     }
 }
 
@@ -1209,7 +1224,8 @@ fn finishJobs(wl: *Workload) void {
         }
         if (job == .plan) {
             const at = job.plan.character_id - id_base;
-            w.snapshots[at] = .{ .character = at, .due = w.wantedDue(at, w.wall(), w.kind[at]), .live = true };
+            const kind: Kind = if (wl.jobs.slots[index].sweep) .sweep else .pilot;
+            w.snapshots[at] = .{ .character = at, .due = w.wantedDue(at, w.wall(), kind), .live = true };
         }
         const rows = apply(w, job);
         switch (job) {
@@ -1272,7 +1288,9 @@ fn worldEvents(wl: *Workload) void {
         },
         else => {},
     }
-    c.version[w.draw(parts_count)] += @intFromBool(w.chance(20));
+    // Only the parts read here change: the contracts lists are skipped.
+    const drawn = w.draw(parts_count - 2);
+    c.version[if (drawn >= contracts_part) drawn + 2 else drawn] += @intFromBool(w.chance(20));
     c.blueprint_version += @intFromBool(w.chance(3));
     w.fold(index);
 }
@@ -1328,8 +1346,8 @@ fn claim(w: *World, out: *[esi.online_sweep.claim_max]esi.online.Claimed, limit:
     return rows;
 }
 
-/// Ends the claim when it is ready: its rows, or a failure in a storm; then marks each
-/// claimed character's job the sweep's.
+/// Ends the claim when it is ready: its rows, or a failure in a storm; then notes each
+/// character claimed.
 fn finishClaim(wl: *Workload) void {
     const w = &wl.world;
     const out = wl.online_store.out orelse return;
@@ -1345,9 +1363,8 @@ fn finishClaim(wl: *Workload) void {
     w.counts.claimed += rows;
     for (out[0..rows]) |claimed| {
         const index = claimed.character_id - id_base;
-        // A pilot's job holding it keeps it: the sweep's request is refused.
-        if (wl.jobs.holds(claimed.character_id)) continue;
-        w.kind[index] = .sweep;
+        // One a pilot's job holds is read too, once that job ends.
+        w.counts.claimed_held += @intFromBool(wl.jobs.holds(claimed.character_id));
         w.claim_due[index] = w.phase == .calm and w.wantedDue(index, w.wall(), .sweep) != 0;
         w.claimed_at[index] = w.wall();
     }
@@ -1362,14 +1379,10 @@ fn requestReads(wl: *Workload, every: bool) void {
         const index: u32 = if (every) @intCast(i) else w.draw(characters_max);
         if (!w.characters[index].linked) continue;
         w.counts.requests += 1;
-        const requested = wl.jobs.request(id_base + index, World.userOf(index)) catch {
+        _ = wl.jobs.request(id_base + index, World.userOf(index)) catch {
             w.counts.queue_full += 1;
             continue;
         };
-        if (requested == .queued) {
-            w.kind[index] = .pilot;
-            w.claim_due[index] = false;
-        }
     }
 }
 
@@ -1396,7 +1409,7 @@ fn checkCalm(w: *World) void {
     for (&w.characters, 0..) |*c, index| {
         if (c.revoked) continue;
         for (0..parts_count) |p| {
-            if (w.calm_due[index] & (@as(u8, 1) << @intCast(p)) == 0) continue;
+            if (w.calm_due[index] & (@as(u16, 1) << @intCast(p)) == 0) continue;
             const row = c.rows[p] orelse {
                 w.fail("{d} part {d}: due at the calm's start, never read", .{ id_base + index, p });
                 continue;
@@ -1470,7 +1483,6 @@ fn runOnce(seed: u64, wl: *Workload) Error!Counts {
     for (&w.ticked_inventory, 0..) |*ticked, user| ticked.* = user % 3 != 1;
     for (&w.ticked_planets, 0..) |*ticked, user| ticked.* = user % 3 != 2;
     w.due_at = @splat(null);
-    w.kind = @splat(.pilot);
     w.claim_due = @splat(false);
     w.claimed_at = @splat(null);
     for (0..users_max) |user| if (user % 3 != 0) tickOnline(w, @intCast(user));
@@ -1481,6 +1493,7 @@ fn runOnce(seed: u64, wl: *Workload) Error!Counts {
     if (c.calms_checked == 0 or c.answered_304 == 0 or c.answered_403 == 0 or c.guard_stopped == 0) return error.InvariantBroken;
     if (c.refresh_refused == 0 or c.partial_grants == 0 or c.restarts == 0) return error.InvariantBroken;
     if (c.online_stored == 0 or c.online_unticks == 0 or c.online_checked == 0 or c.claims == 0) return error.InvariantBroken;
+    if (c.claimed_held == 0) return error.InvariantBroken;
     if (c.inventory_switched == 0 or c.inventory_stopped == 0 or c.inventory_names == 0 or c.inventory_unticks == 0) return error.InvariantBroken;
     if (c.planets_switched == 0 or c.planets_stopped == 0 or c.planets_gone == 0 or c.planets_unticks == 0) return error.InvariantBroken;
     return c;
