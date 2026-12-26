@@ -650,7 +650,7 @@ fn wideBook(book: *Book, made: u32, raw: u32) !void {
     var buffer: [32 * 22]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
     for (0..made) |n| try w.print("{s}{d}:1", .{ if (n == 0) "" else ",", 2 + n });
-    for (0..raw) |n| try w.print(",{d}:1", .{ 900_000 + n });
+    for (0..raw) |n| try w.print(",{d}:1", .{900_000 + n});
     _ = try book.addRecipe(&.{ .product = 1, .source = 1, .activity = .manufacturing, .per_run = 1, .time = 1, .inputs = w.buffered(), .skills = "" });
     for (0..made) |n| {
         const product: u32 = @intCast(2 + n);
