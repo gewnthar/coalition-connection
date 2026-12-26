@@ -52,7 +52,7 @@ pub const Read = query.Statement(std.fmt.comptimePrint(
         "FROM contact_addresses c WHERE c.user_id = u.id), 0::int2), " ++
         "(CASE WHEN EXISTS (SELECT 1 FROM alert_hooks h WHERE h.user_id = u.id) THEN 1 WHEN u.alert_hook_lost_at IS NOT NULL THEN 2 ELSE 0 END)::int2, " ++
         "(SELECT coalesce(bit_or(1::int8 << a.kind), 0) FROM alert_choices a WHERE a.user_id = u.id AND a.discord), NULL::int8 FROM users u WHERE u.id = $1 " ++
-        "UNION ALL (SELECT 1::int2, NULL, a.id, NULL, NULL, a.character_id, c.name, a.kind, a.event, " ++
+        "UNION ALL (SELECT 1::int2, " ++ kinds.wordsSql("a") ++ ", a.id, NULL, NULL, a.character_id, c.name, a.kind, a.event, " ++
         "extract(epoch FROM a.about_at)::int8, extract(epoch FROM a.made_at)::int8 " ++
         "FROM alerts a JOIN characters c ON c.character_id = a.character_id WHERE a.user_id = $1 ORDER BY a.id DESC LIMIT {d}) " ++
         "ORDER BY 1, 3 DESC",
@@ -68,14 +68,23 @@ pub const Alert = struct {
     name: [name_size_max]u8,
     kind: u6,
     event: Event,
-    /// Unix seconds: the queue's end; null for a queue with none.
+    /// Unix seconds: the queue's or extractor's end; null for a queue with none.
     about: ?i64,
     made: i64,
+    /// A planet's alert: the planet's words (src/alerts/kinds.zig); empty for another kind.
+    planet_len: u8 = 0,
+    planet: [kinds.planet_words_size_max]u8 = undefined,
 
     pub fn nameSlice(alert: *const Alert) []const u8 {
         assert(alert.name_len > 0 and alert.name_len <= name_size_max);
         assert(alert.id > 0);
         return alert.name[0..alert.name_len];
+    }
+
+    pub fn planetSlice(alert: *const Alert) []const u8 {
+        assert(alert.planet_len <= kinds.planet_words_size_max);
+        assert((alert.planet_len > 0) == (alert.kind == kinds.planet_extractors));
+        return alert.planet[0..alert.planet_len];
     }
 };
 
@@ -223,11 +232,12 @@ pub const Job = struct {
                 job.headed = true;
             },
             1 => {
-                if (timezone != null or id < 1) return error.ValueInvalid;
+                // An alert's row has no timezone: that column holds a planet's words.
+                if (id < 1) return error.ValueInvalid;
                 if (job.count == shown_max) return error.RowsTooMany;
                 _ = try row.field();
                 _ = try row.field();
-                try decodeAlert(&job.alerts[job.count], id, row);
+                try decodeAlert(&job.alerts[job.count], id, row, timezone);
                 job.count += 1;
             },
             else => return error.ValueInvalid,
@@ -243,8 +253,9 @@ pub const Job = struct {
     }
 };
 
-/// An alert's columns after its ID: character, name, kind, event, about, made.
-fn decodeAlert(alert: *Alert, id: i64, row: *query.Row) Error!void {
+/// An alert's columns after its ID: character, name, kind, event, about, made; and the
+/// planet's words read before them, present exactly for a planet's alert.
+fn decodeAlert(alert: *Alert, id: i64, row: *query.Row, planet: ?[]const u8) Error!void {
     assert(id > 0);
     const character = try intOf(i64, try row.field());
     if (character < 1 or character > route.id_max) return error.ValueInvalid;
@@ -265,6 +276,12 @@ fn decodeAlert(alert: *Alert, id: i64, row: *query.Row) Error!void {
         .made = made,
     };
     @memcpy(alert.name[0..name.len], name);
+    if ((planet != null) != (kind.id == kinds.planet_extractors)) return error.ValueInvalid;
+    if (planet) |bytes| {
+        if (bytes.len == 0 or bytes.len > kinds.planet_words_size_max or !std.unicode.utf8ValidateSlice(bytes)) return error.ValueInvalid;
+        @memcpy(alert.planet[0..bytes.len], bytes);
+        alert.planet_len = @intCast(bytes.len);
+    }
     assert(alert.nameSlice().len == name.len);
 }
 
@@ -288,7 +305,7 @@ test "notifications: the read filters on the person and shows the newest first, 
     try testing.expect(std.mem.find(u8, Read.text, "WHERE a.user_id = u.id") != null);
     try testing.expect(std.mem.find(u8, Read.text, "WHERE a.user_id = u.id AND a.email)") != null);
     // A bare 1 is int4 to Postgres, which would widen the UNION's first column past int2.
-    try testing.expect(std.mem.find(u8, Read.text, "UNION ALL (SELECT 1::int2, NULL, a.id") != null);
+    try testing.expect(std.mem.find(u8, Read.text, "UNION ALL (SELECT 1::int2, CASE WHEN a.kind = 2 THEN") != null);
     try testing.expect(std.mem.find(u8, Read.text, "WHEN NOT c.alerts THEN 1 ELSE 2 END::int2") != null);
     try testing.expect(std.mem.find(u8, Read.text, "WHEN u.alert_hook_lost_at IS NOT NULL THEN 2 ELSE 0 END)::int2") != null);
     try testing.expect(std.mem.find(u8, Read.text, "WHERE a.user_id = u.id AND a.discord)") != null);

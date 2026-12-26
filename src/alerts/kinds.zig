@@ -20,6 +20,7 @@ const assert = std.debug.assert;
 const features = @import("../users/features.zig");
 const scopes = @import("../sso/scopes.zig");
 const parts = @import("../esi/character_parts.zig");
+const planets = @import("../esi/planets.zig");
 
 /// A set of kinds: bit `n` is the kind numbered `n`. Bit 0 is never used.
 pub const Set = u64;
@@ -48,10 +49,68 @@ pub const all = [_]Kind{
         .scope = parts.Part.skillqueue.scope(),
         .part = .skillqueue,
     },
+    .{
+        .id = 2,
+        .name = "Planet extractors",
+        .tells = "When a colony's extractor stops within 4 hours, and when one has stopped.",
+        .feature = parts.Part.planets.feature(),
+        .scope = parts.Part.planets.scope(),
+        .part = .planets,
+    },
 };
 
 /// Kind 1's number, which the judging statement knows.
 pub const skill_queues: u6 = 1;
+/// Kind 2's number, which its judging statement knows (src/alerts/planets_watch.zig).
+pub const planet_extractors: u6 = 2;
+
+/// What a planet extractors alert says, after the planet: an extractor stops within 4
+/// hours, at a time; or one has stopped, at a time.
+pub const extractor_ending = "An extractor stops within 4 hours, at ";
+pub const extractor_stopped = "An extractor has stopped";
+pub const extractor_on = " on ";
+/// Writes what an alert of `kind` says: by `stopped` its event, its time `about` if it has
+/// one, and for a planet's alert the planet's words, as they are (escape them first where
+/// that is needed). Every line fits `words_size_max`.
+pub fn writeWords(writer: *std.Io.Writer, kind: u6, stopped: bool, about: ?[]const u8, planet: []const u8) void {
+    assert(kind == skill_queues or kind == planet_extractors);
+    assert((planet.len > 0) == (kind == planet_extractors));
+    const start = writer.end;
+    if (kind == skill_queues) {
+        if (stopped) {
+            writer.writeAll(queue_stopped) catch unreachable;
+            if (about) |at| writer.print(queue_stopped_at ++ "{s}" ++ queue_stopped_at_end, .{at}) catch unreachable;
+        } else writer.print(queue_ending ++ "{s}", .{about orelse queue_ending_unknown}) catch unreachable;
+    } else if (stopped) {
+        writer.print(extractor_stopped ++ extractor_on ++ "{s}", .{planet}) catch unreachable;
+        if (about) |at| writer.print(queue_stopped_at ++ "{s}" ++ queue_stopped_at_end, .{at}) catch unreachable;
+    } else {
+        writer.print(extractor_ending ++ "{s}" ++ extractor_on ++ "{s}", .{ about orelse queue_ending_unknown, planet }) catch unreachable;
+    }
+    assert(writer.end - start <= wordsSize(@max(planet_words_size_max, @as(u32, @intCast(planet.len)))));
+}
+
+/// Characters of a system's name a planet's words keep. Reason: EVE's longest are under
+/// 20; a longer one is cut, so the words stay within `planet_words_size_max` and an
+/// email of alerts within `mail_text_size_max`.
+pub const planet_system_chars_max: u32 = 20;
+/// The longest planet's words (`wordsSql` writes them): a system's name of up to 32
+/// characters of up to 4 bytes, a comma, and the type.
+pub const planet_words_size_max: u32 = 4 * planet_system_chars_max + 32;
+/// The longest words an alert says, with a time of up to 32 bytes and a planet's words of
+/// up to `planet` bytes.
+pub fn wordsSize(planet: u32) u32 {
+    assert(planet >= planet_words_size_max);
+    assert(planet <= 2 * planet_words_size_max);
+    return @intCast(@max(
+        queue_ending.len + @max(32, queue_ending_unknown.len),
+        queue_stopped.len + queue_stopped_at.len + 32 + queue_stopped_at_end.len,
+        extractor_ending.len + @max(32, queue_ending_unknown.len) + extractor_on.len + planet,
+        extractor_stopped.len + extractor_on.len + planet + queue_stopped_at.len + 32 + queue_stopped_at_end.len,
+    ));
+}
+/// The longest words, a planet's as they are.
+pub const words_size_max: u32 = wordsSize(planet_words_size_max);
 
 /// What a skill queue alert says, on the notifications page and in its emails alike: the
 /// queue ends within a day, at a time; or it has stopped, ended at a time when it has one.
@@ -60,6 +119,25 @@ pub const queue_ending_unknown = "an unknown time";
 pub const queue_stopped = "Skill queue has stopped";
 pub const queue_stopped_at = " (it ended ";
 pub const queue_stopped_at_end = ")";
+
+/// SQL for a planet's words, from alert `a` (columns kind, character_id, about_id): its
+/// system's name (or ID) and type, from the character's shown read; "Planet <ID>" once the
+/// colony is gone; NULL for an alert of another kind.
+pub fn wordsSql(comptime a: []const u8) []const u8 {
+    return comptime words: {
+        assert(a.len > 0);
+        var types: []const u8 = "CASE pc.planet_type";
+        for (std.enums.values(planets.PlanetType)) |planet| {
+            types = types ++ std.fmt.comptimePrint(" WHEN {d} THEN '{s}'", .{ @backingInt(planet), planet.label() });
+        }
+        const result = std.fmt.comptimePrint("CASE WHEN {[a]s}.kind = {[kind]d} THEN coalesce((SELECT coalesce(left(sy.name, {[chars]d}), 'System ' || pc.system_id) || ', ' || " ++
+            "{[types]s} END || ' planet' FROM character_planets cp JOIN planet_colonies pc ON pc.character_id = cp.character_id " ++
+            "AND pc.read = cp.shown AND pc.planet_id = {[a]s}.about_id LEFT JOIN sde_systems sy ON sy.id = pc.system_id " ++
+            "WHERE cp.character_id = {[a]s}.character_id), 'Planet ' || {[a]s}.about_id) END", .{ .a = a, .kind = planet_extractors, .types = types, .chars = planet_system_chars_max });
+        assert(result.len > a.len);
+        break :words result;
+    };
+}
 
 /// Every kind's bit.
 pub const known: Set = set: {
@@ -71,6 +149,7 @@ pub const known: Set = set: {
 comptime {
     assert(all.len > 0 and all.len <= 62);
     assert(all[skill_queues - 1].part == .skillqueue);
+    assert(all[planet_extractors - 1].part == .planets);
     for (all, 0..) |kind, index| {
         // Numbered from 1 with no gaps, never 63: every set is a positive int8.
         assert(kind.id == index + 1 and kind.id <= 62);
@@ -135,6 +214,10 @@ test "kinds: the table maps numbers to features and parts, and unknown numbers a
     try testing.expectEqual(@as(Set, 0), try setOf(0));
     try testing.expectError(error.KindUnknown, setOf(-1));
     try testing.expectError(error.KindUnknown, setOf(1));
-    try testing.expectError(error.KindUnknown, setOf(4));
-    try testing.expectEqualStrings("CASE kind WHEN 1 THEN 'Skill queues' ELSE 'kind ' || kind END", nameCase("kind"));
+    try testing.expectEqual(@as(Set, 6), try setOf(6));
+    try testing.expectError(error.KindUnknown, setOf(8));
+    try testing.expectEqualStrings("CASE kind WHEN 1 THEN 'Skill queues' WHEN 2 THEN 'Planet extractors' ELSE 'kind ' || kind END", nameCase("kind"));
+    const extractors = try byId(2);
+    try testing.expectEqual(parts.Part.planets, extractors.part);
+    try testing.expectEqual(@as(u6, 4), extractors.feature);
 }

@@ -237,10 +237,10 @@ pub const login_inventory_size_max: u32 = 704 * 1024;
 /// statement and the writing of its answer; one past them is answered 503.
 pub const login_notes_max: u32 = 4;
 
-/// The login routes' copy of one notifications page job: 200 alerts with every name at its
-/// longest. Reason: they come to under 24 KiB; src/live/login_notifications.zig checks it at
+/// The login routes' copy of one notifications page job: 200 alerts with every name and
+/// planet's words at their longest. Reason: they come to under 72 KiB; src/live/login_notifications.zig checks it at
 /// compile time.
-pub const login_note_size_max: u32 = 24 * 1024;
+pub const login_note_size_max: u32 = 72 * 1024;
 
 /// Account settings jobs the login routes hold at once (src/live/login.zig): one per account
 /// page being read from Postgres or account form being saved. Reason: like the choices, a

@@ -289,6 +289,20 @@ INSERT INTO alerts (user_id, character_id, kind, event, about_at, made_at)
 SELECT c.user_id, w.character_id, 1, 1 + n % 2, now() - n * interval '1 day', now() - n * interval '2 days'
 FROM alert_watches w JOIN characters c ON c.character_id = w.character_id, generate_series(1, 10) AS n;
 UPDATE users SET alerts_seen_id = id * 10 WHERE id % 3 = 0;
+-- Planet extractor alerts for the people with colonies (their watches come by the
+-- triggers), spread over a day at both steps, each colony's state, and an alert for each
+-- of a third of their colonies.
+INSERT INTO alert_choices (user_id, kind)
+SELECT DISTINCT user_id, 2 FROM characters WHERE character_id BETWEEN 90001001 AND 90004000;
+UPDATE alert_watches SET due_at = now() + (character_id % 86400) * interval '1 second', step = character_id % 2, state = character_id % 3
+WHERE kind = 2;
+INSERT INTO planet_alert_states (character_id, planet_id, state)
+SELECT w.character_id, pc.planet_id, pc.planet_id % 3 FROM alert_watches w
+JOIN planet_colonies pc ON pc.character_id = w.character_id AND pc.read = 1 WHERE w.kind = 2;
+INSERT INTO alerts (user_id, character_id, kind, event, about_at, about_id, made_at)
+SELECT c.user_id, pc.character_id, 2, 1 + pc.planet_id % 2, now() - interval '1 hour', pc.planet_id, now() - interval '2 hours'
+FROM planet_colonies pc JOIN characters c ON c.character_id = pc.character_id
+JOIN alert_watches w ON w.character_id = pc.character_id AND w.kind = 2 WHERE pc.planet_id % 3 = 0;
 -- Alerts by email for half of them, one alert in fifty marked, and a turn to come for one
 -- person in six, spread over an hour.
 UPDATE alert_choices SET email = true WHERE user_id % 2 = 0;

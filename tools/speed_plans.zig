@@ -44,6 +44,7 @@ const plain = blk: {
     const m = app.mail.queue;
     break :blk [_]Entry{
         entry("src/alerts/watch.zig Claim", "alerts.watch.Claim", app.alerts.watch.Claim),
+        entry("src/alerts/planets_watch.zig Claim", "alerts.planets_watch.Claim", app.alerts.planets_watch.Claim),
         entry("src/alerts/watch.zig SetChoices", "alerts.watch.SetChoices", app.alerts.watch.SetChoices),
         entry("src/alerts/watch.zig MarkSeen", "alerts.watch.MarkSeen", app.alerts.watch.MarkSeen),
         entry("src/alerts/mail.zig Pick", "alerts.mail.Pick", app.alerts.mail.Pick),

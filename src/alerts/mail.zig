@@ -105,20 +105,20 @@ const marked_where = std.fmt.comptimePrint(
 /// first: a head row (0, ID, timezone, marks counted, alerts marked, the newest of them,
 /// and their address sealed while it is confirmed and the Alerts choice is on, else NULLs),
 /// then the oldest `listed_max` marked alerts (1, ID, character's name, character, about,
-/// made, kind, event), in that order. No row: nobody's turn has come.
+/// made, kind, event, the planet's words for a planet's alert), in that order. No row: nobody's turn has come.
 pub const Pick = query.Statement(std.fmt.comptimePrint(
     "WITH stale AS (UPDATE alerts SET mailing = false WHERE id = ANY (ARRAY(SELECT id FROM alerts " ++
         "WHERE mailing AND made_at < now() - interval '{[stale]d} seconds' ORDER BY made_at LIMIT {[unmark]d}))), " ++
         "who AS (SELECT id, timezone, alert_marks FROM users WHERE alert_mail_due <= now() ORDER BY alert_mail_due, id LIMIT 1), " ++
-        "marked AS (SELECT a.id, a.character_id, a.kind, a.event, a.about_at, a.made_at FROM who JOIN alerts a ON a.user_id = who.id " ++
+        "marked AS (SELECT a.id, a.character_id, a.kind, a.event, a.about_at, a.about_id, a.made_at FROM who JOIN alerts a ON a.user_id = who.id " ++
         "WHERE {[where]s}) " ++
         "SELECT 0::int2, w.id, w.timezone, w.alert_marks, (SELECT count(*) FROM marked), (SELECT coalesce(max(id), 0) FROM marked), " ++
         "c.confirmed_version, c.confirmed_key_id, c.confirmed_nonce, c.confirmed_tag, c.confirmed_ciphertext FROM who w " ++
         "LEFT JOIN contact_addresses c ON c.user_id = w.id AND c.alerts AND c.confirmed_version IS NOT NULL " ++
         "UNION ALL (SELECT 1::int2, m.id, ch.name, m.character_id, extract(epoch FROM m.about_at)::int8, extract(epoch FROM m.made_at)::int8, " ++
-        "m.kind, m.event, NULL, NULL, NULL FROM marked m JOIN characters ch ON ch.character_id = m.character_id ORDER BY m.id LIMIT {[listed]d}) " ++
-        "ORDER BY 1, 2",
-    .{ .stale = stale_s, .unmark = constants.alert_mail_unmark_max, .where = marked_where, .listed = listed_max },
+        "m.kind, m.event, convert_to({[words]s}, 'UTF8'), NULL, NULL FROM marked m JOIN characters ch ON ch.character_id = m.character_id " ++
+        "ORDER BY m.id LIMIT {[listed]d}) ORDER BY 1, 2",
+    .{ .stale = stale_s, .unmark = constants.alert_mail_unmark_max, .where = marked_where, .listed = listed_max, .words = kinds.wordsSql("m") },
 ), &.{}, &.{ .int2, .int8, .text, .int8, .int8, .int8, .int2, .int2, .bytea, .bytea, .bytea });
 
 /// Queues person `$1`'s email, sealed in `$3` to `$8` under the site's daily cap `$2`
@@ -192,16 +192,39 @@ pub const Listed = struct {
     name: [users.name_size_max]u8,
     kind: u6,
     event: Event,
-    /// UTC seconds: the queue's end; null for a queue with none.
+    /// UTC seconds: the queue's or extractor's end; null for a queue with none.
     about: ?i64,
     made: i64,
+    /// A planet's alert: the planet's words (src/alerts/kinds.zig); empty for another kind.
+    planet_len: u8 = 0,
+    planet: [kinds.planet_words_size_max]u8 = undefined,
 
     pub fn nameSlice(listed: *const Listed) []const u8 {
         assert(listed.name_len > 0 and listed.name_len <= users.name_size_max);
         assert(listed.id > 0);
         return listed.name[0..listed.name_len];
     }
+
+    pub fn planetSlice(listed: *const Listed) []const u8 {
+        assert(listed.planet_len <= kinds.planet_words_size_max);
+        assert((listed.planet_len > 0) == (listed.kind == kinds.planet_extractors));
+        return listed.planet[0..listed.planet_len];
+    }
 };
+
+/// A planet's words read back: present exactly for a planet's alert, UTF-8, and within
+/// their bound; copied into `listed`, whose kind is set.
+pub fn decodePlanet(listed: *Listed, field: ?[]const u8) error{RowInvalid}!void {
+    assert(listed.kind >= 1);
+    listed.planet_len = 0;
+    const planet = listed.kind == kinds.planet_extractors;
+    const bytes = field orelse return if (planet) error.RowInvalid else {};
+    if (!planet or bytes.len == 0 or bytes.len > kinds.planet_words_size_max) return error.RowInvalid;
+    if (!std.unicode.utf8ValidateSlice(bytes)) return error.RowInvalid;
+    @memcpy(listed.planet[0..bytes.len], bytes);
+    listed.planet_len = @intCast(bytes.len);
+    assert(listed.planetSlice().len == bytes.len);
+}
 
 /// The first column of a `Pick` row: 0 for the head, 1 for an alert.
 pub fn decodeShape(field: ?[]const u8) RowError!u1 {
@@ -256,7 +279,8 @@ pub fn decodeListed(listed: *Listed, row: *query.Row, previous: i64, person: *co
     const kind = try kinds.byId(std.math.cast(u64, try intOf(i16, try row.field())) orelse return error.RowInvalid);
     const event = try intOf(i16, try row.field());
     if (event < 1 or event > 2) return error.RowInvalid;
-    for (0..3) |_| if (try row.field() != null) return error.RowInvalid;
+    const planet = try row.field();
+    for (0..2) |_| if (try row.field() != null) return error.RowInvalid;
     listed.* = .{
         .id = id,
         .character_id = @intCast(character),
@@ -268,6 +292,7 @@ pub fn decodeListed(listed: *Listed, row: *query.Row, previous: i64, person: *co
         .made = made,
     };
     @memcpy(listed.name[0..name.len], name);
+    try decodePlanet(listed, planet);
     assert(listed.nameSlice().len == name.len);
 }
 
@@ -297,8 +322,7 @@ const text_tail = "\n";
 pub const page_path = "/notifications";
 
 /// The longest line: a time, the longest name, and the longest words with their time.
-const line_size_max: u32 = 16 + text_between.len + users.name_size_max + text_colon.len +
-    @max(kinds.queue_ending.len + @max(16, kinds.queue_ending_unknown.len), kinds.queue_stopped.len + kinds.queue_stopped_at.len + 16 + kinds.queue_stopped_at_end.len) + 1;
+const line_size_max: u32 = 16 + text_between.len + users.name_size_max + text_colon.len + kinds.words_size_max + 1;
 /// The longest text before its unsubscribe link.
 pub const text_size_max: u32 = text_head.len + constants.sso_callback_url_size_max + text_order.len + text_zone.len +
     account.timezone_size_max + 1 + text_lines.len + listed_max * line_size_max + text_more.len + 10 + text_link.len +
@@ -334,23 +358,13 @@ pub fn writeText(out: *[text_size_max]u8, origin: []const u8, person: *const Per
 /// One alert's line: when it was made, the character, and what happened.
 fn writeLine(writer: *std.Io.Writer, alert: *const Listed, zone: ?*const tz.Zone) void {
     // Every kind `decodeListed` lets through has its words here.
-    comptime assert(kinds.all.len == 1);
-    assert(alert.kind == kinds.skill_queues);
+    comptime assert(kinds.all.len == 2);
+    assert(alert.kind == kinds.skill_queues or alert.kind == kinds.planet_extractors);
     const start = writer.end;
     var time: [32]u8 = undefined;
     writer.print("{s}" ++ text_between ++ "{s}" ++ text_colon, .{ tz.minuteText(&time, zone, alert.made), alert.nameSlice() }) catch unreachable;
-    switch (alert.event) {
-        .ending => {
-            const about = if (alert.about) |at| tz.minuteText(&time, zone, at) else kinds.queue_ending_unknown;
-            writer.print(kinds.queue_ending ++ "{s}", .{about}) catch unreachable;
-        },
-        .stopped => {
-            writer.writeAll(kinds.queue_stopped) catch unreachable;
-            if (alert.about) |at| {
-                writer.print(kinds.queue_stopped_at ++ "{s}" ++ kinds.queue_stopped_at_end, .{tz.minuteText(&time, zone, at)}) catch unreachable;
-            }
-        },
-    }
+    const about = if (alert.about) |at| tz.minuteText(&time, zone, at) else null;
+    kinds.writeWords(writer, alert.kind, alert.event == .stopped, about, alert.planetSlice());
     writer.writeAll("\n") catch unreachable;
     assert(writer.end - start <= line_size_max);
 }
@@ -479,4 +493,27 @@ test "alert mail: the text lists alerts oldest first, in the person's timezone, 
     const zoned = writeText(&out, "https://auth.example.org", &person, &zone, listed[0..1]);
     try testing.expect(contains(zoned, "Times are in Asia/Tokyo.\n\n2027-01-15 17:00  Ann Bee: Skill queue ends within a day, at 2027-01-15 18:00\n"));
     try testing.expect(contains(zoned, "\nAnd 24 more on the page.\n"));
+}
+
+test "alert mail: a planet's alert names the planet, and its words are present exactly for one" {
+    var listed: [2]Listed = undefined;
+    testListed(&listed[0], 1, "Ann Bee", .ending, 1_800_003_600);
+    listed[0].kind = kinds.planet_extractors;
+    try decodePlanet(&listed[0], "Jita, Plasma planet");
+    testListed(&listed[1], 2, "Bob Sea", .stopped, 1_799_999_000);
+    listed[1].kind = kinds.planet_extractors;
+    try decodePlanet(&listed[1], "Planet 40000002");
+    var person: Person = .{ .user = 5, .timezone = .{}, .marks = 2, .marked = 2, .newest = 2, .address = null };
+    var out: [text_size_max]u8 = undefined;
+    const text = writeText(&out, "https://auth.example.org", &person, null, &listed);
+    try testing.expect(contains(text, "Ann Bee: An extractor stops within 4 hours, at 2027-01-15 09:00 on Jita, Plasma planet\n"));
+    try testing.expect(contains(text, "Bob Sea: An extractor has stopped on Planet 40000002 (it ended 2027-01-15 07:43)\n"));
+    try testing.expectError(error.RowInvalid, decodePlanet(&listed[0], null));
+    try testing.expectError(error.RowInvalid, decodePlanet(&listed[0], ""));
+    try testing.expectError(error.RowInvalid, decodePlanet(&listed[0], "\xff"));
+    const long: [kinds.planet_words_size_max + 1]u8 = @splat('a');
+    try testing.expectError(error.RowInvalid, decodePlanet(&listed[0], &long));
+    listed[0].kind = kinds.skill_queues;
+    try testing.expectError(error.RowInvalid, decodePlanet(&listed[0], "Jita, Plasma planet"));
+    try decodePlanet(&listed[0], null);
 }

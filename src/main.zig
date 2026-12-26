@@ -1118,6 +1118,8 @@ fn Serving(comptime IO: type) type {
         const OnlineSweep = cc.esi.online_sweep.Sweep(OnlineStore, Reads);
         const AlertsStore = cc.esi.online_sweep.Store(Server.Storage, cc.esi.online_sweep.alerts_spec);
         const AlertsSweep = cc.esi.online_sweep.Sweep(AlertsStore, Reads);
+        const PlanetAlertsStore = cc.esi.online_sweep.Store(Server.Storage, cc.esi.online_sweep.planets_spec);
+        const PlanetAlertsSweep = cc.esi.online_sweep.Sweep(PlanetAlertsStore, Reads);
         const SdeStore = cc.sde.store.Store(Server.Storage);
         const SdeLoader = cc.sde.loader.Loader(Outgoing, SdeStore);
         const name = if (IO == Real) "io_uring ring" else "epoll";
@@ -1178,6 +1180,8 @@ fn Serving(comptime IO: type) type {
         /// The alerts' sweep, which judges watched skill queues and starts their reads.
         alerts_store: AlertsStore,
         alerts: AlertsSweep,
+        planet_alerts_store: PlanetAlertsStore,
+        planet_alerts: PlanetAlertsSweep,
         /// EVE's static data: the loader, its store, and the one stream it reads on the
         /// outgoing pool.
         sde_store: SdeStore,
@@ -1237,6 +1241,8 @@ fn Serving(comptime IO: type) type {
             self.online.init(&self.online_store, &self.reads, self.io.now());
             self.alerts_store.init(&self.storage);
             self.alerts.init(&self.alerts_store, &self.reads, self.io.now());
+            self.planet_alerts_store.init(&self.storage);
+            self.planet_alerts.init(&self.planet_alerts_store, &self.reads, self.io.now());
             self.sde_store.init(&self.storage);
             self.sde_stream.init();
             self.sde.init(&outbound.outgoing, &self.sde_store, &self.sde_stream, self.io.now());
@@ -1343,6 +1349,7 @@ fn Serving(comptime IO: type) type {
             self.reads.tick(now, self.login.unixNow(now));
             self.online.tick(now);
             self.alerts.tick(now);
+            self.planet_alerts.tick(now);
             self.sde.tick(now);
             self.shelf.tick(now);
         }
@@ -1353,7 +1360,7 @@ fn Serving(comptime IO: type) type {
                 done.tag == cc.esi.affiliation_store.job_tag or done.tag == cc.esi.names_store.job_tag or
                 done.tag == cc.esi.industry_store.job_tag or
                 done.tag == cc.esi.online_sweep.job_tag or cc.esi.character_reads_store.isJobTag(done.tag) or
-                done.tag == cc.esi.online_sweep.alerts_spec.job_tag or
+                done.tag == cc.esi.online_sweep.alerts_spec.job_tag or done.tag == cc.esi.online_sweep.planets_spec.job_tag or
                 done.tag == cc.sde.store.job_tag or done.tag == cc.alerts.mail_sweep.job_tag or
                 done.tag == cc.alerts.hook_sweep.job_tag or done.tag == cc.industry.shelf.job_tag);
             if (cc.esi.character_reads_store.isJobTag(done.tag)) {
@@ -1371,6 +1378,8 @@ fn Serving(comptime IO: type) type {
                 self.online.onClaimed(self.online_store.onDone(done), now, self.login.unixNow(now));
             } else if (done.tag == cc.esi.online_sweep.alerts_spec.job_tag) {
                 self.alerts.onClaimed(self.alerts_store.onDone(done), now, self.login.unixNow(now));
+            } else if (done.tag == cc.esi.online_sweep.planets_spec.job_tag) {
+                self.planet_alerts.onClaimed(self.planet_alerts_store.onDone(done), now, self.login.unixNow(now));
             } else if (done.tag == cc.sde.store.job_tag) {
                 self.sde.onStored(self.sde_store.onDone(done), now);
             } else if (done.tag == cc.industry.shelf.job_tag) {

@@ -14,6 +14,7 @@ const assert = std.debug.assert;
 
 pub const kinds = @import("kinds.zig");
 pub const watch = @import("watch.zig");
+pub const planets_watch = @import("planets_watch.zig");
 pub const mail = @import("mail.zig");
 pub const mail_sweep = @import("mail_sweep.zig");
 pub const hook = @import("hook.zig");
@@ -27,6 +28,7 @@ comptime {
 test {
     _ = kinds;
     _ = watch;
+    _ = planets_watch;
     _ = mail;
     _ = mail_sweep;
     _ = hook;
