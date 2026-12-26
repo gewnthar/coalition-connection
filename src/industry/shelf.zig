@@ -73,6 +73,7 @@ pub fn Shelf(comptime Storage: type) type {
             self.* = .{ .storage = storage, .books = books, .planner = planner, .current = null, .filling = false, .due_ns = now + first_wait_ns, .job = undefined, .counts = .{} };
             books[0].clear();
             books[1].clear();
+            planner.clear();
             assert(self.book() == null);
             assert(!self.filling);
         }
@@ -209,7 +210,8 @@ const Run = struct {
     storage: TestStorage = .{},
     shelf: Shelf(TestStorage) = undefined,
     books: [2]Book = .{ .{}, .{} },
-    planner: planner_type.Planner = .{},
+    /// Undefined, as one just allocated is: the shelf clears it.
+    planner: planner_type.Planner = undefined,
     buffer: [64 * 1024]u8 = undefined,
     writer: wire.Writer = undefined,
 

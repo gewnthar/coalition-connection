@@ -147,6 +147,18 @@ pub const Planner = struct {
     /// The item a refused chain was refused at.
     refused_at: u32 = 0,
 
+    /// Empties the planner in place: it is too large to copy, and one just allocated
+    /// holds anything, so nothing is read first.
+    pub fn clear(planner: *Planner) void {
+        planner.count = 0;
+        planner.order_count = 0;
+        planner.steps = 0;
+        planner.loops = 0;
+        planner.refused_at = 0;
+        assert(planner.count == 0 and planner.order_count == 0);
+        assert(planner.steps == 0);
+    }
+
     /// Works out the chain of `ask` over `book`. On an error `refused_at` names the item.
     pub fn plan(planner: *Planner, book: *const Book, ask: *const Ask) Error!void {
         assert(ask.quantity >= 1 and ask.quantity <= cost.quantity_max);
