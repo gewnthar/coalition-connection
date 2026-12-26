@@ -287,7 +287,9 @@ pub const Line = struct {
 pub fn lineOf(book: *const Book, ask: *const planner_type.Ask, part: *const planner_type.Part) cost.Error!Line {
     assert(part.type_id > 0);
     assert(ask.quantity >= 1 and ask.quantity <= planner_type.quantity_max);
-    const week: u64 = if (part.why == .product) ask.quantity else part.need;
+    // The thing's own need is what was asked for; a part's, what its parents take.
+    assert(part.why != .product or part.need == ask.quantity);
+    const week = part.need;
     const each = if (book.itemOf(part.type_id)) |item| item.volume_micro else null;
     var line: Line = .{
         .hour_hundredths = try perHour(week, 100),
