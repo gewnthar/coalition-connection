@@ -236,6 +236,7 @@ fn enqueueOne(wl: *Workload) Error!void {
         .route = r,
         .subject = @intCast(caller),
         .structure = if (info.subject == .structure) 1_035_466_617_946 else 0,
+        .planet = if (info.subject == .colony) 40_000_002 else 0,
         .page = if (info.paged) 1 else 0,
         .ids = if (info.body and !info.items) &.{ 90000001, 90000002 } else &.{},
         .items = if (info.items) &.{1_000_000_000_001} else &.{},

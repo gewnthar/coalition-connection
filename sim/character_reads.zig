@@ -33,6 +33,13 @@
 //! says the error limit is used up (420). The model keeps each answer for its character
 //! alone, as migration 26 does, and forgets them with its items.
 //!
+//! Planets run as one more part (src/esi/planets_walk.zig): ESI's list of colonies has a
+//! version that changes now and then in a storm, with one or two colonies, and the second
+//! one's layout answers 404 in every third version: it went between the list and its
+//! layout. The model keeps each stored colony under its read number, as migration 29 does,
+//! and the triggers delete them all when the character, its token or its tick of Planets
+//! goes, also while a read runs.
+//!
 //! Checked as the run goes:
 //!   - every request is for a part its job's plan found ticked, granted and due, under
 //!     that character's own access token; a sweep's job asks only for last time in game,
@@ -51,6 +58,9 @@
 //!     read stays whole, and no inventory row outlives the token or the tick;
 //!   - the page's rows, made at the switch, belong to the shown read alone, each walked up
 //!     to the station or structure its item is finally in;
+//!   - a planets read is switched to only when it holds every colony of the list ESI last
+//!     gave that character but those whose layout answered 404, and nothing else; no
+//!     colony outlives the token or the tick;
 //!   - a structure is asked about only with its character's own token, and only when the
 //!     model's own list of what is wanted holds it: one of the read's structures, not
 //!     answered lately for that character, and named for none of its person's other
@@ -70,6 +80,7 @@ const queue = esi.queue;
 const parts = esi.character_parts;
 const reads = esi.character_reads;
 const walk = esi.inventory_walk;
+const colonies_walk = esi.planets_walk;
 const scopes = cc.sso.scopes;
 const seal = cc.tokens.seal;
 const refresh = cc.tokens.refresh;
@@ -100,6 +111,12 @@ const all_scopes: u16 = scopes.known;
 const online_part: u32 = @backingInt(parts.Part.online);
 /// Inventory's index among the parts: the last.
 const inventory_part: u32 = @backingInt(parts.Part.inventory);
+/// Planets' index among the parts: before inventory.
+const planets_part: u32 = @backingInt(parts.Part.planets);
+/// The planets the model's colonies are on: this plus 1, and plus 2 in an even version.
+const planet_base: u32 = 40_000_000;
+/// Colony rows one character's model keeps at most: two reads of two colonies, with room.
+const colony_rows_max: u32 = 8;
 /// Rows of every read one character's model keeps at most: two reads of at most three
 /// pages of three items, two blueprints, three names and nine page rows, with room.
 const inventory_rows_max: u32 = 56;
@@ -117,7 +134,7 @@ comptime {
     assert(calm_settle_ticks > lost_ticks + 10 * (reply_ticks_max + store_ticks_max + 2));
     assert(id_base + characters_max <= parts.id_max);
     assert(characters_max % users_max == 0);
-    assert(online_part == parts_count - 2 and inventory_part == parts_count - 1);
+    assert(online_part == parts_count - 3 and planets_part == parts_count - 2 and inventory_part == parts_count - 1);
     assert(scopes.known <= std.math.maxInt(u16));
     assert(calm_check_ticks < calm_online_ticks);
 }
@@ -155,6 +172,10 @@ pub const Counts = struct {
     online_checked: u64 = 0,
     inventory_switched: u64 = 0,
     inventory_stopped: u64 = 0,
+    planets_switched: u64 = 0,
+    planets_stopped: u64 = 0,
+    planets_gone: u64 = 0,
+    planets_unticks: u64 = 0,
     inventory_names: u64 = 0,
     inventory_unticks: u64 = 0,
     structures_asked: u64 = 0,
@@ -253,6 +274,38 @@ fn blueprintPages(version: u32) u32 {
     assert(version >= 1);
     return 1 + version % 2;
 }
+/// A planets read's stored colonies, by read number, as migration 29 keeps them.
+const Colonies = struct {
+    latest: u32 = 0,
+    shown: u32 = 0,
+    len: u32 = 0,
+    rows: [colony_rows_max]struct { read: u32, planet: u32 } = undefined,
+
+    fn dropOthers(colonies: *Colonies, keep: u32) void {
+        var kept: u32 = 0;
+        for (colonies.rows[0..colonies.len]) |row| {
+            if (row.read != keep) continue;
+            colonies.rows[kept] = row;
+            kept += 1;
+        }
+        colonies.len = kept;
+    }
+
+    /// The planets of `read`, as bits above `planet_base`.
+    fn planetsOf(colonies: *const Colonies, read: u32) u8 {
+        var bits: u8 = 0;
+        for (colonies.rows[0..colonies.len]) |row| {
+            if (row.read == read) bits |= @as(u8, 1) << @intCast(row.planet - planet_base);
+        }
+        return bits;
+    }
+};
+
+/// The planets ESI lists in `version`, as bits above `planet_base`.
+fn listedIn(version: u32) u8 {
+    return if (version % 2 == 0) 0b110 else 0b10;
+}
+
 const Character = struct {
     linked: bool = true,
     token: bool = false,
@@ -266,6 +319,10 @@ const Character = struct {
     version: [parts_count]u32 = @splat(1),
     blueprint_version: u32 = 1,
     inventory: Inventory = .{},
+    colonies: Colonies = .{},
+    /// The planets ESI's last list gave, and those whose layout answered 404 since.
+    listed: u8 = 0,
+    gone: u8 = 0,
     /// The structures the last `structures` statement gave: the only ones it may ask about.
     wanted_len: u32 = 0,
     wanted: [walk.structures_max]u64 = undefined,
@@ -395,6 +452,8 @@ const World = struct {
     ticked_online: [users_max]bool,
     /// Each person's tick of Inventory.
     ticked_inventory: [users_max]bool,
+    /// Each person's tick of Planets.
+    ticked_planets: [users_max]bool,
     /// Each character's character_online row: when it is due, or null with none.
     due_at: [characters_max]?i64,
     /// Who started each character's job, and whether its last time in game was wanted and
@@ -449,6 +508,7 @@ const World = struct {
         c.rows = @splat(null);
         c.data = @splat(false);
         c.inventory = .{};
+        c.colonies = .{};
         w.due_at[index] = null;
     }
 
@@ -463,11 +523,13 @@ const World = struct {
         }
         if (feature == parts.Part.online.feature()) w.due_at[index] = null;
         if (feature == parts.Part.inventory.feature()) c.inventory = .{};
+        if (feature == parts.Part.planets.feature()) c.colonies = .{};
     }
 
     fn tickedFor(w: *const World, index: u32, p: usize) bool {
         const user = userOf(index) - 1;
         if (p == inventory_part) return w.ticked_inventory[user];
+        if (p == planets_part) return w.ticked_planets[user];
         return if (p == online_part) w.ticked_online[user] else w.ticked[user];
     }
 
@@ -486,7 +548,7 @@ const World = struct {
         for (0..parts_count) |p| {
             if ((p == online_part) != (kind == .sweep) or !w.tickedFor(index, p)) continue;
             if (!grants(c.scopes, p)) continue;
-            const gap: i64 = if (p == inventory_part) 3_600 else if (p == online_part) 72_000 else if (p == 2 or p == 3) 60 else 300;
+            const gap: i64 = if (p == inventory_part or p == planets_part) 3_600 else if (p == online_part) 72_000 else if (p == 2 or p == 3) 60 else 300;
             const ok = if (c.rows[p]) |row| !row.refused and at >= row.expires_at and at >= row.read_at + gap else true;
             if (ok) due |= @as(u8, 1) << @intCast(p);
         }
@@ -571,6 +633,7 @@ const World = struct {
             for (inv.structures[0..inv.structures_len]) |k| {
                 if (k.named != docks(id_base + @as(u32, @intCast(index)), k.id)) w.fail("{d}: structure {d} kept against ESI's answer", .{ id_base + index, k.id });
             }
+            if (c.colonies.latest > 0 and !w.guard(@intCast(index), planets_part)) w.fail("{d}: colonies without token or tick", .{id_base + index});
             // A due row only while the token and the tick are there.
             if (w.due_at[index] != null and !w.guard(@intCast(index), online_part)) w.fail("{d}: a due row without token or tick", .{id_base + index});
         }
@@ -593,6 +656,7 @@ fn between(bytes: []const u8, before: []const u8, after: []const u8) []const u8 
 fn partOf(bytes: []const u8) u32 {
     const head = bytes[0..std.mem.find(u8, bytes, " HTTP/1.1").?];
     if (std.mem.find(u8, head, "/assets") != null or std.mem.find(u8, head, "/blueprints") != null) return inventory_part;
+    if (std.mem.find(u8, head, "/planets") != null) return planets_part;
     for (parts.all, 0..) |part, index| {
         const info = part.routeOf().info();
         if (std.mem.endsWith(u8, head, info.after)) return @intCast(index);
@@ -738,6 +802,7 @@ fn replyTo(w: *World, bytes: []const u8, out: []u8) u32 {
     const index = (std.fmt.parseInt(u32, between(bytes, "/characters/", "/"), 10) catch unreachable) - id_base;
     const part = partOf(bytes);
     if (part == inventory_part) return inventoryReply(w, index, bytes, out);
+    if (part == planets_part) return planetsReply(w, index, bytes, out);
     const c = &w.characters[index];
     var date: [29]u8 = undefined;
     httpDate(w.wall() + w.draw(400), &date);
@@ -827,7 +892,7 @@ fn apply(w: *World, job: reads.Job) u32 {
             if (!c.linked or !c.token or World.userOf(index) != plan.user_id) return 0;
             const user = World.userOf(index) - 1;
             const ticked: u64 = (@as(u64, @intFromBool(w.ticked[user])) << 1) | (@as(u64, @intFromBool(w.ticked_online[user])) << 2) |
-                (@as(u64, @intFromBool(w.ticked_inventory[user])) << 3);
+                (@as(u64, @intFromBool(w.ticked_inventory[user])) << 3) | (@as(u64, @intFromBool(w.ticked_planets[user])) << 4);
             plan.out.* = .{ .version = 1, .ciphertext_len = 1, .stored_at_us = c.stamp, .scopes = c.scopes, .ticked = ticked };
             for (0..parts_count) |p| {
                 const row = c.rows[p] orelse continue;
@@ -873,7 +938,105 @@ fn apply(w: *World, job: reads.Job) u32 {
             return 1;
         },
         .inventory => |inventory_step| return applyInventory(w, inventory_step),
+        .planets => |planets_step| return applyPlanets(w, planets_step),
     }
+}
+
+/// The planets statements' guard: the token holding the scope, the tick, the person.
+fn planetsGuard(w: *const World, index: u32, user: u64) bool {
+    const c = &w.characters[index];
+    return w.guard(index, planets_part) and World.userOf(index) == user and grants(c.scopes, planets_part);
+}
+
+/// Runs one planets statement as Postgres would, by migration 29's rules.
+fn applyPlanets(w: *World, job: colonies_walk.Job) u32 {
+    switch (job) {
+        .begin => |b| {
+            const index = b.character_id - id_base;
+            if (!planetsGuard(w, index, b.user_id)) return 0;
+            const colonies = &w.characters[index].colonies;
+            colonies.latest += 1;
+            colonies.dropOthers(colonies.shown);
+            b.out.* = colonies.latest;
+            return 1;
+        },
+        .colony => |k| {
+            const index = k.character_id - id_base;
+            const colonies = &w.characters[index].colonies;
+            if (!planetsGuard(w, index, k.user_id) or colonies.latest != k.read) return 0;
+            const planet = k.colony.planet_id;
+            if (planet <= planet_base or planet > planet_base + 2) w.fail("{d}: a colony ESI never listed", .{k.character_id});
+            if (k.layout.pins_count != 1 or k.layout.contents_count != 1) w.fail("{d}: colony {d} stored without its pins", .{ k.character_id, planet });
+            if (colonies.len == colony_rows_max) {
+                w.fail("{d}: more colonies than the model holds", .{k.character_id});
+                return 0;
+            }
+            colonies.rows[colonies.len] = .{ .read = @intCast(k.read), .planet = planet };
+            colonies.len += 1;
+            return 1;
+        },
+        .switch_read => |done| {
+            const index = done.character_id - id_base;
+            const c = &w.characters[index];
+            if (!planetsGuard(w, index, done.user_id) or c.colonies.latest != done.read) return 0;
+            const stored = c.colonies.planetsOf(@intCast(done.read));
+            if (stored != c.listed & ~c.gone) w.fail("{d}: read {d} switched with colonies {b}, ESI listed {b} less {b}", .{ done.character_id, done.read, stored, c.listed, c.gone });
+            c.colonies.shown = @intCast(done.read);
+            c.colonies.dropOthers(c.colonies.shown);
+            c.rows[planets_part] = .{ .read_at = w.wall(), .expires_at = done.expires, .refused = false, .etag = 0 };
+            c.data[planets_part] = true;
+            w.counts.planets_switched += 1;
+            return 1;
+        },
+        .stop => |stop| {
+            const index = stop.character_id - id_base;
+            const c = &w.characters[index];
+            if (!planetsGuard(w, index, stop.user_id) or c.colonies.latest != stop.read) return 0;
+            c.rows[planets_part] = .{ .read_at = w.wall(), .expires_at = stop.expires, .refused = false, .etag = 0 };
+            w.counts.planets_stopped += 1;
+            return 1;
+        },
+        .refused => |r| return applyRefused(w, r.character_id, r.user_id, planets_part),
+    }
+}
+
+/// ESI's answer to a planets request: the list of the current version, or a colony's
+/// layout, a 404 for one that went.
+fn planetsReply(w: *World, index: u32, bytes: []const u8, out: []u8) u32 {
+    const c = &w.characters[index];
+    const version = c.version[planets_part];
+    var date: [29]u8 = undefined;
+    httpDate(w.wall() + w.draw(400), &date);
+    const head_end = std.mem.find(u8, bytes, " HTTP/1.1").?;
+    var body: [512]u8 = undefined;
+    var text: []const u8 = undefined;
+    if (std.mem.endsWith(u8, bytes[0..head_end], "/planets")) {
+        if (w.chance(3)) {
+            w.counts.answered_403 += 1;
+            return @intCast((std.fmt.bufPrint(out, "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{{}}", .{}) catch unreachable).len);
+        }
+        c.listed = listedIn(version);
+        c.gone = 0;
+        const colony = "{{\"last_update\":\"2026-12-24T10:00:00Z\",\"num_pins\":1,\"owner_id\":1,\"planet_id\":{d},\"planet_type\":\"lava\",\"solar_system_id\":30000142,\"upgrade_level\":{d}}}";
+        text = if (c.listed & 0b100 != 0)
+            std.fmt.bufPrint(&body, "[" ++ colony ++ "," ++ colony ++ "]", .{ planet_base + 1, version % 6, planet_base + 2, version % 6 }) catch unreachable
+        else
+            std.fmt.bufPrint(&body, "[" ++ colony ++ "]", .{ planet_base + 1, version % 6 }) catch unreachable;
+    } else {
+        const planet = std.fmt.parseInt(u32, between(bytes, "/planets/", " "), 10) catch unreachable;
+        const bit = @as(u8, 1) << @intCast(planet - planet_base);
+        if (bit & listedIn(version) == 0 or (planet == planet_base + 2 and version % 3 == 0)) {
+            c.gone |= bit;
+            w.counts.planets_gone += 1;
+            return @intCast((std.fmt.bufPrint(out, "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{{}}", .{}) catch unreachable).len);
+        }
+        text = std.fmt.bufPrint(&body, "{{\"links\":[],\"routes\":[],\"pins\":[{{\"pin_id\":{d},\"type_id\":2848,\"latitude\":0,\"longitude\":0," ++
+            "\"contents\":[{{\"type_id\":2268,\"amount\":{d}}}]}}]}}", .{ planet, version }) catch unreachable;
+    }
+    w.counts.answered_200 += 1;
+    const head = std.fmt.bufPrint(out, "HTTP/1.1 200 OK\r\nExpires: {s}\r\nContent-Length: {d}\r\n\r\n", .{ &date, text.len }) catch unreachable;
+    @memcpy(out[head.len..][0..text.len], text);
+    return @intCast(head.len + text.len);
 }
 
 /// The inventory statements' guard: the token holding both scopes, the tick, the person.
@@ -1077,6 +1240,14 @@ fn worldEvents(wl: *Workload) void {
             }
             w.ticked[user] = !w.ticked[user];
         },
+        7 => {
+            const user = w.draw(users_max);
+            if (w.ticked_planets[user]) {
+                w.counts.planets_unticks += 1;
+                for (0..characters_max) |i| if (World.userOf(@intCast(i)) == user + 1) w.forgetFeature(@intCast(i), parts.Part.planets.feature());
+            }
+            w.ticked_planets[user] = !w.ticked_planets[user];
+        },
         6 => {
             const user = w.draw(users_max);
             if (w.ticked_inventory[user]) {
@@ -1114,7 +1285,7 @@ fn grant(w: *World, index: u32) void {
     w.counts.grants += 1;
     if (held != all_scopes) w.counts.partial_grants += 1;
     w.stamps += 1;
-    c.* = .{ .token = true, .scopes = held, .stamp = w.stamps, .rows = c.rows, .data = c.data, .version = c.version, .blueprint_version = c.blueprint_version, .inventory = c.inventory };
+    c.* = .{ .token = true, .scopes = held, .stamp = w.stamps, .rows = c.rows, .data = c.data, .version = c.version, .blueprint_version = c.blueprint_version, .inventory = c.inventory, .colonies = c.colonies, .listed = c.listed, .gone = c.gone };
     // A new grant clears refused marks, and makes the due row due at once.
     for (&c.rows) |*row| if (row.*) |*r| {
         r.refused = false;
@@ -1297,6 +1468,7 @@ fn runOnce(seed: u64, wl: *Workload) Error!Counts {
     for (&w.ticked, 0..) |*ticked, user| ticked.* = user % 4 != 0;
     w.ticked_online = @splat(false);
     for (&w.ticked_inventory, 0..) |*ticked, user| ticked.* = user % 3 != 1;
+    for (&w.ticked_planets, 0..) |*ticked, user| ticked.* = user % 3 != 2;
     w.due_at = @splat(null);
     w.kind = @splat(.pilot);
     w.claim_due = @splat(false);
@@ -1310,6 +1482,7 @@ fn runOnce(seed: u64, wl: *Workload) Error!Counts {
     if (c.refresh_refused == 0 or c.partial_grants == 0 or c.restarts == 0) return error.InvariantBroken;
     if (c.online_stored == 0 or c.online_unticks == 0 or c.online_checked == 0 or c.claims == 0) return error.InvariantBroken;
     if (c.inventory_switched == 0 or c.inventory_stopped == 0 or c.inventory_names == 0 or c.inventory_unticks == 0) return error.InvariantBroken;
+    if (c.planets_switched == 0 or c.planets_stopped == 0 or c.planets_gone == 0 or c.planets_unticks == 0) return error.InvariantBroken;
     return c;
 }
 

@@ -53,6 +53,10 @@ pub const Part = enum(u8) {
     wallet,
     /// Last time in game: read once a day by the sweep, never for the pilot's own page.
     online,
+    /// Planets: the list of colonies and each colony's layout, as one read
+    /// (src/esi/planets_walk.zig). Its route is the list's, whose esi_reads row vouches for
+    /// the whole read.
+    planets,
     /// Inventory: every page of the assets and blueprints and the names of ships and
     /// containers, as one read (src/esi/inventory_walk.zig). Its route is the assets', whose
     /// esi_reads row vouches for the whole read.
@@ -66,17 +70,22 @@ pub const Part = enum(u8) {
             .ship => .ship,
             .wallet => .wallet,
             .online => .online,
+            .planets => .planets,
             .inventory => .assets,
         };
     }
 
     /// The feature (src/users/features.zig) whose tick lets the part be read.
     pub fn feature(part: Part) u6 {
-        return switch (part) {
+        const result: u6 = switch (part) {
             .skills, .skillqueue, .location, .ship, .wallet => 1,
             .online => 2,
             .inventory => 3,
+            .planets => 4,
         };
+        assert(result >= 1);
+        assert((result == 1) == (@backingInt(part) < 5));
+        return result;
     }
 
     /// The scope the token must hold for this part.
@@ -88,6 +97,7 @@ pub const Part = enum(u8) {
             .ship => comptime scopes.bitOf("esi-location.read_ship_type.v1").?,
             .wallet => comptime scopes.bitOf("esi-wallet.read_character_wallet.v1").?,
             .online => comptime scopes.bitOf("esi-location.read_online.v1").?,
+            .planets => comptime scopes.bitOf("esi-planets.manage_planets.v1").?,
             .inventory => comptime scopes.bitOf("esi-assets.read_assets.v1").? | scopes.bitOf("esi-characters.read_blueprints.v1").? |
                 scopes.bitOf("esi-universe.read_structures.v1").?,
         };
@@ -100,6 +110,7 @@ pub const Part = enum(u8) {
             .skills, .skillqueue, .wallet => constants.character_read_slow_gap_s,
             .online => constants.character_online_gap_s,
             .inventory => constants.inventory_read_gap_s,
+            .planets => constants.planets_read_gap_s,
         };
         assert(result > 0);
         assert(result >= constants.character_read_fast_gap_s);
@@ -648,6 +659,9 @@ test "character parts: each part's route, scope and gap" {
     try testing.expect(!wanted(.inventory, true, scopes.bitOf("esi-characters.read_blueprints.v1").?));
     try testing.expectEqual(route.Route.assets, Part.inventory.routeOf());
     try testing.expectEqual(@as(i64, 3_600), Part.inventory.gap());
+    try testing.expectEqual(route.Route.planets, Part.planets.routeOf());
+    try testing.expectEqual(@as(u6, 4), Part.planets.feature());
+    try testing.expect(wanted(.planets, true, Part.planets.scope()) and !wanted(.planets, false, Part.planets.scope()));
 }
 
 test "character parts: due once Expires and the gap have passed, never when refused" {

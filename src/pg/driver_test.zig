@@ -337,13 +337,13 @@ test "postgres driver: the server's role check waits for its version and refuses
 
 test "postgres driver: a schema one step behind, as structures' names left it, runs only the last-seen step" {
     const Migrator = migrate.Migrator(&migrate.schema);
-    // The newest step adds blueprints, packaged sizes and prices, on top of 27, which added
-    // alerts in a Discord channel.
+    // The newest step adds planets' colonies, on top of 28, which added blueprints, packaged
+    // sizes and prices.
     const newest = migrate.schema[migrate.schema.len - 1];
-    try testing.expectEqual(@as(u32, 28), newest.version);
-    try testing.expectEqualStrings(@import("../sde/store.zig").industry_sql ++ ";\n" ++ @import("../esi/industry.zig").schema_sql, newest.sql);
+    try testing.expectEqual(@as(u32, 29), newest.version);
+    try testing.expectEqualStrings(@import("../esi/planets_store.zig").schema_sql, newest.sql);
     const before = migrate.schema[migrate.schema.len - 2].sql;
-    try testing.expectEqualStrings(@import("../alerts/hook.zig").schema_sql, before);
+    try testing.expectEqualStrings(@import("../sde/store.zig").industry_sql ++ ";\n" ++ @import("../esi/industry.zig").schema_sql, before);
     var f: Fixture = undefined;
     try f.setUp(1);
     defer f.tearDown();
