@@ -159,7 +159,7 @@ fn claimSql(comptime kind: u8) []const u8 {
             "EXISTS (SELECT 1 FROM esi_reads r WHERE r.route = {[route]d} AND r.subject = d.character_id AND r.page = 0 AND r.refused_at IS NOT NULL) AS refused, " ++
             "(SELECT cw.owner_id FROM contract_watch_lists cw WHERE cw.character_id = d.character_id AND cw.kind = {[kind]d}) IS DISTINCT FROM d.owner AS noting " ++
             "FROM due d LEFT JOIN contract_lists l ON l.corporation = {[corp]s} AND l.owner_id = d.owner), " ++
-            "ev AS (SELECT s.character_id, s.user_id, s.noting, s.mailing, s.posting, ct.contract_id, ct.expires_at, ct.accepted_at + ct.days_to_complete * interval '1 day' AS due_by, " ++
+            "ev AS (SELECT s.character_id, s.user_id, s.owner, s.noting, s.mailing, s.posting, ct.contract_id, ct.expires_at, ct.accepted_at + ct.days_to_complete * interval '1 day' AS due_by, " ++
             "{[mask]s} AS mask, coalesce((SELECT st.told FROM contract_alert_states st WHERE st.character_id = s.character_id AND st.kind = {[kind]d} " ++
             "AND st.contract_id = ct.contract_id), 0) AS told FROM seen s JOIN contracts ct ON ct.corporation = {[corp]s} AND ct.owner_id = s.owner " ++
             "AND ct.read >= s.shown WHERE s.fresh), " ++
@@ -174,7 +174,7 @@ fn claimSql(comptime kind: u8) []const u8 {
             "AND NOT EXISTS (SELECT 1 FROM contracts ct WHERE ct.corporation = {[corp]s} AND ct.owner_id = s.owner AND ct.contract_id = st.contract_id)), " ++
             "told AS (INSERT INTO alerts (user_id, character_id, kind, event, about_at, about_id, mailing, posting) SELECT e.user_id, e.character_id, {[kind]d}, " ++
             "x.event, CASE x.event WHEN {[expiring]d} THEN e.expires_at WHEN {[courier]d} THEN e.due_by END, e.contract_id, e.mailing, e.posting" ++
-            " FROM ev e CROSS JOIN generate_series({[first]d}, {[last]d}) AS x(event) WHERE NOT e.noting AND e.mask & ~e.told & (1 << x.event) <> 0 " ++
+            " FROM ev e CROSS JOIN generate_series({[first]d}, {[last]d}) AS x(event) WHERE NOT e.noting AND e.mask & ~e.told & (1 << x.event) <> 0 {[once]s}" ++
             "RETURNING user_id, mailing, posting), " ++ mail.mark_due_sql ++ ", " ++ hook.mark_due_keyed_sql ++ ", " ++ "{[tidy]s}" ++
             "expired AS (DELETE FROM alerts WHERE id = ANY (ARRAY(SELECT id FROM alerts " ++
             "WHERE made_at < now() - interval '{[kept_alerts]d} days' ORDER BY made_at LIMIT {[expire]d}))), " ++ "{[claimed]s}" ++
@@ -197,6 +197,9 @@ fn claimSql(comptime kind: u8) []const u8 {
             .first = @backingInt(Event.new),
             .last = @backingInt(Event.courier_due),
             .tidy = tidySql(corp),
+            // A person with two characters in one corporation is told once, by the first.
+            .once = if (corp) "AND NOT EXISTS (SELECT 1 FROM characters o JOIN alert_watches ow ON ow.character_id = o.character_id " ++
+                std.fmt.comptimePrint("AND ow.kind = {d} WHERE o.user_id = e.user_id AND o.corporation_id = e.owner AND o.character_id < e.character_id) ", .{kind}) else "",
             .kept_alerts = constants.alerts_kept_days,
             .expire = constants.alerts_expire_max,
             .claimed = claimedSql(kind),
@@ -225,11 +228,15 @@ fn claimedSql(comptime kind: u8) []const u8 {
     if (kind == kinds.contracts_own) {
         return "claimed AS (" ++ step ++ pick ++ ")) RETURNING w.character_id, c.user_id), picked AS (SELECT character_id, user_id FROM claimed) ";
     }
-    return std.fmt.comptimePrint("first AS (SELECT c.corporation_id FROM characters c WHERE c.character_id = ANY (ARRAY({[pick]s})) " ++
-        "AND c.corporation_id IS NOT NULL), claimed AS ({[step]s}SELECT w2.character_id FROM alert_watches w2 JOIN characters c2 " ++
-        "ON c2.character_id = w2.character_id WHERE w2.kind = {[kind]d} AND w2.step = 0 AND w2.due_at <= now() AND c2.corporation_id IN " ++
-        "(SELECT corporation_id FROM first) FOR UPDATE OF w2 SKIP LOCKED)) RETURNING w.character_id, c.user_id, c.corporation_id), " ++
-        "picked AS (SELECT DISTINCT ON (corporation_id) character_id, user_id FROM claimed ORDER BY corporation_id, " ++
+    // The watches picked, with every other watch at step read of their corporations, due
+    // or not, so a corporation's watchers come to share one round and one read. A watch
+    // whose character has no corporation yet is claimed too, and judged as not read.
+    return std.fmt.comptimePrint("pk AS MATERIALIZED ({[pick]s}), first AS (SELECT c.corporation_id FROM characters c " ++
+        "WHERE c.character_id IN (SELECT character_id FROM pk) AND c.corporation_id IS NOT NULL), claimed AS ({[step]s}SELECT character_id FROM pk " ++
+        "UNION SELECT w2.character_id FROM alert_watches w2 JOIN characters c2 ON c2.character_id = w2.character_id " ++
+        "WHERE w2.kind = {[kind]d} AND w2.step = 0 AND c2.corporation_id IN (SELECT corporation_id FROM first))) " ++
+        "RETURNING w.character_id, c.user_id, c.corporation_id), " ++
+        "picked AS (SELECT DISTINCT ON (corporation_id) character_id, user_id FROM claimed WHERE corporation_id IS NOT NULL ORDER BY corporation_id, " ++
         "EXISTS (SELECT 1 FROM esi_reads r WHERE r.route = {[route]d} AND r.subject = claimed.character_id AND r.refused_at IS NOT NULL), character_id) ", .{
         .pick = pick,
         .step = step,
@@ -271,6 +278,9 @@ test "contract alerts: each event's test names its side, and nobody is told what
     try testing.expect(std.mem.find(u8, corp, "SELECT DISTINCT ON (corporation_id) character_id, user_id FROM claimed") != null);
     try testing.expect(std.mem.find(u8, corp, "r.route = 18") != null);
     try testing.expect(std.mem.find(u8, corp, "aged AS") == null);
+    try testing.expect(std.mem.find(u8, corp, "o.corporation_id = e.owner AND o.character_id < e.character_id") != null);
+    try testing.expect(std.mem.find(u8, corp, "WHERE w2.kind = 4 AND w2.step = 0 AND c2.corporation_id IN") != null);
+    try testing.expect(std.mem.find(u8, own, "o.character_id < e.character_id") == null);
 }
 
 test "contract alerts: migration 30 knows every kind and every event" {

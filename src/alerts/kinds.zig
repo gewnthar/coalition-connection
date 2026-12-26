@@ -106,7 +106,7 @@ pub const Event = enum(u8) {
 /// Whether an alert of `kind` may say `event`, a number read back from storage.
 pub fn eventFits(kind: u6, event: i64) bool {
     assert(kind >= 1 and kind <= all.len);
-    assert(event == event);
+    assert(@backingInt(Event.courier_due) < 16);
     if (isContracts(kind)) return event >= @backingInt(Event.new) and event <= @backingInt(Event.courier_due);
     return event == @backingInt(Event.ending) or event == @backingInt(Event.stopped);
 }
@@ -141,7 +141,7 @@ pub const contract_at_end = ": ";
 fn contractPrefix(event: Event) []const u8 {
     assert(@backingInt(event) >= @backingInt(Event.new));
     const prefix = contract_prefixes[@backingInt(event) - @backingInt(Event.new)];
-    assert(prefix.len > 0);
+    assert(prefix[prefix.len - 1] == ' ');
     return prefix;
 }
 
@@ -205,9 +205,9 @@ pub fn cutWords(bytes: []const u8) []const u8 {
     var len: usize = @min(bytes.len, about_words_size_max);
     // Back off past at most three continuation bytes to a character's start.
     var steps: u8 = 0;
-    while (steps < 4 and len < bytes.len and len > 0 and bytes[len] & 0xc0 == 0x80) : (steps += 1) len -= 1;
+    while (steps < 4 and len < bytes.len and len > 0 and (bytes[len] & 0xc0) == 0x80) : (steps += 1) len -= 1;
     assert(len <= about_words_size_max);
-    assert(len == bytes.len or bytes[len] & 0xc0 != 0x80);
+    assert(len == bytes.len or (bytes[len] & 0xc0) != 0x80);
     return bytes[0..len];
 }
 
@@ -255,7 +255,7 @@ pub fn wordsSql(comptime a: []const u8) []const u8 {
 }
 
 /// The WHEN of `wordsSql` for a contract's alert: who (for what someone did), the title or
-/// else the type, and the price (a courier contract's reward), from the contract as last
+/// else the type, cut to fit the line, and the price (a courier contract's reward), from the contract as last
 /// read; "Contract <ID>" once it is gone, or the character left the corporation. A name
 /// not yet known is its ID.
 fn contractWordsSql(comptime a: []const u8) []const u8 {
@@ -272,14 +272,22 @@ fn contractWordsSql(comptime a: []const u8) []const u8 {
             };
             types = types ++ std.fmt.comptimePrint(" WHEN {d} THEN '{s}'", .{ @backingInt(t), label });
         }
-        const result = std.fmt.comptimePrint("WHEN {[a]s}.kind IN ({[own]d}, {[corp]d}) THEN left(coalesce((SELECT CASE WHEN {[a]s}.event BETWEEN {[new]d} AND {[failed]d} " ++
-            "THEN coalesce(n.name, '#' || CASE WHEN {[a]s}.event = {[new]d} THEN ct.issuer_id ELSE ct.acceptor_id END) || ': ' ELSE '' END || " ++
-            "CASE WHEN ct.title = '' THEN {[types]s} END ELSE ct.title END || ', ' || to_char(CASE WHEN ct.type = {[courier]d} THEN ct.reward_cents " ++
-            "ELSE ct.price_cents END / 100, 'FM999,999,999,999,999,990') || ' ISK' FROM contracts ct LEFT JOIN eve_names n " ++
-            "ON n.id = CASE WHEN {[a]s}.event = {[new]d} THEN ct.issuer_id ELSE ct.acceptor_id END WHERE ct.corporation = ({[a]s}.kind = {[corp]d}) " ++
+        const result = std.fmt.comptimePrint("WHEN {[a]s}.kind IN ({[own]d}, {[corp]d}) THEN left(coalesce((SELECT p.who || " ++
+            "CASE WHEN octet_length(left(p.title, q.room)) <= q.room THEN left(p.title, q.room) ELSE left(p.title, q.room / 4) END || p.amount " ++
+            "FROM contracts ct LEFT JOIN eve_names n ON n.id = CASE WHEN {[a]s}.event = {[new]d} THEN ct.issuer_id ELSE ct.acceptor_id END, " ++
+            "LATERAL (SELECT CASE WHEN {[a]s}.event BETWEEN {[new]d} AND {[failed]d} THEN coalesce(left(n.name, {[name]d}), '#' || " ++
+            "CASE WHEN {[a]s}.event = {[new]d} THEN ct.issuer_id ELSE ct.acceptor_id END) || ': ' ELSE '' END AS who, " ++
+            "CASE WHEN ct.title = '' THEN {[types]s} END ELSE ct.title END AS title, ', ' || to_char(CASE WHEN ct.type = {[courier]d} " ++
+            "THEN ct.reward_cents ELSE ct.price_cents END / 100, 'FM999,999,999,999,999,990') || ' ISK' AS amount) p, " ++
+            "LATERAL (SELECT greatest(0, {[bytes]d} - octet_length(p.who) - octet_length(p.amount)) AS room) q " ++
+            "WHERE ct.corporation = ({[a]s}.kind = {[corp]d}) " ++
             "AND ct.owner_id = CASE WHEN {[a]s}.kind = {[own]d} THEN {[a]s}.character_id ELSE (SELECT oc.corporation_id FROM characters oc " ++
             "WHERE oc.character_id = {[a]s}.character_id) END AND ct.contract_id = {[a]s}.about_id), 'Contract ' || {[a]s}.about_id), {[chars]d})", .{
             .chars = contract_words_chars_max,
+            // The title is cut to what the line leaves after who and how much, so the
+            // amount always shows; a name keeps at most EVE's 37 characters.
+            .bytes = about_words_size_max,
+            .name = 37,
             .a = a,
             .own = contracts_own,
             .corp = contracts_corp,

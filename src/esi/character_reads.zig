@@ -124,7 +124,7 @@ pub fn isSweepPart(part: Part) bool {
 pub fn isSweepOnly(part: Part) bool {
     const result = part == .online or part == .contracts or part == .corp_contracts;
     assert(!result or part.feature() != 1);
-    assert(!result or part != .inventory);
+    assert(!result or part != .skillqueue);
     return result;
 }
 

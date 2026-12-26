@@ -123,8 +123,9 @@ pub const Part = enum(u8) {
             .online => constants.character_online_gap_s,
             .inventory => constants.inventory_read_gap_s,
             .planets => constants.planets_read_gap_s,
-            // A minute short of the sweep's round, so a list is always due when its watch is.
-            .contracts, .corp_contracts => constants.contracts_read_gap_s - 60,
+            // The sweep's round less the judge's wait, so a list is always due when its watch
+            // is, however late its last read started within the wait.
+            .contracts, .corp_contracts => constants.contracts_read_gap_s - constants.alerts_judge_wait_s,
         };
         assert(result > 0);
         assert(result >= constants.character_read_fast_gap_s);

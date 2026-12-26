@@ -263,7 +263,7 @@ fn takeRow(exchange: *Exchange, row: *query.Row) Error!void {
                 b.out.* = .{ .read = begun.read, .owner_id = begun.owner_id };
             },
             // Every other step returns the character's ID, which is all a row says.
-            else => assert(row.columns == 1),
+            else => if (row.columns != 1) return error.RowInvalid,
         },
         .planets => |step| {
             assert(row.columns == 1);

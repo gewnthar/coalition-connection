@@ -170,7 +170,12 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\BEGIN
     \\    UPDATE esi_reads SET refused_at = NULL WHERE route IN ({[own]d}, {[corp]d}) AND subject = NEW.character_id
     \\        AND refused_at IS NOT NULL;
+    \\    IF NEW.scopes & {[own_scope]d} = 0 THEN
+    \\        DELETE FROM contract_lists WHERE NOT corporation AND owner_id = NEW.character_id;
+    \\        DELETE FROM esi_reads WHERE route = {[own]d} AND subject = NEW.character_id;
+    \\    END IF;
     \\    IF NEW.scopes & {[corp_scope]d} = 0 THEN
+    \\        DELETE FROM esi_reads WHERE route = {[corp]d} AND subject = NEW.character_id;
     \\        PERFORM contract_lists_tidy(ARRAY(SELECT corporation_id FROM characters WHERE character_id = NEW.character_id
     \\            AND corporation_id IS NOT NULL));
     \\    END IF;
@@ -190,6 +195,7 @@ pub const schema_sql = std.fmt.comptimePrint(
     .cents = contracts.isk_max * 100,
     .feature = feature_id,
     .corp_scope = corporation_scope,
+    .own_scope = character_scope,
 });
 
 /// The lock every store takes first: the character's token and its person's tick, while

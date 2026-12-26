@@ -268,8 +268,9 @@ pub const Walk = struct {
     fn tooManyPages(got: *const answer.Response) bool {
         const text = got.headers.pages orelse return false;
         const count = std.fmt.parseInt(u32, text, 10) catch return false;
-        assert(count > 0 or text.len > 0);
-        return count > pages_max;
+        const result = count > pages_max;
+        assert(!result or count > 0);
+        return result;
     }
 };
 

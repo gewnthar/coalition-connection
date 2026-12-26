@@ -193,11 +193,11 @@ fn parseContract(reader: *json.Reader, contract: *Contract) ParseError!void {
     while (try nextMember(reader, members)) |field| : (members += 1) {
         if (field == .unknown) continue;
         const flag = @as(u32, 1) << @intCast(@backingInt(field));
-        if (seen & flag != 0) return error.FieldInvalid;
+        if ((seen & flag) != 0) return error.FieldInvalid;
         seen |= flag;
         try readField(reader, contract, field);
     }
-    if (seen & required_mask != required_mask) return error.FieldInvalid;
+    if ((seen & required_mask) != required_mask) return error.FieldInvalid;
     assert(contract.contract_id >= 1 and contract.issuer_id >= 1);
     assert(contract.title_len <= title_size_max);
 }
@@ -291,9 +291,21 @@ fn readIsk(reader: *json.Reader) ParseError!u64 {
 fn readVolume(reader: *json.Reader) ParseError!f64 {
     const value = reader.float() catch return error.AnswerSyntax;
     if (!(value >= 0) or value > volume_max) return error.NumberInvalid;
-    assert(std.math.isFinite(value));
-    assert(value <= volume_max);
-    return value;
+    // Kept to a thousandth of a m³, so it is written back in a few characters.
+    const kept = @round(value * 1000) / 1000;
+    assert(std.math.isFinite(kept));
+    assert(kept <= volume_max);
+    return kept;
+}
+
+/// Whether `point` is a control character, a line or paragraph separator, or a mark that
+/// turns the text's direction: none of these may show in someone else's text.
+fn hidden(point: u21) bool {
+    assert(point <= 0x10ffff);
+    const result = point < 0x20 or (point >= 0x7f and point <= 0x9f) or point == 0x200e or point == 0x200f or
+        point == 0x2028 or point == 0x2029 or (point >= 0x202a and point <= 0x202e) or (point >= 0x2066 and point <= 0x2069);
+    assert(!result or point != ' ');
+    return result;
 }
 
 /// Keeps the title's first `title_size_max` bytes, cut at a character's edge, with every
@@ -308,15 +320,28 @@ fn readTitle(reader: *json.Reader, contract: *Contract) ParseError!void {
     if (len < full) {
         // Back off to the start of a character: at most three continuation bytes.
         var steps: u8 = 0;
-        while (steps < 4 and len > 0 and text[len] & 0xc0 == 0x80) : (steps += 1) len -= 1;
+        while (steps < 4 and len > 0 and (text[len] & 0xc0) == 0x80) : (steps += 1) len -= 1;
     }
     if (!std.unicode.utf8ValidateSlice(text[0..len])) return error.AnswerSyntax;
-    for (text[0..len]) |*byte| {
-        if (byte.* < 0x20 or byte.* == 0x7f) byte.* = ' ';
+    // Each control character, line or paragraph separator and direction mark becomes a
+    // space; one space is never longer than what it replaces.
+    var view = std.unicode.Utf8View.initUnchecked(text[0..len]);
+    var it = view.iterator();
+    var out: u32 = 0;
+    var steps: u32 = 0;
+    while (steps < len) : (steps += 1) {
+        const piece = it.nextCodepointSlice() orelse break;
+        const point = std.unicode.utf8Decode(piece) catch return error.AnswerSyntax;
+        if (hidden(point)) {
+            contract.title[out] = ' ';
+            out += 1;
+        } else {
+            @memcpy(contract.title[out..][0..piece.len], piece);
+            out += @intCast(piece.len);
+        }
     }
-    @memcpy(contract.title[0..len], text[0..len]);
-    contract.title_len = @intCast(len);
-    assert(contract.title_len <= title_size_max);
+    contract.title_len = @intCast(out);
+    assert(contract.title_len <= len);
     assert(std.unicode.utf8ValidateSlice(contract.titleSlice()));
 }
 
@@ -357,6 +382,13 @@ test "contracts: a page keeps who, what, how much and when, and skips the rest" 
     try testing.expectEqual(@as(u16, 3), first.days_to_complete);
     try testing.expectEqual(@as(f64, 12500.25), first.volume);
     try testing.expectEqualStrings("Jita run ", first.titleSlice());
+    const marked = "[" ++ exchange[0 .. exchange.len - 1] ++ ",\"title\":\"a\\u202eb\\u0085c\\u2028d\\u00e9\"}]";
+    _ = try parsePage(marked, &static.rows);
+    try testing.expectEqualStrings("a b c d\u{e9}", static.rows[0].titleSlice());
+    // A volume is kept to a thousandth of a m\u{b3}.
+    _ = try parsePage("[" ++ exchange[0 .. exchange.len - 1] ++ ",\"volume\":5e-324}]", &static.rows);
+    try testing.expectEqual(@as(f64, 0), static.rows[0].volume);
+    _ = try parsePage("[" ++ courier ++ "," ++ exchange ++ "]", &static.rows);
     try testing.expectEqual(@as(?i64, null), first.accepted);
     const second = &static.rows[1];
     try testing.expect(second.for_corporation);
