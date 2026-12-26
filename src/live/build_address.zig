@@ -203,7 +203,7 @@ fn orderU32(key: u32, item: u32) std.math.Order {
 
 /// Decodes a form value, trimmed of spaces, into `out`; false (leaving it empty) when it
 /// is too long, badly escaped, not UTF-8 or holds a control character.
-fn decodeText(encoded: []const u8, out: []u8, len: *u8) bool {
+pub fn decodeText(encoded: []const u8, out: []u8, len: *u8) bool {
     assert(out.len <= std.math.maxInt(u8));
     assert(encoded.len <= constants.http_request_size_max);
     len.* = 0;
@@ -220,7 +220,7 @@ fn decodeText(encoded: []const u8, out: []u8, len: *u8) bool {
 }
 
 /// Decimal digits up to `max`; null for anything else.
-fn numberOf(digits: []const u8, max: u32) ?u32 {
+pub fn numberOf(digits: []const u8, max: u32) ?u32 {
     assert(max > 0);
     assert(digits.len <= constants.http_request_size_max);
     if (digits.len == 0 or digits.len > 10) return null;

@@ -322,11 +322,11 @@ const static = struct {
     var survey: Survey = .{};
 };
 
-const TestThing = struct { id: u32, name: []const u8, per_run: u32 = 0, time: u32 = 0, inputs: []const u8 = "", volume: u64 = 10_000 };
+pub const TestThing = struct { id: u32, name: []const u8, per_run: u32 = 0, time: u32 = 0, inputs: []const u8 = "", volume: u64 = 10_000 };
 
 /// Robotics as the export has it, from four tier 1 materials, and a tier 4 thing made
 /// of Robotics and Reactive Metals directly; sorted by type.
-const robotics_chain = [_]TestThing{
+pub const robotics_chain = [_]TestThing{
     .{ .id = 2267, .name = "Base Metals" },
     .{ .id = 2270, .name = "Noble Metals" },
     .{ .id = 2272, .name = "Heavy Metals" },
@@ -341,7 +341,7 @@ const robotics_chain = [_]TestThing{
     .{ .id = 9900, .name = "Test Node", .per_run = 1, .time = 3600, .inputs = "2398:40,9848:6", .volume = 100_000_000 },
 };
 
-fn testBook(book: *Book, things: []const TestThing) !void {
+pub fn testBook(book: *Book, things: []const TestThing) !void {
     assert(things.len > 0);
     assert(things.len <= book_type.items_max);
     book.clear();

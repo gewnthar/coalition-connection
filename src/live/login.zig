@@ -117,6 +117,8 @@ const login_my_characters = @import("login_my_characters.zig");
 const login_inventory = @import("login_inventory.zig");
 const login_build = @import("login_build.zig");
 const build_address = @import("build_address.zig");
+const planets_address = @import("planets_address.zig");
+const planets_page = @import("planets_page.zig");
 const inventory_type = @import("../users/inventory.zig");
 const login_notifications = @import("login_notifications.zig");
 const alert_kinds = @import("../alerts/kinds.zig");
@@ -282,6 +284,8 @@ pub const Route = enum(u8) {
     inventory,
     /// `/build` and `/build/<type>`.
     build,
+    /// `/planets/plan`.
+    planets,
     /// `/notifications`, and its forms `/notifications/seen` and `/notifications/kinds`.
     notifications,
     notifications_seen,
@@ -408,6 +412,8 @@ pub const Answer = enum(u8) {
     inventory_page,
     /// 200: the Build page, from the slot the wait holds.
     build_page,
+    /// 200: the planet planners, from the book and the address alone.
+    planets_page,
     /// 200: the notifications page, from the read the wait holds.
     notes_page,
     /// 303 to the notifications page, after one of its forms.
@@ -495,6 +501,8 @@ pub const Wait = struct {
     /// address.
     build: ?u8 = null,
     build_ask: build_address.Ask = .{},
+    /// The planet planners' address.
+    planets_ask: planets_address.Ask = .{},
     /// The notifications page: the slot it holds once its read ended, until released; a
     /// form's kinds chosen, or the newest alert to mark as read.
     note: ?u8 = null,
@@ -632,6 +640,7 @@ pub const Counts = struct {
     mines: u64 = 0,
     inventories: u64 = 0,
     builds: u64 = 0,
+    planets: u64 = 0,
     notes: u64 = 0,
     /// Contact email forms, confirmation pages and confirmations; privacy pages.
     contacts: u64 = 0,
@@ -1029,6 +1038,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (login_my_characters.matches(path)) return .my_characters;
             if (login_inventory.matches(path)) return .inventory;
             if (login_build.matches(path)) return .build;
+            if (planets_address.matches(path)) return .planets;
             if (login_notifications.matches(path)) return .notifications;
             if (std.mem.eql(u8, path, login_notifications.seen_path)) return .notifications_seen;
             if (std.mem.eql(u8, path, login_notifications.kinds_path)) return .notifications_kinds;
@@ -1073,6 +1083,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .my_characters => self.counts.mines += 1,
                 .inventory => self.counts.inventories += 1,
                 .build => self.counts.builds += 1,
+                .planets => self.counts.planets += 1,
                 .notifications, .notifications_seen, .notifications_kinds, .notifications_hook => self.counts.notes += 1,
             }
             wait.head = request.method == .head;
@@ -1099,6 +1110,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .my_characters => login_my_characters.startMine(self, index, request, now),
                 .inventory => login_inventory.startInventory(self, index, request, now),
                 .build => login_build.startBuild(self, index, request, now),
+                .planets => {
+                    // The address is parsed now into the wait; then the session's lookup.
+                    planets_address.parse(request.target, &wait.planets_ask);
+                    self.startUserLookup(index, request, now);
+                },
                 .notifications, .notifications_seen, .notifications_kinds, .notifications_hook => login_notifications.startNotes(self, index, request, body, now),
             }
             assert(wait.step != .free);
@@ -1192,7 +1208,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .redirect_eve, .page, .redirect_out, .characters_page, .see_home, .see_characters => {},
                 .account_page, .see_account, .admin_page, .see_login, .see_admin, .admin_notice => {},
                 .groups_page, .see_groups, .groups_notice => {},
-                .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page, .mine_page, .inventory_page, .build_page => {},
+                .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page, .mine_page, .inventory_page, .build_page, .planets_page => {},
                 .notes_page, .see_notifications, .see_notifications_refused => {},
                 .redirect_home => self.counts.sessions += 1,
             }
@@ -1394,7 +1410,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 wait.route == .admin or wait.route == .admin_form or wait.route == .groups or wait.route == .group_change or
                 wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact or
                 wait.route == .set_choices or wait.route == .my_characters or wait.route == .inventory or wait.route == .build or
-                wait.route == .notifications or wait.route == .notifications_seen or wait.route == .notifications_kinds or
+                wait.route == .planets or wait.route == .notifications or wait.route == .notifications_seen or wait.route == .notifications_kinds or
                 wait.route == .notifications_hook);
             assert(wait.step == .looking_up);
             assert(wait.tag == 0 and wait.listing == null);
@@ -1416,6 +1432,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (wait.route == .my_characters) return login_my_characters.startMining(self, index, now);
             if (wait.route == .inventory) return login_inventory.startReading(self, index, now);
             if (wait.route == .build) return login_build.startReading(self, index, now);
+            // The page is worked out from the book and the address alone: no Postgres.
+            if (wait.route == .planets) return self.finish(index, .planets_page);
             if (wait.route == .notifications or wait.route == .notifications_seen or wait.route == .notifications_kinds or
                 wait.route == .notifications_hook)
             {
@@ -1552,7 +1570,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .unavailable => .service_unavailable,
                 .forbidden => .forbidden,
                 .missing => .not_found,
-                .page, .characters_page, .account_page, .admin_page, .admin_notice, .groups_page, .groups_notice, .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page, .mine_page, .inventory_page, .build_page, .notes_page => page: {
+                .page, .characters_page, .account_page, .admin_page, .admin_notice, .groups_page, .groups_notice, .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page, .mine_page, .inventory_page, .build_page, .planets_page, .notes_page => page: {
                     body = self.pageBody(wait, &count);
                     break :page .ok;
                 },
@@ -1610,6 +1628,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .mine_page => login_my_characters.minePage(self, wait, count),
                 .inventory_page => login_inventory.inventoryPage(self, wait, count),
                 .build_page => login_build.buildPage(self, wait, count),
+                .planets_page => self.planetsPage(wait, count),
                 .notes_page => login_notifications.notesPage(self, wait, count),
                 .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page => login_contact.contactPage(self, wait, count),
                 else => unreachable, // `response` asks only for these.
@@ -1646,6 +1665,20 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(self.waits[index].step != .free and self.active > 0);
             self.counts.abandoned += 1;
             self.wipe(index);
+        }
+
+        /// Renders the planet planners, with their headers, into the characters page's buffer.
+        fn planetsPage(self: *Self, wait: *const Wait, count: *u32) []const u8 {
+            assert(wait.route == .planets and count.* == 1);
+            assert(wait.user != 0);
+            self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
+            count.* = 2;
+            const hook = self.books orelse {
+                const alone: planets_page.View = .{ .book = null, .planner = null };
+                return planets_page.render(self.characters_buffer, &wait.planets_ask, &alone);
+            };
+            const view: planets_page.View = .{ .book = hook.book(hook.context), .planner = hook.planner };
+            return planets_page.render(self.characters_buffer, &wait.planets_ask, &view);
         }
 
         fn wipe(self: *Self, index: u32) void {
@@ -1783,7 +1816,7 @@ fn listFailure(route: Route, user: session.UserId) Answer {
 fn methodAllowed(route: Route, method: http_request.Method) bool {
     const allowed = switch (route) {
         .login, .callback => method == .get,
-        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters, .inventory, .build, .notifications => method == .get or method == .head,
+        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters, .inventory, .build, .planets, .notifications => method == .get or method == .head,
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => method == .post,
         .choose_features, .remove_access => method == .post,
         .set_contact, .remove_contact, .confirm_contact, .set_choices, .notifications_seen, .notifications_kinds, .notifications_hook => method == .post,
@@ -1794,7 +1827,7 @@ fn methodAllowed(route: Route, method: http_request.Method) bool {
     // Only the pages answer a HEAD: the others' answers have no body to leave out.
     assert(!allowed or method != .head or route == .home or route == .characters or
         route == .account or route == .admin or route == .groups or route == .confirm_page or route == .privacy or
-        route == .unsubscribe or route == .my_characters or route == .inventory or route == .build or route == .notifications);
+        route == .unsubscribe or route == .my_characters or route == .inventory or route == .build or route == .planets or route == .notifications);
     return allowed;
 }
 
@@ -1818,7 +1851,7 @@ fn listsMethod(list: []const u8, method: http_request.Method) bool {
 fn allowedMethods(route: Route) []const u8 {
     const methods: []const u8 = switch (route) {
         .login, .callback => "GET",
-        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters, .inventory, .build, .notifications => "GET, HEAD",
+        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters, .inventory, .build, .planets, .notifications => "GET, HEAD",
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => "POST",
         .choose_features, .remove_access => "POST",
         .set_contact, .remove_contact, .confirm_contact, .set_choices, .notifications_seen, .notifications_kinds, .notifications_hook => "POST",

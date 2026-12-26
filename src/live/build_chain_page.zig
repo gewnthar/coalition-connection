@@ -20,6 +20,7 @@ const mine = @import("../industry/mine.zig");
 const planner_type = @import("../industry/planner.zig");
 const address = @import("build_address.zig");
 const page = @import("build_page.zig");
+const planets_address = @import("planets_address.zig");
 
 const Book = book_type.Book;
 const Writer = html.Writer;
@@ -51,6 +52,7 @@ const box_start = html.markup("<label><input type=\"checkbox\" name=\"sw\"");
 const box_checked = html.markup(" checked");
 const box_end = html.markup("> ");
 const label_end = html.markup("</label>");
+const link_end = html.markup("</a>");
 const chain_end = html.markup("<p><button type=\"submit\">Work it out</button></p>\n");
 
 /// Writes the chain's section: its choices, then the chain or why it can't be worked out.
@@ -218,6 +220,7 @@ fn writeShoppingRow(writer: *Writer, book: *const Book, ask: *const Ask, job: *c
     const item = book.itemOf(part.type_id);
     try writer.raw(row_start);
     try page.writeName(writer, book, part.type_id);
+    try writePlanetLink(writer, book, part.type_id);
     try writer.raw(cell);
     try page.writeCount(writer, line.needed);
     try writer.raw(cell);
@@ -289,6 +292,20 @@ fn writeStep(writer: *Writer, book: *const Book, ask: *const Ask, planner: *cons
     try writer.raw(p_end);
 }
 
+/// For a part made on planets, a link to its chain on the planet planners.
+fn writePlanetLink(writer: *Writer, book: *const Book, type_id: u32) Error!void {
+    assert(type_id > 0);
+    assert(writer.context == .text);
+    const recipe = book.recipeOf(type_id) orelse return;
+    if (recipe.activity != .planet) return;
+    var buffer: [24]u8 = undefined;
+    try writer.text(" (");
+    try writer.queryLink(planets_address.path, std.fmt.bufPrint(&buffer, "p={d}", .{type_id}) catch unreachable);
+    try writer.text("its chain on planets");
+    try writer.raw(link_end);
+    try writer.text(")");
+}
+
 fn writeJob(writer: *Writer, book: *const Book, ask: *const Ask, part: *const Part) Error!void {
     assert(part.how == .made);
     assert(part.made >= part.left_over);
@@ -300,6 +317,7 @@ fn writeJob(writer: *Writer, book: *const Book, ask: *const Ask, part: *const Pa
         .planet => "Make on a planet: ",
     });
     try page.writeName(writer, book, part.type_id);
+    try writePlanetLink(writer, book, part.type_id);
     try writer.raw(cell);
     try page.writeCount(writer, part.runs);
     try writer.raw(cell);
@@ -416,6 +434,22 @@ test "build chain page: what I own buys the rest, and the shopping list sums it"
     try testing.expect(has(text, "<h4>Step 1</h4>"));
     try testing.expect(has(text, "<tr><td>Build Rifter</td><td>1</td><td>1</td><td>0</td><td>1h 40m</td><td>at least "));
     try testing.expect(has(text, "Without a solar system the cost index part of each fee is left out."));
+}
+
+test "build chain page: a part made on planets links to its chain there, made or bought" {
+    const fixture = &static.fixture;
+    fixture.* = .{};
+    try fixture.setUp("/build/587?make=all");
+    fixture.book.clear();
+    _ = try fixture.book.addRecipe(&.{ .product = 37, .source = 901, .activity = .planet, .per_run = 5, .time = 3600, .inputs = "34:10", .skills = "" });
+    _ = try fixture.book.addRecipe(&book_type.rifter_row);
+    for ([_]u32{ 34, 37, 587 }) |type_id| try fixture.book.addItem(&book_type.testItem(type_id, 18, if (type_id == 37) "Isogen" else "Other", 10_000, 100, 100));
+    const made = try fixture.render();
+    try testing.expect(has(made, "<tr><td>Make on a planet: Isogen (<a href=\"/planets/plan?p=37\">its chain on planets</a>)</td>"));
+    fixture.ask.mode = .buy_all;
+    const bought = try fixture.render();
+    try testing.expect(has(bought, "<tr><td>Isogen (<a href=\"/planets/plan?p=37\">its chain on planets</a>)</td>"));
+    try testing.expect(!has(bought, "p=587"));
 }
 
 test "build chain page: make everything goes down two steps, and a switch turns one back" {
