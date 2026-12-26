@@ -282,9 +282,9 @@ pub const login_characters_page_size_max: u32 = 512 * 1024;
 /// groups form with a group's name and description, a groups page form with its note, the
 /// people list's search, a contact address with a one-time token, and a My characters
 /// page's character and sort, the inventory page's question (its search at its longest),
-/// a Discord webhook a form sets, and the Build page's address, come to under 3840 bytes;
-/// src/live/login.zig checks it at compile time.
-pub const login_wait_size_max: u32 = 3840;
+/// a Discord webhook a form sets, and the Build page's address with its switched parts,
+/// come to under 4096 bytes; src/live/login.zig checks it at compile time.
+pub const login_wait_size_max: u32 = 4096;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
 /// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;

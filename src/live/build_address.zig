@@ -6,9 +6,14 @@
 //!   person's own best blueprint), at (where: npc_station, raitaru, azbel, sotiyo,
 //!   athanor or tatara), rig (the rigs' material saving in percent, two decimals at
 //!   most), tax (a structure's tax in percent, at most 10), sys (the solar system's name)
-//!   and cargo (a hold in m³). A field missing, malformed or out of range is its default;
-//!   a search or system name too long, not UTF-8 or badly escaped is refused, which
-//!   leaves none.
+//!   and cargo (a hold in m³). For the whole chain (roadmap core 85): make (which way
+//!   every part goes: own, all or buy), set (one of the three buttons: it sets make and
+//!   drops every switch), sw (a part that goes the other way from make; named once a part,
+//!   at most `switched_max`), ume (the efficiency for parts whose blueprint the person
+//!   owns none of, 0 to 10) and held (skip, to leave out what the person holds). A field
+//!   missing, malformed or out of range is its default, and a malformed or extra switch is
+//!   left out; a search or system name too long, not UTF-8 or badly escaped is refused,
+//!   which leaves none.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -18,11 +23,23 @@ const by_hand = @import("../industry/by_hand.zig");
 const book = @import("../industry/book.zig");
 const cost = @import("../industry/cost.zig");
 const mine = @import("../industry/mine.zig");
+const planner = @import("../industry/planner.zig");
 
 pub const path = "/build";
 pub const Structure = by_hand.Structure;
 /// The largest hold the page takes, in m³: a freighter holds about a million.
 pub const cargo_max: u32 = 100_000_000;
+/// Most parts the address switches. Reason: each takes some 12 bytes of the address, and a
+/// pilot who switches more picks another button.
+pub const switched_max: u32 = 64;
+pub const Mode = planner.Mode;
+/// The three buttons' and `make`'s values, in `Mode`'s order.
+pub const mode_names = [_][]const u8{ "own", "all", "buy" };
+
+comptime {
+    assert(mode_names.len == std.enums.values(Mode).len);
+    assert(switched_max * 16 < constants.http_request_size_max);
+}
 
 pub const Ask = struct {
     /// The thing shown; 0 for the search page.
@@ -43,6 +60,20 @@ pub const Ask = struct {
     system_refused: bool = false,
     /// A hold in m³, or 0 for none.
     cargo_m3: u32 = 0,
+    mode: Mode = .owned,
+    /// A button was pressed: the switches are dropped.
+    mode_set: bool = false,
+    /// Parts that go the other way from `mode`, sorted, each once.
+    switched: [switched_max]u32 = undefined,
+    switched_count: u8 = 0,
+    efficiency_unowned: u8 = 0,
+    use_held: bool = true,
+
+    pub fn switchedSlice(ask: *const Ask) []const u32 {
+        assert(ask.switched_count <= switched_max);
+        assert(!ask.mode_set or ask.switched_count == 0);
+        return ask.switched[0..ask.switched_count];
+    }
 
     pub fn searchSlice(ask: *const Ask) []const u8 {
         assert(ask.search_len <= book.search_size_max);
@@ -92,6 +123,7 @@ pub fn parse(target: []const u8, ask: *Ask) void {
         const equals = std.mem.findScalar(u8, field, '=') orelse continue;
         parseField(ask, field[0..equals], field[equals + 1 ..]);
     }
+    if (ask.mode_set) ask.switched_count = 0;
     assert(ask.quantity >= 1 and ask.quantity <= cost.quantity_max);
     assert(ask.tax_bp <= by_hand.tax_max_bp and ask.rigs_bp <= by_hand.rig_saving_max_bp);
 }
@@ -117,7 +149,56 @@ fn parseField(ask: *Ask, name: []const u8, value: []const u8) void {
         ask.system_refused = !decodeText(value, &ask.system, &ask.system_len);
     } else if (std.mem.eql(u8, name, "cargo")) {
         ask.cargo_m3 = numberOf(value, cargo_max) orelse 0;
+    } else parseChainField(ask, name, value);
+}
+
+fn parseChainField(ask: *Ask, name: []const u8, value: []const u8) void {
+    assert(name.len <= constants.http_request_size_max);
+    assert(ask.switched_count <= switched_max);
+    if (std.mem.eql(u8, name, "make")) {
+        // A button pressed wins over the mode the form carried.
+        if (!ask.mode_set) ask.mode = modeOf(value) orelse .owned;
+    } else if (std.mem.eql(u8, name, "set")) {
+        if (modeOf(value)) |mode| {
+            ask.mode = mode;
+            ask.mode_set = true;
+        }
+    } else if (std.mem.eql(u8, name, "sw")) {
+        const part = numberOf(value, book.id_max) orelse return;
+        if (part > 0) addSwitch(ask, part);
+    } else if (std.mem.eql(u8, name, "ume")) {
+        const efficiency = numberOf(value, cost.efficiency_max) orelse 0;
+        ask.efficiency_unowned = @intCast(efficiency);
+    } else if (std.mem.eql(u8, name, "held")) {
+        ask.use_held = !std.mem.eql(u8, value, "skip");
     }
+}
+
+fn modeOf(value: []const u8) ?Mode {
+    assert(value.len <= constants.http_request_size_max);
+    assert(mode_names.len == 3);
+    for (mode_names, 0..) |mode_name, at| {
+        if (std.mem.eql(u8, value, mode_name)) return @enumFromInt(at);
+    }
+    return null;
+}
+
+/// Adds a switched part in order; one already there, or one past the limit, is left out.
+fn addSwitch(ask: *Ask, part: u32) void {
+    assert(part > 0);
+    assert(ask.switched_count <= switched_max);
+    const at = std.sort.lowerBound(u32, ask.switched[0..ask.switched_count], part, orderU32);
+    if (at < ask.switched_count and ask.switched[at] == part) return;
+    if (ask.switched_count == switched_max) return;
+    var move: u32 = ask.switched_count;
+    while (move > at) : (move -= 1) ask.switched[move] = ask.switched[move - 1];
+    ask.switched[at] = part;
+    ask.switched_count += 1;
+    assert(std.sort.isSorted(u32, ask.switched[0..ask.switched_count], {}, std.sort.asc(u32)));
+}
+
+fn orderU32(key: u32, item: u32) std.math.Order {
+    return std.math.order(key, item);
 }
 
 /// Decodes a form value, trimmed of spaces, into `out`; false (leaving it empty) when it
@@ -231,4 +312,35 @@ test "build address: percents take at most two decimals" {
     try testing.expectEqual(@as(?u32, null), percentOf("2.555", 2000));
     try testing.expectEqual(@as(?u32, null), percentOf("2.5.5", 2000));
     try testing.expectEqual(@as(?u32, null), percentOf("21", 2000));
+}
+
+test "build address: the chain's fields read, and a button drops the switches" {
+    var ask: Ask = .{};
+    parse("/build/587?make=all&sw=35&sw=34&sw=35&sw=0&sw=x&ume=4&held=skip", &ask);
+    try testing.expectEqual(Mode.make_all, ask.mode);
+    try testing.expectEqualSlices(u32, &.{ 34, 35 }, ask.switchedSlice());
+    try testing.expectEqual(@as(u8, 4), ask.efficiency_unowned);
+    try testing.expect(!ask.use_held);
+    parse("/build/587?make=buy&sw=34&set=own&make=all", &ask);
+    try testing.expectEqual(Mode.owned, ask.mode);
+    try testing.expect(ask.mode_set);
+    try testing.expectEqual(@as(usize, 0), ask.switchedSlice().len);
+    parse("/build/587?make=x&ume=11&held=use&set=y", &ask);
+    try testing.expectEqual(Mode.owned, ask.mode);
+    try testing.expect(!ask.mode_set and ask.use_held);
+    try testing.expectEqual(@as(u8, 0), ask.efficiency_unowned);
+}
+
+test "build address: switches past the limit are left out" {
+    var target: [switched_max * 16 + 32]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&target);
+    try w.writeAll("/build/1?");
+    var n: u32 = switched_max + 1;
+    while (n > 0) : (n -= 1) try w.print("sw={d}&", .{n});
+    var ask: Ask = .{};
+    parse(w.buffered(), &ask);
+    try testing.expectEqual(@as(u8, switched_max), ask.switched_count);
+    // The last one named, 1, came after the limit was reached.
+    try testing.expectEqual(@as(u32, 2), ask.switchedSlice()[0]);
+    try testing.expectEqual(@as(u32, switched_max + 1), ask.switchedSlice()[switched_max - 1]);
 }
