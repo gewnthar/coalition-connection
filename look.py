@@ -35,7 +35,7 @@ def short(node, depth=0):
     return str(node.get("type", "?")) + (":" + node["format"] if "format" in node else "")
 
 
-wanted = re.compile(r"industry/jobs|mercenary|den[s]?\b|characters/\{character_id\}/notifications$", re.I)
+wanted = re.compile(r"/projects|freelance|/roles$", re.I)
 for path, item in spec["paths"].items():
     if not wanted.search(path):
         continue
@@ -50,4 +50,4 @@ for path, item in spec["paths"].items():
         print("   headers", list(ok.get("headers", {})))
         for body in ok.get("content", {}).values():
             print("   200", short(body.get("schema", {}))[:9000])
-print("paths with mercenary:", [p for p in spec["paths"] if "mercenar" in p.lower()])
+print("paths with project:", [p for p in spec["paths"] if "project" in p.lower()])
