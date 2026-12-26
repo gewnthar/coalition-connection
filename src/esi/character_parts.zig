@@ -460,7 +460,7 @@ fn digits(text: []const u8) i64 {
 
 /// The fields this parser requires, for tools/esi_spec_check.zig: a dot goes into an
 /// object's field, and an array is looked into for its elements.
-pub const location_spec_fields = [_][]const u8{ "solar_system_id" };
+pub const location_spec_fields = [_][]const u8{"solar_system_id"};
 
 /// Reads `{"solar_system_id": n, "station_id": n, "structure_id": n}`; the last two may be
 /// missing.
@@ -551,7 +551,7 @@ pub const Online = struct {
 
 /// The fields this parser requires, for tools/esi_spec_check.zig: a dot goes into an
 /// object's field, and an array is looked into for its elements.
-pub const online_spec_fields = [_][]const u8{ "online" };
+pub const online_spec_fields = [_][]const u8{"online"};
 
 /// Reads `{"online": b, "last_login": "...", "last_logout": "...", "logins": n}`; only
 /// `online` is required.

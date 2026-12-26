@@ -88,7 +88,7 @@ const name_size_max: u32 = 40;
 
 /// The fields this parser requires, for tools/esi_spec_check.zig: a dot goes into an
 /// object's field, and an array is looked into for its elements.
-pub const prices_spec_fields = [_][]const u8{ "type_id" };
+pub const prices_spec_fields = [_][]const u8{"type_id"};
 
 /// The fields this parser requires, for tools/esi_spec_check.zig: a dot goes into an
 /// object's field, and an array is looked into for its elements.
