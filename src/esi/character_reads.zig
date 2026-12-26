@@ -56,6 +56,7 @@ const parts = @import("character_parts.zig");
 const store = @import("character_store.zig");
 const walk_mod = @import("inventory_walk.zig");
 const colonies_mod = @import("planets_walk.zig");
+const contracts_mod = @import("contracts_walk.zig");
 
 pub const running_max = constants.character_reads_running_max;
 pub const waiting_max = constants.character_reads_waiting_max;
@@ -82,6 +83,8 @@ comptime {
     assert(@backingInt(parts.Part.inventory) == parts.all.len - 1);
     // An ended planets read goes on to the inventory, the part after it.
     assert(@backingInt(parts.Part.planets) + 1 == @backingInt(parts.Part.inventory));
+    // An ended contracts read goes on to the part after it, which is never past the end.
+    assert(@backingInt(parts.Part.corp_contracts) + 1 == @backingInt(parts.Part.planets));
 }
 
 pub fn esiTag(slot: u8) u64 {
@@ -111,13 +114,22 @@ pub fn isRefreshTag(tag: u64) bool {
 /// Whether a sweep reads `part`: last time in game (src/esi/online.zig), or an alert's
 /// skill queue or colonies (src/alerts/watch.zig).
 pub fn isSweepPart(part: Part) bool {
-    const result = part == .online or part == .skillqueue or part == .planets;
+    const result = part == .online or part == .skillqueue or part == .planets or isSweepOnly(part);
     assert(!result or part.gap() > 0);
     return result;
 }
 
+/// Whether only a sweep reads `part`, never a pilot's own job: last time in game, and
+/// contracts, which no page of the pilot's shows.
+pub fn isSweepOnly(part: Part) bool {
+    const result = part == .online or part == .contracts or part == .corp_contracts;
+    assert(!result or part.feature() != 1);
+    assert(!result or part != .inventory);
+    return result;
+}
+
 /// The sweeps' parts, in the order the turn goes round.
-const sweep_parts = [_]Part{ .online, .skillqueue, .planets };
+const sweep_parts = [_]Part{ .online, .skillqueue, .planets, .contracts, .corp_contracts };
 
 /// How the sweeps share the `sweep_max` jobs. A claim that is out holds the room it asked
 /// for until it ends, so another sweep never claims the same slots. A sweep that asked for
@@ -155,16 +167,22 @@ pub const SweepShare = struct {
         share.held[indexOf(part)] = limit;
         if (limit == 0) return;
         share.wanting &= ~bitOf(part);
-        // The next sweep round that wants room, or else simply the next.
+        // The next sweep round that wants room, or else simply the next that isn't a
+        // contracts sweep: those take the turn only while they want room, so the others
+        // keep the order they had without them.
         const from = indexOf(part);
-        share.turn = sweep_parts[(from + 1) % sweep_parts.len];
+        var fallback: ?Part = null;
+        var found: ?Part = null;
         for (1..sweep_parts.len) |step| {
             const candidate = sweep_parts[(from + step) % sweep_parts.len];
             if (share.wanting & bitOf(candidate) != 0) {
-                share.turn = candidate;
+                found = candidate;
                 break;
             }
+            if (fallback == null and candidate != .contracts and candidate != .corp_contracts) fallback = candidate;
         }
+        share.turn = found orelse fallback orelse sweep_parts[(from + 1) % sweep_parts.len];
+        assert(isSweepPart(share.turn));
     }
 
     pub fn claimed(share: *SweepShare, part: Part, limit: u32) void {
@@ -207,6 +225,8 @@ pub const Job = union(enum) {
     inventory: walk_mod.Job,
     /// A step of a planets read (src/esi/planets_walk.zig).
     planets: colonies_mod.Job,
+    /// A step of a contracts read (src/esi/contracts_walk.zig).
+    contracts: contracts_mod.Job,
 };
 
 pub const StoreError = error{StoreFailed};
@@ -253,7 +273,7 @@ pub const Counts = struct {
 
 pub const Requested = enum(u8) { queued, already };
 
-const Phase = enum(u8) { free, plan, refresh, save_token, forget, ask, store_part, inventory, planets };
+const Phase = enum(u8) { free, plan, refresh, save_token, forget, ask, store_part, inventory, planets, contracts };
 
 const Data = union {
     skills: [parts.skills_max]parts.Skill,
@@ -292,6 +312,10 @@ const Slot = struct {
     colonies: colonies_mod.Walk = .{},
     /// The planets walk's action that couldn't go yet: sent again on the next tick.
     colonies_action: colonies_mod.Action = undefined,
+    /// The contracts read, while the part asked for is one of the contracts lists.
+    contract_walk: contracts_mod.Walk = .{},
+    /// The contracts walk's action that couldn't go yet: sent again on the next tick.
+    contract_action: contracts_mod.Action = .wait,
 };
 
 const Waiting = struct { character_id: u32, user_id: u64 };
@@ -496,6 +520,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 .store_part => self.submit(index, slot.job, now),
                 .inventory => self.walkStep(index, now, wall),
                 .planets => self.coloniesStep(index, now, wall),
+                .contracts => self.contractsStep(index, now, wall),
             }
         }
 
@@ -535,6 +560,10 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 slot.colonies.onStored(result catch null);
                 return self.coloniesStep(index, now, wall);
             }
+            if (slot.phase == .contracts) {
+                slot.contract_walk.onStored(result catch null);
+                return self.contractsStep(index, now, wall);
+            }
             const rows = result catch {
                 switch (slot.phase) {
                     .store_part => {
@@ -559,7 +588,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                     self.countStored(slot);
                     self.nextPart(index, now, wall);
                 },
-                .free, .refresh, .ask, .inventory, .planets => unreachable,
+                .free, .refresh, .ask, .inventory, .planets, .contracts => unreachable,
             }
         }
 
@@ -583,7 +612,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 // A sweep's job reads only its part; a pilot's, all but last time in game.
                 if (slot.sweep) {
                     if (part != slot.sweep_part) continue;
-                } else if (part == .online) continue;
+                } else if (isSweepOnly(part)) continue;
                 const ticked = (slot.planned.ticked & (@as(u64, 1) << part.feature())) != 0;
                 if (parts.wanted(part, ticked, slot.planned.scopes) and parts.due(part, row.stored, wall)) {
                     due |= @as(u16, 1) << @intCast(@backingInt(part));
@@ -637,6 +666,11 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 if (slot.due & (@as(u16, 1) << @intCast(at)) == 0) continue;
                 const part: Part = @fromBackingInt(@intCast(at));
                 slot.part = part;
+                if (part == .contracts or part == .corp_contracts) {
+                    slot.phase = .contracts;
+                    slot.contract_walk.start(slot.character_id, slot.user_id, part == .corp_contracts, if (slot.sweep) .background else .live);
+                    return self.contractsStep(index, now, wall);
+                }
                 if (part == .planets) {
                     slot.phase = .planets;
                     slot.colonies.start(slot.character_id, slot.user_id, if (slot.sweep) .background else .live);
@@ -684,7 +718,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             assert(answer.tag >= esi_tag_base and answer.tag < esi_tag_base + running_max);
             const index: u8 = @intCast(answer.tag - esi_tag_base);
             const slot = &self.slots[index];
-            assert((slot.phase == .ask or slot.phase == .inventory or slot.phase == .planets) and slot.submitted);
+            assert((slot.phase == .ask or slot.phase == .inventory or slot.phase == .planets or slot.phase == .contracts) and slot.submitted);
             assert(std.meta.eql(slot.ticket, answer.ticket));
             slot.submitted = false;
             if (slot.phase == .inventory) {
@@ -694,6 +728,14 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                     self.esi.release(answer.ticket);
                 } else |err| slot.walk.onAnswer(err, wall);
                 return self.walkStep(index, now, wall);
+            }
+            if (slot.phase == .contracts) {
+                if (answer.result) |*response| {
+                    // The walk parses the page into the slot: the queue's buffer can go.
+                    slot.contract_walk.onAnswer(response, wall);
+                    self.esi.release(answer.ticket);
+                } else |err| slot.contract_walk.onAnswer(err, wall);
+                return self.contractsStep(index, now, wall);
             }
             if (slot.phase == .planets) {
                 if (answer.result) |*response| {
@@ -766,7 +808,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 .wallet => return .{ .wallet = .{ .meta = meta, .cents = try parts.parseWallet(body) } },
                 .online => return .{ .online = .{ .meta = meta, .seen = (try parts.parseOnline(body)).seenAt(wall) } },
                 // Read by their walks, never as one answer.
-                .inventory, .planets => unreachable,
+                .inventory, .planets, .contracts, .corp_contracts => unreachable,
             }
         }
 
@@ -872,6 +914,59 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             slot.part = @fromBackingInt(at + 1);
         }
 
+        /// Sends the contracts walk's next action; one that can't go now stays for the next
+        /// tick. An ask the queue refuses for good stops the walk, which then turns to a
+        /// store, so three passes are enough.
+        fn contractsStep(self: *Self, index: u8, now: u64, wall: i64) void {
+            const slot = &self.slots[index];
+            assert(slot.phase == .contracts and !slot.submitted);
+            assert(slot.access_len > 0);
+            var passes: u8 = 0;
+            while (passes < 3) : (passes += 1) {
+                if (!slot.contract_walk.running()) return self.contractsEnded(index);
+                if (!slot.contract_walk.out) slot.contract_action = slot.contract_walk.next(wall);
+                switch (slot.contract_action) {
+                    .wait => return,
+                    .store => |job| return self.submit(index, .{ .contracts = job }, now),
+                    .ask => |page_ask| {
+                        slot.ticket = self.esi.enqueue(.{
+                            .tag = esiTag(index),
+                            .lane = page_ask.lane,
+                            .params = .{ .route = page_ask.route, .subject = page_ask.subject, .page = page_ask.page, .token = slot.access[0..slot.access_len] },
+                            .stored = .{ .expires = 0, .wall = wall },
+                        }, now) catch |err| switch (err) {
+                            error.QueueFull => return,
+                            else => {
+                                slot.contract_walk.onRefusedAsk();
+                                continue;
+                            },
+                        };
+                        slot.submitted = true;
+                        self.counts.asked[@backingInt(slot.part)] += 1;
+                        return;
+                    },
+                }
+            } else unreachable;
+        }
+
+        /// The contracts read ended: count it, then on to the next due part at the next
+        /// tick (`advance` asks for it), never from here, so no call goes round in a circle.
+        fn contractsEnded(self: *Self, index: u8) void {
+            const slot = &self.slots[index];
+            assert(slot.phase == .contracts and !slot.contract_walk.running());
+            assert((slot.part == .contracts or slot.part == .corp_contracts) and !slot.submitted);
+            const at = @backingInt(slot.part);
+            switch (slot.contract_walk.result) {
+                .switched => self.counts.stored[at] += 1,
+                .refused => self.counts.refused[at] += 1,
+                .stopped, .store_failed => self.counts.failed[at] += 1,
+                .gone => return self.end(index, .gone),
+            }
+            // A contracts list is never the last part: planets and inventory come after.
+            slot.phase = .ask;
+            slot.part = @fromBackingInt(at + 1);
+        }
+
         /// Ends the slot's job: wipes every secret it held and frees it.
         fn end(self: *Self, index: u8, outcome: Outcome) void {
             const slot = &self.slots[index];
@@ -905,7 +1000,8 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 }
                 // One job a character.
                 for (self.slots[at + 1 ..]) |*other| assert(other.phase == .free or other.character_id != slot.character_id);
-                if (slot.phase == .ask or slot.phase == .store_part or slot.phase == .inventory or slot.phase == .planets) assert(slot.access_len > 0);
+                if (slot.phase == .ask or slot.phase == .store_part or slot.phase == .inventory or slot.phase == .planets or slot.phase == .contracts) assert(slot.access_len > 0);
+                if (slot.phase == .contracts) assert(slot.contract_walk.running() and (slot.part == .contracts or slot.part == .corp_contracts));
                 if (slot.phase == .inventory) assert(slot.walk.running() and slot.part == .inventory);
                 if (slot.phase == .planets) assert(slot.colonies.running() and slot.part == .planets);
                 if (slot.phase == .plan or slot.phase == .refresh) assert(slot.access_len == 0);

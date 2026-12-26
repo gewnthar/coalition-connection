@@ -148,11 +148,11 @@ const pinned = struct {
     /// the routes it draws from, again when GET /characters/{id}/online did, and with the
     /// inventory routes, again with GET /universe/structures/{id}, with the price routes,
     /// and with the planets routes.
-    const esi_queue: Pin = .{ .trace = 0x8922888db84442a2, .counts = 0xaf4d93d4d186f447 };
+    const esi_queue: Pin = .{ .trace = 0x5a66e4563842f3b4, .counts = 0x3b6fe0575cb5b9aa };
     /// The ESI rate-limit workload (sim/esi_limits.zig); moved with the queue's, and when
     /// structures' route joined with a group of its own, again with the price routes, and
     /// with the planets routes.
-    const esi_limits: Pin = .{ .trace = 0x06ece6f166bd98b7, .counts = 0x036fb40e545a2a64 };
+    const esi_limits: Pin = .{ .trace = 0xfec05b2642d18064, .counts = 0xd4eb5180b29ecfbb };
     /// The ESI paged-read workload (sim/esi_pages.zig).
     const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
     /// The affiliation sweep workload (sim/affiliation.zig).
@@ -162,7 +162,7 @@ const pinned = struct {
     const contact_keys: Pin = .{ .trace = 0x4186fdfa7cccc0ad, .counts = 0xc552aed24122dadc };
     /// The scope-grant workload (sim/grants.zig); moved when Inventory added two scopes,
     /// and when Planets added one.
-    const grants: Pin = .{ .trace = 0x9f95cd492fb38a3c, .counts = 0xe2a1e7bad3ffdcd8 };
+    const grants: Pin = .{ .trace = 0xa100711852de5a51, .counts = 0xc2bfe8ed7039874f };
     /// The alerts sweep workload (sim/alerts.zig).
     const alerts: Pin = .{ .trace = 0xbb16e76a2619fb8b, .counts = 0xe8c82d4bb2516dd1 };
     /// Added with the planet extractor alerts' workload.
@@ -184,7 +184,7 @@ const pinned = struct {
     /// The character read workload (sim/character_reads.zig); moved when a full claim of
     /// the sweep came to send the next one at once, and when each read came to ask for the
     /// names of the structures its items are in, and when planets became a part.
-    const character_reads: Pin = .{ .trace = 0x5113de9acc002626, .counts = 0x64839749cf925186 };
+    const character_reads: Pin = .{ .trace = 0xde3ab35303bfcfbc, .counts = 0xc39cf7309388e568 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;

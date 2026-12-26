@@ -31,6 +31,8 @@ const structures_store = @import("structures_store.zig");
 const walk = @import("inventory_walk.zig");
 const planets_store = @import("planets_store.zig");
 const planets_walk = @import("planets_walk.zig");
+const contracts_store = @import("contracts_store.zig");
+const contracts_walk = @import("contracts_walk.zig");
 
 const slots_max = reads.running_max;
 
@@ -69,6 +71,7 @@ const Exchange = struct {
     times: store.List = .{},
     texts: inventory_store.Texts = .{},
     colony_texts: planets_store.Texts = .{},
+    contract_texts: contracts_store.Texts = .{},
 };
 
 /// Generic over `Storage`: the driver, or a test's stand-in with its `stopping` and
@@ -178,6 +181,19 @@ fn startQuery(exchange: *Exchange, writer: *wire.Writer) Error!query.Query {
         .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.character_id, r.user_id, r.part)),
         .inventory => |step| return startInventory(exchange, step, writer),
         .planets => |step| return startPlanets(exchange, step, writer),
+        .contracts => |step| return startContracts(exchange, step, writer),
+    }
+}
+
+fn startContracts(exchange: *Exchange, step: contracts_walk.Job, writer: *wire.Writer) Error!query.Query {
+    assert(exchange.job.? == .contracts);
+    assert(exchange.rows == 0);
+    switch (step) {
+        .begin => |b| return query.startExtended(writer, contracts_store.Begin, &contracts_store.beginParameters(b.character_id, b.user_id, b.corporation)),
+        .batch => |b| return query.startExtended(writer, contracts_store.StoreBatch, &contracts_store.batchParameters(b.head, b.rows, &exchange.contract_texts)),
+        .switch_read => |w| return query.startExtended(writer, contracts_store.Switch, &contracts_store.switchParameters(w.head, w.expires)),
+        .stop => |w| return query.startExtended(writer, contracts_store.Stop, &contracts_store.stopParameters(w.head, w.failure, w.expires)),
+        .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.character_id, r.user_id, if (r.corporation) .corp_contracts else .contracts)),
     }
 }
 
@@ -238,6 +254,16 @@ fn takeRow(exchange: *Exchange, row: *query.Row) Error!void {
                 // Every other step returns the character's ID, which is all a row says.
                 else => {},
             }
+        },
+        .contracts => |step| switch (step) {
+            .begin => |b| {
+                if (row.columns != 2) return error.RowInvalid;
+                const read = try row.field();
+                const begun = try contracts_store.decodeBegin(read, try row.field());
+                b.out.* = .{ .read = begun.read, .owner_id = begun.owner_id };
+            },
+            // Every other step returns the character's ID, which is all a row says.
+            else => assert(row.columns == 1),
         },
         .planets => |step| {
             assert(row.columns == 1);
@@ -315,8 +341,8 @@ const Run = struct {
 
 /// A RowDescription of binary columns of `types`.
 fn describe(backend: *Backend, types: []const query.Type) void {
-    var body: [2 + 48 * 19]u8 = undefined;
-    assert(types.len <= 40);
+    var body: [2 + 64 * 19]u8 = undefined;
+    assert(types.len <= 64);
     std.mem.writeInt(i16, body[0..2], @intCast(types.len), .big);
     var at: u32 = 2;
     for (types) |kind| {
