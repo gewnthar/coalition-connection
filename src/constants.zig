@@ -789,6 +789,26 @@ pub const structure_refusal_kept_s: u32 = 7 * 86_400;
 /// assets and blueprints for an hour.
 pub const inventory_read_gap_s: u32 = 3_600;
 
+/// Colonies one planets read keeps for a character. Reason: EVE allows six; room for a
+/// change, and more is a named error the planets page tells.
+pub const planets_colonies_max: u8 = 8;
+
+/// Pins one colony may hold. Reason: a command center's grid holds well under a hundred.
+pub const planets_pins_max: u32 = 128;
+
+/// Kinds of contents one pin may hold. Reason: a storage facility holding every planetary
+/// material there is holds under a hundred; 64 kinds is far past what one is used for.
+pub const planets_contents_max: u32 = 64;
+
+/// Kinds of contents one colony may hold, over all its pins. Reason: a colony's storage
+/// and launchpads hold a few dozen kinds; at most this many, a colony's lists fit one
+/// Postgres send (src/esi/planets_store.zig checks it).
+pub const planets_layout_contents_max: u32 = 1_024;
+
+/// Seconds between two planets reads of a character, at the soonest. Reason: ESI caches
+/// colonies for ten minutes, and EVE works one out again only when its pilot opens it.
+pub const planets_read_gap_s: u32 = 3_600;
+
 /// Rows one inventory page shows (src/live/inventory_page.zig). Reason: 500 rows of names
 /// at their longest fit the page's buffer and the job's copy; the page links to the next.
 pub const inventory_list_rows_max: u32 = 500;

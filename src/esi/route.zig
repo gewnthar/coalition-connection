@@ -31,9 +31,10 @@ pub const item_id_max: u64 = std.math.maxInt(i64);
 
 pub const Method = enum(u8) { get, post };
 
-/// What a route's path names: nothing, the character (`Params.subject`), or a structure
-/// (`Params.structure`), read with the token of character `Params.subject`.
-pub const Subject = enum(u8) { none, character, structure };
+/// What a route's path names: nothing, the character (`Params.subject`), a structure
+/// (`Params.structure`), read with the token of character `Params.subject`, or one of the
+/// character's colonies: its ID, then `after`, then the planet's (`Params.planet`).
+pub const Subject = enum(u8) { none, character, structure, colony };
 
 pub const Info = struct {
     method: Method,
@@ -72,6 +73,12 @@ pub const Route = enum(u8) {
     market_prices,
     /// GET /industry/systems: every solar system's cost index for each activity. Public.
     industry_systems,
+    /// GET /characters/{character_id}/planets: the character's colonies
+    /// (esi-planets.manage_planets.v1).
+    planets,
+    /// GET /characters/{character_id}/planets/{planet_id}: one colony's pins, links and
+    /// routes (esi-planets.manage_planets.v1).
+    colony,
 
     pub fn info(route: Route) Info {
         return switch (route) {
@@ -90,6 +97,8 @@ pub const Route = enum(u8) {
             .structure => .{ .method = .get, .before = "/universe/structures/", .after = "", .subject = .structure, .token = true, .paged = false, .body = false },
             .market_prices => public("/markets/prices"),
             .industry_systems => public("/industry/systems"),
+            .planets => character("/planets", false),
+            .colony => .{ .method = .get, .before = "/characters/", .after = "/planets/", .subject = .colony, .token = true, .paged = false, .body = false },
         };
     }
 };
@@ -109,7 +118,8 @@ pub const ParamError = error{
     TokenUnexpected,
     /// The token is empty, too long, or holds a character a JWT never does.
     TokenInvalid,
-    /// The subject's or structure's ID is out of range, or given to a route without one.
+    /// The subject's, structure's or planet's ID is out of range, or given to a route
+    /// without one.
     SubjectInvalid,
     /// The page is out of range, or given to a route that isn't paged.
     PageInvalid,
@@ -127,6 +137,8 @@ pub const Params = struct {
     subject: u32 = 0,
     /// The structure a `.structure` route's path names.
     structure: u64 = 0,
+    /// The planet a `.colony` route's path names.
+    planet: u32 = 0,
     page: u16 = 0,
     ids: []const u32 = &.{},
     /// Item IDs, for a route whose body holds them.
@@ -150,6 +162,7 @@ pub fn check(params: Params) ParamError!void {
     const wants_subject = row.subject != .none;
     if (wants_subject != (params.subject != 0) or params.subject > id_max) return error.SubjectInvalid;
     if ((row.subject == .structure) != (params.structure != 0) or params.structure > item_id_max) return error.SubjectInvalid;
+    if ((row.subject == .colony) != (params.planet != 0) or params.planet > id_max) return error.SubjectInvalid;
     if (row.paged != (params.page != 0) or params.page > pages_max) return error.PageInvalid;
     if ((row.body and !row.items) != (params.ids.len != 0) or params.ids.len > ids_max) return error.IdsInvalid;
     if ((row.body and row.items) != (params.items.len != 0) or params.items.len > items_max) return error.IdsInvalid;
@@ -207,7 +220,7 @@ const worst_case: u32 = blk: {
     var longest_path: u32 = 0;
     for (std.enums.values(Route)) |route| {
         const row = route.info();
-        const path = row.before.len + row.after.len + item_digits_max + page_prefix.len + 5;
+        const path = row.before.len + row.after.len + item_digits_max + id_digits_max + page_prefix.len + 5;
         longest_path = @max(longest_path, path);
     }
     const line = "POST ".len + longest_path + " HTTP/1.1\r\n".len;
@@ -232,10 +245,11 @@ pub fn write(buffer: *[request_size_max]u8, params: Params) u32 {
     w.text(row.before);
     switch (row.subject) {
         .none => {},
-        .character => w.number(params.subject),
+        .character, .colony => w.number(params.subject),
         .structure => w.number(params.structure),
     }
     w.text(row.after);
+    if (row.subject == .colony) w.number(params.planet);
     if (row.paged) {
         w.text(page_prefix);
         w.number(params.page);
@@ -332,9 +346,9 @@ fn expectWrite(params: Params, expected: []const u8) !void {
 test "route: no path ends in a slash" {
     for (std.enums.values(Route)) |r| {
         const row = r.info();
-        // A structure's ID ends its path.
-        if (row.subject == .structure) {
-            try testing.expectEqualStrings("", row.after);
+        // A structure's or planet's ID ends its path.
+        if (row.subject == .structure or row.subject == .colony) {
+            try testing.expect(row.after.len == 0 or row.after[row.after.len - 1] == '/');
             continue;
         }
         const tail = if (row.after.len > 0) row.after else row.before;
@@ -359,6 +373,18 @@ test "route: assets and blueprints page, and names go as item IDs in a body" {
     const too_many: [items_max + 1]u64 = @splat(1);
     try testing.expectError(error.IdsInvalid, check(.{ .route = .asset_names, .subject = 7, .items = &too_many, .token = "t" }));
     try testing.expectError(error.PageInvalid, check(.{ .route = .assets, .subject = 7, .token = "t" }));
+}
+
+test "route: a colony's path names the character, then the planet" {
+    try expectWrite(.{ .route = .colony, .subject = 7, .planet = 40_000_002, .token = "t" }, "GET /characters/7/planets/40000002 HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    try expectWrite(.{ .route = .planets, .subject = id_max, .token = "t" }, "GET /characters/2147483647/planets HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .colony, .subject = 7, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .colony, .planet = 40_000_002, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .colony, .subject = 7, .planet = id_max + 1, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .planets, .subject = 7, .planet = 40_000_002, .token = "t" }));
+    try testing.expectError(error.TokenMissing, check(.{ .route = .colony, .subject = 7, .planet = 40_000_002 }));
 }
 
 test "route: a structure's path names it, with the character's token" {
