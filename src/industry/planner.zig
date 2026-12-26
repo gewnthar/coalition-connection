@@ -402,6 +402,72 @@ pub const Planner = struct {
     }
 };
 
+/// Costs at EVE's average prices and m³ by packaged size, of what is bought.
+pub const Sums = struct {
+    cost_missing: u64 = 0,
+    cost_all: u64 = 0,
+    /// An item bought has no average price: the costs are at least what they say.
+    unpriced: bool = false,
+    volume_missing: u64 = 0,
+    volume_all: u64 = 0,
+    /// An item has no known size, and is left out of the m³.
+    unsized: bool = false,
+};
+
+/// What `part` adds to the shopping list: needed (with the product's own share when it
+/// takes itself), held and used, and missing.
+pub const Line = struct { needed: u64, held: u64, missing: u64 };
+
+pub fn lineOf(part: *const Part) Line {
+    assert(part.held_used <= part.need);
+    assert(part.how == .bought or part.why == .product);
+    if (part.why == .product) return .{ .needed = part.bought, .held = 0, .missing = part.bought };
+    return .{ .needed = part.need, .held = part.held_used, .missing = part.bought };
+}
+
+/// Sums the shopping list: every part bought, and the product's share bought for itself.
+pub fn sumsOf(planner: *const Planner, book: *const Book) cost.Error!Sums {
+    assert(planner.order_count == planner.count);
+    assert(planner.count >= 1);
+    var sums: Sums = .{};
+    for (planner.parts[0..planner.count]) |*part| {
+        if (part.how == .made and part.bought == 0) continue;
+        const line = lineOf(part);
+        const item = book.itemOf(part.type_id);
+        if (if (item) |known| known.average_cents else null) |price| {
+            sums.cost_all = try cost.plus(sums.cost_all, try cost.times(line.needed, price));
+            sums.cost_missing = try cost.plus(sums.cost_missing, try cost.times(line.missing, price));
+        } else sums.unpriced = true;
+        if (if (item) |known| known.volume_micro else null) |each| {
+            sums.volume_all = try cost.plus(sums.volume_all, try cost.times(line.needed, each));
+            sums.volume_missing = try cost.plus(sums.volume_missing, try cost.times(line.missing, each));
+        } else sums.unsized = true;
+    }
+    assert(sums.cost_missing <= sums.cost_all);
+    return sums;
+}
+
+pub const Haul = struct { volume: u64 = 0, unsized: bool = false };
+
+/// The m³ step `step`'s jobs take in, by packaged size: parts are hauled again to where
+/// they are put together.
+pub fn haulOf(planner: *const Planner, book: *const Book, step: u8) cost.Error!Haul {
+    assert(step >= 1 and step <= planner.steps);
+    assert(planner.order_count == planner.count);
+    var haul: Haul = .{};
+    for (planner.parts[0..planner.count]) |*part| {
+        if (part.how != .made or part.step != step or part.runs == 0) continue;
+        for (book.inputsOf(part.recipe(book).?)) |input| {
+            const amount = try cost.materialAmount(part.runs, input.quantity, part.savings);
+            const volume = if (book.itemOf(input.type_id)) |item| item.volume_micro else null;
+            if (volume) |each| {
+                haul.volume = try cost.plus(haul.volume, try cost.times(amount, each));
+            } else haul.unsized = true;
+        }
+    }
+    return haul;
+}
+
 fn orderU32(key: u32, item: u32) std.math.Order {
     return std.math.order(key, item);
 }
@@ -428,6 +494,43 @@ fn heldOf(held: []const Held, type_id: u32) u64 {
     }.order);
     if (at < held.len and held[at].type_id == type_id) return held[at].quantity;
     return 0;
+}
+
+/// What `reach` found.
+pub const Reached = struct { types: u16 = 0, sources: u16 = 0, cut: bool = false };
+
+/// Every item any chain of `product` may name, whatever is made or bought, and every
+/// source that makes one, each sorted; past `parts_max` the rest is cut. Leaves the
+/// planner's parts meaningless: plan again before reading them.
+pub fn reach(planner: *Planner, book: *const Book, product: u32, types: *[parts_max]u32, sources: *[parts_max]u32) Reached {
+    assert(product > 0);
+    assert(book.recipe_count <= book_type.recipes_max);
+    planner.reset();
+    var found: Reached = .{};
+    _ = planner.add(product, recipe_none, .bought, .raw) catch unreachable;
+    var head: u32 = 0;
+    while (head < planner.count) : (head += 1) {
+        assert(head < parts_max);
+        const recipe_at = book.recipeIndex(planner.parts[head].type_id) orelse continue;
+        const recipe = &book.recipes[recipe_at];
+        sources[found.sources] = recipe.source;
+        found.sources += 1;
+        for (book.inputsOf(recipe)) |input| {
+            if (planner.partOf(input.type_id) != null) continue;
+            if (planner.count == parts_max) {
+                found.cut = true;
+                break;
+            }
+            _ = planner.add(input.type_id, recipe_none, .bought, .raw) catch unreachable;
+        }
+    }
+    for (planner.parts[0..planner.count], 0..) |*part, at| types[at] = part.type_id;
+    found.types = @intCast(planner.count);
+    std.sort.insertion(u32, types[0..found.types], {}, std.sort.asc(u32));
+    std.sort.insertion(u32, sources[0..found.sources], {}, std.sort.asc(u32));
+    planner.count = 0;
+    assert(found.sources <= found.types);
+    return found;
 }
 
 /// What working out every thing in the book, made all the way down, found.
@@ -771,4 +874,52 @@ test "planner: the survey counts every thing, the longest and the widest" {
     const wide = survey(&static.other, book);
     try testing.expectEqual(@as(u32, 1), wide.refused);
     try testing.expectEqual(@as(u32, 30), wide.worked);
+}
+
+test "planner: reach names every item and source any chain may use, sorted" {
+    const book = &static.book;
+    const planner = &static.planner;
+    try testBook(book, &.{
+        .{ .product = 1, .inputs = "9:1,2:1" },
+        .{ .product = 2, .inputs = "3:1,1:1" },
+        .{ .product = 3, .inputs = "8:1" },
+    });
+    var types: [parts_max]u32 = undefined;
+    var sources: [parts_max]u32 = undefined;
+    const found = reach(planner, book, 1, &types, &sources);
+    try testing.expect(!found.cut);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 8, 9 }, types[0..found.types]);
+    try testing.expectEqualSlices(u32, &.{ 100_001, 100_002, 100_003 }, sources[0..found.sources]);
+    try wideBook(book, 30, 2);
+    const wide = reach(planner, book, 1, &types, &sources);
+    try testing.expect(wide.cut);
+    try testing.expectEqual(@as(u16, parts_max), wide.types);
+}
+
+test "planner: the shopping list's sums and each step's haul" {
+    const book = &static.book;
+    const planner = &static.planner;
+    book.clear();
+    _ = try book.addRecipe(&book_type.rifter_row);
+    const items = [_]book_type.Item{
+        book_type.testItem(34, 18, "Tritanium", 10_000, 500, 450),
+        book_type.testItem(35, 18, "Pyerite", 10_000, 1_000, 900),
+        book_type.testItem(36, 18, "Mexallon", 10_000, null, 5_000),
+        book_type.testItem(37, 18, "Isogen", null, 2_000, null),
+    };
+    for (&items) |*item| try book.addItem(item);
+    const held = [_]Held{.{ .type_id = 34, .quantity = 30_000 }};
+    try planner.plan(book, &.{ .product = 587, .quantity = 1, .product_efficiency = 10, .held = &held });
+    const sums = try sumsOf(planner, book);
+    try testing.expect(sums.unpriced and sums.unsized);
+    try testing.expectEqual(@as(u64, 28_800 * 500 + 5_400 * 1_000 + 450 * 2_000), sums.cost_all);
+    try testing.expectEqual(@as(u64, 5_400 * 1_000 + 450 * 2_000), sums.cost_missing);
+    try testing.expectEqual(@as(u64, (28_800 + 5_400 + 2_250) * 10_000), sums.volume_all);
+    try testing.expectEqual(@as(u64, (5_400 + 2_250) * 10_000), sums.volume_missing);
+    const haul = try haulOf(planner, book, 1);
+    try testing.expectEqual(sums.volume_all, haul.volume);
+    try testing.expect(haul.unsized);
+    // The fee: no system, NPC station, (32,000 × 4.50 + 6,000 × 9 + 2,500 × 50) × 4.25%.
+    try testing.expectEqual(@as(u64, (32_000 * 450 + 6_000 * 900 + 2_500 * 5_000) * 425 / 10_000), planner.partOf(587).?.fee);
+    try testing.expect(planner.partOf(587).?.fee_unpriced);
 }
