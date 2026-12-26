@@ -290,8 +290,8 @@ confirmed_nonce | bytea
 confirmed_tag | bytea
 confirmed_ciphertext | bytea
 -- the page reads the boxes and whether an email can reach each
-0 |  | 5 | 2 | 2 | 2 |  | 2 | 0 | 0 | 
-0 |  | 0 | 2 | 2 | 2 |  | 0 | 0 | 0 | 
+0 |  | 5 | 2 | 2 | 2 |  | 2 | 0 | 0 | 0
+0 |  | 0 | 2 | 2 | 2 |  | 0 | 0 | 0 | 0
 -- judged by email: each alert marked, each person a turn five minutes on
  |  | 6
 f | 1 | 1
