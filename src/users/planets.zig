@@ -500,6 +500,14 @@ test "planets: a line out of place, or past its kind's values, fails the job" {
     try testing.expectEqual(Kind.extractor, job.lines[1].kind);
     try testing.expectEqualStrings("Base Metals", job.lines[1].item_name.slice());
     try testing.expectEqual(@as(u64, 7), job.lines[1].amount);
+    // A line of the same planet but another of the person's characters: two characters
+    // may each have a colony on one planet, and a line never joins the other's colony.
+    job.who_count = 2;
+    job.who[1].id = 8;
+    fields[1] = &eight;
+    row = testRow(&static.out, &fields);
+    try testing.expectError(error.ValueInvalid, job.takeLine(&row));
+    job.who_count = 1;
     // Another person's character, and idle factories on an extractor's line.
     fields[1] = &eight;
     row = testRow(&static.out, &fields);
