@@ -7,7 +7,8 @@
 //!   material's needed, held and missing amounts; the costs, the fee; who can build it;
 //!   and the m³ to haul with the trips for a hold. What a person ticked decides what the
 //!   page can say: without Inventory it says what to tick and shows the rest, and so
-//!   without My characters for who can build it.
+//!   without My characters for who can build it. Below, the whole chain down to the raw
+//!   materials (build_chain_page.zig), in the same form.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -18,6 +19,8 @@ const cost = @import("../industry/cost.zig");
 const mine = @import("../industry/mine.zig");
 const address = @import("build_address.zig");
 const plan_type = @import("build_plan.zig");
+const chain_page = @import("build_chain_page.zig");
+const planner_type = @import("../industry/planner.zig");
 
 const Book = book_type.Book;
 const Writer = html.Writer;
@@ -36,6 +39,10 @@ pub const View = struct {
     snapshot: ?*const Snapshot,
     /// The person's job, ended well; null when none ran.
     job: ?*const mine.Job,
+    /// Works out the whole chain; null leaves it out.
+    planner: ?*planner_type.Planner = null,
+    /// The chain names more items than the job read holdings of.
+    chain_cut: bool = false,
 };
 
 // ---- Words -------------------------------------------------------------------------------
@@ -89,7 +96,7 @@ const h3_start = html.markup("<h3>");
 const h3_end = html.markup("</h3>\n");
 
 /// The name of a type the book hasn't got.
-fn writeName(writer: *Writer, book: *const Book, type_id: u32) Error!void {
+pub fn writeName(writer: *Writer, book: *const Book, type_id: u32) Error!void {
     assert(type_id > 0);
     assert(writer.context == .text);
     const name = book.nameOf(type_id);
@@ -99,7 +106,7 @@ fn writeName(writer: *Writer, book: *const Book, type_id: u32) Error!void {
 }
 
 /// `value` with a comma every three digits.
-fn writeCount(writer: *Writer, value: u64) Error!void {
+pub fn writeCount(writer: *Writer, value: u64) Error!void {
     assert(writer.context == .text);
     var digits: [20]u8 = undefined;
     const plain = std.fmt.bufPrint(&digits, "{d}", .{value}) catch unreachable;
@@ -127,13 +134,13 @@ fn writeHundredths(writer: *Writer, value: u64) Error!void {
     try writer.text(decimals);
 }
 
-fn writeIsk(writer: *Writer, cents: u64) Error!void {
+pub fn writeIsk(writer: *Writer, cents: u64) Error!void {
     try writeHundredths(writer, cents);
     try writer.text(" ISK");
 }
 
 /// Millionths of a m³ as m³ with two decimals, rounded up so a size is never shown as 0.
-fn writeVolume(writer: *Writer, micro: u64) Error!void {
+pub fn writeVolume(writer: *Writer, micro: u64) Error!void {
     assert(writer.context == .text);
     const hundredths = micro / 10_000 + @intFromBool(micro % 10_000 != 0);
     assert(hundredths >= micro / 10_000);
@@ -142,12 +149,12 @@ fn writeVolume(writer: *Writer, micro: u64) Error!void {
 }
 
 /// Seconds as days, hours, minutes and seconds, leaving out what is zero.
-fn writeTime(writer: *Writer, seconds: u32) Error!void {
+pub fn writeTime(writer: *Writer, seconds: u64) Error!void {
     assert(writer.context == .text);
-    assert(seconds <= std.math.maxInt(u32));
-    var buffer: [40]u8 = undefined;
+    assert(writer.written().len > 0);
+    var buffer: [48]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
-    const parts = [_]struct { size: u32, unit: u8 }{ .{ .size = 86_400, .unit = 'd' }, .{ .size = 3_600, .unit = 'h' }, .{ .size = 60, .unit = 'm' }, .{ .size = 1, .unit = 's' } };
+    const parts = [_]struct { size: u64, unit: u8 }{ .{ .size = 86_400, .unit = 'd' }, .{ .size = 3_600, .unit = 'h' }, .{ .size = 60, .unit = 'm' }, .{ .size = 1, .unit = 's' } };
     var left = seconds;
     for (parts) |part| {
         const count = left / part.size;
@@ -184,7 +191,7 @@ fn write(buffer: []u8, ask: *const Ask, view: *const View) Error![]const u8 {
         if (ask.product == 0) {
             try writeFound(&writer, book, ask);
         } else if (view.snapshot) |snapshot| {
-            try writeThing(&writer, book, snapshot, ask, view.job.?);
+            try writeThing(&writer, book, snapshot, ask, view);
         } else try writer.raw(unknown_thing);
     } else try writer.raw(no_book);
     try writer.raw(body_end);
@@ -222,7 +229,8 @@ fn writeFound(writer: *Writer, book: *const Book, ask: *const Ask) Error!void {
     if (result.more) try writer.raw(more_found);
 }
 
-fn writeThing(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask: *const Ask, job: *const mine.Job) Error!void {
+fn writeThing(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask: *const Ask, view: *const View) Error!void {
+    const job = view.job.?;
     const recipe = &snapshot.recipe;
     assert(recipe.product == ask.product);
     assert(job.done and job.failure == null);
@@ -230,7 +238,17 @@ fn writeThing(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask
     try writeName(writer, book, recipe.product);
     try writer.raw(h2_end);
     try writeSource(writer, book, snapshot);
+    // The form holds the choices and, below, the chain's switches.
     try writeChoices(writer, recipe, ask);
+    try writeWorkedOut(writer, book, snapshot, ask, job);
+    if (view.planner) |planner| try chain_page.write(writer, book, ask, job, planner, view.chain_cut);
+    try writer.raw(form_end);
+}
+
+fn writeWorkedOut(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask: *const Ask, job: *const mine.Job) Error!void {
+    const recipe = &snapshot.recipe;
+    assert(recipe.product == ask.product);
+    assert(writer.context == .text);
     var plan: Plan = undefined;
     plan_type.compute(book, snapshot, ask, job, &plan) catch {
         try writer.raw(p_start);
@@ -283,7 +301,8 @@ const choices_rigs = html.markup("</select></label>\n<label>Rigs' material savin
 const choices_tax = html.markup("></label>\n<label>Tax at a structure, % <input type=\"text\" name=\"tax\" inputmode=\"decimal\" maxlength=\"5\"");
 const choices_system = html.markup("></label>\n<label>Solar system <input type=\"text\" name=\"sys\" maxlength=\"64\"");
 const choices_cargo = html.markup("></label>\n<label>Cargo hold, m³ <input type=\"number\" name=\"cargo\" min=\"0\" max=\"100000000\"");
-const choices_end = html.markup("></label></p>\n<p><button type=\"submit\">Work it out</button></p>\n</form>\n");
+const choices_end = html.markup("></label></p>\n<p><button type=\"submit\">Work it out</button></p>\n");
+const form_end = html.markup("</form>\n");
 
 fn writeChoices(writer: *Writer, recipe: *const book_type.Recipe, ask: *const Ask) Error!void {
     assert(recipe.product == ask.product);
@@ -314,7 +333,7 @@ fn writeChoices(writer: *Writer, recipe: *const book_type.Recipe, ask: *const As
 }
 
 /// Basis points as a percent with two decimals, as the address takes it back.
-fn percentText(buffer: *[16]u8, bp: u32) []const u8 {
+pub fn percentText(buffer: *[16]u8, bp: u32) []const u8 {
     assert(bp <= by_hand.whole_bp);
     assert(buffer.len >= 8);
     return std.fmt.bufPrint(buffer, "{d}.{d:0>2}", .{ bp / 100, bp % 100 }) catch unreachable;
@@ -356,7 +375,7 @@ fn writeWhere(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask
     try writer.raw(p_end);
 }
 
-fn sentence(writer: *Writer, text: []const u8) Error!void {
+pub fn sentence(writer: *Writer, text: []const u8) Error!void {
     assert(text.len > 0);
     assert(writer.context == .text);
     try writer.raw(p_start);

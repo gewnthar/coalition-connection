@@ -178,7 +178,7 @@ fn modeOf(value: []const u8) ?Mode {
     assert(value.len <= constants.http_request_size_max);
     assert(mode_names.len == 3);
     for (mode_names, 0..) |mode_name, at| {
-        if (std.mem.eql(u8, value, mode_name)) return @enumFromInt(at);
+        if (std.mem.eql(u8, value, mode_name)) return @fromBackingInt(@intCast(at));
     }
     return null;
 }
