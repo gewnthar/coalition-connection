@@ -185,8 +185,9 @@ const pinned = struct {
     const sde: Pin = .{ .trace = 0x73d4e6eee280c191, .counts = 0x7833726afa5dc02a };
     /// The character read workload (sim/character_reads.zig); moved when a full claim of
     /// the sweep came to send the next one at once, and when each read came to ask for the
-    /// names of the structures its items are in, and when planets became a part.
-    const character_reads: Pin = .{ .trace = 0xde3ab35303bfcfbc, .counts = 0xc39cf7309388e568 };
+    /// names of the structures its items are in, when planets became a part, and when a
+    /// claimed character that has a job came to be read after it.
+    const character_reads: Pin = .{ .trace = 0xd2e332305ee15a2e, .counts = 0x214d0c4170f4eb1c };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -949,8 +950,8 @@ fn runCharacterReads(seed: u64) SimError!void {
     std.debug.print("sim: character_reads stored={d} guard_stopped={d} store_failures={d} unticks={d} removals={d} grants={d} partial={d} revokes={d} restarts={d} committed={d} calms={d}\n", .{
         r.stored, r.guard_stopped, r.store_failures, r.unticks, r.removals, r.grants, r.partial_grants, r.revokes, r.restarts, r.restarts_committed, r.calms_checked,
     });
-    std.debug.print("sim: character_reads claims={d} claimed={d} online_stored={d} online_unticks={d} online_checked={d}\n", .{
-        r.claims, r.claimed, r.online_stored, r.online_unticks, r.online_checked,
+    std.debug.print("sim: character_reads claims={d} claimed={d} held={d} online_stored={d} online_unticks={d} online_checked={d}\n", .{
+        r.claims, r.claimed, r.claimed_held, r.online_stored, r.online_unticks, r.online_checked,
     });
     std.debug.print("sim: character_reads inventory switched={d} stopped={d} names={d} unticks={d}\n", .{
         r.inventory_switched, r.inventory_stopped, r.inventory_names, r.inventory_unticks,
