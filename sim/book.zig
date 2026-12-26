@@ -336,7 +336,7 @@ fn writePage(w: *Workload, held: *const Held) Error!void {
     // The page writes a comma every three digits; the quantity is under ten million.
     assert(quantity < 10_000_000);
     const cell = if (quantity >= 1_000_000)
-        std.fmt.bufPrint(&expected, "<td>Mineral</td><td>{d},{d:0>3},{d:0>3}</td>", .{ quantity / 1_000_000, quantity / 1000 % 1000, quantity % 1000 }) catch unreachable
+        std.fmt.bufPrint(&expected, "<td>Mineral</td><td>{d},{d:0>3},{d:0>3}</td>", .{ quantity / 1_000_000, (quantity / 1000) % 1000, quantity % 1000 }) catch unreachable
     else
         std.fmt.bufPrint(&expected, "<td>Mineral</td><td>{d},{d:0>3}</td>", .{ quantity / 1000, quantity % 1000 }) catch unreachable;
     if (std.mem.find(u8, written, cell) == null) {
