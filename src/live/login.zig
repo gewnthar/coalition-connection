@@ -115,6 +115,8 @@ const login_contact = @import("login_contact.zig");
 const login_groups = @import("login_groups.zig");
 const login_my_characters = @import("login_my_characters.zig");
 const login_inventory = @import("login_inventory.zig");
+const login_build = @import("login_build.zig");
+const build_address = @import("build_address.zig");
 const inventory_type = @import("../users/inventory.zig");
 const login_notifications = @import("login_notifications.zig");
 const alert_kinds = @import("../alerts/kinds.zig");
@@ -135,6 +137,8 @@ const SetupHeld = login_setup.SetupHeld;
 const GroupHeld = login_groups.GroupHeld;
 const MineHeld = login_my_characters.MineHeld;
 const InventoryHeld = login_inventory.InventoryHeld;
+const BuildHeld = login_build.BuildHeld;
+pub const BookHook = login_build.BookHook;
 const NoteHeld = login_notifications.NoteHeld;
 pub const ReadsHook = login_my_characters.ReadsHook;
 
@@ -153,6 +157,7 @@ pub const views_max = constants.admin_views_max;
 pub const groupings_max = constants.login_groups_max;
 pub const mines_max = constants.login_mines_max;
 pub const inventories_max = constants.login_inventories_max;
+pub const builds_max = constants.login_builds_max;
 pub const notes_max = constants.login_notes_max;
 pub const contacts_max = constants.login_contacts_max;
 pub const setups_max = constants.login_setups_max;
@@ -275,6 +280,8 @@ pub const Route = enum(u8) {
     my_characters,
     /// `/inventory`.
     inventory,
+    /// `/build` and `/build/<type>`.
+    build,
     /// `/notifications`, and its forms `/notifications/seen` and `/notifications/kinds`.
     notifications,
     notifications_seen,
@@ -329,6 +336,8 @@ pub const Step = enum(u8) {
     mining,
     /// `/inventory`: its read in Postgres.
     reading_inventory,
+    /// `/build/<type>`: its read in Postgres.
+    reading_build,
     /// `/notifications` or one of its forms: its statement in Postgres.
     noting,
     /// `/` and `/account`: the setup checklist's read in Postgres.
@@ -397,6 +406,8 @@ pub const Answer = enum(u8) {
     mine_page,
     /// 200: the inventory page, from the read the wait holds.
     inventory_page,
+    /// 200: the Build page, from the slot the wait holds.
+    build_page,
     /// 200: the notifications page, from the read the wait holds.
     notes_page,
     /// 303 to the notifications page, after one of its forms.
@@ -480,6 +491,10 @@ pub const Wait = struct {
     inventory: ?u8 = null,
     inventory_ask: inventory_type.Ask = .{},
     inventory_refused: bool = false,
+    /// The Build page: the slot it holds once it can be written, until released; its
+    /// address.
+    build: ?u8 = null,
+    build_ask: build_address.Ask = .{},
     /// The notifications page: the slot it holds once its read ended, until released; a
     /// form's kinds chosen, or the newest alert to mark as read.
     note: ?u8 = null,
@@ -616,6 +631,7 @@ pub const Counts = struct {
     group_changes: u64 = 0,
     mines: u64 = 0,
     inventories: u64 = 0,
+    builds: u64 = 0,
     notes: u64 = 0,
     /// Contact email forms, confirmation pages and confirmations; privacy pages.
     contacts: u64 = 0,
@@ -660,6 +676,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         groupings: []GroupHeld,
         mines: []MineHeld,
         inventories: []InventoryHeld,
+        builds: []BuildHeld,
         notes: []NoteHeld,
         contacts: []ContactHeld,
         setups: []SetupHeld,
@@ -669,6 +686,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         storage: ?*Storage = null,
         /// The read jobs, once `attachReads` ran.
         reads: ?ReadsHook = null,
+        /// The industry book, once `attachBooks` ran.
+        books: ?BookHook = null,
         /// The ESI queue, once `attachEsi` ran: its pool results come back through the
         /// login's drain of the outgoing side, and it is ticked on every pass.
         esi: ?*Esi = null,
@@ -728,6 +747,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             errdefer gpa.free(mines);
             const inventories = try allocDefault(gpa, InventoryHeld, inventories_max);
             errdefer gpa.free(inventories);
+            const builds = try allocDefault(gpa, BuildHeld, builds_max);
+            errdefer gpa.free(builds);
             const notes = try allocDefault(gpa, NoteHeld, notes_max);
             errdefer gpa.free(notes);
             const contacts = try allocDefault(gpa, ContactHeld, contacts_max);
@@ -757,6 +778,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .groupings = groupings,
                 .mines = mines,
                 .inventories = inventories,
+                .builds = builds,
                 .notes = notes,
                 .contacts = contacts,
                 .setups = setups,
@@ -802,6 +824,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.groupings) |*held| assert(held.free());
             for (self.mines) |*held| assert(held.free());
             for (self.inventories) |*held| assert(held.free());
+            for (self.builds) |*held| assert(held.free());
             for (self.notes) |*held| assert(held.free());
             for (self.contacts) |*held| assert(held.free());
             for (self.setups) |*held| assert(held.free());
@@ -813,6 +836,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             gpa.free(self.groupings);
             gpa.free(self.mines);
             gpa.free(self.inventories);
+            gpa.free(self.builds);
             gpa.free(self.notes);
             gpa.free(self.views);
             gpa.free(self.accounts);
@@ -850,6 +874,14 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             self.reads = hook;
         }
 
+        /// Hands the login the industry book the Build page reads. Without it the page
+        /// says the game's data isn't loaded.
+        pub fn attachBooks(self: *Self, hook: BookHook) void {
+            assert(self.books == null and self.active == 0);
+            assert(@intFromPtr(hook.book) != 0);
+            self.books = hook;
+        }
+
         /// Whether the job the driver ended under `tag` is this login's.
         pub fn holdsJob(self: *const Self, tag: u64) bool {
             assert(tag != 0);
@@ -879,6 +911,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 if (held.tag == tag) return held.ended == null;
             }
             for (self.inventories) |*held| {
+                if (held.tag == tag) return held.ended == null;
+            }
+            for (self.builds) |*held| {
                 if (held.tag == tag) return held.ended == null;
             }
             for (self.notes) |*held| {
@@ -938,6 +973,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 held.ended = done.result;
                 return;
             }
+            if (login_build.takeEnd(self, done)) return;
             for (self.notes) |*held| {
                 if (held.tag != done.tag) continue;
                 assert(held.ended == null);
@@ -992,6 +1028,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (std.mem.eql(u8, path, unsubscribe_path)) return .unsubscribe;
             if (login_my_characters.matches(path)) return .my_characters;
             if (login_inventory.matches(path)) return .inventory;
+            if (login_build.matches(path)) return .build;
             if (login_notifications.matches(path)) return .notifications;
             if (std.mem.eql(u8, path, login_notifications.seen_path)) return .notifications_seen;
             if (std.mem.eql(u8, path, login_notifications.kinds_path)) return .notifications_kinds;
@@ -1035,6 +1072,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .privacy => self.counts.privacies += 1,
                 .my_characters => self.counts.mines += 1,
                 .inventory => self.counts.inventories += 1,
+                .build => self.counts.builds += 1,
                 .notifications, .notifications_seen, .notifications_kinds, .notifications_hook => self.counts.notes += 1,
             }
             wait.head = request.method == .head;
@@ -1060,6 +1098,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .privacy => self.settle(wait, .privacy_page),
                 .my_characters => login_my_characters.startMine(self, index, request, now),
                 .inventory => login_inventory.startInventory(self, index, request, now),
+                .build => login_build.startBuild(self, index, request, now),
                 .notifications, .notifications_seen, .notifications_kinds, .notifications_hook => login_notifications.startNotes(self, index, request, body, now),
             }
             assert(wait.step != .free);
@@ -1098,6 +1137,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(step != .free and step != .exchanging and step != .linking and step != .listing);
             assert(step != .choosing and step != .accounting and step != .answered and step != .grouping);
             assert(step != .contacting and step != .mining and step != .checking and step != .reading_inventory and step != .noting);
+            assert(step != .reading_build);
             assert(wait.step != .answered and wait.tag == 0);
             // Stopped: anything that needs Valkey is answered at once.
             if (self.driver_stopped) return self.settle(wait, .unavailable);
@@ -1152,7 +1192,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .redirect_eve, .page, .redirect_out, .characters_page, .see_home, .see_characters => {},
                 .account_page, .see_account, .admin_page, .see_login, .see_admin, .admin_notice => {},
                 .groups_page, .see_groups, .groups_notice => {},
-                .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page, .mine_page, .inventory_page => {},
+                .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page, .mine_page, .inventory_page, .build_page => {},
                 .notes_page, .see_notifications, .see_notifications_refused => {},
                 .redirect_home => self.counts.sessions += 1,
             }
@@ -1196,6 +1236,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             }
             for (self.inventories, 0..) |*held, slot| {
                 if (held.ended != null) login_inventory.onRead(self, slot, now);
+            }
+            for (self.builds, 0..) |*held, slot| {
+                if (held.ended != null) login_build.onRead(self, slot, now);
             }
             for (self.notes, 0..) |*held, slot| {
                 if (held.ended != null) login_notifications.onNoted(self, slot, now);
@@ -1286,7 +1329,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.step != .choosing and wait.step != .accounting and wait.exchange == null);
             assert(wait.step != .auditing and wait.step != .viewing and wait.step != .grouping);
             assert(wait.step != .contacting and wait.step != .mining and wait.step != .checking);
-            assert(wait.step != .reading_inventory and wait.step != .noting);
+            assert(wait.step != .reading_inventory and wait.step != .noting and wait.step != .reading_build);
             wait.tag = 0;
             // Valkey down, slow or refusing: any step may work on a retry.
             const result = done.result catch return self.finish(index, .unavailable);
@@ -1335,7 +1378,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     _ = session.loggedOut(result) catch return self.finish(index, .unavailable);
                     self.finish(index, .redirect_out);
                 },
-                .free, .exchanging, .linking, .listing, .choosing, .accounting, .auditing, .viewing, .grouping, .contacting, .mining, .reading_inventory, .noting, .checking, .answered => unreachable, // `waitOf` and the asserts above.
+                .free, .exchanging, .linking, .listing, .choosing, .accounting, .auditing, .viewing, .grouping, .contacting, .mining, .reading_inventory, .reading_build, .noting, .checking, .answered => unreachable, // `waitOf` and the asserts above.
             }
         }
 
@@ -1350,7 +1393,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 wait.route == .account or wait.route == .save_account or wait.route == .save_leave or
                 wait.route == .admin or wait.route == .admin_form or wait.route == .groups or wait.route == .group_change or
                 wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact or
-                wait.route == .set_choices or wait.route == .my_characters or wait.route == .inventory or
+                wait.route == .set_choices or wait.route == .my_characters or wait.route == .inventory or wait.route == .build or
                 wait.route == .notifications or wait.route == .notifications_seen or wait.route == .notifications_kinds or
                 wait.route == .notifications_hook);
             assert(wait.step == .looking_up);
@@ -1372,6 +1415,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             }
             if (wait.route == .my_characters) return login_my_characters.startMining(self, index, now);
             if (wait.route == .inventory) return login_inventory.startReading(self, index, now);
+            if (wait.route == .build) return login_build.startReading(self, index, now);
             if (wait.route == .notifications or wait.route == .notifications_seen or wait.route == .notifications_kinds or
                 wait.route == .notifications_hook)
             {
@@ -1508,7 +1552,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .unavailable => .service_unavailable,
                 .forbidden => .forbidden,
                 .missing => .not_found,
-                .page, .characters_page, .account_page, .admin_page, .admin_notice, .groups_page, .groups_notice, .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page, .mine_page, .inventory_page, .notes_page => page: {
+                .page, .characters_page, .account_page, .admin_page, .admin_notice, .groups_page, .groups_notice, .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page, .mine_page, .inventory_page, .build_page, .notes_page => page: {
                     body = self.pageBody(wait, &count);
                     break :page .ok;
                 },
@@ -1565,6 +1609,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .groups_notice => login_groups.groupsNoticePage(self, wait, count),
                 .mine_page => login_my_characters.minePage(self, wait, count),
                 .inventory_page => login_inventory.inventoryPage(self, wait, count),
+                .build_page => login_build.buildPage(self, wait, count),
                 .notes_page => login_notifications.notesPage(self, wait, count),
                 .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page => login_contact.contactPage(self, wait, count),
                 else => unreachable, // `response` asks only for these.
@@ -1611,6 +1656,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.grouping == null or wait.answer == .groups_page);
             assert(wait.mine == null or wait.answer == .mine_page);
             assert(wait.inventory == null or wait.answer == .inventory_page);
+            assert(wait.build == null or wait.answer == .build_page);
             assert(wait.note == null or wait.answer == .notes_page);
             assert(wait.contact_slot == null or wait.answer == .account_page);
             // A contact read that failed after the checklist was read still frees its slot.
@@ -1649,6 +1695,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 assert(self.inventories[slot].owned);
                 self.inventories[slot].owned = false;
                 login_inventory.freeInventory(self, slot);
+            }
+            if (wait.build) |slot| {
+                assert(self.builds[slot].owned);
+                self.builds[slot].owned = false;
+                login_build.freeBuild(self, slot);
             }
             if (wait.note) |slot| {
                 assert(self.notes[slot].owned);
@@ -1697,6 +1748,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.groupings) |held| if (held.tag != null) return false;
             for (self.mines) |*held| if (held.tag != null) return false;
             for (self.inventories) |*held| if (held.tag != null) return false;
+            for (self.builds) |*held| if (held.tag != null) return false;
             for (self.notes) |*held| if (held.tag != null) return false;
             for (self.contacts) |held| if (held.tag != null) return false;
             for (self.setups) |held| if (held.tag != null) return false;
@@ -1731,7 +1783,7 @@ fn listFailure(route: Route, user: session.UserId) Answer {
 fn methodAllowed(route: Route, method: http_request.Method) bool {
     const allowed = switch (route) {
         .login, .callback => method == .get,
-        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters, .inventory, .notifications => method == .get or method == .head,
+        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters, .inventory, .build, .notifications => method == .get or method == .head,
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => method == .post,
         .choose_features, .remove_access => method == .post,
         .set_contact, .remove_contact, .confirm_contact, .set_choices, .notifications_seen, .notifications_kinds, .notifications_hook => method == .post,
@@ -1742,7 +1794,7 @@ fn methodAllowed(route: Route, method: http_request.Method) bool {
     // Only the pages answer a HEAD: the others' answers have no body to leave out.
     assert(!allowed or method != .head or route == .home or route == .characters or
         route == .account or route == .admin or route == .groups or route == .confirm_page or route == .privacy or
-        route == .unsubscribe or route == .my_characters or route == .inventory or route == .notifications);
+        route == .unsubscribe or route == .my_characters or route == .inventory or route == .build or route == .notifications);
     return allowed;
 }
 
@@ -1766,7 +1818,7 @@ fn listsMethod(list: []const u8, method: http_request.Method) bool {
 fn allowedMethods(route: Route) []const u8 {
     const methods: []const u8 = switch (route) {
         .login, .callback => "GET",
-        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters, .inventory, .notifications => "GET, HEAD",
+        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters, .inventory, .build, .notifications => "GET, HEAD",
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => "POST",
         .choose_features, .remove_access => "POST",
         .set_contact, .remove_contact, .confirm_contact, .set_choices, .notifications_seen, .notifications_kinds, .notifications_hook => "POST",

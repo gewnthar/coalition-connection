@@ -114,6 +114,8 @@
 //!                  characters and first rows at their edges, fields named twice, checked
 //!                  against a model, with every outcome required to come up (see
 //!                  fuzz/inventory_query.zig).
+//!   build_address  the Build page's address, every field at its limits and past them, and
+//!                  the plan and page worked out from it (see fuzz/build_address.zig).
 //!   user_rows      a person's page's rows from the backend: parts, numbers, NULLs, names,
 //!                  flags and leaves near and past what Postgres sends, each taken row
 //!                  checked for consistency, with every refusal required to come up (see
@@ -175,6 +177,7 @@ const contact_form_fuzz = @import("contact_form.zig");
 const group_text_fuzz = @import("group_text.zig");
 const user_query_fuzz = @import("user_query.zig");
 const inventory_query_fuzz = @import("inventory_query.zig");
+const build_address_fuzz = @import("build_address.zig");
 const user_rows_fuzz = @import("user_rows.zig");
 const character_parts_fuzz = @import("character_parts.zig");
 const inventory_fuzz = @import("inventory.zig");
@@ -1252,6 +1255,7 @@ pub fn main() FuzzError!void {
     try group_text_fuzz.run(seed);
     try user_query_fuzz.run(seed);
     try inventory_query_fuzz.run(seed);
+    try build_address_fuzz.run(seed);
     try user_rows_fuzz.run(seed);
     try character_parts_fuzz.run(seed);
     try inventory_fuzz.run(seed);

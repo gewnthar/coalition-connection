@@ -314,6 +314,27 @@ pub const Writer = struct {
         assert(self.context == .text and self.len <= self.buffer.len);
     }
 
+    /// Opens a form that asks with GET for one of the site's own paths with a number after
+    /// it, `<form method="get" action="/path/123">`, from text: safe as `numberedLink` is.
+    pub fn numberedForm(self: *Writer, comptime prefix: []const u8, number: u64) Error!void {
+        comptime {
+            assert(prefix.len >= 2 and prefix[0] == '/' and prefix[prefix.len - 1] == '/');
+            for (prefix) |byte| assert(std.ascii.isLower(byte) or std.ascii.isDigit(byte) or byte == '/' or byte == '-');
+        }
+        assert(self.context == .text);
+        var digits: [20]u8 = undefined;
+        const number_text = std.fmt.bufPrint(&digits, "{d}", .{number}) catch unreachable;
+        const head = "<form method=\"get\" action=\"" ++ prefix;
+        const length = head.len + number_text.len + 2;
+        const start = self.len;
+        try self.reserve(length);
+        @memcpy(self.buffer[start..][0..head.len], head);
+        @memcpy(self.buffer[start + head.len ..][0..number_text.len], number_text);
+        @memcpy(self.buffer[start + head.len + number_text.len ..][0..2], "\">");
+        self.len = start + @as(u32, @intCast(length));
+        assert(self.context == .text and self.len <= self.buffer.len);
+    }
+
     /// Checks that `length` more bytes fit; writes nothing.
     fn reserve(self: *const Writer, length: u64) Error!void {
         assert(self.len <= self.buffer.len);

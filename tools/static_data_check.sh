@@ -99,8 +99,19 @@ while [ "$waited" -lt 60 ] && [ "$read_kinds" != 2 ]; do
     waited=$((waited + 1))
 done
 
+# The industry book looks every minute and fills again once a table it reads changed, so
+# a fill after the last table and the prices comes within two minutes.
+waited=0
+while [ "$waited" -lt 24 ]; do
+    kill -0 "$server" 2> /dev/null || break
+    things=$(sed -n 's/.*industry book: \([0-9]*\) things.*/\1/p' "$work/server.log" | tail -n 1)
+    [ "${things:-0}" -lt 3900 ] || break
+    sleep 5
+    waited=$((waited + 1))
+done
+
 echo "The loader's messages:"
-grep -E 'static data:|price read:' "$work/server.log" || echo "(none)"
+grep -E 'static data:|price read:|industry book:' "$work/server.log" || echo "(none)"
 echo
 status=0
 if [ "$loaded" != "$expected" ]; then
@@ -179,10 +190,28 @@ WHERE NOT EXISTS (SELECT 1 FROM sde_categories c WHERE c.id = g.category_id) HAV
 UNION ALL
 SELECT format('%s inputs and outputs of schematics aren''t types', count(*))
 FROM sde_schematics s, jsonb_array_elements(s.types) AS e
-WHERE NOT EXISTS (SELECT 1 FROM sde_types t WHERE t.id = (e ->> 'type_id')::int4) HAVING count(*) > 0;
+WHERE NOT EXISTS (SELECT 1 FROM sde_types t WHERE t.id = (e ->> 'type_id')::int4) HAVING count(*) > 0
+UNION ALL
+-- The groups src/industry/by_hand.zig names, by their English names.
+SELECT format('group %s, which src/industry/by_hand.zig names, is gone from the export', n) FROM (VALUES
+    ('Dreadnought'), ('Lancer Dreadnought'), ('Carrier'), ('Force Auxiliary'), ('Capital Industrial Ship'),
+    ('Titan'), ('Supercarrier')
+) AS g (n) WHERE NOT EXISTS (SELECT 1 FROM sde_groups WHERE name = g.n);
 SQL
 if [ -s "$work/problems" ]; then
     sed 's/^/FAILED: /' "$work/problems"
+    status=1
+fi
+
+# The industry book, filled again once the tables were loaded: its last fill's count of
+# things, about a tenth under the 4,312 of December 2026, and no fill that failed.
+echo "The industry book's last fill: ${things:-none} things"
+if [ "${things:-0}" -lt 3900 ]; then
+    echo "FAILED: the industry book holds ${things:-no} things, fewer than 3900"
+    status=1
+fi
+if grep -qE 'industry book: (refused|[A-Z][A-Za-z]+$|the fill)' "$work/server.log"; then
+    echo "FAILED: a fill of the industry book failed; the messages above say why"
     status=1
 fi
 

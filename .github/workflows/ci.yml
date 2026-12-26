@@ -97,6 +97,11 @@ jobs:
           docker exec groups-race createdb -h 127.0.0.1 -U postgres hooks
           PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d hooks" \
             sh tools/hooks_check.sh "$RUNNER_TEMP/groups.sql"
+          # The Build page's statements, in a database of their own.
+          shellcheck tools/industry_check.sh
+          docker exec groups-race createdb -h 127.0.0.1 -U postgres industry
+          PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d industry" \
+            sh tools/industry_check.sh "$RUNNER_TEMP/groups.sql"
 
       - name: The app's image starts as its unit runs it, on epoll under the default seccomp
         run: |

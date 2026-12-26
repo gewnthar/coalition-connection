@@ -207,6 +207,16 @@ pub const login_mine_size_max: u32 = 800 * 1024;
 /// for its two statements and the writing of its answer; one past them is answered 503.
 pub const login_inventories_max: u32 = 4;
 
+/// Build page jobs the login routes hold at once (src/live/login_build.zig): one per page
+/// being read from Postgres or written out. Reason: as Inventory's, a page holds one only for
+/// its few statements and the writing of its answer; one past them is answered 503.
+pub const login_builds_max: u32 = 4;
+
+/// The login routes' copy of one Build page job: 256 characters with their skill levels,
+/// the recipe and the address. Reason: they come to under 32 KiB; src/live/login_build.zig
+/// checks it at compile time.
+pub const login_build_size_max: u32 = 32 * 1024;
+
 /// The login routes' copy of one inventory page job: 256 characters, and 500 rows with
 /// every name at its longest, and the page's question. Reason: they come to under 704 KiB;
 /// src/live/login_inventory.zig checks it at compile time.
@@ -272,9 +282,9 @@ pub const login_characters_page_size_max: u32 = 512 * 1024;
 /// groups form with a group's name and description, a groups page form with its note, the
 /// people list's search, a contact address with a one-time token, and a My characters
 /// page's character and sort, the inventory page's question (its search at its longest),
-/// and a Discord webhook a form sets, come to under 3584 bytes; src/live/login.zig checks
-/// it at compile time.
-pub const login_wait_size_max: u32 = 3584;
+/// a Discord webhook a form sets, and the Build page's address, come to under 3840 bytes;
+/// src/live/login.zig checks it at compile time.
+pub const login_wait_size_max: u32 = 3840;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
 /// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;
@@ -466,6 +476,42 @@ pub const sde_schematic_types_max: u32 = 8;
 pub const sde_activity_materials_max: u32 = 32;
 pub const sde_activity_products_max: u32 = 32;
 pub const sde_activity_skills_max: u32 = 16;
+
+/// Things the industry book (src/industry/book.zig) holds a recipe for. Reason: CCP's
+/// export of 2026-12-25 gives 4,312 made from published blueprints, formulas and planet
+/// schematics; half again leaves room, and a book past it fails its fill by name.
+pub const industry_recipes_max: u32 = 6_144;
+
+/// Inputs all the book's recipes take, summed. Reason: at most 32 a recipe, some 8 on
+/// average; 16 each for every recipe leaves room.
+pub const industry_inputs_max: u32 = 16 * industry_recipes_max;
+
+/// Skills all the book's recipes name, summed. Reason: at most 16 a recipe, 1 to 3 on
+/// average.
+pub const industry_skills_max: u32 = 4 * industry_recipes_max;
+
+/// Items the book names (every product and input). Reason: some 6,000 in the export;
+/// twice that, and each is some 260 bytes.
+pub const industry_items_max: u32 = 12_288;
+
+/// Groups those items fall in. Reason: the export has some 1,600 groups in all.
+pub const industry_groups_max: u32 = 2_048;
+
+/// Things one search on the Build page lists. Reason: more is a list nobody reads; the
+/// page asks for more letters instead.
+pub const industry_found_max: u32 = 50;
+
+/// Time between looks at whether a table the book reads has changed. Reason: one look is
+/// a read of two small tables; a release or new prices show within a minute.
+pub const industry_book_look_ns: u64 = 60 * std.time.ns_per_s;
+
+/// Time after startup before the book's first look. Reason: the server is up and its pool
+/// connected by then, and a restart's pages have their book within seconds.
+pub const industry_book_first_wait_ns: u64 = 15 * std.time.ns_per_s;
+
+/// One copy of the industry book, in bytes. Reason: its arrays at their limits come to
+/// some 5 MiB, most of it item names; src/industry/book.zig checks it at compile time.
+pub const industry_book_size_max: u32 = 6 * 1024 * 1024;
 
 /// Most rows kept from GET /markets/prices. Reason: ESI prices some 15,000 types; at most
 /// some 100 bytes of JSON each, the bound's answer is under `esi_response_size_max`, and
@@ -1687,6 +1733,16 @@ pub const memory_table = [_]MemoryRow{
         .size = login_inventory_size_max,
     },
     .{
+        .name = "Login routes' copy of a Build page job, one per job held",
+        .count = login_builds_max,
+        .size = login_build_size_max,
+    },
+    .{
+        .name = "The industry book's two copies",
+        .count = 2,
+        .size = industry_book_size_max,
+    },
+    .{
         .name = "Login routes' copy of a notifications page job, one per job held",
         .count = login_notes_max,
         .size = login_note_size_max,
@@ -1917,7 +1973,7 @@ comptime {
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
     assert(login_lists_max > 0 and login_choices_max > 0 and login_accounts_max > 0 and login_groups_max > 0);
     assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max + admin_views_max + login_groups_max +
-        login_contacts_max + login_mines_max + login_inventories_max + login_notes_max + login_setups_max <= postgres_jobs_max);
+        login_contacts_max + login_mines_max + login_inventories_max + login_builds_max + login_notes_max + login_setups_max + 1 <= postgres_jobs_max);
     assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
@@ -2173,6 +2229,8 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, login_groups_max) * login_group_size_max +
         @as(u64, login_mines_max) * login_mine_size_max +
         @as(u64, login_inventories_max) * login_inventory_size_max +
+        @as(u64, login_builds_max) * login_build_size_max +
+        2 * @as(u64, industry_book_size_max) +
         @as(u64, login_notes_max) * login_note_size_max +
         @as(u64, login_contacts_max) * login_contact_size_max +
         @as(u64, login_setups_max) * login_setup_size_max +
@@ -2187,6 +2245,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 38), rows);
+    try std.testing.expectEqual(@as(u32, 40), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }
