@@ -23,8 +23,8 @@
 //!     made since its watch was claimed: nobody is told an extractor stopped when ESI said
 //!     otherwise at the read before the judgment;
 //!   - a colony whose extractor stops while it is watched, after a judgment found it
-//!     running, is told stopped at most once until a judgment finds it running again, and
-//!     in a calm exactly once by the calm's end;
+//!     running (or found its end moved: restarted), is told stopped at most once until a
+//!     judgment finds it running again, and in a calm exactly once by the calm's end;
 //!   - by a calm's end every watched colony's state is its extractor's real state;
 //!   - the sweep's own counts agree every tick.
 //!
@@ -113,6 +113,8 @@ const Watch = struct {
     /// When it was claimed: a judgment reads only what was read since.
     claimed_at: i64 = 0,
     states: [colonies_max]?State = @splat(null),
+    /// The end each colony's state was judged on.
+    ends: [colonies_max]?i64 = @splat(null),
 };
 
 const Character = struct {
@@ -303,7 +305,14 @@ fn finishOnline(wl: *Workload) void {
 fn judgeColony(w: *World, c: *Character, k: u32, now: i64) void {
     const held = &c.watch.?;
     const state = c.stored[k].state(now);
-    const was = held.states[k];
+    // An end that moved since (an extractor restarted) counts as fine before.
+    const moved = held.states[k] != null and held.ends[k] != c.stored[k].ends;
+    const was: ?State = if (moved) .fine else held.states[k];
+    // A moved end is a new run: what was told of the old one is behind it.
+    if (moved) {
+        c.running_judged[k] = true;
+        c.stopped_told[k] = 0;
+    }
     const ending_told = state == .ending and (was == null or was.? == .fine);
     const stopped_told = state == .stopped and was != null and was.? != .stopped;
     if (ending_told) w.counts.told_ending += 1;
@@ -319,6 +328,7 @@ fn judgeColony(w: *World, c: *Character, k: u32, now: i64) void {
         c.stopped_told[k] = 0;
     }
     held.states[k] = state;
+    held.ends[k] = c.stored[k].ends;
 }
 
 fn judgeOne(w: *World, c: *Character, index: u32) void {
@@ -336,6 +346,7 @@ fn judgeOne(w: *World, c: *Character, index: u32) void {
         // A colony gone from the list takes its state with it.
         if (!c.stored[k].there) {
             held.states[k] = null;
+            held.ends[k] = null;
             continue;
         }
         judgeColony(w, c, @intCast(k), now);

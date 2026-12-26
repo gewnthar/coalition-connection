@@ -13,7 +13,8 @@
 //!   stops first on top. The person is the session's user, a parameter of both
 //!   statements: another person's character reads as no row at all.
 //!
-//!   A factory is idle when it has no last cycle start, or one older than two of its
+//!   A factory is idle when it has no last cycle start, or (once the static data knows its
+//!   schematic) one older than two of its
 //!   schematic's cycles before the colony's last update.
 //!
 //!   Rows read back are untrusted: each value is checked against what the tables allow,
@@ -156,7 +157,7 @@ pub const WhoList = query.Statement(
 /// page's order, at most one past the page's lines.
 const colonies_sql = std.fmt.comptimePrint("(SELECT pc.character_id, pc.read, pc.planet_id, pc.planet_type, pc.system_id, s.name AS system_name, pc.level, " ++
     "pc.last_update, (SELECT min(x.expiry_at) FROM planet_pins x WHERE x.character_id = pc.character_id AND x.read = pc.read " ++
-    "AND x.planet_id = pc.planet_id) AS first_end FROM characters c JOIN character_planets p ON p.character_id = c.character_id " ++
+    "AND x.planet_id = pc.planet_id AND x.product_type_id IS NOT NULL) AS first_end FROM characters c JOIN character_planets p ON p.character_id = c.character_id " ++
     "AND p.shown > 0 JOIN planet_colonies pc ON pc.character_id = c.character_id AND pc.read = p.shown " ++
     "LEFT JOIN sde_systems s ON s.id = pc.system_id WHERE c.user_id = $1 ORDER BY first_end NULLS LAST, pc.planet_id, pc.character_id " ++
     "LIMIT {d}) col ", .{lines_max + 1});
@@ -183,7 +184,7 @@ const colony_lines = std.fmt.comptimePrint("CROSS JOIN LATERAL (SELECT * FROM ("
     "JOIN planet_contents ct ON ct.character_id = x.character_id AND ct.read = x.read AND ct.planet_id = x.planet_id AND ct.pin_id = x.pin_id " ++
     "LEFT JOIN sde_types it ON it.id = ct.type_id WHERE " ++ colony_pin ++ " AND " ++ storage_where ++ " " ++
     "UNION ALL SELECT 5, 5, min(x.pin_id), x.schematic_id, min(sc.name), count(*), min(coalesce(sc.cycle_time, 0)), max(x.last_cycle_start), 0, 0, " ++
-    "count(*) FILTER (WHERE x.last_cycle_start IS NULL OR x.last_cycle_start < col.last_update - 2 * coalesce(sc.cycle_time, 0) * interval '1 second') " ++
+    "count(*) FILTER (WHERE x.last_cycle_start IS NULL OR x.last_cycle_start < col.last_update - 2 * sc.cycle_time * interval '1 second') " ++
     "FROM planet_pins x LEFT JOIN sde_schematics sc ON sc.id = x.schematic_id WHERE " ++ colony_pin ++ " AND x.schematic_id IS NOT NULL " ++
     "GROUP BY x.schematic_id) u ORDER BY ord, pin_id, kind, item_name COLLATE \"C\", item LIMIT {d}) l ", .{lines_max + 1});
 

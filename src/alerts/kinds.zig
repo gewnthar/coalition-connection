@@ -94,8 +94,9 @@ pub fn writeWords(writer: *std.Io.Writer, kind: u6, stopped: bool, about: ?[]con
 /// 20; a longer one is cut, so the words stay within `planet_words_size_max` and an
 /// email of alerts within `mail_text_size_max`.
 pub const planet_system_chars_max: u32 = 20;
-/// The longest planet's words (`wordsSql` writes them): a system's name of up to 32
-/// characters of up to 4 bytes, a comma, and the type.
+/// The longest planet's words (`wordsSql` writes them): a system's name of up to
+/// `planet_system_chars_max` characters of up to 4 bytes, a comma, and the type (32 bytes
+/// hold ", Temperate planet").
 pub const planet_words_size_max: u32 = 4 * planet_system_chars_max + 32;
 /// The longest words an alert says, with a time of up to 32 bytes and a planet's words of
 /// up to `planet` bytes.
