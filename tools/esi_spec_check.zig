@@ -203,6 +203,37 @@ fn printComing(root: Value, out: *std.Io.Writer) !void {
         }
         if (!found) try out.print("== {s}: not in the spec\n", .{wanted});
     }
+    try printNamed(root, out);
+}
+
+/// Words that name what the coming routes are about: every path, and every schema, whose
+/// name holds one is printed too, so a route moved or renamed still shows.
+const coming_words = [_][]const u8{ "planet", "Planet", "contract", "Contract", "project", "Project" };
+
+fn printNamed(root: Value, out: *std.Io.Writer) !void {
+    assert(coming_words.len > 0);
+    const paths = objectField(root, "paths") orelse return;
+    assert(paths == .object);
+    for (paths.object.keys()) |path| {
+        if (holdsComingWord(path)) try out.print("== path {s}\n", .{path});
+    }
+    const schemas = objectField(objectField(root, "components") orelse return, "schemas") orelse return;
+    if (schemas != .object) return;
+    for (schemas.object.keys(), schemas.object.values()) |name, item| {
+        if (!holdsComingWord(name)) continue;
+        try out.print("== schema {s}\n", .{name});
+        try std.json.Stringify.value(item, .{ .whitespace = .indent_2 }, out);
+        try out.print("\n", .{});
+    }
+}
+
+fn holdsComingWord(name: []const u8) bool {
+    assert(coming_words.len > 0);
+    for (coming_words) |word| {
+        assert(word.len > 0);
+        if (std.mem.find(u8, name, word) != null) return true;
+    }
+    return false;
 }
 
 // ---- Tests -------------------------------------------------------------------------------
@@ -244,6 +275,22 @@ test "esi spec: a route with the wrong method, or without the scope, is a breach
     _ = try check(root, &output.writer);
     try testing.expect(std.mem.find(u8, output.written(), "FAILED: skills: get /characters/{character_id}/skills doesn't take the scope esi-skills.read_skills.v1\n") != null);
     try testing.expect(std.mem.find(u8, output.written(), "FAILED: names: post /universe/names isn't in the spec\n") != null);
+}
+
+test "esi spec: a path or schema named by a coming word is printed, and another isn't" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const text =
+        \\{"paths": {"/universe/moons/{moon_id}": {}, "/universe/planets/{planet_id}": {}},
+        \\ "components": {"schemas": {"UniversePlanetsGet": {"type": "object"}, "Skills": {"type": "object"}}}}
+    ;
+    const root = try std.json.parseFromSliceLeaky(Value, arena.allocator(), text, .{});
+    var output: std.Io.Writer.Allocating = .init(arena.allocator());
+    try printNamed(root, &output.writer);
+    try testing.expect(std.mem.find(u8, output.written(), "== path /universe/planets/{planet_id}\n") != null);
+    try testing.expect(std.mem.find(u8, output.written(), "== schema UniversePlanetsGet\n") != null);
+    try testing.expect(std.mem.find(u8, output.written(), "moons") == null);
+    try testing.expect(std.mem.find(u8, output.written(), "Skills") == null);
 }
 
 test "esi spec: every route missing is a breach, and the skills route as given has three" {
