@@ -19,6 +19,47 @@ const alert_mail = app.alerts.mail;
 /// The actions an ask can race, and the ask itself.
 const raced = [_]groups.Action{ .ask, .join, .add, .approve };
 
+/// The statements prepared on a real Postgres to check them, by name.
+const checked = .{
+    .{ "inventory_begin", inventory_store.Begin },
+    .{ "inventory_items", inventory_store.StoreItems },
+    .{ "inventory_blueprints", inventory_store.StoreBlueprints },
+    .{ "inventory_names", inventory_store.StoreNames },
+    .{ "inventory_switch", inventory_store.Switch },
+    .{ "structures_wanted", app.esi.structures_store.Wanted },
+    .{ "structures_keep", app.esi.structures_store.Keep },
+    .{ "inventory_who", inventory.WhoList },
+    .{ "inventory_rows", inventory.Rows },
+    .{ "alerts_claim", watch.Claim },
+    .{ "planet_alerts_claim", app.alerts.planets_watch.Claim },
+    .{ "planets_begin", app.esi.planets_store.Begin },
+    .{ "planets_colony", app.esi.planets_store.StoreColony },
+    .{ "planets_switch", app.esi.planets_store.Switch },
+    .{ "planets_stop", app.esi.planets_store.Stop },
+    .{ "planets_who", app.users.planets.WhoList },
+    .{ "planets_lines", app.users.planets.Lines },
+    .{ "alerts_choose", watch.SetChoices },
+    .{ "alerts_seen", watch.MarkSeen },
+    .{ "notes_read", app.users.notifications.Read },
+    .{ "alert_mail_queue", alert_mail.Queue },
+    .{ "alert_mail_drop", alert_mail.Drop },
+    .{ "alert_mail_hold", alert_mail.Hold },
+    .{ "hook_change", app.alerts.hook.ChangeHook },
+    .{ "hook_posted", app.alerts.hook.Posted },
+    .{ "hook_failed", app.alerts.hook.Failed },
+    .{ "hook_limited", app.alerts.hook.Limited },
+    .{ "hook_gone", app.alerts.hook.Gone },
+    .{ "hook_drop", app.alerts.hook.Drop },
+    .{ "hook_hold", app.alerts.hook.Hold },
+    .{ "build_who", app.industry.mine.Who },
+    .{ "build_best", app.industry.mine.Best },
+    .{ "build_held", app.industry.mine.Held },
+    .{ "build_skills", app.industry.mine.Skills },
+    .{ "build_system", app.industry.mine.System },
+    .{ "build_owned", app.industry.mine.Owned },
+    .{ "build_stock", app.industry.mine.Stock },
+};
+
 pub fn main() void {
     comptime assert(migrate.schema.len > 0);
     inline for (migrate.schema, 0..) |migration, index| {
@@ -33,38 +74,6 @@ pub fn main() void {
             @tagName(action), comptime typeNames(Statement.parameter_types), Statement.text,
         });
     }
-    const checked = .{
-        .{ "inventory_begin", inventory_store.Begin },
-        .{ "inventory_items", inventory_store.StoreItems },
-        .{ "inventory_blueprints", inventory_store.StoreBlueprints },
-        .{ "inventory_names", inventory_store.StoreNames },
-        .{ "inventory_switch", inventory_store.Switch },
-        .{ "structures_wanted", app.esi.structures_store.Wanted },
-        .{ "structures_keep", app.esi.structures_store.Keep },
-        .{ "inventory_who", inventory.WhoList },
-        .{ "inventory_rows", inventory.Rows },
-        .{ "alerts_claim", watch.Claim },
-        .{ "alerts_choose", watch.SetChoices },
-        .{ "alerts_seen", watch.MarkSeen },
-        .{ "notes_read", app.users.notifications.Read },
-        .{ "alert_mail_queue", alert_mail.Queue },
-        .{ "alert_mail_drop", alert_mail.Drop },
-        .{ "alert_mail_hold", alert_mail.Hold },
-        .{ "hook_change", app.alerts.hook.ChangeHook },
-        .{ "hook_posted", app.alerts.hook.Posted },
-        .{ "hook_failed", app.alerts.hook.Failed },
-        .{ "hook_limited", app.alerts.hook.Limited },
-        .{ "hook_gone", app.alerts.hook.Gone },
-        .{ "hook_drop", app.alerts.hook.Drop },
-        .{ "hook_hold", app.alerts.hook.Hold },
-        .{ "build_who", app.industry.mine.Who },
-        .{ "build_best", app.industry.mine.Best },
-        .{ "build_held", app.industry.mine.Held },
-        .{ "build_skills", app.industry.mine.Skills },
-        .{ "build_system", app.industry.mine.System },
-        .{ "build_owned", app.industry.mine.Owned },
-        .{ "build_stock", app.industry.mine.Stock },
-    };
     inline for (checked) |pair| {
         comptime assert(std.mem.findScalar(u8, pair[1].text, '\n') == null);
         std.debug.print("PREPARE {s} ({s}) AS {s};\n", .{ pair[0], comptime typeNames(pair[1].parameter_types), pair[1].text });

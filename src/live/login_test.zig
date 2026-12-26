@@ -212,12 +212,12 @@ test "login: /login?features= asks EVE for the chosen features' scopes, and refu
     try testing.expectEqual(http_response.Status.found, try f.ask(1, "GET /login?features=0&scopes=1 HTTP/1.1\r\nHost: a\r\n\r\n"));
     try testing.expect(std.mem.find(u8, f.field("Location: ").?, "&scope=esi-skills.read_skills.v1&") != null);
     try testing.expect(std.mem.find(u8, f.field("Location: ").?, "read_online") == null);
-    for ([_][]const u8{ "2&scopes=512", "2&scopes=x", "2&scopes=", "2&scopes=1&scopes=1", "2&scopes=0_1" }) |set| {
+    for ([_][]const u8{ "2&scopes=1024", "2&scopes=x", "2&scopes=", "2&scopes=1&scopes=1", "2&scopes=0_1" }) |set| {
         var buffer: [128]u8 = undefined;
         const request = try std.fmt.bufPrint(&buffer, "GET /login?features={s} HTTP/1.1\r\nHost: a\r\n\r\n", .{set});
         try testing.expectEqual(http_response.Status.bad_request, try f.ask(2, request));
     }
-    const refused = [_][]const u8{ "1", "16", "-2", "x", "", "99999999999999999999", "2&features=2", "0_2", "+2" };
+    const refused = [_][]const u8{ "1", "32", "-2", "x", "", "99999999999999999999", "2&features=2", "0_2", "+2" };
     for (refused) |set| {
         var buffer: [128]u8 = undefined;
         const request = try std.fmt.bufPrint(&buffer, "GET /login?features={s} HTTP/1.1\r\nHost: a\r\n\r\n", .{set});
@@ -1092,6 +1092,8 @@ test {
     _ = @import("my_characters_page.zig");
     _ = @import("login_inventory.zig");
     _ = @import("login_inventory_test.zig");
+    _ = @import("login_colonies.zig");
+    _ = @import("colonies_page.zig");
     _ = @import("login_planets_test.zig");
     _ = @import("inventory_page.zig");
     _ = @import("login_notifications.zig");

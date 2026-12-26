@@ -65,10 +65,6 @@ const cell = html.markup("</td><td>");
 const link_end = html.markup("</a>");
 const new_mark = html.markup("</td><td>New</td></tr>\n");
 const row_end = html.markup("</td><td></td></tr>\n");
-const ending_text = html.markup(kinds.queue_ending);
-const stopped_text = html.markup(kinds.queue_stopped);
-const stopped_at = html.markup(kinds.queue_stopped_at);
-const stopped_at_end = html.markup(kinds.queue_stopped_at_end);
 const kinds_start = html.markup("<h2>Alerts to keep</h2>\n<form method=\"post\" action=\"" ++ kinds_path ++ "\">\n");
 const kinds_end = html.markup("<p><button type=\"submit\">Save</button></p>\n</form>\n");
 const page_end = html.markup("</body>\n</html>\n");
@@ -152,8 +148,7 @@ pub const page_size_max: u32 = size: {
     }
     fixed += @max(no_email.trusted_bytes.len, no_address.trusted_bytes.len, alerts_off.trusted_bytes.len) + emails_note.trusted_bytes.len;
     const row: u32 = row_start.trusted_bytes.len + 32 + cell.trusted_bytes.len + 40 + users.name_size_max * html.render.escape_expansion_max +
-        link_end.trusted_bytes.len + cell.trusted_bytes.len + stopped_text.trusted_bytes.len + stopped_at.trusted_bytes.len + 32 +
-        stopped_at_end.trusted_bytes.len + ending_text.trusted_bytes.len + new_mark.trusted_bytes.len;
+        link_end.trusted_bytes.len + cell.trusted_bytes.len + kinds.words_size_max * html.render.escape_expansion_max + new_mark.trusted_bytes.len;
     break :size fixed + notes.shown_max * row;
 };
 
@@ -215,21 +210,14 @@ fn writeAlert(writer: *html.Writer, alert: *const Alert, seen_id: i64, zone: ?*c
     try writer.text(alert.nameSlice());
     try writer.raw(link_end);
     try writer.raw(cell);
-    assert(alert.kind == kinds.skill_queues);
-    switch (alert.event) {
-        .ending => {
-            try writer.raw(ending_text);
-            try writer.text(if (alert.about) |about| mine_page.timeText(&time, zone, about) else kinds.queue_ending_unknown);
-        },
-        .stopped => {
-            try writer.raw(stopped_text);
-            if (alert.about) |about| {
-                try writer.raw(stopped_at);
-                try writer.text(mine_page.timeText(&time, zone, about));
-                try writer.raw(stopped_at_end);
-            }
-        },
-    }
+    comptime assert(kinds.all.len == 2);
+    assert(alert.kind == kinds.skill_queues or alert.kind == kinds.planet_extractors);
+    // The words go in as text, escaped: a planet's carry a system's name.
+    var words: [kinds.words_size_max]u8 = undefined;
+    var said: std.Io.Writer = .fixed(&words);
+    const about = if (alert.about) |at| mine_page.timeText(&time, zone, at) else null;
+    kinds.writeWords(&said, alert.kind, alert.event == .stopped, about, alert.planetSlice());
+    try writer.text(said.buffered());
     if (alert.id > seen_id) try writer.raw(new_mark) else try writer.raw(row_end);
 }
 
@@ -371,7 +359,7 @@ test "notifications page: alerts newest first, new ones marked, names escaped, t
     try testing.expect(contains(page, "value=\"1\" checked> Skill queues</label>"));
     try testing.expect(contains(page, "It needs My characters ticked on <a href=\"/characters\">"));
     // The feature ticked and nothing chosen: no note, an empty box; no alerts: none listed.
-    job.ticked = 2;
+    job.ticked = 2 | 16;
     job.chosen = 0;
     job.count = 0;
     const empty = render(&static.buffer, job, false, false);
@@ -410,6 +398,27 @@ test "notifications page: email boxes only when the site sends email, and why on
     const reachable = render(&static.buffer, job, true, false);
     try testing.expect(!contains(reachable, "can't go"));
     try testing.expect(contains(reachable, "at most one an hour"));
+}
+
+test "notifications page: a planet's alert names the planet, escaped" {
+    const static = struct {
+        var job: Job = undefined;
+        var buffer: [page_size_max]u8 = undefined;
+    };
+    const job = &static.job;
+    job.init(5, .read, 0, 0, 0, 0);
+    job.done = true;
+    job.chosen = 4;
+    job.ticked = 16;
+    testAlert(&job.alerts[0], 3, "Ann Bee", .ending, 1_800_003_600);
+    job.alerts[0].kind = kinds.planet_extractors;
+    const words = "J<i>ta, Lava planet";
+    @memcpy(job.alerts[0].planet[0..words.len], words);
+    job.alerts[0].planet_len = words.len;
+    job.count = 1;
+    const page = render(&static.buffer, job, false, false);
+    try testing.expect(contains(page, "Ann Bee</a></td><td>An extractor stops within 4 hours, at 2027-01-15 09:00 on J&lt;i&gt;ta, Lava planet</td>"));
+    try testing.expect(contains(page, "value=\"2\" checked> Planet extractors</label>"));
 }
 
 test "notifications page: the Discord boxes and the webhook, never its address" {
@@ -453,12 +462,13 @@ test "notifications page: forms parse only what the page sends" {
     try testing.expectEqual(@as(?Choice, .{ .set = 2, .emailed = 2 }), kindsOfForm("email=1"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind=1&kind=1"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("email=1&email=1"));
-    try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind=2"));
-    try testing.expectEqual(@as(?Choice, null), kindsOfForm("email=2"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind=3"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("email=3"));
+    try testing.expectEqual(@as(?Choice, .{ .set = 6, .emailed = 4 }), kindsOfForm("kind=1&email=2"));
     try testing.expectEqual(@as(?Choice, .{ .set = 2, .emailed = 2, .discord = 2 }), kindsOfForm("kind=1&email=1&discord=1"));
     try testing.expectEqual(@as(?Choice, .{ .set = 2, .discord = 2 }), kindsOfForm("discord=1"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("discord=1&discord=1"));
-    try testing.expectEqual(@as(?Choice, null), kindsOfForm("discord=2"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("discord=3"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind="));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("other=1"));
     try testing.expectEqual(@as(?i64, 42), upToOfForm("up_to=42"));

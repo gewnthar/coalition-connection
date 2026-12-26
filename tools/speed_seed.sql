@@ -257,6 +257,29 @@ SELECT 90000000 + c, 1035000000000 + (c * 2 + s) % 1000, CASE WHEN (c + s) % 5 <
     CASE WHEN (c + s) % 5 <> 0 THEN 30000000 + c % 5000 END, now() - ((c + s) % 40) * interval '1 day'
 FROM (SELECT generate_series(1, 20) UNION ALL SELECT generate_series(1001, 3500)) AS v(c), generate_series(0, 1) AS s;
 
+-- Planets for 3,000 characters (90001001 to 90004000): six colonies each, a shown read,
+-- each colony with twelve pins (two extractors, a storage holding three kinds, factories).
+INSERT INTO user_features (user_id, feature)
+SELECT DISTINCT user_id, 4 FROM characters WHERE character_id BETWEEN 90001001 AND 90004000;
+UPDATE esi_tokens SET scopes = scopes | 512 WHERE character_id BETWEEN 90001001 AND 90004000;
+INSERT INTO character_planets (character_id, shown, latest, shown_at)
+SELECT 90000000 + c, 1, 1, now() - (c % 60) * interval '1 minute' FROM generate_series(1001, 4000) AS c;
+INSERT INTO planet_colonies (character_id, read, planet_id, planet_type, system_id, level, last_update)
+SELECT 90000000 + c, 1, 40000000 + c * 10 + k, (c + k) % 8, 30000000 + (c + k) % 8000, k % 6, now() - (c % 48) * interval '1 hour'
+FROM generate_series(1001, 4000) AS c, generate_series(1, 6) AS k;
+INSERT INTO planet_pins (character_id, read, planet_id, pin_id, type_id, schematic_id, last_cycle_start, product_type_id,
+    cycle_s, qty_per_cycle, expiry_at)
+SELECT 90000000 + c, 1, 40000000 + c * 10 + k, 1000000000 + (c * 10 + k) * 100 + p, 2400 + p,
+    CASE WHEN p >= 4 THEN 65 + p END, CASE WHEN p >= 4 THEN now() - interval '20 minutes' END,
+    CASE WHEN p < 2 THEN 2268 + p END, CASE WHEN p < 2 THEN 1800 END, CASE WHEN p < 2 THEN 5000 END,
+    CASE WHEN p < 2 THEN now() + ((c * 6 + k) % 300) * interval '10 minutes' END
+FROM generate_series(1001, 4000) AS c, generate_series(1, 6) AS k, generate_series(0, 11) AS p;
+INSERT INTO planet_contents (character_id, read, planet_id, pin_id, type_id, amount)
+SELECT 90000000 + c, 1, 40000000 + c * 10 + k, 1000000000 + (c * 10 + k) * 100 + 2, 2268 + t, 1000 * t
+FROM generate_series(1001, 4000) AS c, generate_series(1, 6) AS k, generate_series(0, 2) AS t;
+INSERT INTO esi_reads (route, subject, page, expires_at, read_at)
+SELECT 15, 90000000 + c, 0, now() + (c % 600) * interval '1 second', now() FROM generate_series(1001, 4000) AS c;
+
 -- Skill queue alerts turned on by one person in three (their watches come by the triggers),
 -- spread over a day at both steps, and ten alerts for every watched character.
 INSERT INTO alert_choices (user_id, kind) SELECT u, 1 FROM generate_series(3, 25000, 3) AS u;
@@ -266,6 +289,20 @@ INSERT INTO alerts (user_id, character_id, kind, event, about_at, made_at)
 SELECT c.user_id, w.character_id, 1, 1 + n % 2, now() - n * interval '1 day', now() - n * interval '2 days'
 FROM alert_watches w JOIN characters c ON c.character_id = w.character_id, generate_series(1, 10) AS n;
 UPDATE users SET alerts_seen_id = id * 10 WHERE id % 3 = 0;
+-- Planet extractor alerts for the people with colonies (their watches come by the
+-- triggers), spread over a day at both steps, each colony's state, and an alert for each
+-- of a third of their colonies.
+INSERT INTO alert_choices (user_id, kind)
+SELECT DISTINCT user_id, 2 FROM characters WHERE character_id BETWEEN 90001001 AND 90004000;
+UPDATE alert_watches SET due_at = now() + (character_id % 86400) * interval '1 second', step = character_id % 2, state = character_id % 3
+WHERE kind = 2;
+INSERT INTO planet_alert_states (character_id, planet_id, state)
+SELECT w.character_id, pc.planet_id, pc.planet_id % 3 FROM alert_watches w
+JOIN planet_colonies pc ON pc.character_id = w.character_id AND pc.read = 1 WHERE w.kind = 2;
+INSERT INTO alerts (user_id, character_id, kind, event, about_at, about_id, made_at)
+SELECT c.user_id, pc.character_id, 2, 1 + pc.planet_id % 2, now() - interval '1 hour', pc.planet_id, now() - interval '2 hours'
+FROM planet_colonies pc JOIN characters c ON c.character_id = pc.character_id
+JOIN alert_watches w ON w.character_id = pc.character_id AND w.kind = 2 WHERE pc.planet_id % 3 = 0;
 -- Alerts by email for half of them, one alert in fifty marked, and a turn to come for one
 -- person in six, spread over an hour.
 UPDATE alert_choices SET email = true WHERE user_id % 2 = 0;

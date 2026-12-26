@@ -469,7 +469,11 @@ const privacy_page = html.markup(
     \\each blueprint's runs and efficiencies, and the names of the player structures its items are in (the scopes
     \\esi-assets.read_assets.v1, esi-characters.read_blueprints.v1 and esi-universe.read_structures.v1), only while
     \\you have it ticked and the character's token holds all three, and
-    \\no sooner than an hour after the last read; it starts as My characters' reads do.</li>
+    \\no sooner than an hour after the last read; it starts as My characters' reads do. Planets reads each
+    \\character's planet colonies: what is on them, what is stored, and when its extractors stop (the scope
+    \\esi-planets.manage_planets.v1, which this site only reads with), only while you have it ticked and the
+    \\character's token holds it, and no sooner than an hour after the last read; it starts as My characters' reads
+    \\do, and when you open the planets page.</li>
     \\<li>For each character read for My characters: its total and unallocated skill points; each skill with its
     \\trained and active level and skill points; its skill queue, each entry's skill, level and start and finish
     \\times; the solar system it is in, and the station or structure if it is docked; its ship's type and name; and
@@ -493,6 +497,15 @@ const privacy_page = html.markup(
     \\is also kept as the inventory page lists it: the stacks alike in item, name, place and holder summed into
     \\one row, each with the place it is finally in, and the static data's names of their types, groups and solar
     \\systems as they were at the read. These go with the read.</li>
+    \\<li>For each character read for Planets: each colony, with its planet, the planet's type, its solar system,
+    \\its command center level and when EVE last worked it out (when you last opened it in the game); each of its
+    \\pins, with its type, and for an extractor what it takes out, its cycle, how much a cycle and when it stops,
+    \\for a factory its schematic and when its last cycle started, and what each pin holds, by type and amount.
+    \\Links, routes, positions and extractor heads are not kept. With them: when the shown read was made, why the
+    \\last read was given up if it was (too many colonies, pins or stored kinds, or an answer that failed), when it
+    \\was last read, when EVE says it may be read again, and when EVE last refused it. A new read replaces the shown
+    \\one only once it is whole; what a read that didn't finish stored is deleted when the next one starts. These go
+    \\with the character, its token or your tick of Planets.</li>
     \\<li>For each character read for Inventory, the player structures its items are in: once a read is shown, up
     \\to 20 of them are asked about, one at a time, with that character's token. EVE gives a structure's name and
     \\solar system only to a character that may dock there, and refuses the rest. For each structure asked about
@@ -515,7 +528,12 @@ const privacy_page = html.markup(
     \\at. Each alert keeps the character, what happened, the time it is about and when it was made, and is deleted
     \\after 30 days; the newest alert you marked as read is kept too. A character's alerts and what is kept for
     \\watching it go at once when you turn the kind off, untick My characters, or its token loses that scope or
-    \\goes, and with the character.</li>
+    \\goes, and with the character. With Planet extractors on, for each character whose token holds
+    \\esi-planets.manage_planets.v1 while you have Planets ticked, its colonies are also read in the background
+    \\about once a day (more often, at most once an hour, as an extractor nears its end, and every three hours while
+    \\reading them fails), and kept as the planets page keeps them; with them is kept what each colony was last
+    \\found to be (running, an extractor stopping within 4 hours, or stopped). An alert about a colony keeps its
+    \\planet's ID too. These go as the Skill queues' do, when you turn the kind off or untick Planets.</li>
     \\<li>When you last logged in here, noted at each login.</li>
     \\<li>The names EVE gives the skills, ship types, solar systems and stations those reads store, and the
     \\corporations and alliances of linked characters, looked up at EVE's public list of names with no token, and
@@ -812,6 +830,10 @@ test "contact page: the privacy page is whole and fits a response" {
     try testing.expect(std.mem.find(u8, page, "for each container or ship that holds others") == null);
     try testing.expect(std.mem.find(u8, page, "no sooner than an hour after the last read") != null);
     try testing.expect(std.mem.find(u8, page, "A new read replaces the shown one\nonly once it is whole") != null);
+    // Planets (src/esi/planets_store.zig, src/alerts/planets_watch.zig): the scope, what is kept and not.
+    try testing.expect(std.mem.find(u8, page, "esi-planets.manage_planets.v1, which this site only reads with") != null);
+    try testing.expect(std.mem.find(u8, page, "Links, routes, positions and extractor heads are not kept.") != null);
+    try testing.expect(std.mem.find(u8, page, "With Planet extractors on") != null);
     // Alerts (src/alerts/watch.zig): the choice, the background reads, and how long alerts stay.
     try testing.expect(std.mem.find(u8, page, "its skill queue is also read in the background about once a day") != null);
     try testing.expect(std.mem.find(u8, page, "deleted\nafter 30 days") != null);

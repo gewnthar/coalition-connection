@@ -12,6 +12,7 @@ const character_parts = @import("character_parts.zig");
 const names = @import("names.zig");
 const inventory = @import("inventory.zig");
 const industry = @import("industry.zig");
+const planets = @import("planets.zig");
 
 const Route = route.Route;
 
@@ -42,14 +43,15 @@ pub const entries = [_]Entry{
     .{ .route = .structure, .scope = "esi-universe.read_structures.v1", .fields = &inventory.structure_spec_fields },
     .{ .route = .market_prices, .scope = null, .fields = &industry.prices_spec_fields },
     .{ .route = .industry_systems, .scope = null, .fields = &industry.systems_spec_fields },
+    .{ .route = .planets, .scope = planets_scope, .fields = &planets.colonies_spec_fields },
+    .{ .route = .colony, .scope = planets_scope, .fields = &planets.layout_spec_fields },
 };
+
+const planets_scope = "esi-planets.manage_planets.v1";
 
 /// Routes the app means to read next: their whole spec text is printed. A path ending in
 /// "/" names every route below it too.
 pub const coming = [_][]const u8{
-    "/characters/{character_id}/planets",
-    "/characters/{character_id}/planets/{planet_id}",
-    "/universe/planets/{planet_id}",
     "/characters/{character_id}/contracts",
     "/corporations/{corporation_id}/contracts",
     "/corporations/{corporation_id}/projects",
@@ -84,8 +86,10 @@ pub fn pathOf(entry: *const Entry, buffer: *[128]u8) []const u8 {
         .none => "",
         .character => "{character_id}",
         .structure => "{structure_id}",
+        .colony => "{character_id}",
     };
-    const path = std.fmt.bufPrint(buffer, "{s}{s}{s}", .{ info.before, id, info.after }) catch unreachable;
+    const planet: []const u8 = if (info.subject == .colony) "{planet_id}" else "";
+    const path = std.fmt.bufPrint(buffer, "{s}{s}{s}{s}", .{ info.before, id, info.after, planet }) catch unreachable;
     assert(path[0] == '/' and path[path.len - 1] != '/');
     return path;
 }
@@ -108,6 +112,8 @@ test "spec: each route's path is the spec's, its IDs named" {
     try testing.expectEqualStrings("/universe/structures/{structure_id}", pathOf(&entries[@backingInt(Route.structure)], &buffer));
     try testing.expectEqualStrings("/characters/{character_id}/assets/names", pathOf(&entries[@backingInt(Route.asset_names)], &buffer));
     try testing.expectEqualStrings("/markets/prices", pathOf(&entries[@backingInt(Route.market_prices)], &buffer));
+    try testing.expectEqualStrings("/characters/{character_id}/planets/{planet_id}", pathOf(&entries[@backingInt(Route.colony)], &buffer));
+    try testing.expectEqualStrings("/characters/{character_id}/planets", pathOf(&entries[@backingInt(Route.planets)], &buffer));
     try testing.expectEqualStrings("post", methodOf(&entries[@backingInt(Route.names)]));
     try testing.expectEqualStrings("get", methodOf(&entries[@backingInt(Route.wallet)]));
 }

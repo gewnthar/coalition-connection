@@ -280,14 +280,14 @@ pub const Pick = query.Statement(std.fmt.comptimePrint(
         "who AS (UPDATE alert_hooks h SET due_at = now() + interval '{[lease]d} seconds' FROM users u WHERE u.id = h.user_id " ++
         "AND h.user_id = (SELECT user_id FROM alert_hooks WHERE due_at <= now() ORDER BY due_at, user_id LIMIT 1 FOR UPDATE SKIP LOCKED) " ++
         "RETURNING h.user_id, u.timezone, h.marks, h.testing, h.version, h.key_id, h.nonce, h.tag, h.ciphertext), " ++
-        "marked AS (SELECT a.id, a.character_id, a.kind, a.event, a.about_at, a.made_at FROM who JOIN alerts a ON a.user_id = who.user_id " ++
+        "marked AS (SELECT a.id, a.character_id, a.kind, a.event, a.about_at, a.about_id, a.made_at FROM who JOIN alerts a ON a.user_id = who.user_id " ++
         "WHERE {[where]s}) " ++
         "SELECT 0::int2, w.user_id, w.timezone, w.marks, (SELECT count(*) FROM marked), (SELECT coalesce(max(id), 0) FROM marked), " ++
         "(CASE WHEN w.testing THEN 1 ELSE 0 END)::int2, w.version, w.key_id, w.nonce, w.tag, w.ciphertext FROM who w " ++
         "UNION ALL (SELECT 1::int2, m.id, ch.name, m.character_id, extract(epoch FROM m.about_at)::int8, extract(epoch FROM m.made_at)::int8, " ++
-        "m.kind, m.event, NULL, NULL, NULL, NULL FROM marked m JOIN characters ch ON ch.character_id = m.character_id ORDER BY m.id LIMIT {[listed]d}) " ++
-        "ORDER BY 1, 2",
-    .{ .stale = stale_s, .unmark = constants.alert_mail_unmark_max, .lease = lease_s, .where = marked_where, .listed = listed_max },
+        "m.kind, m.event, NULL, convert_to({[words]s}, 'UTF8'), NULL, NULL FROM marked m JOIN characters ch ON ch.character_id = m.character_id " ++
+        "ORDER BY m.id LIMIT {[listed]d}) ORDER BY 1, 2",
+    .{ .stale = stale_s, .unmark = constants.alert_mail_unmark_max, .lease = lease_s, .where = marked_where, .listed = listed_max, .words = kinds.wordsSql("m") },
 ), &.{}, &.{ .int2, .int8, .text, .int8, .int8, .int8, .int2, .int2, .int2, .bytea, .bytea, .bytea });
 
 /// Whether anything is left to post after a write: marks made since the read ($3 is the
@@ -477,7 +477,9 @@ pub fn decodeListed(listed: *mail.Listed, row: *query.Row, previous: i64, person
     const kind = try kinds.byId(std.math.cast(u64, try intOf(i16, try row.field())) orelse return error.RowInvalid);
     const event = try intOf(i16, try row.field());
     if (event < 1 or event > 2) return error.RowInvalid;
-    for (0..4) |_| if (try row.field() != null) return error.RowInvalid;
+    if (try row.field() != null) return error.RowInvalid;
+    const planet = try row.field();
+    for (0..2) |_| if (try row.field() != null) return error.RowInvalid;
     listed.* = .{
         .id = id,
         .character_id = @intCast(character),
@@ -489,6 +491,7 @@ pub fn decodeListed(listed: *mail.Listed, row: *query.Row, previous: i64, person
         .made = made,
     };
     @memcpy(listed.name[0..name.len], name);
+    try mail.decodePlanet(listed, planet);
     assert(listed.nameSlice().len == name.len);
 }
 
@@ -560,33 +563,27 @@ pub fn writeContent(out: *[content_max]u8, origin: []const u8, person: *const Pe
 
 /// One alert's line at its longest: a time, the name escaped two bytes to one, and the
 /// longest words with their time.
-const line_size_max: u32 = 16 + between.len + 2 * users.name_size_max + colon.len +
-    @max(kinds.queue_ending.len + @max(16, kinds.queue_ending_unknown.len), kinds.queue_stopped.len + kinds.queue_stopped_at.len + 16 + kinds.queue_stopped_at_end.len) + 1;
+const line_size_max: u32 = 16 + between.len + 2 * users.name_size_max + colon.len + kinds.wordsSize(2 * kinds.planet_words_size_max) + 1;
 
 comptime {
     assert(head_size_max + line_size_max + tail_size_max <= content_max);
 }
 
 fn writeLine(out: *[line_size_max]u8, alert: *const mail.Listed, zone: ?*const tz.Zone) []const u8 {
-    comptime assert(kinds.all.len == 1);
-    assert(alert.kind == kinds.skill_queues);
+    comptime assert(kinds.all.len == 2);
+    assert(alert.kind == kinds.skill_queues or alert.kind == kinds.planet_extractors);
     var writer: std.Io.Writer = .fixed(out);
     var time: [32]u8 = undefined;
     writer.print("{s}" ++ between, .{tz.minuteText(&time, zone, alert.made)}) catch unreachable;
     writeEscaped(&writer, alert.nameSlice());
     writer.writeAll(colon) catch unreachable;
-    switch (alert.event) {
-        .ending => {
-            const about = if (alert.about) |at| tz.minuteText(&time, zone, at) else kinds.queue_ending_unknown;
-            writer.print(kinds.queue_ending ++ "{s}", .{about}) catch unreachable;
-        },
-        .stopped => {
-            writer.writeAll(kinds.queue_stopped) catch unreachable;
-            if (alert.about) |at| {
-                writer.print(kinds.queue_stopped_at ++ "{s}" ++ kinds.queue_stopped_at_end, .{tz.minuteText(&time, zone, at)}) catch unreachable;
-            }
-        },
-    }
+    // The planet's words are the static data's, escaped as a pilot's text is: they can
+    // neither mention anyone nor make a link.
+    var planet: [2 * kinds.planet_words_size_max]u8 = undefined;
+    var escaped: std.Io.Writer = .fixed(&planet);
+    writeEscaped(&escaped, alert.planetSlice());
+    const about = if (alert.about) |at| tz.minuteText(&time, zone, at) else null;
+    kinds.writeWords(&writer, alert.kind, alert.event == .stopped, about, escaped.buffered());
     writer.writeAll("\n") catch unreachable;
     assert(writer.end <= line_size_max);
     return writer.buffered();
@@ -596,7 +593,7 @@ fn writeLine(out: *[line_size_max]u8, alert: *const mail.Listed, zone: ?*const t
 /// which Discord shows as the mark itself, and a space for any control byte. At most two
 /// bytes to one; the caller sized the room.
 pub fn writeEscaped(writer: *std.Io.Writer, text: []const u8) void {
-    assert(text.len <= 2 * users.name_size_max);
+    assert(text.len <= @max(2 * users.name_size_max, kinds.planet_words_size_max));
     const start = writer.end;
     for (text) |byte| {
         if (byte < 0x20 or byte == 0x7f) {
@@ -959,4 +956,16 @@ test "hook: the migration and the statements read only what is due, and guard wh
     try testing.expectEqual(@as(usize, 20), set[6].?.bytea.len);
     const removal = changeParameters(5, .remove, null);
     try testing.expect(removal[2] == null and removal[6] == null);
+}
+
+test "hook: a planet's alert names the planet, its words escaped as a pilot's text" {
+    var listed: [1]mail.Listed = undefined;
+    testListed(&listed[0], 1, "Ann Bee", .stopped, null);
+    listed[0].kind = kinds.planet_extractors;
+    try mail.decodePlanet(&listed[0], "@everyone, Lava planet");
+    var person: Person = .{ .user = 5, .timezone = .{}, .marks = 1, .marked = 1, .newest = 1, .testing = false, .webhook = .{} };
+    var out: [content_max]u8 = undefined;
+    const content = writeContent(&out, "https://auth.example.org", &person, null, &listed);
+    try testing.expect(contains(content, "Ann Bee: An extractor has stopped on \\@everyone\\, Lava planet\n"));
+    try testing.expect(!contains(content, " @everyone"));
 }

@@ -27,6 +27,7 @@ const query = @import("../pg/query.zig");
 const driver = @import("../pg/driver.zig");
 const online = @import("online.zig");
 const watch = @import("../alerts/watch.zig");
+const planets_watch = @import("../alerts/planets_watch.zig");
 const Part = @import("character_parts.zig").Part;
 
 pub const claim_max = online.claim_max;
@@ -50,11 +51,13 @@ pub const Spec = struct {
 pub const online_spec: Spec = .{ .name = "online sweep", .part = .online, .job_tag = 0x0a11, .Claim = online.Claim, .judges = false };
 /// Alerts' skill queues (src/alerts/watch.zig).
 pub const alerts_spec: Spec = .{ .name = "alerts sweep", .part = .skillqueue, .job_tag = 0x0a12, .Claim = watch.Claim, .judges = true };
+/// Alerts' planet extractors (src/alerts/planets_watch.zig).
+pub const planets_spec: Spec = .{ .name = "planet alerts sweep", .part = .planets, .job_tag = 0x0a13, .Claim = planets_watch.Claim, .judges = true };
 /// The online claim's tag, as before.
 pub const job_tag: u64 = online_spec.job_tag;
 
 comptime {
-    for (.{ online_spec, alerts_spec }) |spec| {
+    for (.{ online_spec, alerts_spec, planets_spec }) |spec| {
         assert(spec.job_tag < 1 << 16);
         assert(spec.Claim.column_types.len == @as(usize, if (spec.judges) 3 else 2));
         for (.{
@@ -67,6 +70,7 @@ comptime {
         assert(spec.job_tag < reads_base or spec.job_tag >= reads_base + constants.character_reads_running_max);
     }
     assert(online_spec.job_tag != alerts_spec.job_tag and online_spec.part != alerts_spec.part);
+    assert(planets_spec.job_tag != alerts_spec.job_tag and planets_spec.job_tag != online_spec.job_tag and planets_spec.part != alerts_spec.part);
 }
 
 pub const StoreError = error{StoreFailed};

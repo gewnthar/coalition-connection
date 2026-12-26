@@ -67,27 +67,80 @@ comptime {
     assert(@backingInt(State.stopped) == 2 and @backingInt(Step.judge) == 1);
 }
 
-/// SQL rows (kind, feature, scope) of every kind, for the watches' triggers.
-const kinds_values: []const u8 = values: {
-    var text: []const u8 = "(VALUES ";
-    for (kinds.all, 0..) |kind, index| {
-        if (index > 0) text = text ++ ", ";
-        text = text ++ std.fmt.comptimePrint("({d}, {d}, {d}::int8)", .{ kind.id, kind.feature, kind.scope });
+/// SQL rows (kind, feature, scope) of the kinds `list`, for the watches' triggers.
+pub fn kindsValues(comptime list: []const kinds.Kind) []const u8 {
+    comptime {
+        assert(list.len > 0);
+        var text: []const u8 = "(VALUES ";
+        for (list, 0..) |kind, index| {
+            if (index > 0) text = text ++ ", ";
+            text = text ++ std.fmt.comptimePrint("({d}, {d}, {d}::int8)", .{ kind.id, kind.feature, kind.scope });
+        }
+        assert(text.len > "(VALUES ".len);
+        return text ++ ") AS k(kind, feature, scope)";
     }
-    break :values text ++ ") AS k(kind, feature, scope)";
-};
+}
 
-/// SQL list of the features some kind needs.
-const kinds_features: []const u8 = list: {
-    var text: []const u8 = "";
-    var seen: features.Set = 0;
-    for (kinds.all) |kind| {
-        if ((seen & (@as(features.Set, 1) << kind.feature)) != 0) continue;
-        seen |= @as(features.Set, 1) << kind.feature;
-        text = text ++ (if (text.len == 0) "" else ", ") ++ std.fmt.comptimePrint("{d}", .{kind.feature});
+/// SQL list of the features some kind of `list` needs.
+pub fn kindsFeatures(comptime list: []const kinds.Kind) []const u8 {
+    comptime {
+        assert(list.len > 0);
+        var text: []const u8 = "";
+        var seen: features.Set = 0;
+        for (list) |kind| {
+            if ((seen & (@as(features.Set, 1) << kind.feature)) != 0) continue;
+            seen |= @as(features.Set, 1) << kind.feature;
+            text = text ++ (if (text.len == 0) "" else ", ") ++ std.fmt.comptimePrint("{d}", .{kind.feature});
+        }
+        assert(text.len > 0);
+        return text;
     }
-    break :list text;
-};
+}
+
+/// The kinds there were when migration 24 ran: its text never changes, and migration 29
+/// replaces its functions with ones that know every kind (src/alerts/planets_watch.zig).
+const migration24_kinds = kinds.all[0..1];
+
+/// The body of the function that makes person `uid`'s watches what they should be, for
+/// the kinds `list`.
+pub fn syncSql(comptime list: []const kinds.Kind) []const u8 {
+    comptime assert(list.len > 0 and list.len <= kinds.all.len);
+    comptime assert(list[0].id == kinds.skill_queues);
+    return std.fmt.comptimePrint(
+        \\    WITH wanted AS (
+        \\        SELECT c.character_id, k.kind FROM characters c
+        \\        JOIN esi_tokens t ON t.character_id = c.character_id
+        \\        JOIN alert_choices a ON a.user_id = c.user_id
+        \\        JOIN {[values]s} ON k.kind = a.kind
+        \\        JOIN user_features f ON f.user_id = c.user_id AND f.feature = k.feature
+        \\        WHERE c.user_id = uid AND t.scopes & k.scope <> 0
+        \\    ), gone AS (
+        \\        DELETE FROM alert_watches w USING characters c WHERE c.character_id = w.character_id AND c.user_id = uid
+        \\            AND NOT EXISTS (SELECT 1 FROM wanted x WHERE x.character_id = w.character_id AND x.kind = w.kind)
+        \\    )
+        \\    INSERT INTO alert_watches (character_id, kind) SELECT character_id, kind FROM wanted
+        \\        ON CONFLICT (character_id, kind) DO NOTHING;
+    , .{ .values = kindsValues(list) });
+}
+
+/// The body of the trigger function on a tick or an untick: a feature some kind of `list`
+/// needs syncs its person's watches.
+pub fn personSql(comptime list: []const kinds.Kind) []const u8 {
+    comptime assert(list.len > 0 and list.len <= kinds.all.len);
+    comptime assert(list[0].id == kinds.skill_queues);
+    return std.fmt.comptimePrint(
+        \\BEGIN
+        \\    IF TG_OP = 'DELETE' THEN
+        \\        IF OLD.feature IN ({[features]s}) THEN
+        \\            PERFORM alert_watches_sync(OLD.user_id);
+        \\        END IF;
+        \\    ELSIF NEW.feature IN ({[features]s}) THEN
+        \\        PERFORM alert_watches_sync(NEW.user_id);
+        \\    END IF;
+        \\    RETURN NULL;
+        \\END
+    , .{ .features = kindsFeatures(list) });
+}
 
 /// Migration 24.
 pub const schema_sql = std.fmt.comptimePrint(
@@ -121,31 +174,10 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\CREATE INDEX alerts_by_watch ON alerts (character_id, kind);
     \\CREATE INDEX alerts_by_age ON alerts (made_at);
     \\CREATE FUNCTION alert_watches_sync(uid int8) RETURNS void LANGUAGE sql AS $sync$
-    \\    WITH wanted AS (
-    \\        SELECT c.character_id, k.kind FROM characters c
-    \\        JOIN esi_tokens t ON t.character_id = c.character_id
-    \\        JOIN alert_choices a ON a.user_id = c.user_id
-    \\        JOIN {[values]s} ON k.kind = a.kind
-    \\        JOIN user_features f ON f.user_id = c.user_id AND f.feature = k.feature
-    \\        WHERE c.user_id = uid AND t.scopes & k.scope <> 0
-    \\    ), gone AS (
-    \\        DELETE FROM alert_watches w USING characters c WHERE c.character_id = w.character_id AND c.user_id = uid
-    \\            AND NOT EXISTS (SELECT 1 FROM wanted x WHERE x.character_id = w.character_id AND x.kind = w.kind)
-    \\    )
-    \\    INSERT INTO alert_watches (character_id, kind) SELECT character_id, kind FROM wanted
-    \\        ON CONFLICT (character_id, kind) DO NOTHING;
+    \\{[sync]s}
     \\$sync$;
     \\CREATE FUNCTION alert_watches_person() RETURNS trigger LANGUAGE plpgsql AS $person$
-    \\BEGIN
-    \\    IF TG_OP = 'DELETE' THEN
-    \\        IF OLD.feature IN ({[features]s}) THEN
-    \\            PERFORM alert_watches_sync(OLD.user_id);
-    \\        END IF;
-    \\    ELSIF NEW.feature IN ({[features]s}) THEN
-    \\        PERFORM alert_watches_sync(NEW.user_id);
-    \\    END IF;
-    \\    RETURN NULL;
-    \\END
+    \\{[person]s}
     \\$person$;
     \\CREATE FUNCTION alert_watches_choice() RETURNS trigger LANGUAGE plpgsql AS $choice$
     \\BEGIN
@@ -166,7 +198,7 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\$token$;
     \\CREATE TRIGGER alert_watches_token AFTER INSERT OR DELETE OR UPDATE OF scopes ON esi_tokens
     \\    FOR EACH ROW EXECUTE FUNCTION alert_watches_token()
-, .{ .values = kinds_values, .features = kinds_features });
+, .{ .sync = syncSql(migration24_kinds), .person = personSql(migration24_kinds) });
 
 /// The skill queue's state, its end and whether it was read in the last hour, for each
 /// watch in `due` (columns character_id, kind, state).

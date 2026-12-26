@@ -271,7 +271,7 @@ pub fn Queue(comptime Outgoing: type) type {
                 .alive = true,
                 .counted = true,
                 .lane = request.lane,
-                .params = .{ .route = params.route, .subject = params.subject, .structure = params.structure, .page = params.page, .ids = ids, .items = items },
+                .params = .{ .route = params.route, .subject = params.subject, .structure = params.structure, .planet = params.planet, .page = params.page, .ids = ids, .items = items },
                 .tag = request.tag,
                 .deadline = now + if (request.lane == .live) live_deadline_ns else background_deadline_ns,
                 .token_len = token_len,

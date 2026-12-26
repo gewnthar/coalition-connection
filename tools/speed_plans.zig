@@ -44,6 +44,7 @@ const plain = blk: {
     const m = app.mail.queue;
     break :blk [_]Entry{
         entry("src/alerts/watch.zig Claim", "alerts.watch.Claim", app.alerts.watch.Claim),
+        entry("src/alerts/planets_watch.zig Claim", "alerts.planets_watch.Claim", app.alerts.planets_watch.Claim),
         entry("src/alerts/watch.zig SetChoices", "alerts.watch.SetChoices", app.alerts.watch.SetChoices),
         entry("src/alerts/watch.zig MarkSeen", "alerts.watch.MarkSeen", app.alerts.watch.MarkSeen),
         entry("src/alerts/mail.zig Pick", "alerts.mail.Pick", app.alerts.mail.Pick),
@@ -88,6 +89,10 @@ const plain = blk: {
         entry("src/esi/inventory_store.zig StoreNames", "esi.inventory_store.StoreNames", e.inventory_store.StoreNames),
         entry("src/esi/inventory_store.zig Switch", "esi.inventory_store.Switch", e.inventory_store.Switch),
         entry("src/esi/inventory_store.zig Stop", "esi.inventory_store.Stop", e.inventory_store.Stop),
+        entry("src/esi/planets_store.zig Begin", "esi.planets_store.Begin", e.planets_store.Begin),
+        entry("src/esi/planets_store.zig StoreColony", "esi.planets_store.StoreColony", e.planets_store.StoreColony),
+        entry("src/esi/planets_store.zig Switch", "esi.planets_store.Switch", e.planets_store.Switch),
+        entry("src/esi/planets_store.zig Stop", "esi.planets_store.Stop", e.planets_store.Stop),
         entry("src/esi/structures_store.zig Wanted", "esi.structures_store.Wanted", e.structures_store.Wanted),
         entry("src/esi/structures_store.zig Keep", "esi.structures_store.Keep", e.structures_store.Keep),
         entry("src/esi/names.zig DueBatch", "esi.names.DueBatch", e.names.DueBatch),
@@ -158,6 +163,8 @@ const plain = blk: {
         entry("src/users/my_characters.zig Detail", "users.my_characters.Detail", u.my_characters.Detail),
         entry("src/users/inventory.zig WhoList", "users.inventory.WhoList", u.inventory.WhoList),
         entry("src/users/inventory.zig Rows", "users.inventory.Rows", u.inventory.Rows),
+        entry("src/users/planets.zig WhoList", "users.planets.WhoList", u.planets.WhoList),
+        entry("src/users/planets.zig Lines", "users.planets.Lines", u.planets.Lines),
         entry("src/users/notifications.zig Read", "users.notifications.Read", u.notifications.Read),
         entry("src/users/root.zig Find", "users.Find", u.Find),
         entry("src/users/root.zig CreateUser", "users.CreateUser", u.CreateUser),
