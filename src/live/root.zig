@@ -57,6 +57,7 @@ pub const inventory_page = @import("inventory_page.zig");
 pub const build_address = @import("build_address.zig");
 pub const build_plan = @import("build_plan.zig");
 pub const build_page = @import("build_page.zig");
+pub const build_chain_page = @import("build_chain_page.zig");
 /// The notifications page: its words and forms.
 pub const notifications_page = @import("notifications_page.zig");
 /// The scripted Valkey and SSO the login's tests and simulation run against.
@@ -93,6 +94,7 @@ test {
     _ = build_address;
     _ = build_plan;
     _ = build_page;
+    _ = build_chain_page;
     _ = outgoing;
     _ = router;
     _ = server;

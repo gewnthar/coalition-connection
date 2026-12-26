@@ -9,8 +9,11 @@
 //!   shown inventory reads; `Held`, how many of each material those reads hold, leaving
 //!   out what is fitted to a ship; `Skills`, each character's active level of each skill
 //!   the recipe names; and `System`, the solar system named, in any case, with its
-//!   security and its cost indexes. Every statement filters on the session's user, a
-//!   parameter: another person's characters read as no rows at all.
+//!   security and its cost indexes. For the whole chain (roadmap core 85): `Owned`, the
+//!   person's best efficiency of each blueprint or formula the chain may use, and `Stock`,
+//!   how many of each item the chain may name they hold, again leaving out what is fitted;
+//!   `Stock` only when they ticked Inventory. Every statement filters on the session's
+//!   user, a parameter: another person's characters read as no rows at all.
 //!
 //!   Rows read back are untrusted: each value is checked against what the tables allow,
 //!   with a named error; a row past a limit fails the job.
@@ -30,11 +33,14 @@ const query = @import("../pg/query.zig");
 const driver = @import("../pg/driver.zig");
 const features = @import("../users/features.zig");
 const book_type = @import("book.zig");
+const planner = @import("planner.zig");
 
 pub const who_max = users.characters_per_user_max;
 pub const inputs_max = book_type.recipe_inputs_max;
 pub const skills_max = book_type.recipe_skills_max;
 pub const system_name_size_max: u32 = 64;
+/// Most items, and most blueprints, one chain may name.
+pub const chain_max = planner.parts_max;
 const id_max = book_type.id_max;
 const inventory_feature = 3;
 const mine_feature = 1;
@@ -42,6 +48,7 @@ const mine_feature = 1;
 comptime {
     assert(who_max <= std.math.maxInt(u16));
     assert(system_name_size_max <= std.math.maxInt(u8));
+    assert(chain_max >= inputs_max and chain_max <= std.math.maxInt(u16));
 }
 
 pub const Error = users.Error || query.Error || error{
@@ -112,7 +119,31 @@ pub const System = query.Statement(
     &.{ .int8, .text, .int2, .int8, .int8 },
 );
 
-pub const Phase = enum(u8) { who, best, held, skills, system };
+/// Person $1's best material efficiency of each blueprint or formula in list $2 in their
+/// shown reads, by type.
+pub const Owned = query.Statement(
+    "SELECT DISTINCT ON (b.type_id) b.type_id::int8, b.material_efficiency FROM characters c " ++
+        "JOIN character_inventory i ON i.character_id = c.character_id " ++
+        "JOIN character_blueprints b ON b.character_id = c.character_id AND b.read = i.shown " ++
+        "AND b.type_id = ANY (string_to_array($2, ',')::int4[]) " ++
+        "WHERE c.user_id = $1 ORDER BY b.type_id, b.material_efficiency DESC",
+    &.{ .int8, .text },
+    &.{ .int8, .int2 },
+);
+
+/// How many of each type in list $2 person $1's shown reads hold, fitted items left out,
+/// by type.
+pub const Stock = query.Statement(
+    "SELECT it.type_id::int8, sum(greatest(it.quantity, 0))::int8 FROM characters c " ++
+        "JOIN character_inventory i ON i.character_id = c.character_id " ++
+        "JOIN character_items it ON it.character_id = c.character_id AND it.read = i.shown " ++
+        "AND it.type_id = ANY (string_to_array($2, ',')::int4[]) " ++
+        "WHERE c.user_id = $1 AND it.flag !~ " ++ fitted ++ " GROUP BY it.type_id ORDER BY it.type_id",
+    &.{ .int8, .text },
+    &.{ .int8, .int8 },
+);
+
+pub const Phase = enum(u8) { who, best, held, skills, system, owned, stock };
 
 pub const Character = struct {
     id: u32,
@@ -162,6 +193,24 @@ pub const Ask = struct {
     skill_count: u8 = 0,
     system: [system_name_size_max]u8 = undefined,
     system_len: u8 = 0,
+    /// The blueprints and formulas the chain may use, sorted; none for none.
+    chain_sources: [chain_max]u32 = undefined,
+    chain_source_count: u16 = 0,
+    /// The items the chain may name, sorted.
+    chain_types: [chain_max]u32 = undefined,
+    chain_type_count: u16 = 0,
+
+    pub fn chainSources(ask: *const Ask) []const u32 {
+        assert(ask.chain_source_count <= chain_max);
+        assert(ask.chain_source_count <= ask.chain_type_count);
+        return ask.chain_sources[0..ask.chain_source_count];
+    }
+
+    pub fn chainTypes(ask: *const Ask) []const u32 {
+        assert(ask.chain_type_count <= chain_max);
+        assert(ask.chain_source_count <= ask.chain_type_count);
+        return ask.chain_types[0..ask.chain_type_count];
+    }
 };
 
 pub const Job = struct {
@@ -170,7 +219,7 @@ pub const Job = struct {
     phase: Phase = .who,
     query: query.Query = undefined,
     /// The lists as statement text: "34,35,36".
-    list: [inputs_max * 11]u8 = undefined,
+    list: [chain_max * 11]u8 = undefined,
     list_len: u32 = 0,
     who: [who_max]Character = undefined,
     who_count: u32 = 0,
@@ -182,6 +231,12 @@ pub const Job = struct {
     /// Each character's level of each of `ask.skills`, by index; 0 when not trained.
     levels: [who_max][skills_max]u8 = undefined,
     system: ?SolarSystem = null,
+    /// The person's best efficiency of each of `ask.chain_sources` they own, by source.
+    owned: [chain_max]planner.Owned = undefined,
+    owned_count: u16 = 0,
+    /// How many of each of `ask.chain_types` they hold, by type; none for none held.
+    stock: [chain_max]planner.Held = undefined,
+    stock_count: u16 = 0,
     done: bool = false,
     sqlstate: ?[5]u8 = null,
     failure: ?Error = null,
@@ -246,6 +301,8 @@ pub const Job = struct {
             .held => try job.takeHeld(row),
             .skills => try job.takeSkill(row),
             .system => try job.takeSystem(row),
+            .owned => try job.takeOwned(row),
+            .stock => try job.takeStock(row),
         }
     }
 
@@ -255,8 +312,8 @@ pub const Job = struct {
         assert(job.ask.material_count <= inputs_max);
         var phase = job.phase;
         var steps: u8 = 0;
-        while (phase != .system) : (steps += 1) {
-            assert(steps < 5);
+        while (phase != .stock) : (steps += 1) {
+            assert(steps < 7);
             phase = @fromBackingInt(@intCast(@backingInt(phase) + 1));
             const wanted = switch (phase) {
                 .who => unreachable,
@@ -264,6 +321,8 @@ pub const Job = struct {
                 .held => job.ask.material_count > 0 and job.who_count > 0,
                 .skills => job.ask.skill_count > 0 and job.who_count > 0,
                 .system => job.ask.system_len > 0,
+                .owned => job.ask.chain_source_count > 0 and job.who_count > 0,
+                .stock => job.ask.chain_type_count > 0 and job.who_count > 0 and job.inventory_ticked,
             };
             if (wanted) return phase;
         }
@@ -284,11 +343,13 @@ pub const Job = struct {
                 job.query = try query.startExtended(writer, Skills, &.{ user, .{ .text = job.listOf(job.ask.skills[0..job.ask.skill_count]) } });
             },
             .system => job.query = try query.startExtended(writer, System, &.{.{ .text = job.ask.system[0..job.ask.system_len] }}),
+            .owned => job.query = try query.startExtended(writer, Owned, &.{ user, .{ .text = job.listOf(job.ask.chainSources()) } }),
+            .stock => job.query = try query.startExtended(writer, Stock, &.{ user, .{ .text = job.listOf(job.ask.chainTypes()) } }),
         }
     }
 
     fn listOf(job: *Job, ids: []const u32) []const u8 {
-        assert(ids.len <= inputs_max);
+        assert(ids.len <= chain_max);
         var w: std.Io.Writer = .fixed(&job.list);
         for (ids, 0..) |id, at| {
             // Ten digits and a comma each fit by the buffer's size.
@@ -382,6 +443,45 @@ pub const Job = struct {
         assert(row.taken == System.column_types.len);
     }
 
+    pub fn takeOwned(job: *Job, row: *query.Row) Error!void {
+        assert(job.phase == .owned);
+        assert(job.owned_count <= job.ask.chain_source_count);
+        const source = try idOf(try row.field());
+        const efficiency = try intOf(i16, try row.field());
+        if (efficiency < 0 or efficiency > 10) return error.ValueInvalid;
+        // Rows come by type, each once, and only of those asked.
+        if (job.owned_count > 0 and source <= job.owned[job.owned_count - 1].source) return error.ValueInvalid;
+        if (std.sort.binarySearch(u32, job.ask.chainSources(), source, orderU32) == null) return error.ValueInvalid;
+        job.owned[job.owned_count] = .{ .source = source, .efficiency = @intCast(efficiency) };
+        job.owned_count += 1;
+        assert(row.taken == Owned.column_types.len);
+    }
+
+    pub fn takeStock(job: *Job, row: *query.Row) Error!void {
+        assert(job.phase == .stock);
+        assert(job.stock_count <= job.ask.chain_type_count);
+        const type_id = try idOf(try row.field());
+        const count = try intOf(i64, try row.field());
+        if (count < 0) return error.ValueInvalid;
+        if (job.stock_count > 0 and type_id <= job.stock[job.stock_count - 1].type_id) return error.ValueInvalid;
+        if (std.sort.binarySearch(u32, job.ask.chainTypes(), type_id, orderU32) == null) return error.ValueInvalid;
+        job.stock[job.stock_count] = .{ .type_id = type_id, .quantity = @intCast(count) };
+        job.stock_count += 1;
+        assert(row.taken == Stock.column_types.len);
+    }
+
+    pub fn ownedSlice(job: *const Job) []const planner.Owned {
+        assert(job.owned_count <= chain_max);
+        assert(job.owned_count <= job.ask.chain_source_count);
+        return job.owned[0..job.owned_count];
+    }
+
+    pub fn stockSlice(job: *const Job) []const planner.Held {
+        assert(job.stock_count <= chain_max);
+        assert(job.stock_count <= job.ask.chain_type_count);
+        return job.stock[0..job.stock_count];
+    }
+
     /// The index in `who` of character `id`, if it is the person's.
     pub fn characterAt(job: *const Job, id: u32) ?u32 {
         assert(job.who_count <= who_max);
@@ -399,6 +499,10 @@ pub const Job = struct {
         return error.ExchangeFailed;
     }
 };
+
+fn orderU32(key: u32, item: u32) std.math.Order {
+    return std.math.order(key, item);
+}
 
 fn intOf(comptime T: type, field: ?[]const u8) Error!T {
     const bytes = field orelse return error.ValueInvalid;
@@ -559,4 +663,57 @@ test "build job: another person's character, or a row past what was asked, fails
     testRow(&backend, &.{ &int8(36), &int8(1) });
     try testing.expectError(error.ExchangeFailed, backend.feed(exchange.context, exchange.receive, &run.writer));
     try testing.expectEqual(error.ValueInvalid, run.job.failure.?);
+}
+
+test "build job: the chain's blueprints and holdings, by type, each once and only those asked" {
+    const run = &static.run;
+    run.* = .{};
+    run.ask.chain_sources[0..2].* = .{ 691, 46209 };
+    run.ask.chain_source_count = 2;
+    run.ask.chain_types[0..3].* = .{ 34, 587, 16679 };
+    run.ask.chain_type_count = 3;
+    var exchange = try run.begin();
+    var backend: Backend = .{};
+    whoRows(&backend);
+    backend.head(&oids(Owned));
+    testRow(&backend, &.{ &int8(691), &int2(8) });
+    backend.end("SELECT 1\x00");
+    backend.head(&oids(Stock));
+    testRow(&backend, &.{ &int8(34), &int8(100) });
+    testRow(&backend, &.{ &int8(16679), &int8(0) });
+    backend.end("SELECT 2\x00");
+    try testing.expect(try backend.feed(exchange.context, exchange.receive, &run.writer) == .done);
+    try testing.expectEqualSlices(planner.Owned, &.{.{ .source = 691, .efficiency = 8 }}, run.job.ownedSlice());
+    try testing.expectEqual(@as(usize, 2), run.job.stockSlice().len);
+    try testing.expectEqual(@as(u64, 100), run.job.stockSlice()[0].quantity);
+    try testing.expect(std.mem.find(u8, run.writer.written(), "34,587,16679") != null);
+    // Out of order, named twice, or not asked: the job fails.
+    const bad = [_][2]i64{ .{ 587, 34 }, .{ 34, 34 }, .{ 34, 35 } };
+    for (bad) |pair| {
+        run.* = .{};
+        run.ask.chain_types[0..3].* = .{ 34, 587, 16679 };
+        run.ask.chain_type_count = 3;
+        exchange = try run.begin();
+        backend = .{};
+        whoRows(&backend);
+        backend.head(&oids(Stock));
+        testRow(&backend, &.{ &int8(pair[0]), &int8(1) });
+        testRow(&backend, &.{ &int8(pair[1]), &int8(1) });
+        try testing.expectError(error.ExchangeFailed, backend.feed(exchange.context, exchange.receive, &run.writer));
+        try testing.expectEqual(error.ValueInvalid, run.job.failure.?);
+    }
+}
+
+test "build job: without Inventory ticked the chain's holdings aren't read" {
+    const run = &static.run;
+    run.* = .{};
+    run.ask.chain_types[0] = 34;
+    run.ask.chain_type_count = 1;
+    const exchange = try run.begin();
+    var backend: Backend = .{};
+    backend.head(&oids(Who));
+    testRow(&backend, &.{ &int8(90000001), "Ann Bee", &[_]u8{1}, &[_]u8{0}, &[_]u8{0} });
+    backend.end("SELECT 1\x00");
+    try testing.expect(try backend.feed(exchange.context, exchange.receive, &run.writer) == .done);
+    try testing.expectEqual(Phase.who, run.job.phase);
 }

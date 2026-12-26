@@ -1,7 +1,8 @@
 #!/bin/sh
 # The Build page's statements on a real Postgres: the book's fill (its stamp, every
 # recipe and every item) and what one person's page reads (characters, best blueprint,
-# held materials, skills, solar system), with two people who hold the same materials,
+# held materials, skills, solar system, and the whole chain's blueprints and holdings),
+# with two people who hold the same materials,
 # and the person's reads timed with 100,000 stacks on tables without statistics.
 #
 # Usage: sh tools/industry_check.sh <file printed by zig build groups-sql>
@@ -66,11 +67,15 @@ EXECUTE build_who(:ann);
 EXECUTE build_best(:ann, 691);
 EXECUTE build_held(:ann, '34,35,36,37');
 EXECUTE build_skills(:ann, '3380,45746');
+EXECUTE build_owned(:ann, '691,46209');
+EXECUTE build_stock(:ann, '34,35,36,37,587,16679');
 SELECT '-- Bob holds the same materials and sees only his own';
 EXECUTE build_who(:bob);
 EXECUTE build_best(:bob, 691);
 EXECUTE build_held(:bob, '34,35,36,37');
 EXECUTE build_skills(:bob, '3380,45746');
+EXECUTE build_owned(:bob, '691,46209');
+EXECUTE build_stock(:bob, '34,35,36,37,587,16679');
 SELECT '-- systems in any case, an old index ignored';
 EXECUTE build_system('JITA');
 EXECUTE build_system('hek');
@@ -89,6 +94,8 @@ EXECUTE build_who(:ann);
 EXECUTE build_best(:ann, 691);
 EXECUTE build_held(:ann, '34,35,36,37');
 EXECUTE build_skills(:ann, '3380,45746');
+EXECUTE build_owned(:ann, '691,700,720,740,46209');
+EXECUTE build_stock(:ann, '34,35,36,37,587,16679');
 RESET statement_timeout;
 SQL
 } > "$work/check.sql"
@@ -125,11 +132,18 @@ blueprints=v1@1798156800 | 7
 90000001 | 3380 | 4
 90000003 | 3380 | 0
 90000003 | 45746 | 3
+691 | 10
+34 | 1500
+35 | 70
+37 | 4
+587 | 1
 -- Bob holds the same materials and sees only his own
 90000002 | Bob Sea | t | t | f
 90000002 | -1 | 10
 34 | 77
 90000002 | 3380 | 5
+691 | 10
+34 | 77
 -- systems in any case, an old index ignored
 30000142 | Jita | 9 | 52300 | 
 30002053 | Hek | 5 |  | 
@@ -145,6 +159,15 @@ blueprints=v1@1798156800 | 7
 90000001 | 3380 | 4
 90000003 | 3380 | 0
 90000003 | 45746 | 3
+691 | 10
+700 | 10
+720 | 10
+740 | 10
+34 | 21500
+35 | 25070
+36 | 20000
+37 | 25004
+587 | 1
 WANT
 
 if ! diff -u "$work/want.txt" "$work/got.txt"; then

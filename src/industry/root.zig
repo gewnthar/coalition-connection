@@ -13,6 +13,7 @@ pub const book = @import("book.zig");
 pub const fill = @import("fill.zig");
 pub const shelf = @import("shelf.zig");
 pub const mine = @import("mine.zig");
+pub const planner = @import("planner.zig");
 
 test {
     _ = by_hand;
@@ -21,4 +22,5 @@ test {
     _ = fill;
     _ = shelf;
     _ = mine;
+    _ = planner;
 }

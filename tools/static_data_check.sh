@@ -210,6 +210,16 @@ if [ "${things:-0}" -lt 3900 ]; then
     echo "FAILED: the industry book holds ${things:-no} things, fewer than 3900"
     status=1
 fi
+# Every thing worked out once, made all the way down, after that fill: at least 4,000
+# chains, about a tenth under December 2026's, and none refused.
+chains=$(sed -n 's/.*industry book: \([0-9]*\) chains worked out, \([0-9]*\) refused.*/\1 \2/p' "$work/server.log" | tail -n 1)
+worked=${chains% *}
+refused=${chains#* }
+echo "The industry book's chains: ${worked:-none} worked out, ${refused:-none} refused"
+if [ "${worked:-0}" -lt 4000 ] || [ "${refused:-1}" != 0 ]; then
+    echo "FAILED: fewer than 4000 chains worked out, or one was refused; the messages above name it"
+    status=1
+fi
 if grep -qE 'industry book: (refused|[A-Z][A-Za-z]+$|the fill)' "$work/server.log"; then
     echo "FAILED: a fill of the industry book failed; the messages above say why"
     status=1

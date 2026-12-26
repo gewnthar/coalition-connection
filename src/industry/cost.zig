@@ -48,14 +48,16 @@ pub fn runsFor(quantity: u32, per_run: u32) u32 {
 }
 
 /// One material's amount for `runs` runs of `base` each, after `savings`.
-pub fn materialAmount(runs: u32, base: u32, savings: Savings) Error!u64 {
+pub fn materialAmount(runs: u64, base: u32, savings: Savings) Error!u64 {
     assert(runs >= 1 and savings.efficiency <= efficiency_max);
     assert(savings.structure_bp < whole_bp and savings.rigs_bp < whole_bp);
     if (base == 0) return 0;
-    const exact: u128 = @as(u128, runs) * base * (100 - @as(u128, savings.efficiency)) *
-        (whole_bp - savings.structure_bp) * (whole_bp - savings.rigs_bp);
+    // The factors after runs and base stay below 2^34, so only the last product can overflow.
+    const factors: u128 = (100 - @as(u128, savings.efficiency)) * (whole_bp - savings.structure_bp) * (whole_bp - savings.rigs_bp);
+    const exact = std.math.mul(u128, @as(u128, runs) * base, factors) catch return error.AmountTooLarge;
     // exact / 10^10 is the amount; in hundredths that is exact / 10^8, rounded half up.
-    const hundredths = (exact + 50_000_000) / 100_000_000;
+    const rounded = std.math.add(u128, exact, 50_000_000) catch return error.AmountTooLarge;
+    const hundredths = rounded / 100_000_000;
     const whole = hundredths / 100 + @intFromBool(hundredths % 100 != 0);
     const amount = @max(whole, runs);
     if (amount > std.math.maxInt(u64)) return error.AmountTooLarge;
@@ -67,7 +69,7 @@ pub fn materialAmount(runs: u32, base: u32, savings: Savings) Error!u64 {
 pub const Fee = struct {
     /// One run's estimated item value, in cents.
     value_per_run_cents: u64,
-    runs: u32,
+    runs: u64,
     /// The system's cost index for the activity, or null when no system was chosen.
     index_ppm: ?u32,
     fee_saving_bp: u32,
@@ -85,7 +87,8 @@ pub fn fee(input: Fee) Error!u64 {
         (@as(u128, input.tax_bp) + by_hand.scc_surcharge_bp) * 100 * whole_bp;
     const value: u128 = @as(u128, input.value_per_run_cents) * input.runs;
     const product = std.math.mul(u128, value, rate) catch return error.AmountTooLarge;
-    const cents = (product + 5_000_000_000) / 10_000_000_000;
+    const rounded = std.math.add(u128, product, 5_000_000_000) catch return error.AmountTooLarge;
+    const cents = rounded / 10_000_000_000;
     if (cents > std.math.maxInt(u64)) return error.AmountTooLarge;
     assert(rate > 0);
     return @intCast(cents);
@@ -166,4 +169,12 @@ test "cost: sums refuse past 64 bits, and trips round up" {
     try testing.expectEqual(@as(u64, 0), trips(0, 100));
     try testing.expectEqual(@as(u64, 1), trips(100_000_000, 100));
     try testing.expectEqual(@as(u64, 2), trips(100_000_001, 100));
+}
+
+test "cost: an amount past 64 bits is refused by name, even with runs past 32 bits" {
+    try testing.expectEqual(@as(u64, 1) << 40, try materialAmount(@as(u64, 1) << 40, 1, .{}));
+    try testing.expectError(error.AmountTooLarge, materialAmount(std.math.maxInt(u64), 2, .{}));
+    try testing.expectError(error.AmountTooLarge, materialAmount(@as(u64, 1) << 62, 1 << 30, .{}));
+    // A product just under 2^128, whose rounding would pass it.
+    try testing.expectError(error.AmountTooLarge, fee(.{ .value_per_run_cents = 221_973_333_151, .runs = 3_607_029_643_558_525_337, .index_ppm = null, .fee_saving_bp = 0, .tax_bp = 25 }));
 }

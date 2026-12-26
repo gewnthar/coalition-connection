@@ -5,8 +5,10 @@
 //!   the book has no recipe for, the page is written from the book alone. Otherwise the
 //!   recipe is copied out of the current book and one Postgres job
 //!   (src/industry/mine.zig) reads what the session's user has, in slots of its own;
-//!   every statement filters on that user. The book comes through `BookHook`, from the
-//!   two copies beside the login (src/industry/shelf.zig).
+//!   every statement filters on that user. Before the job, every item and blueprint the
+//!   whole chain may name is listed from the book (src/industry/planner.zig), so the job
+//!   reads what the person holds and owns of each. The book comes through `BookHook`, from
+//!   the two copies beside the login (src/industry/shelf.zig), with the planner.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -14,6 +16,7 @@ const constants = @import("../constants.zig");
 const http_request = @import("http_request.zig");
 const pg_driver = @import("../pg/driver.zig");
 const book_type = @import("../industry/book.zig");
+const planner_type = @import("../industry/planner.zig");
 const mine = @import("../industry/mine.zig");
 const address = @import("build_address.zig");
 const plan = @import("build_plan.zig");
@@ -28,6 +31,8 @@ const list_timeout_ns = constants.postgres_query_timeout_ns;
 pub const BookHook = struct {
     context: *anyopaque,
     book: *const fn (context: *anyopaque) ?*const book_type.Book,
+    /// Works out the whole chain; shared with the book's fill, used only within one call.
+    planner: *planner_type.Planner,
 };
 
 /// One page's job, held from its submission until the driver hands its end back and, for
@@ -42,6 +47,10 @@ pub const BuildHeld = struct {
     snapshot: plan.Snapshot = undefined,
     mine_ask: mine.Ask = .{},
     job: mine.Job = undefined,
+    /// The chain may name more items than were listed for the job.
+    chain_cut: bool = false,
+    /// The book's stamp when the chain was listed: a fill since may name other items.
+    book_stamp: u64 = 0,
 
     pub fn free(held: *const BuildHeld) bool {
         assert(held.ended == null or held.tag != null);
@@ -85,6 +94,11 @@ pub fn startReading(self: anytype, index: u32, now: u64) void {
     held.ask = wait.build_ask;
     held.snapshot.take(book.?, recipe.?);
     held.snapshot.askOf(&held.ask, &held.mine_ask);
+    const reached = planner_type.reach(self.books.?.planner, book.?, recipe.?.product, &held.mine_ask.chain_types, &held.mine_ask.chain_sources);
+    held.mine_ask.chain_type_count = reached.types;
+    held.mine_ask.chain_source_count = reached.sources;
+    held.chain_cut = reached.cut;
+    held.book_stamp = book.?.stamp;
     // The person is the session's user, never a field of the request.
     held.job.init(wait.user, &held.mine_ask);
     held.ran = true;
@@ -171,6 +185,8 @@ pub fn buildPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
         .book = bookOf(self),
         .snapshot = &held.snapshot,
         .job = &held.job,
+        .planner = self.books.?.planner,
+        .chain_cut = held.chain_cut or bookOf(self).?.stamp != held.book_stamp,
     };
     // A recipe was copied from a book, and a book once filled is never taken away.
     assert(view.book != null);

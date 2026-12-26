@@ -213,9 +213,9 @@ pub const login_inventories_max: u32 = 4;
 pub const login_builds_max: u32 = 4;
 
 /// The login routes' copy of one Build page job: 256 characters with their skill levels,
-/// the recipe and the address. Reason: they come to under 32 KiB; src/live/login_build.zig
-/// checks it at compile time.
-pub const login_build_size_max: u32 = 32 * 1024;
+/// the recipe, the address, and the whole chain's blueprints and holdings, 512 of each.
+/// Reason: they come to under 64 KiB; src/live/login_build.zig checks it at compile time.
+pub const login_build_size_max: u32 = 64 * 1024;
 
 /// The login routes' copy of one inventory page job: 256 characters, and 500 rows with
 /// every name at its longest, and the page's question. Reason: they come to under 704 KiB;
@@ -282,9 +282,9 @@ pub const login_characters_page_size_max: u32 = 512 * 1024;
 /// groups form with a group's name and description, a groups page form with its note, the
 /// people list's search, a contact address with a one-time token, and a My characters
 /// page's character and sort, the inventory page's question (its search at its longest),
-/// a Discord webhook a form sets, and the Build page's address, come to under 3840 bytes;
-/// src/live/login.zig checks it at compile time.
-pub const login_wait_size_max: u32 = 3840;
+/// a Discord webhook a form sets, and the Build page's address with its switched parts,
+/// come to under 4096 bytes; src/live/login.zig checks it at compile time.
+pub const login_wait_size_max: u32 = 4096;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
 /// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;
@@ -496,6 +496,19 @@ pub const industry_items_max: u32 = 12_288;
 
 /// Groups those items fall in. Reason: the export has some 1,600 groups in all.
 pub const industry_groups_max: u32 = 2_048;
+
+/// Different items one chain (src/industry/planner.zig) may name, the product included.
+/// Reason: the longest chains in CCP's export of 2026-12-25 name 224; a chain past it is
+/// refused by name and never cut short.
+pub const industry_chain_items_max: u32 = 512;
+
+/// Steps one chain may take, from raw materials up. Reason: the longest real chains take
+/// 10.
+pub const industry_chain_steps_max: u8 = 16;
+
+/// Bytes of the one planner the fill's survey and the Build page share. Reason: some 100
+/// bytes a part for 512 parts, with its tables; the planner checks its own size.
+pub const industry_planner_size_max: u32 = 64 * 1024;
 
 /// Things one search on the Build page lists. Reason: more is a list nobody reads; the
 /// page asks for more letters instead.
@@ -1738,6 +1751,11 @@ pub const memory_table = [_]MemoryRow{
         .size = login_build_size_max,
     },
     .{
+        .name = "The industry chain planner",
+        .count = 1,
+        .size = industry_planner_size_max,
+    },
+    .{
         .name = "The industry book's two copies",
         .count = 2,
         .size = industry_book_size_max,
@@ -2231,6 +2249,7 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, login_inventories_max) * login_inventory_size_max +
         @as(u64, login_builds_max) * login_build_size_max +
         2 * @as(u64, industry_book_size_max) +
+        industry_planner_size_max +
         @as(u64, login_notes_max) * login_note_size_max +
         @as(u64, login_contacts_max) * login_contact_size_max +
         @as(u64, login_setups_max) * login_setup_size_max +
@@ -2245,6 +2264,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 40), rows);
+    try std.testing.expectEqual(@as(u32, 41), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

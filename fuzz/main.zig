@@ -143,6 +143,9 @@
 //!                  whose records reach the loop in order or not at all (see fuzz/sde.zig).
 //!   industry       ESI's prices and cost indexes drawn from a model, read back sorted
 //!                  and exact, refused by name when broken (see fuzz/industry.zig).
+//!   planner        the whole chain over made-up books with loops, at and past every
+//!                  limit, each need checked against the jobs that take it (see
+//!                  fuzz/planner.zig).
 //!   my_rows        the My characters pages' rows from Postgres, read back exactly, and a
 //!                  changed byte refused by name or read inside every bound (see
 //!                  fuzz/my_rows.zig).
@@ -186,6 +189,7 @@ const webhook_fuzz = @import("webhook.zig");
 const names_fuzz = @import("names.zig");
 const sde_fuzz = @import("sde.zig");
 const industry_fuzz = @import("industry.zig");
+const planner_fuzz = @import("planner.zig");
 const my_rows_fuzz = @import("my_rows.zig");
 
 const capacity: u32 = 16;
@@ -1264,6 +1268,7 @@ pub fn main() FuzzError!void {
     try names_fuzz.run(seed);
     try sde_fuzz.run(seed);
     try industry_fuzz.run(seed);
+    try planner_fuzz.run(seed);
     try my_rows_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;

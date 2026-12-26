@@ -112,6 +112,8 @@ const plain = blk: {
         entry("src/industry/mine.zig Held", "industry.mine.Held", app.industry.mine.Held),
         entry("src/industry/mine.zig Skills", "industry.mine.Skills", app.industry.mine.Skills),
         entry("src/industry/mine.zig System", "industry.mine.System", app.industry.mine.System),
+        entry("src/industry/mine.zig Owned", "industry.mine.Owned", app.industry.mine.Owned),
+        entry("src/industry/mine.zig Stock", "industry.mine.Stock", app.industry.mine.Stock),
         entry("src/live/group_list.zig ReadPage", "live.group_list.ReadPage", app.live.group_list.ReadPage),
         entry("src/mail/queue.zig EnqueueTopic", "mail.queue.EnqueueTopic", m.EnqueueTopic),
         entry("src/mail/queue.zig Enqueue", "mail.queue.Enqueue", m.Enqueue),
