@@ -126,9 +126,9 @@ pub const Contract = struct {
 
 /// The fields the parser requires, for tools/esi_spec_check.zig: the same for both routes.
 pub const spec_fields = [_][]const u8{
-    "contract_id", "issuer_id",    "issuer_corporation_id", "for_corporation", "assignee_id",      "acceptor_id",
-    "type",        "status",       "availability",          "date_issued",     "date_expired",     "title",
-    "price",       "reward",       "collateral",            "volume",          "days_to_complete", "date_accepted",
+    "contract_id",    "issuer_id", "issuer_corporation_id", "for_corporation", "assignee_id",      "acceptor_id",
+    "type",           "status",    "availability",          "date_issued",     "date_expired",     "title",
+    "price",          "reward",    "collateral",            "volume",          "days_to_complete", "date_accepted",
     "date_completed",
 };
 
@@ -159,9 +159,9 @@ const Field = enum {
 const required_mask: u32 = (1 << 11) - 1;
 
 comptime {
-    assert(@intFromEnum(Field.date_expired) == 10);
+    assert(@backingInt(Field.date_expired) == 10);
     assert(spec_fields.len == std.enums.values(Field).len - 1);
-    for (spec_fields, 0..) |name, index| assert(std.mem.eql(u8, name, @tagName(@as(Field, @enumFromInt(index)))));
+    for (spec_fields, 0..) |name, index| assert(std.mem.eql(u8, name, @tagName(@as(Field, @fromBackingInt(@intCast(index))))));
 }
 
 /// Reads one page into `out`; returns how many contracts.
@@ -192,7 +192,7 @@ fn parseContract(reader: *json.Reader, contract: *Contract) ParseError!void {
     var members: u32 = 0;
     while (try nextMember(reader, members)) |field| : (members += 1) {
         if (field == .unknown) continue;
-        const flag = @as(u32, 1) << @intCast(@intFromEnum(field));
+        const flag = @as(u32, 1) << @intCast(@backingInt(field));
         if (seen & flag != 0) return error.FieldInvalid;
         seen |= flag;
         try readField(reader, contract, field);
