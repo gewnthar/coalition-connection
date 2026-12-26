@@ -149,14 +149,15 @@ fn claimSql(comptime kind: u8) []const u8 {
     const corp = kind == kinds.contracts_corp;
     const owner = if (corp) "c.corporation_id" else "c.character_id";
     return std.fmt.comptimePrint(
-        "WITH due AS (SELECT w.character_id, w.due_at, c.user_id, {[owner]s} AS owner FROM alert_watches w JOIN characters c " ++
+        "WITH due AS (SELECT w.character_id, w.due_at, c.user_id, {[owner]s} AS owner, {[mailing]s} AS mailing, {[posting]s} AS posting " ++
+            "FROM alert_watches w JOIN characters c " ++
             "ON c.character_id = w.character_id WHERE w.kind = {[kind]d} AND w.character_id = ANY (ARRAY(SELECT character_id FROM alert_watches " ++
             "WHERE kind = {[kind]d} AND step = 1 AND due_at <= now() ORDER BY due_at, character_id LIMIT {[judge]d} FOR UPDATE SKIP LOCKED))), " ++
             "seen AS (SELECT d.*, l.shown, coalesce(l.shown_at >= d.due_at - interval '{[wait]d} seconds', false) AS fresh, " ++
             "EXISTS (SELECT 1 FROM esi_reads r WHERE r.route = {[route]d} AND r.subject = d.character_id AND r.page = 0 AND r.refused_at IS NOT NULL) AS refused, " ++
             "(SELECT cw.owner_id FROM contract_watch_lists cw WHERE cw.character_id = d.character_id AND cw.kind = {[kind]d}) IS DISTINCT FROM d.owner AS noting " ++
             "FROM due d LEFT JOIN contract_lists l ON l.corporation = {[corp]s} AND l.owner_id = d.owner), " ++
-            "ev AS (SELECT s.character_id, s.user_id, s.noting, ct.contract_id, ct.expires_at, ct.accepted_at + ct.days_to_complete * interval '1 day' AS due_by, " ++
+            "ev AS (SELECT s.character_id, s.user_id, s.noting, s.mailing, s.posting, ct.contract_id, ct.expires_at, ct.accepted_at + ct.days_to_complete * interval '1 day' AS due_by, " ++
             "{[mask]s} AS mask, coalesce((SELECT st.told FROM contract_alert_states st WHERE st.character_id = s.character_id AND st.kind = {[kind]d} " ++
             "AND st.contract_id = ct.contract_id), 0) AS told FROM seen s JOIN contracts ct ON ct.corporation = {[corp]s} AND ct.owner_id = s.owner " ++
             "AND ct.read = s.shown WHERE s.fresh), " ++
@@ -170,15 +171,17 @@ fn claimSql(comptime kind: u8) []const u8 {
             "forgot AS (DELETE FROM contract_alert_states st USING seen s WHERE st.character_id = s.character_id AND st.kind = {[kind]d} AND s.fresh " ++
             "AND NOT EXISTS (SELECT 1 FROM contracts ct WHERE ct.corporation = {[corp]s} AND ct.owner_id = s.owner AND ct.contract_id = st.contract_id)), " ++
             "told AS (INSERT INTO alerts (user_id, character_id, kind, event, about_at, about_id, mailing, posting) SELECT e.user_id, e.character_id, {[kind]d}, " ++
-            "x.event, CASE x.event WHEN {[expiring]d} THEN e.expires_at WHEN {[courier]d} THEN e.due_by END, e.contract_id, " ++
-            mail.emailedSql("e.user_id", std.fmt.comptimePrint("{d}", .{kind})) ++ ", " ++ hook.postedSql("e.user_id", std.fmt.comptimePrint("{d}", .{kind})) ++
+            "x.event, CASE x.event WHEN {[expiring]d} THEN e.expires_at WHEN {[courier]d} THEN e.due_by END, e.contract_id, e.mailing, e.posting" ++
             " FROM ev e CROSS JOIN generate_series({[first]d}, {[last]d}) AS x(event) WHERE NOT e.noting AND e.mask & ~e.told & (1 << x.event) <> 0 " ++
-            "RETURNING user_id, mailing, posting), " ++ mail.mark_due_sql ++ ", " ++ hook.mark_due_sql ++ ", " ++ "{[tidy]s}" ++
+            "RETURNING user_id, mailing, posting), " ++ mail.mark_due_sql ++ ", " ++ hook.mark_due_keyed_sql ++ ", " ++ "{[tidy]s}" ++
             "expired AS (DELETE FROM alerts WHERE id = ANY (ARRAY(SELECT id FROM alerts " ++
             "WHERE made_at < now() - interval '{[kept_alerts]d} days' ORDER BY made_at LIMIT {[expire]d}))), " ++ "{[claimed]s}" ++
             "SELECT character_id, user_id, NULL::int8 FROM picked UNION ALL SELECT NULL, NULL, count(*) FROM judged",
         .{
             .owner = owner,
+            // Whether alerts made now go by email and to Discord: worked out once a watch.
+            .mailing = mail.emailedSql("c.user_id", std.fmt.comptimePrint("{d}", .{kind})),
+            .posting = hook.postedSql("c.user_id", std.fmt.comptimePrint("{d}", .{kind})),
             .kind = kind,
             .judge = watch.judge_max,
             .wait = constants.alerts_judge_wait_s,
@@ -186,7 +189,7 @@ fn claimSql(comptime kind: u8) []const u8 {
             .corp = if (corp) "true" else "false",
             .mask = maskSql(kind),
             .day = day_s,
-            .gap = constants.contracts_read_gap_s,
+            .gap = constants.contracts_read_gap_s - constants.alerts_judge_wait_s,
             .expiring = @backingInt(Event.expiring),
             .courier = @backingInt(Event.courier_due),
             .first = @backingInt(Event.new),
@@ -259,7 +262,7 @@ test "contract alerts: each event's test names its side, and nobody is told what
     try testing.expect(std.mem.find(u8, own, "WHERE NOT e.noting AND e.mask & ~e.told & (1 << x.event) <> 0") != null);
     try testing.expect(std.mem.find(u8, own, "aged AS (DELETE FROM contracts") != null);
     try testing.expect(std.mem.find(u8, own, "AND ct.read = s.shown WHERE s.fresh") != null);
-    try testing.expect(std.mem.find(u8, own, "interval '900 seconds'") != null);
+    try testing.expect(std.mem.find(u8, own, "ELSE interval '300 seconds' END") != null);
     const corp = ClaimCorp.text;
     try testing.expect(std.mem.find(u8, corp, "ct.issuer_corporation_id = s.owner AND ct.for_corporation") != null);
     try testing.expect(std.mem.find(u8, corp, "c.corporation_id AS owner") != null);

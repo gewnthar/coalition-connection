@@ -258,6 +258,15 @@ pub const mark_due_sql = std.fmt.comptimePrint(
     .{gather_s},
 );
 
+/// `mark_due_sql` for a judge that may tell many alerts at once: each person's row is
+/// found through its key, whatever the planner guesses of `told`.
+pub const mark_due_keyed_sql = std.fmt.comptimePrint(
+    "hook_due AS (UPDATE alert_hooks h SET marks = h.marks + (SELECT count(*) FROM told t WHERE t.user_id = h.user_id AND t.posting), " ++
+        "due_at = coalesce(h.due_at, greatest(now() + interval '{d} seconds', h.not_before)) " ++
+        "WHERE h.user_id = ANY (ARRAY(SELECT DISTINCT user_id FROM told WHERE posting)))",
+    .{gather_s},
+);
+
 /// The person's alerts that are marked, under a kind still chosen for Discord, and not
 /// stale.
 const marked_where = std.fmt.comptimePrint(
