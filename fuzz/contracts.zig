@@ -65,7 +65,7 @@ fn writeDate(w: *W, unix: i64) W.Error!void {
     const year_day = epoch.calculateYearDay();
     const month_day = year_day.calculateMonthDay();
     try w.print("\"{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z\"", .{
-        year_day.year, month_day.month.numeric(), month_day.day_index + 1, seconds / 3600, seconds / 60 % 60, seconds % 60,
+        year_day.year, month_day.month.numeric(), month_day.day_index + 1, seconds / 3600, (seconds / 60) % 60, seconds % 60,
     });
 }
 
