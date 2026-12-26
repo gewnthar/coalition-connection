@@ -175,13 +175,14 @@ pub const Planner = struct {
     }
 
     fn reset(planner: *Planner) void {
+        // Cleared at startup, and only ever counted up to its limits since.
+        assert(planner.count <= parts_max and planner.order_count <= parts_max);
         planner.count = 0;
         planner.order_count = 0;
         planner.steps = 0;
         planner.loops = 0;
         @memset(&planner.slots, none);
-        assert(planner.count == 0);
-        assert(planner.slots[slots_count - 1] == none);
+        assert(planner.steps <= steps_max);
     }
 
     /// The part for `type_id`, if the chain names it.
@@ -438,12 +439,14 @@ pub fn lineOf(part: *const Part) Line {
 }
 
 /// Sums the shopping list: every part bought, and the product's share bought for itself.
-pub fn sumsOf(planner: *const Planner, book: *const Book) cost.Error!Sums {
+/// On an error `at` names the item whose amount didn't fit.
+pub fn sumsOf(planner: *const Planner, book: *const Book, at: *u32) cost.Error!Sums {
     assert(planner.order_count == planner.count);
     assert(planner.count >= 1);
     var sums: Sums = .{};
     for (planner.parts[0..planner.count]) |*part| {
         if (part.how == .made and part.bought == 0) continue;
+        at.* = part.type_id;
         const line = lineOf(part);
         const item = book.itemOf(part.type_id);
         if (if (item) |known| known.average_cents else null) |price| {
@@ -462,14 +465,15 @@ pub fn sumsOf(planner: *const Planner, book: *const Book) cost.Error!Sums {
 pub const Haul = struct { volume: u64 = 0, unsized: bool = false };
 
 /// The m³ step `step`'s jobs take in, by packaged size: parts are hauled again to where
-/// they are put together.
-pub fn haulOf(planner: *const Planner, book: *const Book, step: u8) cost.Error!Haul {
+/// they are put together. On an error `at` names the item whose amount didn't fit.
+pub fn haulOf(planner: *const Planner, book: *const Book, step: u8, at: *u32) cost.Error!Haul {
     assert(step >= 1 and step <= planner.steps);
     assert(planner.order_count == planner.count);
     var haul: Haul = .{};
     for (planner.parts[0..planner.count]) |*part| {
         if (part.how != .made or part.step != step or part.runs == 0) continue;
         for (book.inputsOf(part.recipe(book).?)) |input| {
+            at.* = input.type_id;
             const amount = try cost.materialAmount(part.runs, input.quantity, part.savings);
             const volume = if (book.itemOf(input.type_id)) |item| item.volume_micro else null;
             if (volume) |each| {
@@ -856,7 +860,15 @@ test "planner: the slow planner agrees when nothing is held and every run makes 
         const mode = random.enumValue(Mode);
         const switched = [_]u32{ random.intRangeAtMost(u32, 2, 8), 9 };
         const quantity = random.intRangeAtMost(u32, 1, 1000);
-        try planner.plan(book, &.{ .product = 1, .quantity = quantity, .mode = mode, .switched = &switched });
+        // Owning most blueprints, at efficiency 0, makes "what I own" go deep too.
+        var owned: [8]Owned = undefined;
+        var owned_count: u32 = 0;
+        for (1..9) |n| {
+            if (random.uintLessThan(u8, 4) == 0) continue;
+            owned[owned_count] = .{ .source = @intCast(n), .efficiency = 0 };
+            owned_count += 1;
+        }
+        try planner.plan(book, &.{ .product = 1, .quantity = quantity, .mode = mode, .switched = &switched, .owned = owned[0..owned_count] });
         var slow: [parts_max]Held = undefined;
         const count = try slowBought(book, planner, 1, quantity, &slow);
         var bought_parts: u32 = 0;
@@ -922,13 +934,14 @@ test "planner: the shopping list's sums and each step's haul" {
     for (&items) |*item| try book.addItem(item);
     const held = [_]Held{.{ .type_id = 34, .quantity = 30_000 }};
     try planner.plan(book, &.{ .product = 587, .quantity = 1, .product_efficiency = 10, .held = &held });
-    const sums = try sumsOf(planner, book);
+    var at: u32 = 0;
+    const sums = try sumsOf(planner, book, &at);
     try testing.expect(sums.unpriced and sums.unsized);
     try testing.expectEqual(@as(u64, 28_800 * 500 + 5_400 * 1_000 + 450 * 2_000), sums.cost_all);
     try testing.expectEqual(@as(u64, 5_400 * 1_000 + 450 * 2_000), sums.cost_missing);
     try testing.expectEqual(@as(u64, (28_800 + 5_400 + 2_250) * 10_000), sums.volume_all);
     try testing.expectEqual(@as(u64, (5_400 + 2_250) * 10_000), sums.volume_missing);
-    const haul = try haulOf(planner, book, 1);
+    const haul = try haulOf(planner, book, 1, &at);
     try testing.expectEqual(sums.volume_all, haul.volume);
     try testing.expect(haul.unsized);
     // The fee: no system, NPC station, (32,000 × 4.50 + 6,000 × 9 + 2,500 × 50) × 4.25%.

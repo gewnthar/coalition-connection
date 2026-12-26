@@ -49,6 +49,8 @@ pub const BuildHeld = struct {
     job: mine.Job = undefined,
     /// The chain may name more items than were listed for the job.
     chain_cut: bool = false,
+    /// The book's stamp when the chain was listed: a fill since may name other items.
+    book_stamp: u64 = 0,
 
     pub fn free(held: *const BuildHeld) bool {
         assert(held.ended == null or held.tag != null);
@@ -96,6 +98,7 @@ pub fn startReading(self: anytype, index: u32, now: u64) void {
     held.mine_ask.chain_type_count = reached.types;
     held.mine_ask.chain_source_count = reached.sources;
     held.chain_cut = reached.cut;
+    held.book_stamp = book.?.stamp;
     // The person is the session's user, never a field of the request.
     held.job.init(wait.user, &held.mine_ask);
     held.ran = true;
@@ -183,7 +186,7 @@ pub fn buildPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
         .snapshot = &held.snapshot,
         .job = &held.job,
         .planner = self.books.?.planner,
-        .chain_cut = held.chain_cut,
+        .chain_cut = held.chain_cut or bookOf(self).?.stamp != held.book_stamp,
     };
     // A recipe was copied from a book, and a book once filled is never taken away.
     assert(view.book != null);

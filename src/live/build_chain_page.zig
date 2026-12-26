@@ -32,7 +32,7 @@ const p_start = html.markup("<p>");
 const p_end = html.markup("</p>\n");
 const chain_head = html.markup("<h3>The whole chain</h3>\n<p>Set every part: <button type=\"submit\" name=\"set\" value=\"own\">What I own</button> <button type=\"submit\" name=\"set\" value=\"all\">Make everything</button> <button type=\"submit\" name=\"set\" value=\"buy\">Buy everything</button></p>\n<input type=\"hidden\" name=\"make\"");
 const chain_unowned = html.markup(">\n<p><label>Material efficiency for parts whose blueprint you don't own <input type=\"number\" name=\"ume\" min=\"0\" max=\"10\"");
-const chain_held = html.markup("></label>\n<label>What your characters hold <select name=\"held\">");
+const chain_held = html.markup("></label>\n<label>What your characters hold of the parts <select name=\"held\">");
 const option_use = html.markup("<option value=\"use\"");
 const option_skip = html.markup("<option value=\"skip\"");
 const selected = html.markup(" selected");
@@ -59,38 +59,74 @@ pub fn write(writer: *Writer, book: *const Book, ask: *const Ask, job: *const mi
     assert(job.done and job.failure == null);
     try writeChoices(writer, ask);
     const chain_ask = askOf(ask, job);
-    planner.plan(book, &chain_ask) catch |err| {
-        try writer.raw(p_start);
-        try writer.text("The whole chain can't be worked out: ");
-        try writer.text(switch (err) {
-            error.ItemsTooMany => "it names more than 512 different items, ",
-            error.StepsTooMany => "it takes more than 16 steps, ",
-            error.AmountTooLarge => "an amount doesn't fit in 64 bits, ",
-            error.ProductUnknown => "nothing in the game's data makes it, ",
-        });
-        try writer.text("at ");
-        try page.writeName(writer, book, planner.refused_at);
-        try writer.text(". Buy some parts instead, or ask for fewer.");
-        try writer.raw(p_end);
-        return writer.raw(chain_end);
-    };
-    try writeSummary(writer, ask, job, planner, cut);
-    const sums = planner_type.sumsOf(planner, book) catch return amountsTooLarge(writer);
-    try writeShopping(writer, book, ask, job, planner, &sums);
-    var step: u8 = 1;
-    while (step <= planner.steps) : (step += 1) {
-        assert(step <= planner_type.steps_max);
-        const haul = planner_type.haulOf(planner, book, step) catch return amountsTooLarge(writer);
-        try writeStep(writer, book, ask, planner, step, &haul);
+    planner.plan(book, &chain_ask) catch |err| return writeRefused(writer, book, ask, err, planner.refused_at);
+    // Every sum is worked out before any of the chain is written, so none is cut short.
+    var at: u32 = 0;
+    const sums = planner_type.sumsOf(planner, book, &at) catch |err| return writeRefused(writer, book, ask, err, at);
+    var hauls: [planner_type.steps_max]planner_type.Haul = undefined;
+    for (hauls[0..planner.steps], 1..) |*haul, step| {
+        haul.* = planner_type.haulOf(planner, book, @intCast(step), &at) catch |err| return writeRefused(writer, book, ask, err, at);
     }
+    try writeSummary(writer, ask, job, planner, cut);
+    try writeShopping(writer, book, ask, job, planner, &sums);
+    for (hauls[0..planner.steps], 1..) |*haul, step| try writeStep(writer, book, ask, planner, @intCast(step), haul);
+    try writeHiddenSwitches(writer, ask, planner);
     try writer.raw(chain_end);
 }
 
-fn amountsTooLarge(writer: *Writer) Error!void {
+/// Why the chain can't be worked out, naming the item; the switches are kept.
+fn writeRefused(writer: *Writer, book: *const Book, ask: *const Ask, err: planner_type.Error, at: u32) Error!void {
+    assert(at > 0);
     assert(writer.context == .text);
-    assert(writer.written().len > 0);
-    try page.sentence(writer, "These amounts don't fit in 64 bits: ask for fewer.");
+    var buffer: [64]u8 = undefined;
+    try writer.raw(p_start);
+    try writer.text("The whole chain can't be worked out: ");
+    try writer.text(switch (err) {
+        error.ItemsTooMany => std.fmt.bufPrint(&buffer, "it names more than {d} different items, ", .{planner_type.parts_max}) catch unreachable,
+        error.StepsTooMany => std.fmt.bufPrint(&buffer, "it takes more than {d} steps, ", .{planner_type.steps_max}) catch unreachable,
+        error.AmountTooLarge => "an amount doesn't fit in 64 bits, ",
+        error.ProductUnknown => "nothing in the game's data makes it, ",
+    });
+    try writer.text("at ");
+    try page.writeName(writer, book, at);
+    try writer.text(". Buy some parts instead, or ask for fewer.");
+    try writer.raw(p_end);
+    for (ask.switchedSlice()) |part| try writeHiddenSwitch(writer, part);
     try writer.raw(chain_end);
+}
+
+const hidden_switch = html.markup("<input type=\"hidden\" name=\"sw\"");
+const hidden_end = html.markup(">\n");
+
+/// Keeps each switched part the page shows no box for, so the next answer still has it.
+fn writeHiddenSwitches(writer: *Writer, ask: *const Ask, planner: *const Planner) Error!void {
+    assert(ask.switched_count <= address.switched_max);
+    assert(planner.order_count == planner.count);
+    for (ask.switchedSlice()) |type_id| {
+        const part = planner.partOf(type_id) orelse {
+            try writeHiddenSwitch(writer, type_id);
+            continue;
+        };
+        if (!hasBox(part)) try writeHiddenSwitch(writer, type_id);
+    }
+}
+
+fn writeHiddenSwitch(writer: *Writer, type_id: u32) Error!void {
+    assert(type_id > 0);
+    assert(writer.context == .text);
+    var buffer: [12]u8 = undefined;
+    try writer.raw(hidden_switch);
+    try writer.attribute("value", std.fmt.bufPrint(&buffer, "{d}", .{type_id}) catch unreachable);
+    try writer.raw(hidden_end);
+}
+
+/// Whether the page shows `part` with its box: a made part in its step, or a bought one
+/// on the shopping list.
+fn hasBox(part: *const Part) bool {
+    assert(part.type_id > 0);
+    assert(part.held_used <= part.need);
+    if (part.why == .product or part.why == .raw) return false;
+    return part.how == .made or part.need > 0;
 }
 
 /// The planner's ask from the address and what the person's job read.
@@ -117,7 +153,7 @@ fn askOf(ask: *const Ask, job: *const mine.Job) planner_type.Ask {
 }
 
 fn writeChoices(writer: *Writer, ask: *const Ask) Error!void {
-    assert(@backingInt(ask.mode) < address.mode_names.len);
+    assert(ask.switched_count <= address.switched_max);
     assert(writer.context == .text);
     try writer.raw(chain_head);
     try writer.attribute("value", address.mode_names[@backingInt(ask.mode)]);
@@ -138,11 +174,10 @@ fn writeSummary(writer: *Writer, ask: *const Ask, job: *const mine.Job, planner:
     assert(planner.steps >= 1);
     assert(writer.context == .text);
     var buffer: [64]u8 = undefined;
-    try page.sentence(writer, std.fmt.bufPrint(&buffer, "{d} steps, {d} different items.", .{ planner.steps, planner.count }) catch unreachable);
+    try page.sentence(writer, std.fmt.bufPrint(&buffer, "{d} step{s}, {d} different items.", .{ planner.steps, if (planner.steps == 1) "" else "s", planner.count }) catch unreachable);
     if (ask.switched_count == address.switched_max) try page.sentence(writer, "The address holds at most 64 changed parts: pick another button to change more.");
-    if (!job.inventory_ticked) {
-        try page.sentence(writer, "Tick Inventory to use what your characters hold and own.");
-    } else if (cut) try page.sentence(writer, "The chain may name more items than were read: what is held of some parts may be left out.");
+    if (!job.inventory_ticked) try page.sentence(writer, "Tick Inventory to use what your characters hold.");
+    if (cut) try page.sentence(writer, "The chain may name more items, or the game's data changed, since what you hold and own was read: some of it may be left out.");
     if (job.system == null) try page.sentence(writer, "Without a solar system the cost index part of each fee is left out.");
 }
 
@@ -373,7 +408,7 @@ test "build chain page: what I own buys the rest, and the shopping list sums it"
     fixture.job.stock_count = 1;
     const text = try fixture.render();
     try testing.expect(has(text, "<input type=\"hidden\" name=\"make\" value=\"own\">"));
-    try testing.expect(has(text, "1 steps, 5 different items."));
+    try testing.expect(has(text, "1 step, 5 different items."));
     try testing.expect(has(text, "<tr><td>Tritanium</td><td>28,800</td><td>28,800</td><td>0</td><td>0.00 ISK</td><td>0.00 m³</td><td>nothing makes it</td></tr>"));
     try testing.expect(has(text, "<td>Pyerite</td><td>5,400</td><td>0</td><td>5,400</td><td>54,000.00 ISK</td><td>54.00 m³</td><td><label><input type=\"checkbox\" name=\"sw\" value=\"35\"> make it</label></td></tr>"));
     try testing.expect(has(text, "<td>Isogen</td><td>450</td><td>0</td><td>450</td><td>9,000.00 ISK</td><td>size not known</td>"));
@@ -397,7 +432,7 @@ test "build chain page: make everything goes down two steps, and a switch turns 
     try testing.expect(has(text, "Tick Inventory to use"));
     try fixture.setUp("/build/587?make=all&sw=35");
     text = try fixture.render();
-    try testing.expect(has(text, "1 steps, 5 different items."));
+    try testing.expect(has(text, "1 step, 5 different items."));
     try testing.expect(has(text, "value=\"35\" checked> buy it</label>"));
 }
 
@@ -473,4 +508,26 @@ test "build chain page: the largest chain, 512 named and priced items, fits the 
     try testing.expect(std.mem.endsWith(u8, written, "</html>\n"));
     // Well under a second even in Debug; the real server builds ReleaseSafe.
     try testing.expect(took < std.time.ns_per_s);
+}
+
+test "build chain page: a switched part the page shows no box for is kept" {
+    const fixture = &static.fixture;
+    fixture.* = .{};
+    // Pyerite is all held, so Fullerides, switched to bought, is needed by nothing and
+    // has no row; 999 isn't in the chain at all.
+    try fixture.setUp("/build/587?make=all&sw=16679&sw=999");
+    fixture.job.inventory_ticked = true;
+    fixture.mine_ask.chain_types[0] = 35;
+    fixture.mine_ask.chain_type_count = 1;
+    fixture.job.stock[0] = .{ .type_id = 35, .quantity = 1_000_000 };
+    fixture.job.stock_count = 1;
+    const text = try fixture.render();
+    try testing.expect(has(text, "<input type=\"hidden\" name=\"sw\" value=\"999\">"));
+    try testing.expect(has(text, "<input type=\"hidden\" name=\"sw\" value=\"16679\">"));
+    try testing.expect(!has(text, "value=\"16679\" checked>"));
+    // Without what is held, Fullerides is needed and shows its box instead.
+    fixture.ask.use_held = false;
+    const unheld = try fixture.render();
+    try testing.expect(has(unheld, "value=\"16679\" checked> buy it"));
+    try testing.expect(!has(unheld, "name=\"sw\" value=\"16679\">"));
 }
