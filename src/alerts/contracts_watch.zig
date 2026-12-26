@@ -198,9 +198,11 @@ fn claimSql(comptime kind: u8) []const u8 {
             .first = @backingInt(Event.new),
             .last = @backingInt(Event.courier_due),
             .tidy = tidySql(corp),
-            // A person with two characters in one corporation is told once, by the first.
-            .once = if (corp) "AND NOT EXISTS (SELECT 1 FROM characters o JOIN alert_watches ow ON ow.character_id = o.character_id " ++
-                std.fmt.comptimePrint("AND ow.kind = {d} WHERE o.user_id = e.user_id AND o.corporation_id = e.owner AND o.character_id < e.character_id) ", .{kind}) else "",
+            // A person with two characters in one corporation is told once, by the first of
+            // them that has noted this list before: one noting it now tells nothing, so it
+            // must keep no other from telling.
+            .once = if (corp) "AND NOT EXISTS (SELECT 1 FROM characters o JOIN contract_watch_lists ow ON ow.character_id = o.character_id " ++
+                std.fmt.comptimePrint("AND ow.kind = {d} AND ow.owner_id = e.owner WHERE o.user_id = e.user_id AND o.corporation_id = e.owner AND o.character_id < e.character_id) ", .{kind}) else "",
             .kept_alerts = constants.alerts_kept_days,
             .expire = constants.alerts_expire_max,
             .claimed = claimedSql(kind),
@@ -279,7 +281,8 @@ test "contract alerts: each event's test names its side, and nobody is told what
     try testing.expect(std.mem.find(u8, corp, "SELECT DISTINCT ON (corporation_id) character_id, user_id FROM claimed") != null);
     try testing.expect(std.mem.find(u8, corp, "r.route = 18") != null);
     try testing.expect(std.mem.find(u8, corp, "aged AS") == null);
-    try testing.expect(std.mem.find(u8, corp, "o.corporation_id = e.owner AND o.character_id < e.character_id") != null);
+    try testing.expect(std.mem.find(u8, corp, "JOIN contract_watch_lists ow ON ow.character_id = o.character_id AND ow.kind = 4 AND ow.owner_id = e.owner " ++
+        "WHERE o.user_id = e.user_id AND o.corporation_id = e.owner AND o.character_id < e.character_id") != null);
     try testing.expect(std.mem.find(u8, corp, "WHERE w2.kind = 4 AND w2.step = 0 AND c2.corporation_id IN") != null);
     try testing.expect(std.mem.find(u8, own, "o.character_id < e.character_id") == null);
 }
