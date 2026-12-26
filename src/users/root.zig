@@ -72,6 +72,8 @@ pub const account = @import("account.zig");
 pub const my_characters = @import("my_characters.zig");
 /// What the inventory page shows: the job that reads a page of a person's stored rows.
 pub const inventory = @import("inventory.zig");
+/// What the planets page shows: the job that reads a person's colonies.
+pub const planets = @import("planets.zig");
 pub const notifications = @import("notifications.zig");
 /// The pilot's leave of absence: its stored form and the job that reads or saves it.
 pub const leave = @import("leave.zig");
@@ -586,6 +588,7 @@ test {
     _ = list;
     _ = my_characters;
     _ = inventory;
+    _ = planets;
     _ = notifications;
     _ = choose;
     _ = label;

@@ -138,8 +138,9 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .list_availability => "\x00\x03timezone" ++ column ++ text ++ "availability" ++ column ++ text ++ "name" ++ column ++ text,
         .my_characters => comptime describe(my_list_types),
         .my_detail => comptime describe(my_detail_types),
-        .inventory_who => comptime describe(inventory_who_types),
+        .inventory_who, .planets_who => comptime describe(inventory_who_types),
         .inventory_rows => comptime describe(inventory_row_types),
+        .planets_lines => comptime describe(planets_line_types),
         .notes_read => comptime describe(notes_read_types),
         else => "\x00\x01user_id" ++ column ++ int8,
     });
@@ -151,11 +152,9 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .name_main => try nameMain(self, store, out),
         .list_characters => try listCharacters(self, store, out),
         .my_characters => try listMine(self, store, out),
-        // The stand-in keeps no skills or queue: the detail page lists none.
-        .my_detail => null,
-        .inventory_who => try listInventoryWho(self, store, out),
-        // The stand-in keeps nothing read: the inventory page shows no rows.
-        .inventory_rows => null,
+        .inventory_who, .planets_who => try listInventoryWho(self, store, out, if (kind == .planets_who) planets_feature_id else inventory_feature_id),
+        // The stand-in keeps nothing read: no skills or queue, inventory rows or colonies.
+        .my_detail, .inventory_rows, .planets_lines => null,
         .notes_read => try readNotes(self, store, out),
         .alerts_choose => try chooseAlerts(self, store, out),
         .alerts_seen => null, // The stand-in keeps no alerts: no mark names one of theirs.
@@ -514,6 +513,11 @@ pub const inventory_row_types = "8ttt828t8ttb822b888";
 pub const notes_read_types = "2t8888t2288";
 /// The feature whose tick lets inventory be read (src/esi/inventory_store.zig).
 pub const inventory_feature_id: u6 = 3;
+/// The feature whose tick lets planets be read (src/esi/planets_store.zig).
+pub const planets_feature_id: u6 = 4;
+/// The column types of the planets page's lines (src/users/planets.zig); its characters'
+/// are the inventory page's.
+pub const planets_line_types = "2882828888t888888";
 /// The column types of the setup checklist's read (src/users/setup.zig, whose tests check
 /// these against it).
 pub const setup_types = "tbb8t88";
@@ -546,14 +550,15 @@ fn describe(comptime types: []const u8) []const u8 {
     return bytes;
 }
 
-/// The inventory page's characters: person $1's, each with its name, token's scopes and
-/// the person's tick of Inventory, and nothing read.
-pub fn listInventoryWho(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+/// The inventory or planets page's characters: person $1's, each with its name, token's
+/// scopes and the person's tick of `feature`, and nothing read.
+pub fn listInventoryWho(self: anytype, store: *Users, out: *Output, feature: u6) Error!?*const [5]u8 {
     assert(self.state == .ready);
+    assert(feature == inventory_feature_id or feature == planets_feature_id);
     const owner_of = try self.boundId(0);
     const user = store.userRowConst(owner_of) orelse return null;
     assert(user.id == owner_of);
-    const ticked = (user.features & (@as(i64, 1) << inventory_feature_id)) != 0;
+    const ticked = (user.features & (@as(i64, 1) << feature)) != 0;
     for (&store.characters) |*row| {
         if (row.id == 0 or row.user != owner_of) continue;
         try out.begin('D');

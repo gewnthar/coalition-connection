@@ -207,6 +207,16 @@ pub const login_mine_size_max: u32 = 800 * 1024;
 /// for its two statements and the writing of its answer; one past them is answered 503.
 pub const login_inventories_max: u32 = 4;
 
+/// Planets page jobs the login routes hold at once (src/live/login_colonies.zig): one per
+/// page being read from Postgres or written out. Reason: as Inventory's, a page holds one
+/// only for its two statements and the writing of its answer; one past them is answered 503.
+pub const login_colonies_max: u32 = 2;
+
+/// The login routes' copy of one planets page job: 256 characters, and 1,000 lines with
+/// every name at their longest. Reason: they come to under 352 KiB;
+/// src/live/login_colonies.zig checks it at compile time.
+pub const login_colonies_size_max: u32 = 352 * 1024;
+
 /// Build page jobs the login routes hold at once (src/live/login_build.zig): one per page
 /// being read from Postgres or written out. Reason: as Inventory's, a page holds one only for
 /// its few statements and the writing of its answer; one past them is answered 503.
@@ -804,6 +814,11 @@ pub const planets_contents_max: u32 = 64;
 /// and launchpads hold a few dozen kinds; at most this many, a colony's lists fit one
 /// Postgres send (src/esi/planets_store.zig checks it).
 pub const planets_layout_contents_max: u32 = 1_024;
+
+/// Lines one planets page shows (src/live/colonies_page.zig): a colony's own, and one for
+/// each extractor, storage, kind held and schematic. Reason: some 20 a colony, so 50
+/// characters' worth; past it the page says some were left out.
+pub const planets_lines_max: u32 = 1_000;
 
 /// Seconds between two planets reads of a character, at the soonest. Reason: ESI caches
 /// colonies for ten minutes, and EVE works one out again only when its pilot opens it.
@@ -1774,6 +1789,11 @@ pub const memory_table = [_]MemoryRow{
         .size = login_inventory_size_max,
     },
     .{
+        .name = "Login routes' copy of a planets page job, one per job held",
+        .count = login_colonies_max,
+        .size = login_colonies_size_max,
+    },
+    .{
         .name = "Login routes' copy of a Build page job, one per job held",
         .count = login_builds_max,
         .size = login_build_size_max,
@@ -2019,7 +2039,7 @@ comptime {
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
     assert(login_lists_max > 0 and login_choices_max > 0 and login_accounts_max > 0 and login_groups_max > 0);
     assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max + admin_views_max + login_groups_max +
-        login_contacts_max + login_mines_max + login_inventories_max + login_builds_max + login_notes_max + login_setups_max + 1 <= postgres_jobs_max);
+        login_contacts_max + login_mines_max + login_inventories_max + login_colonies_max + login_builds_max + login_notes_max + login_setups_max + 1 <= postgres_jobs_max);
     assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
@@ -2275,6 +2295,7 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, login_groups_max) * login_group_size_max +
         @as(u64, login_mines_max) * login_mine_size_max +
         @as(u64, login_inventories_max) * login_inventory_size_max +
+        @as(u64, login_colonies_max) * login_colonies_size_max +
         @as(u64, login_builds_max) * login_build_size_max +
         2 * @as(u64, industry_book_size_max) +
         industry_planner_size_max +
@@ -2292,6 +2313,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 41), rows);
+    try std.testing.expectEqual(@as(u32, 42), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }
