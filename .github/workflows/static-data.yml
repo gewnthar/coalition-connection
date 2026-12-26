@@ -76,7 +76,7 @@ jobs:
           {
             echo "## CCP's static data export"
             echo
-            grep -E '^(\||FAILED|The app reads)' "$RUNNER_TEMP/static.out" || echo "The test stopped early."
+            grep -E '^(\||FAILED|The app reads|The planet planners)' "$RUNNER_TEMP/static.out" || echo "The test stopped early."
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
