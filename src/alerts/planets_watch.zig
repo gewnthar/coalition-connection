@@ -16,8 +16,8 @@
 //!   ending when it is within 4 hours, fine otherwise or with no extractor. One alert a
 //!   colony, however many of its extractors stop together: fine to ending, or either to
 //!   stopped, is an alert; a colony judged the first time tells only ending. Only a read
-//!   in the last hour is judged, so an extractor the pilot restarted since the last read
-//!   is never told about: its end has moved, and so does the next read. The next read is 4
+//!   made since the watch was claimed is judged, so an extractor the pilot restarted
+//!   before then is never told about: its end has moved, and so does the next read. The next read is 4
 //!   hours before the earliest end of a fine colony, at the end of an ending one, and a
 //!   day on otherwise, always between an hour and a day away, so the list is read once a
 //!   day at least and new colonies are found; a read not made lately is tried again 3
@@ -73,14 +73,14 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\$person$
 , .{ .kind = kind, .sync = watch.syncSql(&kinds.all), .person = watch.personSql(&kinds.all) });
 
-/// Whether each due watch's planets were read in the last hour, and refused since the last
-/// grant (columns character_id, fresh, refused).
+/// Whether each due watch's planets were read since it was claimed (its due time less the
+/// wait), and refused since the last grant (columns character_id, fresh, refused).
 const seen_sql = std.fmt.comptimePrint(
-    "seen AS (SELECT d.character_id, coalesce((SELECT r.read_at >= now() - interval '{[hour]d} seconds' FROM esi_reads r " ++
+    "seen AS (SELECT d.character_id, coalesce((SELECT r.read_at >= d.due_at - interval '{[wait]d} seconds' FROM esi_reads r " ++
         "WHERE r.route = {[route]d} AND r.subject = d.character_id AND r.page = 0 AND r.refused_at IS NULL), false) AS fresh, " ++
         "EXISTS (SELECT 1 FROM esi_reads r WHERE r.route = {[route]d} AND r.subject = d.character_id AND r.page = 0 " ++
         "AND r.refused_at IS NOT NULL) AS refused FROM due d), ",
-    .{ .hour = hour_s, .route = planets_store.route_number },
+    .{ .wait = constants.alerts_judge_wait_s, .route = planets_store.route_number },
 );
 
 /// Each colony of each freshly read due watch's shown read: its extractors' earliest end,
@@ -112,7 +112,7 @@ const next_sql = std.fmt.comptimePrint(
 /// at step read to step judge, `alerts_judge_wait_s` on. Rows as src/alerts/watch.zig's
 /// `Claim`: each claimed (character, person, null), then one (null, null, number judged).
 pub const Claim = query.Statement(std.fmt.comptimePrint(
-    "WITH due AS (SELECT character_id FROM alert_watches WHERE kind = {[kind]d} AND character_id = ANY (ARRAY(" ++
+    "WITH due AS (SELECT character_id, due_at FROM alert_watches WHERE kind = {[kind]d} AND character_id = ANY (ARRAY(" ++
         "SELECT character_id FROM alert_watches WHERE kind = {[kind]d} AND step = 1 AND due_at <= now() " ++
         "ORDER BY due_at, character_id LIMIT {[judge]d} FOR UPDATE SKIP LOCKED))), " ++ seen_sql ++ colonies_sql ++
         "judged AS (UPDATE alert_watches w SET state = CASE WHEN s.fresh THEN coalesce((SELECT max(j.state) FROM judging j " ++
@@ -150,6 +150,7 @@ test "planet alerts: the judge tells each colony once, by the read of the last h
     const text = Claim.text;
     try testing.expect(std.mem.find(u8, text, "WHERE kind = 2 AND step = 1 AND due_at <= now()") != null);
     try testing.expect(std.mem.find(u8, text, "r.route = 15") != null);
+    try testing.expect(std.mem.find(u8, text, "r.read_at >= d.due_at - interval '600 seconds'") != null);
     try testing.expect(std.mem.find(u8, text, "WHERE s.fresh), judging AS") != null);
     try testing.expect(std.mem.find(u8, text, "(j.was = 0 AND j.state > 0) OR (j.was = 1 AND j.state = 2) OR (j.was IS NULL AND j.state = 1)") != null);
     try testing.expect(std.mem.find(u8, text, "interval '14400 seconds'") != null);

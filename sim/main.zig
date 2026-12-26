@@ -68,6 +68,7 @@ const esi_pages_workload = @import("esi_pages.zig");
 const affiliation_workload = @import("affiliation.zig");
 const names_workload = @import("names.zig");
 const alerts_workload = @import("alerts.zig");
+const planet_alerts_workload = @import("planet_alerts.zig");
 const sde_workload = @import("sde.zig");
 const industry_workload = @import("industry.zig");
 const book_workload = @import("book.zig");
@@ -164,6 +165,8 @@ const pinned = struct {
     const grants: Pin = .{ .trace = 0x9f95cd492fb38a3c, .counts = 0xe2a1e7bad3ffdcd8 };
     /// The alerts sweep workload (sim/alerts.zig).
     const alerts: Pin = .{ .trace = 0xbb16e76a2619fb8b, .counts = 0xe8c82d4bb2516dd1 };
+    /// Added with the planet extractor alerts' workload.
+    const planet_alerts: Pin = .{ .trace = 0x68aa61aea682e9a9, .counts = 0x1c02332b61115b0b };
     /// The alert email workload (sim/alert_mail.zig).
     const alert_mail: Pin = .{ .trace = 0x5da28bee45ae24d3, .counts = 0xd039c8ffc527fa83 };
     /// The Discord alert workload (sim/alert_hooks.zig).
@@ -420,6 +423,7 @@ pub fn main() SimError!void {
     try runGrants(seed);
     try runCharacterReads(seed);
     try runAlerts(seed);
+    try runPlanetAlerts(seed);
     try runAlertMail(seed);
     try runAlertHooks(seed);
 }
@@ -756,6 +760,24 @@ fn runAlerts(seed: u64) SimError!void {
     try checkPinned(seed, "alerts", "trace", a.trace, pinned.alerts.trace);
     try checkPinned(seed, "alerts", "counts", digest(a), pinned.alerts.counts);
     std.debug.print("sim: alerts trace={x:0>16} ok\n", .{a.trace});
+}
+
+/// Runs the planet extractor alerts' workload (sim/planet_alerts.zig) and prints what it did.
+fn runPlanetAlerts(seed: u64) SimError!void {
+    const a = planet_alerts_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the planet alerts workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: planet alerts claims={d} failed={d} claimed={d} judged={d} stale={d} stored={d} read failures={d} refused={d} dropped={d}\n", .{ a.claims, a.claim_failures, a.claimed, a.judged, a.stale, a.reads_stored, a.reads_failed, a.reads_refused, a.reads_dropped });
+    std.debug.print("sim: planet alerts ending={d} stopped={d} restarted={d} vanished={d} forgotten={d} changes={d} restarts={d} committed={d} calms={d}\n", .{ a.told_ending, a.told_stopped, a.restarted, a.vanished, a.forgotten, a.changes, a.restarts, a.restarts_committed, a.calms_checked });
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ a.claim_failures, a.stale, a.reads_failed, a.reads_refused, a.reads_dropped, a.told_ending, a.told_stopped, a.restarted, a.vanished, a.forgotten, a.restarts, a.restarts_committed, a.calms_checked, a.online_started };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "planet alerts", "trace", a.trace, pinned.planet_alerts.trace);
+    try checkPinned(seed, "planet alerts", "counts", digest(a), pinned.planet_alerts.counts);
+    std.debug.print("sim: planet alerts trace={x:0>16} ok\n", .{a.trace});
 }
 
 /// Runs the static data workload (sim/sde.zig) and prints what it did.
