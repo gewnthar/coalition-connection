@@ -1,0 +1,242 @@
+//! Fuzz target for the whole chain's planner (`cc.industry.planner`).
+//!
+//! Each iteration makes up a book: up to 40 recipes whose inputs name any type, the
+//! recipes' own included, so loops of every length come; runs that make one or many;
+//! amounts small or near the 32-bit limit; and sometimes a chain one step too deep or a
+//! book one item too wide. Then choices: a button, switched parts, owned blueprints with
+//! their efficiencies, holdings, whether they are used, a structure and rigs. A chain
+//! that works out never passes a limit, each part's need is exactly the sum of what the
+//! jobs that take it take, what is needed never exceeds what is held, made and bought,
+//! and whole runs leave less than one run over. A refused chain names an item, by one of
+//! the planner's errors.
+//!
+//! The run fails with `error.LimitMissed` unless it worked out chains, met a loop, and
+//! was refused for each limit. Every loop is bounded; a failing seed replays.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const cc = @import("coalition_connection");
+
+const planner_type = cc.industry.planner;
+const book_type = cc.industry.book;
+const cost = cc.industry.cost;
+const by_hand = cc.industry.by_hand;
+const Planner = planner_type.Planner;
+const Part = planner_type.Part;
+
+pub const Error = error{ Mismatch, LimitMissed };
+
+const recipes_max: u32 = 40;
+const types_max: u32 = 60;
+const iterations: u32 = cc.constants.fuzz_iterations_max / 4;
+
+const Counts = struct {
+    iterations: u32 = 0,
+    worked: u32 = 0,
+    looping: u32 = 0,
+    items: u32 = 0,
+    steps: u32 = 0,
+    amounts: u32 = 0,
+};
+
+const World = struct {
+    book: book_type.Book = .{},
+    planner: Planner = .{},
+    switched: [types_max]u32 = undefined,
+    owned: [types_max]planner_type.Owned = undefined,
+    held: [types_max]planner_type.Held = undefined,
+    text: [book_type.recipe_inputs_max * 22]u8 = undefined,
+};
+
+var world: World = .{};
+
+const Shape = enum(u8) { random, deep, wide };
+
+/// A made-up book of `shape`; returns how many products it has, 1 to its count.
+fn makeBook(random: std.Random, shape: Shape) u32 {
+    assert(@backingInt(shape) < 3);
+    assert(world.text.len >= 32 * 22);
+    world.book.clear();
+    return switch (shape) {
+        .random => randomBook(random),
+        .deep => deepBook(random),
+        .wide => wideBook(),
+    };
+}
+
+fn randomBook(random: std.Random) u32 {
+    assert(recipes_max < types_max);
+    assert(world.book.recipe_count == 0);
+    const count = random.intRangeAtMost(u32, 1, recipes_max);
+    const big = random.uintLessThan(u8, 8) == 0;
+    var product: u32 = 1;
+    while (product <= count) : (product += 1) {
+        var w: std.Io.Writer = .fixed(&world.text);
+        const inputs = random.intRangeAtMost(u32, 1, 6);
+        for (0..inputs) |n| {
+            const quantity = if (big) random.intRangeAtMost(u32, 1_000_000_000, 2_000_000_000) else random.intRangeAtMost(u32, 1, 50);
+            w.print("{s}{d}:{d}", .{ if (n == 0) "" else ",", random.intRangeAtMost(u32, 1, types_max), quantity }) catch unreachable;
+        }
+        const per_run = if (random.boolean()) 1 else random.intRangeAtMost(u32, 1, 5000);
+        const activity = random.enumValue(by_hand.Activity);
+        _ = world.book.addRecipe(&.{ .product = product, .source = product + 1000, .activity = activity, .per_run = per_run, .time = 60, .inputs = w.buffered(), .skills = "" }) catch unreachable;
+    }
+    return count;
+}
+
+/// Products 1 to 17, each taking the next: 17 steps from 1, 16 from 2.
+fn deepBook(random: std.Random) u32 {
+    assert(world.book.recipe_count == 0);
+    assert(planner_type.steps_max == 16);
+    var product: u32 = 1;
+    while (product <= 17) : (product += 1) {
+        var w: std.Io.Writer = .fixed(&world.text);
+        w.print("{d}:{d}", .{ product + 1, random.intRangeAtMost(u32, 1, 2) }) catch unreachable;
+        _ = world.book.addRecipe(&.{ .product = product, .source = product + 1000, .activity = .manufacturing, .per_run = 1, .time = 1, .inputs = w.buffered(), .skills = "" }) catch unreachable;
+    }
+    return 2;
+}
+
+/// 1 takes 30 made parts and two raws; each made part takes 16 raws: 513 items.
+fn wideBook() u32 {
+    assert(world.book.recipe_count == 0);
+    assert(planner_type.parts_max == 512);
+    var w: std.Io.Writer = .fixed(&world.text);
+    for (0..30) |n| w.print("{s}{d}:1", .{ if (n == 0) "" else ",", 2 + n }) catch unreachable;
+    w.writeAll(",900000:1,900001:1") catch unreachable;
+    _ = world.book.addRecipe(&.{ .product = 1, .source = 1, .activity = .manufacturing, .per_run = 1, .time = 1, .inputs = w.buffered(), .skills = "" }) catch unreachable;
+    var product: u32 = 2;
+    while (product <= 31) : (product += 1) {
+        var raws: std.Io.Writer = .fixed(&world.text);
+        for (0..16) |n| raws.print("{s}{d}:1", .{ if (n == 0) "" else ",", 1000 + product * 16 + n }) catch unreachable;
+        _ = world.book.addRecipe(&.{ .product = product, .source = product, .activity = .manufacturing, .per_run = 1, .time = 1, .inputs = raws.buffered(), .skills = "" }) catch unreachable;
+    }
+    return 1;
+}
+
+/// Random choices over types 1 to `types_max`, each list sorted.
+fn choicesOf(random: std.Random, products: u32) planner_type.Ask {
+    assert(products >= 1);
+    assert(products <= recipes_max);
+    var switched: u32 = 0;
+    var owned: u32 = 0;
+    var held: u32 = 0;
+    var type_id: u32 = 1;
+    while (type_id <= types_max) : (type_id += 1) {
+        if (random.uintLessThan(u8, 6) == 0) {
+            world.switched[switched] = type_id;
+            switched += 1;
+        }
+        if (random.uintLessThan(u8, 3) == 0) {
+            world.owned[owned] = .{ .source = type_id + 1000, .efficiency = random.uintAtMost(u8, 10) };
+            owned += 1;
+        }
+        if (random.uintLessThan(u8, 3) == 0) {
+            world.held[held] = .{ .type_id = type_id, .quantity = random.uintAtMost(u64, 100_000) };
+            held += 1;
+        }
+    }
+    return .{
+        .product = random.intRangeAtMost(u32, 1, products),
+        .quantity = if (random.boolean()) random.intRangeAtMost(u32, 1, 100) else random.intRangeAtMost(u32, 1, cost.quantity_max),
+        .mode = random.enumValue(planner_type.Mode),
+        .switched = world.switched[0..switched],
+        .owned = world.owned[0..owned],
+        .held = world.held[0..held],
+        .use_held = random.boolean(),
+        .product_efficiency = if (random.boolean()) random.uintAtMost(u8, 10) else null,
+        .efficiency_unowned = random.uintAtMost(u8, 10),
+        .structure = random.enumValue(by_hand.Structure),
+        .rigs_bp = random.uintAtMost(u32, by_hand.rig_saving_max_bp),
+    };
+}
+
+/// Each part's need, worked out again from every job that takes it.
+fn checkNeeds(ask: *const planner_type.Ask) Error!void {
+    const planner = &world.planner;
+    assert(planner.count >= 1);
+    assert(planner.count <= planner_type.parts_max);
+    for (planner.parts[0..planner.count]) |*target| {
+        var need: u64 = if (target.why == .product) ask.quantity else 0;
+        var own: u64 = 0;
+        for (planner.parts[0..planner.count]) |*job| {
+            if (job.how != .made or job.runs == 0) continue;
+            for (world.book.inputsOf(job.recipe(&world.book).?)) |input| {
+                if (input.type_id != target.type_id) continue;
+                const amount = cost.materialAmount(job.runs, input.quantity, job.savings) catch return error.Mismatch;
+                if (target.why == .product) own += amount else need += amount;
+            }
+        }
+        if (need != target.need) return error.Mismatch;
+        if (target.why == .product and own != target.bought) return error.Mismatch;
+    }
+}
+
+fn checkPart(part: *const Part, planner: *const Planner) Error!void {
+    assert(part.type_id > 0);
+    assert(planner.steps >= 1);
+    if (part.held_used > part.need) return error.Mismatch;
+    const rest = part.need - part.held_used;
+    if (part.how == .bought) {
+        if (part.bought != rest or part.step != 0 or part.runs != 0) return error.Mismatch;
+        return;
+    }
+    const per_run = part.recipe(&world.book).?.per_run;
+    if (part.made != part.runs * per_run or part.made < rest) return error.Mismatch;
+    if (part.left_over != part.made - rest or part.left_over >= per_run) return error.Mismatch;
+    if (part.step < 1 or part.step > planner.steps) return error.Mismatch;
+    if (part.why != .product and part.bought != 0) return error.Mismatch;
+    // What is needed never exceeds what is held, made and bought.
+    if (part.need > part.held_used + part.made + part.bought) return error.Mismatch;
+    for (world.book.inputsOf(part.recipe(&world.book).?)) |input| {
+        const met = planner.partOf(input.type_id) orelse return error.Mismatch;
+        if (met != part and met.how == .made and met.step >= part.step) return error.Mismatch;
+    }
+}
+
+fn step(random: std.Random, counts: *Counts) Error!void {
+    const roll = random.uintLessThan(u8, 20);
+    const shape: Shape = if (roll == 0) .deep else if (roll == 1) .wide else .random;
+    const products = makeBook(random, shape);
+    var ask = choicesOf(random, products);
+    if (shape != .random) {
+        ask.mode = .make_all;
+        ask.switched = &.{};
+        ask.product = if (random.boolean()) 1 else products;
+    }
+    const planner = &world.planner;
+    planner.plan(&world.book, &ask) catch |err| {
+        if (planner.refused_at == 0) return error.Mismatch;
+        switch (err) {
+            error.ItemsTooMany => counts.items += 1,
+            error.StepsTooMany => counts.steps += 1,
+            error.AmountTooLarge => counts.amounts += 1,
+            error.ProductUnknown => return error.Mismatch,
+        }
+        return;
+    };
+    counts.worked += 1;
+    if (planner.loops > 0) counts.looping += 1;
+    if (planner.count > planner_type.parts_max or planner.steps < 1 or planner.steps > planner_type.steps_max) return error.Mismatch;
+    if (planner.partsInOrder().len != planner.count) return error.Mismatch;
+    const product = planner.partOf(ask.product) orelse return error.Mismatch;
+    if (product.why != .product or product.how != .made or product.held_used != 0) return error.Mismatch;
+    for (planner.parts[0..planner.count]) |*part| try checkPart(part, planner);
+    try checkNeeds(&ask);
+}
+
+pub fn run(seed: u64) Error!void {
+    var prng = std.Random.DefaultPrng.init(seed ^ 0x9a17_c4a1_9a17_c4a1);
+    const random = prng.random();
+    var counts: Counts = .{};
+    while (counts.iterations < iterations) : (counts.iterations += 1) {
+        step(random, &counts) catch |err| {
+            std.debug.print("fuzz planner: seed={d} failed at iteration {d}\n", .{ seed, counts.iterations });
+            return err;
+        };
+    }
+    assert(counts.iterations == iterations);
+    std.debug.print("fuzz planner: seed={d} worked={d} looping={d} refused items={d} steps={d} amounts={d}\n", .{ seed, counts.worked, counts.looping, counts.items, counts.steps, counts.amounts });
+    if (counts.worked == 0 or counts.looping == 0) return error.LimitMissed;
+    if (counts.items == 0 or counts.steps == 0 or counts.amounts == 0) return error.LimitMissed;
+}

@@ -6,12 +6,14 @@
 //! each from values at their limits, past them, malformed or not digits; a search and a
 //! system name from pieces (letters, spaces as "+" and "%20", a tab, a two-byte letter
 //! escaped, a lone UTF-8 lead byte, broken escapes), sometimes past 64 bytes. The parser
+//! The chain's fields come too: make and set (a button) with good and bad names, sw with
+//! parts named twice, 0 or not digits, ume past its limit, and held. The parser
 //! is checked against a model of the rules in its doc comment: a field missing or bad is
 //! its default, the last of a field named twice counts, and a text too long, badly
 //! escaped, not UTF-8 or with a control byte is refused and leaves none. Then the plan is
 //! worked out for the Rifter's blueprint with random holdings and a random best
 //! blueprint: no amount is below one a run, nothing missing exceeds what is needed, and
-//! the page renders.
+//! the page renders, the whole chain with it.
 //!
 //! The run fails with `error.LimitMissed` unless it reached each text outcome, the largest
 //! quantity, and a structure of each kind. Every loop is bounded; a failing seed replays.
@@ -39,6 +41,9 @@ const efficiencies = [_]Number{ .{ .text = "0", .value = 0 }, .{ .text = "10", .
 const rigs = [_]Number{ .{ .text = "2.4", .value = 240 }, .{ .text = "20", .value = 2000 }, .{ .text = "20.01", .value = null }, .{ .text = "0.05", .value = 5 }, .{ .text = "1.", .value = null }, .{ .text = "1.234", .value = null } };
 const taxes = [_]Number{ .{ .text = "10", .value = 1000 }, .{ .text = "10.01", .value = null }, .{ .text = "0.25", .value = 25 }, .{ .text = "abc", .value = null } };
 const cargos = [_]Number{ .{ .text = "100000000", .value = 100_000_000 }, .{ .text = "100000001", .value = null }, .{ .text = "5000", .value = 5000 }, .{ .text = "0", .value = 0 } };
+const modes = [_][]const u8{ "own", "all", "buy", "make", "" };
+const parts = [_]Number{ .{ .text = "35", .value = 35 }, .{ .text = "34", .value = 34 }, .{ .text = "0", .value = null }, .{ .text = "2147483648", .value = null }, .{ .text = "x", .value = null }, .{ .text = "587", .value = 587 } };
+const unowned = [_]Number{ .{ .text = "0", .value = 0 }, .{ .text = "10", .value = 10 }, .{ .text = "11", .value = null }, .{ .text = "", .value = null } };
 const structures = [_][]const u8{ "npc_station", "raitaru", "azbel", "sotiyo", "athanor", "tatara", "keepstar", "" };
 
 const Outcome = enum(u8) { accepted, refused };
@@ -48,6 +53,9 @@ const Counts = struct {
     outcomes: [2]u32 = @splat(0),
     largest: u32 = 0,
     structures: [6]u32 = @splat(0),
+    /// Addresses with a button pressed, and with a part switched.
+    buttons: u32 = 0,
+    switches: u32 = 0,
 };
 
 /// What the model expects of one address.
@@ -141,7 +149,7 @@ fn addField(random: std.Random, builder: *Builder, model: *Model, counts: *Count
     assert(builder.len + 300 <= target_max);
     var scratch: [target_max]u8 = undefined;
     const ask = &model.ask;
-    switch (random.uintLessThan(u8, 9)) {
+    switch (random.uintLessThan(u8, 14)) {
         0 => {
             builder.add("n=");
             const pick = addNumber(random, builder, &quantities);
@@ -178,8 +186,51 @@ fn addField(random: std.Random, builder: *Builder, model: *Model, counts: *Count
             builder.add("sys=");
             ask.system_refused = !modelText(addText(random, builder, &scratch), &ask.system, &ask.system_len, counts);
         },
+        8, 9 => addMode(random, builder, ask),
+        10 => {
+            builder.add("sw=");
+            const part = addNumber(random, builder, &parts).value orelse return;
+            modelSwitch(ask, part);
+        },
+        11 => {
+            builder.add("ume=");
+            ask.efficiency_unowned = @intCast(addNumber(random, builder, &unowned).value orelse 0);
+        },
+        12 => {
+            const skip = random.boolean();
+            builder.add(if (skip) "held=skip" else "held=use");
+            ask.use_held = !skip;
+        },
         else => builder.add(if (random.boolean()) "other=1" else "noequals"),
     }
+}
+
+fn addMode(random: std.Random, builder: *Builder, ask: *address.Ask) void {
+    assert(builder.len + 16 <= target_max);
+    assert(modes.len == 5);
+    const set = random.boolean();
+    builder.add(if (set) "set=" else "make=");
+    const at = random.uintLessThan(usize, modes.len);
+    builder.add(modes[at]);
+    const mode: ?address.Mode = if (at < 3) @fromBackingInt(@intCast(at)) else null;
+    if (set) {
+        if (mode) |chosen| {
+            ask.mode = chosen;
+            ask.mode_set = true;
+        }
+    } else if (!ask.mode_set) ask.mode = mode orelse .owned;
+}
+
+/// The model's switches: a plain sorted list, each part once, at most the limit.
+fn modelSwitch(ask: *address.Ask, part: u32) void {
+    assert(part > 0);
+    assert(ask.switched_count <= address.switched_max);
+    for (ask.switched[0..ask.switched_count]) |known| if (known == part) return;
+    if (ask.switched_count == address.switched_max) return;
+    var at: u32 = ask.switched_count;
+    while (at > 0 and ask.switched[at - 1] > part) : (at -= 1) ask.switched[at] = ask.switched[at - 1];
+    ask.switched[at] = part;
+    ask.switched_count += 1;
 }
 
 fn check(parsed: *const address.Ask, model: *const address.Ask) Error!void {
@@ -190,6 +241,9 @@ fn check(parsed: *const address.Ask, model: *const address.Ask) Error!void {
     if (parsed.rigs_bp != model.rigs_bp or parsed.tax_bp != model.tax_bp or parsed.cargo_m3 != model.cargo_m3) return error.Mismatch;
     if (parsed.search_refused != model.search_refused or !std.mem.eql(u8, parsed.searchSlice(), model.searchSlice())) return error.Mismatch;
     if (parsed.system_refused != model.system_refused or !std.mem.eql(u8, parsed.systemSlice(), model.systemSlice())) return error.Mismatch;
+    if (parsed.mode != model.mode or parsed.mode_set != model.mode_set or parsed.use_held != model.use_held) return error.Mismatch;
+    if (parsed.efficiency_unowned != model.efficiency_unowned) return error.Mismatch;
+    if (!std.mem.eql(u32, parsed.switchedSlice(), model.switchedSlice())) return error.Mismatch;
 }
 
 const World = struct {
@@ -198,6 +252,7 @@ const World = struct {
     mine_ask: mine.Ask = .{},
     job: mine.Job = undefined,
     plan: plan_type.Plan = .{},
+    planner: cc.industry.planner.Planner = .{},
     buffer: [256 * 1024]u8 = undefined,
 };
 
@@ -239,9 +294,11 @@ fn plan(random: std.Random, ask: *const address.Ask) Error!void {
     for (result.lines[0..result.count]) |*line| {
         if (line.needed < result.runs or line.missing() > line.needed) return error.Mismatch;
     }
-    const view: page.View = .{ .book = &world.book, .snapshot = &world.snapshot, .job = &world.job };
+    const view: page.View = .{ .book = &world.book, .snapshot = &world.snapshot, .job = &world.job, .planner = &world.planner };
     const written = page.render(&world.buffer, ask, &view);
     if (written.len == 0 or !std.mem.endsWith(u8, written, "</html>\n")) return error.Mismatch;
+    const chained = std.mem.find(u8, written, "The whole chain") != null;
+    if (!chained and std.mem.find(u8, written, "more to show than it can hold") == null) return error.Mismatch;
 }
 
 fn step(random: std.Random, counts: *Counts) Error!void {
@@ -256,6 +313,8 @@ fn step(random: std.Random, counts: *Counts) Error!void {
         builder.add(if (n == 0) "?" else "&");
         addField(random, &builder, &model, counts);
     }
+    // A button pressed drops every switch.
+    if (model.ask.mode_set) model.ask.switched_count = 0;
     var parsed: address.Ask = .{};
     address.parse(builder.bytes[0..builder.len], &parsed);
     check(&parsed, &model.ask) catch |err| {
@@ -263,6 +322,8 @@ fn step(random: std.Random, counts: *Counts) Error!void {
         return err;
     };
     if (parsed.quantity == 1_000_000) counts.largest += 1;
+    if (parsed.mode_set) counts.buttons += 1;
+    if (parsed.switched_count > 0) counts.switches += 1;
     counts.structures[@backingInt(parsed.structure)] += 1;
     if (product) try plan(random, &parsed);
 }
@@ -282,5 +343,5 @@ pub fn run(seed: u64) Error!void {
     std.debug.print("fuzz build_address: seed={d} outcomes={any} largest={d} structures={any}\n", .{ seed, counts.outcomes, counts.largest, counts.structures });
     for (counts.outcomes) |count| if (count == 0) return error.LimitMissed;
     for (counts.structures) |count| if (count == 0) return error.LimitMissed;
-    if (counts.largest == 0) return error.LimitMissed;
+    if (counts.largest == 0 or counts.buttons == 0 or counts.switches == 0) return error.LimitMissed;
 }
