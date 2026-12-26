@@ -95,6 +95,16 @@ pub const mark_due_sql = std.fmt.comptimePrint(
     .{ .gather = gather_s, .gap = gap_s },
 );
 
+/// `mark_due_sql` for a judge that may tell many alerts at once: each person's row is
+/// found through its key, whatever the planner guesses of `told`.
+pub const mark_due_keyed_sql = std.fmt.comptimePrint(
+    "mail_due AS (UPDATE users u SET alert_marks = u.alert_marks + (SELECT count(*) FROM told t WHERE t.user_id = u.id AND t.mailing), " ++
+        "alert_mail_due = coalesce(u.alert_mail_due, greatest(now() + interval '{[gather]d} seconds', " ++
+        "u.alert_mailed_at + interval '{[gap]d} seconds')) " ++
+        "WHERE u.id = ANY (ARRAY(SELECT DISTINCT user_id FROM told WHERE mailing)))",
+    .{ .gather = gather_s, .gap = gap_s },
+);
+
 /// The person's alerts that are marked, under a kind still chosen by email, and not stale.
 const marked_where = std.fmt.comptimePrint(
     "a.mailing AND a.made_at >= now() - interval '{d} seconds' AND " ++ emailedSql("a.user_id", "a.kind"),

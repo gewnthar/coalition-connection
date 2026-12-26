@@ -96,7 +96,8 @@ fn eventSql(comptime kind: u8, comptime event: Event) []const u8 {
     comptime assert(@backingInt(event) >= @backingInt(Event.new));
     const corp = kind == kinds.contracts_corp;
     const issued = if (corp) "ct.issuer_corporation_id = s.owner AND ct.for_corporation" else "ct.issuer_id = s.character_id AND NOT ct.for_corporation";
-    const not_mine = "NOT EXISTS (SELECT 1 FROM characters o WHERE o.user_id = s.user_id AND o.character_id = ct.{s})";
+    // Through the character's key: the planner can't make it a scan of every character.
+    const not_mine = "(SELECT o.user_id FROM characters o WHERE o.character_id = ct.{s}) IS DISTINCT FROM s.user_id";
     const st = struct {
         fn s(status: contracts.Status) u8 {
             return @backingInt(status);
@@ -175,7 +176,7 @@ fn claimSql(comptime kind: u8) []const u8 {
             "told AS (INSERT INTO alerts (user_id, character_id, kind, event, about_at, about_id, mailing, posting) SELECT e.user_id, e.character_id, {[kind]d}, " ++
             "x.event, CASE x.event WHEN {[expiring]d} THEN e.expires_at WHEN {[courier]d} THEN e.due_by END, e.contract_id, e.mailing, e.posting" ++
             " FROM ev e CROSS JOIN generate_series({[first]d}, {[last]d}) AS x(event) WHERE NOT e.noting AND e.mask & ~e.told & (1 << x.event) <> 0 {[once]s}" ++
-            "RETURNING user_id, mailing, posting), " ++ mail.mark_due_sql ++ ", " ++ hook.mark_due_keyed_sql ++ ", " ++ "{[tidy]s}" ++
+            "RETURNING user_id, mailing, posting), " ++ mail.mark_due_keyed_sql ++ ", " ++ hook.mark_due_keyed_sql ++ ", " ++ "{[tidy]s}" ++
             "expired AS (DELETE FROM alerts WHERE id = ANY (ARRAY(SELECT id FROM alerts " ++
             "WHERE made_at < now() - interval '{[kept_alerts]d} days' ORDER BY made_at LIMIT {[expire]d}))), " ++ "{[claimed]s}" ++
             "SELECT character_id, user_id, NULL::int8 FROM picked UNION ALL SELECT NULL, NULL, count(*) FROM judged",
@@ -264,8 +265,8 @@ const testing = std.testing;
 test "contract alerts: each event's test names its side, and nobody is told what their own character did" {
     const own = ClaimOwn.text;
     try testing.expect(std.mem.find(u8, own, "ct.issuer_id = s.character_id AND NOT ct.for_corporation AND ct.status = 1") != null);
-    try testing.expect(std.mem.find(u8, own, "ct.assignee_id = s.owner AND ct.status = 0 AND NOT EXISTS (SELECT 1 FROM characters o WHERE o.user_id = s.user_id AND o.character_id = ct.issuer_id)") != null);
-    try testing.expect(std.mem.find(u8, own, "ct.status IN (2, 3, 4) AND NOT EXISTS (SELECT 1 FROM characters o WHERE o.user_id = s.user_id AND o.character_id = ct.acceptor_id)") != null);
+    try testing.expect(std.mem.find(u8, own, "ct.assignee_id = s.owner AND ct.status = 0 AND (SELECT o.user_id FROM characters o WHERE o.character_id = ct.issuer_id) IS DISTINCT FROM s.user_id") != null);
+    try testing.expect(std.mem.find(u8, own, "ct.status IN (2, 3, 4) AND (SELECT o.user_id FROM characters o WHERE o.character_id = ct.acceptor_id) IS DISTINCT FROM s.user_id") != null);
     try testing.expect(std.mem.find(u8, own, "ct.type = 3 AND ct.status = 1 AND ct.acceptor_id = s.owner") != null);
     try testing.expect(std.mem.find(u8, own, "THEN 512 ELSE 0 END)") != null);
     try testing.expect(std.mem.find(u8, own, "WHERE NOT e.noting AND e.mask & ~e.told & (1 << x.event) <> 0") != null);
