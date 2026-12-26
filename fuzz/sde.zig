@@ -3,9 +3,11 @@
 //! records: each iteration draws a record of any table from a model: its key under
 //! either name, a name as a string or an object of languages (with escapes), each field
 //! the table reads or not, unknown members between them, a schematic's types keyed or in
-//! an array, members in any order and space anywhere JSON allows. Written clean, the
+//! an array, a blueprint's activities (unknown ones between them) with their materials,
+//! products, chances and skills, members in any order and space anywhere JSON allows. Written clean, the
 //! reader must give back exactly the model's row. Then the same record is broken one
-//! way: a named fault (no key, a name past its bound, too many types, a negative volume)
+//! way: a named fault (no key, a name past its bound, too many types, a negative volume,
+//! too many materials)
 //! must give its named error, and a cut at any byte or one byte changed must give an
 //! error or a row inside every bound.
 //!
@@ -28,9 +30,12 @@ const Table = tables.Table;
 
 pub const Error = error{ Mismatch, LimitMissed };
 
-const Fault = enum(u8) { no_key, long_name, many_types, negative };
+const Fault = enum(u8) { no_key, long_name, many_types, negative, many_materials };
 
-const line_size_max: u32 = 4096;
+const line_size_max: u32 = 8192;
+/// Items a drawn activity's list holds at most. Reason: the bounds are unit-tested; short
+/// lists keep the record inside `line_size_max`.
+const list_draw_max: u32 = 3;
 /// Stream iterations are slower (each compresses its body): one in this many.
 const stream_share: u32 = 50;
 const stream_records_max: u32 = 24;
@@ -38,7 +43,7 @@ const stream_records_max: u32 = 24;
 const Counts = struct {
     iterations: u32 = 0,
     kept: u32 = 0,
-    faults: [4]u32 = @splat(0),
+    faults: [std.enums.values(Fault).len]u32 = @splat(0),
     streams_passed: u32 = 0,
     streams_failed: u32 = 0,
 };
@@ -128,6 +133,9 @@ fn drawModel(random: std.Random, table: Table, model: *records.Row) void {
             .capacity => model.capacity = @as(f64, @floatFromInt(random.uintLessThan(u32, 1000))) / 4,
             .cycle_time => model.cycle_time = 1 + random.uintLessThan(u32, 100_000),
             .security => model.security = @as(f64, @floatFromInt(random.uintLessThan(u32, 21))) / 10 - 1,
+            .packaged_volume => model.packaged_volume = @floatFromInt(random.uintLessThan(u32, 100_000)),
+            .max_production_limit => model.max_production_limit = 1 + random.uintLessThan(u32, 1_000_000),
+            .activities => drawActivities(random, model),
             .schematic_types => {
                 model.types_len = random.uintLessThan(u32, records.schematic_types_max + 1);
                 for (model.types[0..model.types_len], 0..) |*item, at| {
@@ -137,6 +145,86 @@ fn drawModel(random: std.Random, table: Table, model: *records.Row) void {
         }
     }
     assert(model.id > 0);
+}
+
+fn drawActivities(random: std.Random, model: *records.Row) void {
+    assert(model.id > 0);
+    for (&model.activities) |*activity| {
+        if (random.boolean()) continue;
+        activity.* = .{ .present = true, .time = random.uintLessThan(u32, 10_800_000) };
+        activity.materials_len = random.uintLessThan(u32, list_draw_max + 1);
+        for (activity.materials[0..activity.materials_len]) |*item| {
+            item.* = .{ .type_id = 1 + random.uintLessThan(u32, 100_000), .quantity = 1 + random.uintLessThan(u32, 80_000_000) };
+        }
+        activity.products_len = random.uintLessThan(u32, list_draw_max + 1);
+        for (activity.products[0..activity.products_len]) |*item| {
+            const chance: ?f32 = if (random.boolean()) @as(f32, @floatFromInt(random.uintLessThan(u32, 101))) / 100 else null;
+            item.* = .{ .type_id = 1 + random.uintLessThan(u32, 100_000), .quantity = 1 + random.uintLessThan(u32, 5_000), .probability = chance };
+        }
+        activity.skills_len = random.uintLessThan(u32, list_draw_max + 1);
+        for (activity.skills[0..activity.skills_len]) |*skill| {
+            skill.* = .{ .type_id = 1 + random.uintLessThan(u32, 100_000), .level = random.uintLessThan(u8, 6) };
+        }
+    }
+    assert(model.unknown_activity_len == 0);
+}
+
+/// A blueprint's activities as the export writes them, an unknown one among them at times.
+fn writeActivities(random: std.Random, w: *std.Io.Writer, model: *const records.Row) std.Io.Writer.Error!void {
+    assert(model.id > 0);
+    assert(model.activities.len == tables.activity_count);
+    var first = true;
+    try w.writeByte('{');
+    if (random.uintLessThan(u8, 4) == 0) {
+        try member(random, w, &first, "tinkering");
+        try w.writeAll("{\"time\":-1,\"materials\":[{\"typeID\":0}]}");
+    }
+    for (&model.activities, 0..) |*activity, at| {
+        if (!activity.present) continue;
+        try member(random, w, &first, @as(tables.Activity, @fromBackingInt(@intCast(at))).file());
+        var inner = true;
+        try w.writeByte('{');
+        try member(random, w, &inner, "time");
+        try w.print("{d}", .{activity.time});
+        if (activity.materials_len > 0 or random.boolean()) {
+            try member(random, w, &inner, "materials");
+            try writeItems(random, w, activity.materials[0..activity.materials_len]);
+        }
+        if (activity.products_len > 0 or random.boolean()) {
+            try member(random, w, &inner, "products");
+            try writeItems(random, w, activity.products[0..activity.products_len]);
+        }
+        if (activity.skills_len > 0) {
+            try member(random, w, &inner, "skills");
+            try w.writeByte('[');
+            for (activity.skills[0..activity.skills_len], 0..) |skill, n| {
+                if (n > 0) try w.writeByte(',');
+                try w.print("{{\"level\":{d},\"typeID\":{d}}}", .{ skill.level, skill.type_id });
+            }
+            try w.writeByte(']');
+        }
+        try w.writeByte('}');
+    }
+    try space(random, w);
+    try w.writeByte('}');
+}
+
+fn writeItems(random: std.Random, w: *std.Io.Writer, items: []const records.Item) std.Io.Writer.Error!void {
+    assert(items.len <= records.products_max);
+    assert(w.buffer.len > 0);
+    try w.writeByte('[');
+    for (items, 0..) |item, n| {
+        if (n > 0) try w.writeByte(',');
+        try space(random, w);
+        if (item.probability) |chance| {
+            try w.print("{{\"probability\":{d},\"quantity\":{d},\"typeID\":{d}}}", .{ chance, item.quantity, item.type_id });
+        } else if (random.boolean()) {
+            try w.print("{{\"quantity\":{d},\"typeID\":{d}}}", .{ item.quantity, item.type_id });
+        } else {
+            try w.print("{{\"typeID\":{d},\"x\":[1],\"quantity\":{d}}}", .{ item.type_id, item.quantity });
+        }
+    }
+    try w.writeByte(']');
 }
 
 /// Writes the model as one record, with `fault` breaking it one way, or none.
@@ -162,6 +250,12 @@ fn writeRecord(random: std.Random, w: *std.Io.Writer, table: Table, model: *cons
         try member(random, w, &first, "volume");
         try w.writeAll("-0.5");
     }
+    if (fault == .many_materials) {
+        try member(random, w, &first, "activities");
+        try w.writeAll("{\"manufacturing\":{\"materials\":[");
+        for (0..records.materials_max + 1) |n| try w.print("{s}{{\"typeID\":{d},\"quantity\":1}}", .{ if (n == 0) "" else ",", n + 1 });
+        try w.writeAll("]}}");
+    }
     if (fault == .many_types) {
         try member(random, w, &first, "types");
         try writeTypes(random, w, model, records.schematic_types_max + 1);
@@ -185,6 +279,9 @@ fn writeFields(random: std.Random, w: *std.Io.Writer, table: Table, model: *cons
             .cycle_time => model.cycle_time > 0,
             .security => model.security != 0,
             .schematic_types => model.types_len > 0,
+            .packaged_volume => model.packaged_volume != null,
+            .max_production_limit => model.max_production_limit > 0,
+            .activities => true,
         };
         if (!set) continue;
         try member(random, w, first, pick(random, field.names()));
@@ -198,6 +295,9 @@ fn writeFields(random: std.Random, w: *std.Io.Writer, table: Table, model: *cons
             .cycle_time => try w.print("{d}", .{model.cycle_time}),
             .security => try w.print("{d}", .{model.security}),
             .schematic_types => try writeTypes(random, w, model, model.types_len),
+            .packaged_volume => try w.print("{d}", .{model.packaged_volume.?}),
+            .max_production_limit => try w.print("{d}", .{model.max_production_limit}),
+            .activities => try writeActivities(random, w, model),
         }
     }
 }
@@ -209,12 +309,41 @@ fn same(a: *const records.Row, b: *const records.Row) bool {
     if (a.volume != b.volume or a.capacity != b.capacity or a.cycle_time != b.cycle_time or a.security != b.security) return false;
     if (!std.mem.eql(u8, a.nameSlice(), b.nameSlice()) or a.types_len != b.types_len) return false;
     for (a.types[0..a.types_len], b.types[0..b.types_len]) |x, y| if (!std.meta.eql(x, y)) return false;
+    if (a.max_production_limit != b.max_production_limit) return false;
+    for (&a.activities, &b.activities) |*x, *y| if (!sameActivity(x, y)) return false;
+    // The model is what was written: a type written with a size and no packaged size is
+    // read as packed at its size.
+    const packaged = b.packaged_volume orelse (if (b.volume > 0) b.volume else null);
+    return std.meta.eql(a.packaged_volume, packaged);
+}
+
+fn sameActivity(a: *const records.BlueprintActivity, b: *const records.BlueprintActivity) bool {
+    assert(a.materials_len <= records.materials_max and b.materials_len <= records.materials_max);
+    assert(a.skills_len <= records.skills_max and b.skills_len <= records.skills_max);
+    if (a.present != b.present) return false;
+    if (!a.present) return true;
+    if (a.time != b.time or a.materials_len != b.materials_len or a.products_len != b.products_len or a.skills_len != b.skills_len) return false;
+    for (a.materials[0..a.materials_len], b.materials[0..b.materials_len]) |x, y| if (!std.meta.eql(x, y)) return false;
+    for (a.products[0..a.products_len], b.products[0..b.products_len]) |x, y| if (!std.meta.eql(x, y)) return false;
+    for (a.skills[0..a.skills_len], b.skills[0..b.skills_len]) |x, y| if (!std.meta.eql(x, y)) return false;
     return true;
 }
 
 fn withinBounds(row: *const records.Row) bool {
     return row.keyed and row.id <= records.id_max and row.name_len <= records.name_size_max and
-        row.types_len <= records.schematic_types_max;
+        row.types_len <= records.schematic_types_max and activitiesWithin(row);
+}
+
+fn activitiesWithin(row: *const records.Row) bool {
+    for (&row.activities) |*activity| {
+        if (activity.materials_len > records.materials_max or activity.products_len > records.products_max) return false;
+        if (activity.skills_len > records.skills_max or activity.time > records.id_max) return false;
+        for (activity.skills[0..activity.skills_len]) |skill| if (skill.level > 5) return false;
+        for (activity.products[0..activity.products_len]) |item| {
+            if (item.probability) |chance| if (!(chance >= 0 and chance <= 1)) return false;
+        }
+    }
+    return row.unknown_activity_len <= row.unknown_activity.len;
 }
 
 fn stepRecord(random: std.Random, state: *State, counts: *Counts) Error!void {
@@ -244,6 +373,7 @@ fn stepFault(random: std.Random, state: *State, counts: *Counts, table: Table) E
     const fault: Fault = switch (table) {
         .types => if (random.boolean()) .negative else .no_key,
         .planet_schematics => if (random.boolean()) .many_types else .long_name,
+        .blueprints => if (random.boolean()) .many_materials else .no_key,
         else => if (random.boolean()) .no_key else .long_name,
     };
     const expected: records.Error = switch (fault) {
@@ -251,6 +381,7 @@ fn stepFault(random: std.Random, state: *State, counts: *Counts, table: Table) E
         .long_name => error.NameInvalid,
         .many_types => error.TypesTooMany,
         .negative => error.FieldInvalid,
+        .many_materials => error.MaterialsTooMany,
     };
     var writer: std.Io.Writer = .fixed(&state.broken);
     writeRecord(random, &writer, table, &state.model, fault) catch return error.Mismatch;

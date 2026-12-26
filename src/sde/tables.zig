@@ -5,7 +5,9 @@
 //! A load logs, by name, any field it never found, so a changed name is a one-line fix.
 //!
 //! Limits (src/constants.zig):
-//!   sde_name_size_max, sde_schematic_types_max.
+//!   sde_name_size_max, sde_schematic_types_max, sde_activity_materials_max,
+//!   sde_activity_products_max, sde_activity_skills_max, sde_batch_rows_max,
+//!   sde_blueprint_batch_rows_max.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -13,6 +15,9 @@ const constants = @import("../constants.zig");
 
 pub const name_size_max = constants.sde_name_size_max;
 pub const schematic_types_max = constants.sde_schematic_types_max;
+pub const materials_max = constants.sde_activity_materials_max;
+pub const products_max = constants.sde_activity_products_max;
+pub const skills_max = constants.sde_activity_skills_max;
 
 /// A field's names, as the export may write them.
 pub const Names = []const []const u8;
@@ -23,6 +28,7 @@ pub const Table = enum(u8) {
     categories,
     planet_schematics,
     solar_systems,
+    blueprints,
 
     /// The table's name in the export's index and file names.
     pub fn file(table: Table) []const u8 {
@@ -43,21 +49,28 @@ pub const Table = enum(u8) {
     pub fn fields(table: Table) []const Field {
         return table_fields[@backingInt(table)];
     }
+
+    /// The most rows one batch of it holds: a blueprint at its longest is some 30 KiB of
+    /// JSON, so its batches are smaller (src/sde/store.zig checks each fits a statement).
+    pub fn batchRows(table: Table) u32 {
+        return if (table == .blueprints) constants.sde_blueprint_batch_rows_max else constants.sde_batch_rows_max;
+    }
 };
 
 /// By `Table`, in its order.
-const table_files = [_][]const u8{ "types", "groups", "categories", "planetSchematics", "mapSolarSystems" };
-const table_sql = [_][]const u8{ "sde_types", "sde_groups", "sde_categories", "sde_schematics", "sde_systems" };
+const table_files = [_][]const u8{ "types", "groups", "categories", "planetSchematics", "mapSolarSystems", "blueprints" };
+const table_sql = [_][]const u8{ "sde_types", "sde_groups", "sde_categories", "sde_schematics", "sde_systems", "sde_blueprints" };
 const table_keys = [_]Names{
     &.{ "_key", "typeID" },      &.{ "_key", "groupID" },       &.{ "_key", "categoryID" },
-    &.{ "_key", "schematicID" }, &.{ "_key", "solarSystemID" },
+    &.{ "_key", "schematicID" }, &.{ "_key", "solarSystemID" }, &.{ "_key", "blueprintTypeID" },
 };
 const table_fields = [_][]const Field{
-    &.{ .name, .group, .published, .volume, .capacity },
+    &.{ .name, .group, .published, .volume, .capacity, .packaged_volume },
     &.{ .name, .category },
     &.{.name},
     &.{ .name, .cycle_time, .schematic_types },
     &.{ .name, .security },
+    &.{ .max_production_limit, .activities },
 };
 
 pub const Field = enum(u8) {
@@ -70,6 +83,9 @@ pub const Field = enum(u8) {
     cycle_time,
     schematic_types,
     security,
+    packaged_volume,
+    max_production_limit,
+    activities,
 
     pub fn names(field: Field) Names {
         return field_names[@backingInt(field)];
@@ -78,10 +94,39 @@ pub const Field = enum(u8) {
 
 /// By `Field`, in its order.
 const field_names = [_]Names{
-    &.{ "name", "nameID", "solarSystemName" }, &.{"groupID"}, &.{"categoryID"},
-    &.{"published"},                           &.{"volume"},  &.{"capacity"},
-    &.{"cycleTime"},                           &.{"types"},   &.{ "securityStatus", "security" },
+    &.{ "name", "nameID", "solarSystemName" }, &.{"groupID"},            &.{"categoryID"},
+    &.{"published"},                           &.{"volume"},             &.{"capacity"},
+    &.{"cycleTime"},                           &.{"types"},              &.{ "securityStatus", "security" },
+    &.{"packagedVolume"},                      &.{"maxProductionLimit"}, &.{"activities"},
 };
+
+/// A blueprint's activities, as its `activities` object names them. One the app doesn't
+/// know is skipped, and a load logs its name once.
+pub const Activity = enum(u8) {
+    manufacturing,
+    reaction,
+    invention,
+    copying,
+    research_material,
+    research_time,
+
+    pub fn file(activity: Activity) []const u8 {
+        return @tagName(activity);
+    }
+};
+
+pub const activity_count = std.enums.values(Activity).len;
+
+/// Inside an activity: its time in seconds and its lists; inside each list, an item's
+/// fields.
+pub const activity_time: Names = &.{"time"};
+pub const activity_materials: Names = &.{"materials"};
+pub const activity_products: Names = &.{"products"};
+pub const activity_skills: Names = &.{"skills"};
+pub const item_type: Names = &.{"typeID"};
+pub const item_quantity: Names = &.{"quantity"};
+pub const item_probability: Names = &.{"probability"};
+pub const item_level: Names = &.{"level"};
 
 /// Inside a schematic's `types`: each type's key, whether it is an input, and how many.
 pub const schematic_type_key: Names = &.{ "_key", "typeID" };
@@ -128,6 +173,8 @@ comptime {
     }
     assert(count <= 8);
     assert(name_size_max >= 100);
+    for (std.enums.values(Activity)) |activity| assert(activity.file().len <= member_name_size_max);
+    for (std.enums.values(Table)) |table| assert(table.batchRows() >= 1 and table.batchRows() <= constants.sde_batch_rows_max);
 }
 
 test "tables: every table has distinct file and SQL names" {

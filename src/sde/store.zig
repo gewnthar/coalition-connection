@@ -97,6 +97,21 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\)
 , .{ .token = index.token_size_max, .name = records.name_size_max });
 
+/// Run with migration 28: blueprints, and each type's packaged size (NULL when the export
+/// gives the type no size at all). The types table's stored version goes, so the next look
+/// reads types again and fills the new column; the index's ETag is kept only in memory, so
+/// the restart that runs this forgets it too.
+pub const industry_sql =
+    \\ALTER TABLE sde_types ADD COLUMN packaged_volume float8 CHECK (packaged_volume >= 0);
+    \\CREATE TABLE sde_blueprints (
+    \\    id int4 PRIMARY KEY CHECK (id > 0),
+    \\    max_production_limit int4 NOT NULL CHECK (max_production_limit >= 0),
+    \\    activities jsonb NOT NULL,
+    \\    release text NOT NULL
+    \\);
+    \\DELETE FROM sde_tables WHERE name = 'types'
+;
+
 /// Run with the schema (migration 21): skills, ship types and systems are named by the
 /// static data from here on, so the name sweep stops reading them. Their rows in eve_names
 /// go: those read as a type or a system, and those not yet read whose ID only a skill, a
@@ -117,6 +132,8 @@ const Column = struct {
     sql_type: []const u8,
     /// The longest value it writes, in bytes.
     size_max: u32,
+    /// An empty value is stored as NULL.
+    nullable: bool = false,
     write: *const fn (row: *const Row, writer: *std.Io.Writer) std.Io.Writer.Error!void,
 };
 
@@ -152,6 +169,48 @@ fn writeCycle(row: *const Row, w: *std.Io.Writer) std.Io.Writer.Error!void {
 fn writeSecurity(row: *const Row, w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.print("{e}", .{row.security});
 }
+fn writePackaged(row: *const Row, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    // No size: nothing, which the statement reads as NULL.
+    if (row.packaged_volume) |value| try w.print("{e}", .{value});
+}
+fn writeLimit(row: *const Row, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try w.print("{d}", .{row.max_production_limit});
+}
+fn writeActivities(row: *const Row, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    assert(row.id > 0);
+    assert(row.unknown_activity_len <= row.unknown_activity.len);
+    try w.writeByte('{');
+    var first = true;
+    for (&row.activities, 0..) |*activity, at| {
+        if (!activity.present) continue;
+        if (!first) try w.writeByte(',');
+        first = false;
+        const name = @as(tables.Activity, @fromBackingInt(@intCast(at))).file();
+        try w.print("\"{s}\":{{\"time\":{d},\"materials\":", .{ name, activity.time });
+        try writeItems(activity.materials[0..activity.materials_len], w);
+        try w.writeAll(",\"products\":");
+        try writeItems(activity.products[0..activity.products_len], w);
+        try w.writeAll(",\"skills\":[");
+        for (activity.skills[0..activity.skills_len], 0..) |skill, n| {
+            if (n > 0) try w.writeByte(',');
+            try w.print("{{\"type_id\":{d},\"level\":{d}}}", .{ skill.type_id, skill.level });
+        }
+        try w.writeAll("]}");
+    }
+    try w.writeByte('}');
+}
+fn writeItems(items: []const records.Item, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    assert(items.len <= @max(records.materials_max, records.products_max));
+    assert(w.buffer.len > 0);
+    try w.writeByte('[');
+    for (items, 0..) |item, n| {
+        if (n > 0) try w.writeByte(',');
+        try w.print("{{\"type_id\":{d},\"quantity\":{d}", .{ item.type_id, item.quantity });
+        if (item.probability) |value| try w.print(",\"probability\":{e}", .{value});
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
+}
 fn writeTypes(row: *const Row, w: *std.Io.Writer) std.Io.Writer.Error!void {
     assert(row.id > 0);
     assert(row.types_len <= records.schematic_types_max);
@@ -162,6 +221,15 @@ fn writeTypes(row: *const Row, w: *std.Io.Writer) std.Io.Writer.Error!void {
     }
     try w.writeByte(']');
 }
+
+/// The longest f32 in Zig's scientific form: a sign, 9 digits, a point, e and -45.
+const float32_size_max: u32 = 16;
+const item_size_max: u32 = "{\"type_id\":2147483647,\"quantity\":2147483647},".len;
+const product_size_max: u32 = item_size_max + ",\"probability\":".len + float32_size_max;
+const skill_size_max: u32 = "{\"type_id\":2147483647,\"level\":5},".len;
+const activity_size_max: u32 = "\"research_material\":{\"time\":2147483647,\"materials\":[],\"products\":[],\"skills\":[]},".len +
+    item_size_max * records.materials_max + product_size_max * records.products_max + skill_size_max * records.skills_max;
+const activities_size_max: u32 = 2 + activity_size_max * tables.activity_count;
 
 const id_column: Column = .{ .name = "id", .sql_type = "int4", .size_max = 10, .write = writeId };
 const name_column: Column = .{ .name = "name", .sql_type = "text", .size_max = records.name_size_max, .write = writeName };
@@ -175,6 +243,7 @@ const table_columns = [_][]const Column{
         .{ .name = "published", .sql_type = "bool", .size_max = 1, .write = writePublished },
         .{ .name = "volume", .sql_type = "float8", .size_max = float_size_max, .write = writeVolume },
         .{ .name = "capacity", .sql_type = "float8", .size_max = float_size_max, .write = writeCapacity },
+        .{ .name = "packaged_volume", .sql_type = "float8", .size_max = float_size_max, .nullable = true, .write = writePackaged },
     },
     &.{ id_column, name_column, .{ .name = "category_id", .sql_type = "int4", .size_max = 10, .write = writeCategory } },
     &.{ id_column, name_column },
@@ -185,6 +254,11 @@ const table_columns = [_][]const Column{
         .{ .name = "types", .sql_type = "jsonb", .size_max = 2 + schematic_type_size_max * records.schematic_types_max, .write = writeTypes },
     },
     &.{ id_column, name_column, .{ .name = "security", .sql_type = "float8", .size_max = float_size_max, .write = writeSecurity } },
+    &.{
+        id_column,
+        .{ .name = "max_production_limit", .sql_type = "int4", .size_max = 10, .write = writeLimit },
+        .{ .name = "activities", .sql_type = "jsonb", .size_max = activities_size_max, .write = writeActivities },
+    },
 };
 
 fn columns(comptime table: Table) []const Column {
@@ -205,7 +279,9 @@ fn upsertSql(comptime table: Table) []const u8 {
     var sets: []const u8 = "";
     for (list, 0..) |column, at| {
         const comma = if (at == 0) "" else ", ";
-        arrays = arrays ++ comma ++ std.fmt.comptimePrint("string_to_array($" ++ "{d}, chr({d}))::{s}[]", .{ at + 1, separator, column.sql_type });
+        // A nullable column's empty value is NULL; any other's is the value itself.
+        const nulls = if (column.nullable) ", ''" else "";
+        arrays = arrays ++ comma ++ std.fmt.comptimePrint("string_to_array($" ++ "{d}, chr({d}){s})::{s}[]", .{ at + 1, separator, nulls, column.sql_type });
         names = names ++ comma ++ column.name;
         // A record with no name is stored with none (NULL), as pages show an unread name;
         // a lone empty name reads back as no element, which unnest pads with NULL too.
@@ -254,6 +330,7 @@ pub const UpsertGroups = query.Statement(upsertSql(.groups), &upsertTypes(.group
 pub const UpsertCategories = query.Statement(upsertSql(.categories), &upsertTypes(.categories), counts_types);
 pub const UpsertSchematics = query.Statement(upsertSql(.planet_schematics), &upsertTypes(.planet_schematics), counts_types);
 pub const UpsertSystems = query.Statement(upsertSql(.solar_systems), &upsertTypes(.solar_systems), counts_types);
+pub const UpsertBlueprints = query.Statement(upsertSql(.blueprints), &upsertTypes(.blueprints), counts_types);
 
 /// Each table's name and the version it was last loaded at.
 pub const Versions = query.Statement("SELECT name, version FROM sde_tables", &.{}, &.{ .text, .text });
@@ -262,7 +339,7 @@ pub const Versions = query.Statement("SELECT name, version FROM sde_tables", &.{
 fn textSizeMax(comptime table: Table) u32 {
     var row_size: u32 = 0;
     for (columns(table)) |column| row_size += column.size_max + 1;
-    return row_size * batch_rows_max;
+    return row_size * table.batchRows();
 }
 
 pub const text_size_max: u32 = blk: {
@@ -375,7 +452,7 @@ pub fn Store(comptime Storage: type) type {
 
         /// Writes each column of the batch's rows, separated, into `text`.
         fn copyBatch(self: *Self, batch: Batch) void {
-            assert(batch.rows.len <= batch_rows_max);
+            assert(batch.rows.len <= batch.table.batchRows());
             assert(self.job == null);
             self.release.set(batch.release) catch unreachable; // The index checked it.
             self.version.set(batch.version) catch unreachable; // The index checked it.
@@ -411,6 +488,7 @@ pub fn Store(comptime Storage: type) type {
                     .categories => return self.startUpsert(UpsertCategories, writer, batch),
                     .planet_schematics => return self.startUpsert(UpsertSchematics, writer, batch),
                     .solar_systems => return self.startUpsert(UpsertSystems, writer, batch),
+                    .blueprints => return self.startUpsert(UpsertBlueprints, writer, batch),
                 },
             }
         }
@@ -572,7 +650,12 @@ test "static data store: a batch writes each column, separated, and its last fla
     try testing.expect(written(run, "Rifter\x1fReaper"));
     try testing.expect(written(run, "t\x1ff"));
     try testing.expect(written(run, "2.7289e4\x1f0e0"));
-    try testing.expect(written(run, "INSERT INTO sde_types (id, name, group_id, published, volume, capacity, release)"));
+    // The Reaper's record gives no size, so its packaged size is empty: NULL.
+    // Its parameter is 9 bytes long: the Rifter's size and the separator.
+    try testing.expect(written(run, "\x00\x00\x00\x092.7289e4\x1f\x00"));
+    try testing.expect(written(run, "string_to_array($7, chr(31), '')::float8[]"));
+    try testing.expect(written(run, "string_to_array($6, chr(31))::float8[]"));
+    try testing.expect(written(run, "INSERT INTO sde_types (id, name, group_id, published, volume, capacity, packaged_volume, release)"));
     var backend: Backend = .{};
     backend.head(&.{ @backingInt(query.Type.int8), @backingInt(query.Type.int8), @backingInt(query.Type.int8) });
     countsRow(&backend, .{ 2, 5, 1 });
@@ -586,6 +669,43 @@ test "static data store: a batch writes each column, separated, and its last fla
     countsRow(&backend, .{ 1, 0, 0 });
     try testing.expectError(error.ExchangeFailed, run.feed(&backend));
     try testing.expectError(error.StoreFailed, run.done(error.ExchangeFailed));
+}
+
+test "static data store: a blueprint's activities are written as JSON, each list whole" {
+    const run = &static.run;
+    run.* = .{};
+    run.store.init(&run.storage);
+    var seen: records.Seen = .empty;
+    try records.parse(.blueprints, records.blueprint_691, &static.rows[0], &seen);
+    try records.parse(.blueprints, records.blueprint_46209, &static.rows[1], &seen);
+    try run.begin(.{ .batch = .{ .table = .blueprints, .rows = static.rows[0..2], .last = false, .release = "1", .version = "v" } });
+    try testing.expect(written(run, "691\x1f46209"));
+    try testing.expect(written(run, "30\x1f1000"));
+    try testing.expect(written(run, "{\"manufacturing\":{\"time\":6000,\"materials\":[{\"type_id\":34,\"quantity\":32000}," ++
+        "{\"type_id\":35,\"quantity\":6000},{\"type_id\":36,\"quantity\":2500},{\"type_id\":37,\"quantity\":500}]," ++
+        "\"products\":[{\"type_id\":587,\"quantity\":1}],\"skills\":[{\"type_id\":3380,\"level\":1}]},"));
+    try testing.expect(written(run, "\"products\":[{\"type_id\":11372,\"quantity\":1,\"probability\":3e-1}"));
+    try testing.expect(written(run, "\"copying\":{\"time\":4800,\"materials\":[],\"products\":[],\"skills\":[]}"));
+    try testing.expect(written(run, "}\x1f{\"reaction\":{\"time\":10800,"));
+    try testing.expect(written(run, "INSERT INTO sde_blueprints (id, max_production_limit, activities, release)"));
+}
+
+test "static data store: a batch of blueprints at every bound fits its statement" {
+    // Each table's batch at its longest fits one send buffer (checked at compile time);
+    // here the longest blueprint is written for real and measured against its bound.
+    const row = &static.rows[0];
+    row.* = .{ .id = records.id_max, .keyed = true, .max_production_limit = records.id_max };
+    for (&row.activities) |*activity| {
+        activity.* = .{ .present = true, .time = records.id_max, .materials_len = records.materials_max, .products_len = records.products_max, .skills_len = records.skills_max };
+        @memset(&activity.materials, .{ .type_id = records.id_max, .quantity = records.id_max });
+        @memset(&activity.products, .{ .type_id = records.id_max, .quantity = records.id_max, .probability = 1.1754944e-38 });
+        @memset(&activity.skills, .{ .type_id = records.id_max, .level = 5 });
+    }
+    var text: [activities_size_max + 1]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&text);
+    try writeActivities(row, &writer);
+    try testing.expect(writer.end <= activities_size_max);
+    try testing.expect(writer.end > activities_size_max - 128 * tables.activity_count);
 }
 
 test "static data store: versions are read by table name, and a stranger refused" {

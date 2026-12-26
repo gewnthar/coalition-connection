@@ -69,6 +69,7 @@ const affiliation_workload = @import("affiliation.zig");
 const names_workload = @import("names.zig");
 const alerts_workload = @import("alerts.zig");
 const sde_workload = @import("sde.zig");
+const industry_workload = @import("industry.zig");
 const contact_keys_workload = @import("contact_keys.zig");
 const alert_mail_workload = @import("alert_mail.zig");
 const alert_hooks_workload = @import("alert_hooks.zig");
@@ -143,11 +144,11 @@ const pinned = struct {
     const pg_loop: Pin = .{ .trace = 0x2d9cd44758b52031, .counts = 0x6c81265bbaa3fae7 };
     /// The ESI queue workload (sim/esi_queue.zig); moved when POST /universe/names joined
     /// the routes it draws from, again when GET /characters/{id}/online did, and with the
-    /// inventory routes, and again with GET /universe/structures/{id}.
-    const esi_queue: Pin = .{ .trace = 0xce88b426fe2c699f, .counts = 0x2a66fb7b47e5335d };
+    /// inventory routes, again with GET /universe/structures/{id}, and with the price routes.
+    const esi_queue: Pin = .{ .trace = 0x151bf5e0a8f908ab, .counts = 0x68376d080dfea066 };
     /// The ESI rate-limit workload (sim/esi_limits.zig); moved with the queue's, and when
-    /// structures' route joined with a group of its own.
-    const esi_limits: Pin = .{ .trace = 0xd4188969ae78c411, .counts = 0x6cf9c738e81ed14c };
+    /// structures' route joined with a group of its own, and again with the price routes.
+    const esi_limits: Pin = .{ .trace = 0xf6105bcad08958cc, .counts = 0xd04b5b0624c4582d };
     /// The ESI paged-read workload (sim/esi_pages.zig).
     const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
     /// The affiliation sweep workload (sim/affiliation.zig).
@@ -166,8 +167,11 @@ const pinned = struct {
     /// The name sweep workload (sim/names.zig).
     const names: Pin = .{ .trace = 0x1f2c1eac6f3da38f, .counts = 0xaaf7b16a0297ad42 };
     /// The static data workload (sim/sde.zig); moved when a table's address began to
-    /// redirect to its file, as CCP's does, which adds a request to most loads.
-    const sde: Pin = .{ .trace = 0x25a1263ca606b3a9, .counts = 0xc7bc5c989c1c2dca };
+    /// redirect to its file, as CCP's does, which adds a request to most loads, and when
+    /// blueprints joined, with releases that change them alone.
+    /// The price read workload (sim/industry.zig).
+    const industry: Pin = .{ .trace = 0x77d01fcf9051d88d, .counts = 0x5aa96a7d0ba74dc3 };
+    const sde: Pin = .{ .trace = 0x73d4e6eee280c191, .counts = 0x7833726afa5dc02a };
     /// The character read workload (sim/character_reads.zig); moved when a full claim of
     /// the sweep came to send the next one at once, and when each read came to ask for the
     /// names of the structures its items are in.
@@ -404,6 +408,7 @@ pub fn main() SimError!void {
     try runAffiliation(seed);
     try runNames(seed);
     try runSde(seed);
+    try runIndustry(seed);
     try runContactKeys(seed);
     try runGrants(seed);
     try runCharacterReads(seed);
@@ -755,17 +760,39 @@ fn runSde(seed: u64) SimError!void {
             error.OutOfBounds => error.InvariantBroken,
         };
     };
-    std.debug.print("sim: sde releases={d} looks={d} unchanged={d} loaded={d} host down={d} cut={d} bad={d} store failures={d} failures={d} restarts={d} committed={d} checks={d}\n", .{
-        s.releases, s.looks, s.unchanged, s.tables_loaded, s.host_down, s.cut, s.bad_record, s.store_failures, s.failures, s.restarts, s.restarts_committed, s.checks,
+    std.debug.print("sim: sde releases={d} blueprints alone={d} looks={d} unchanged={d} loaded={d} host down={d} cut={d} bad={d} store failures={d} failures={d} restarts={d} committed={d} checks={d}\n", .{
+        s.releases, s.blueprints_alone, s.looks, s.unchanged, s.tables_loaded, s.host_down, s.cut, s.bad_record, s.store_failures, s.failures, s.restarts, s.restarts_committed, s.checks,
     });
     if (seed == pinned_seed) {
         // The pinned run reaches every outcome.
-        const reached = [_]u64{ s.releases, s.unchanged, s.tables_loaded, s.host_down, s.cut, s.bad_record, s.store_failures, s.restarts, s.restarts_committed };
+        const reached = [_]u64{ s.releases, s.blueprints_alone, s.unchanged, s.tables_loaded, s.host_down, s.cut, s.bad_record, s.store_failures, s.restarts, s.restarts_committed };
         for (reached) |count| if (count == 0) return error.InvariantBroken;
     }
     try checkPinned(seed, "sde", "trace", s.trace, pinned.sde.trace);
     try checkPinned(seed, "sde", "counts", digest(s), pinned.sde.counts);
     std.debug.print("sim: sde trace={x:0>16} ok\n", .{s.trace});
+}
+
+/// Runs the price read workload (sim/industry.zig) and prints what it did.
+fn runIndustry(seed: u64) SimError!void {
+    const s = industry_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the price read workload\n", .{seed});
+        return switch (err) {
+            error.InvariantBroken => error.InvariantBroken,
+            error.OutOfBounds => error.InvariantBroken,
+        };
+    };
+    std.debug.print("sim: industry versions={d} rounds={d} stored={d} unchanged={d} down={d} 500={d} cut={d} store failures={d} restarts={d} committed={d} checks={d}\n", .{
+        s.versions, s.rounds, s.stored, s.unchanged, s.down, s.status_500, s.cut, s.store_failures, s.restarts, s.restarts_committed, s.checks,
+    });
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ s.versions, s.stored, s.unchanged, s.down, s.status_500, s.cut, s.store_failures, s.restarts, s.restarts_committed };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "industry", "trace", s.trace, pinned.industry.trace);
+    try checkPinned(seed, "industry", "counts", digest(s), pinned.industry.counts);
+    std.debug.print("sim: industry trace={x:0>16} ok\n", .{s.trace});
 }
 
 /// Runs the alert email workload (sim/alert_mail.zig) and prints what it did.

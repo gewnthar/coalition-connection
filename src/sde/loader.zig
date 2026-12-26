@@ -328,6 +328,10 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
                     std.log.warn("static data: no record of {s} has {s}", .{ table.file(), field.names()[0] });
                 }
             }
+            for (0..self.stream.unknown_activities_len) |at| {
+                const name = self.stream.unknownActivity(@intCast(at));
+                std.log.warn("static data: skipped blueprint activity {s}, which the app doesn't know", .{name});
+            }
             std.log.info("static data: loaded {s}, {d} records, release {s}", .{ table.file(), self.stream.records, self.index.release.slice() });
             self.counts.tables_loaded += 1;
             self.versions[@backingInt(table)] = self.index.entries[@backingInt(table)].version;

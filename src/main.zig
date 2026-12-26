@@ -1108,6 +1108,8 @@ fn Serving(comptime IO: type) type {
         const Affiliations = cc.esi.affiliation_sweep.Sweep(AffiliationStore, Esi);
         const NamesStore = cc.esi.names_store.Store(Server.Storage);
         const Names = cc.esi.names_sweep.Sweep(NamesStore, Esi);
+        const IndustryStore = cc.esi.industry_store.Store(Server.Storage);
+        const Industry = cc.esi.industry_sweep.Sweep(IndustryStore, Esi);
         const Refresher = cc.tokens.refresh.Refresher(IO, Outgoing);
         const ReadsStore = cc.esi.character_reads_store.Store(Server.Storage);
         const Reads = cc.esi.character_reads.Reads(ReadsStore, Refresher, Esi);
@@ -1155,6 +1157,9 @@ fn Serving(comptime IO: type) type {
         /// EVE's names for the IDs the stored rows use, kept by the name sweep.
         names_store: NamesStore,
         names: Names,
+        /// EVE's public prices and cost indexes, kept by the price read.
+        industry_store: IndustryStore,
+        industry: Industry,
         /// Read jobs for pilots' own characters, their refreshes and their store, asked for
         /// by the My characters pages.
         refresher: Refresher,
@@ -1216,6 +1221,8 @@ fn Serving(comptime IO: type) type {
             self.affiliations.init(&self.affiliation_store, outbound.esi, self.io.now());
             self.names_store.init(&self.storage);
             self.names.init(&self.names_store, outbound.esi, self.io.now());
+            self.industry_store.init(&self.storage);
+            self.industry.init(&self.industry_store, outbound.esi, self.io.now());
             self.refresher = .{ .io = &self.io, .out = &outbound.outgoing, .keys = &outbound.token_keys, .cache = &outbound.cache, .settings = &outbound.refresh_settings };
             self.reads_store.init(&self.storage);
             self.reads.init(&self.reads_store, &self.refresher, outbound.esi);
@@ -1251,6 +1258,7 @@ fn Serving(comptime IO: type) type {
             assert(self.alert_hooks.state == .idle);
             assert(self.affiliations.phase == .idle);
             assert(self.names.phase == .idle);
+            assert(self.industry.phase == .idle);
             assert(self.sde.phase == .idle);
             return .{ .context = self, .tick = tickJobs, .done = doneJobs };
         }
@@ -1297,6 +1305,8 @@ fn Serving(comptime IO: type) type {
                     self.reads.onAnswer(answer, now, self.login.unixNow(now));
                 } else if (answer.tag == cc.esi.names_sweep.esi_tag) {
                     self.names.onAnswer(answer, now);
+                } else if (answer.tag == cc.esi.industry_sweep.esi_tag) {
+                    self.industry.onAnswer(answer, now);
                 } else {
                     assert(answer.tag == cc.esi.affiliation_sweep.esi_tag);
                     self.affiliations.onAnswer(answer, now);
@@ -1304,6 +1314,7 @@ fn Serving(comptime IO: type) type {
             }
             self.affiliations.tick(now);
             self.names.tick(now);
+            self.industry.tick(now);
             // The read jobs' refreshes come back through the login's pool loop.
             taken = 0;
             while (taken < cc.tokens.refresh.refreshes_max) : (taken += 1) {
@@ -1321,6 +1332,7 @@ fn Serving(comptime IO: type) type {
             const self: *Self = @ptrCast(@alignCast(context));
             assert(done.tag == cc.tokens.sweep.job_tag or done.tag == cc.mail.sender.job_tag or
                 done.tag == cc.esi.affiliation_store.job_tag or done.tag == cc.esi.names_store.job_tag or
+                done.tag == cc.esi.industry_store.job_tag or
                 done.tag == cc.esi.online_sweep.job_tag or cc.esi.character_reads_store.isJobTag(done.tag) or
                 done.tag == cc.esi.online_sweep.alerts_spec.job_tag or
                 done.tag == cc.sde.store.job_tag or done.tag == cc.alerts.mail_sweep.job_tag or
@@ -1334,6 +1346,8 @@ fn Serving(comptime IO: type) type {
                 self.affiliations.onStored(self.affiliation_store.onDone(done), now);
             } else if (done.tag == cc.esi.names_store.job_tag) {
                 self.names.onStored(self.names_store.onDone(done), now);
+            } else if (done.tag == cc.esi.industry_store.job_tag) {
+                self.industry.onStored(self.industry_store.onDone(done), now);
             } else if (done.tag == cc.esi.online_sweep.job_tag) {
                 self.online.onClaimed(self.online_store.onDone(done), now, self.login.unixNow(now));
             } else if (done.tag == cc.esi.online_sweep.alerts_spec.job_tag) {
