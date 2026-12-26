@@ -69,6 +69,11 @@
 //!                  limit, with a space at an end or any byte, and main flags of any byte or
 //!                  length, checked against a model, with every refusal required to come up
 //!                  (see fuzz/users_list.zig).
+//!   users_choose   a choice's reply from Postgres through the job's exchange: no row, one
+//!                  or more, names NULL, empty, too long, with a space at an end or a bad
+//!                  byte, field lengths past the body or under -1, trailing bytes, wrong
+//!                  column counts and refusals, checked against a model, with every
+//!                  outcome required to come up (see fuzz/users_choose.zig).
 //!   net_reply      outgoing HTTP replies framed by the close, a length or chunks, each with
 //!                  at most one fault, checked against a model for the body or the exact
 //!                  error; cut at every byte and mutated by one (see fuzz/net_reply.zig).
@@ -178,6 +183,7 @@ const html_fuzz = @import("html.zig");
 const jwt_fuzz = @import("jwt.zig");
 const users_fuzz = @import("users.zig");
 const users_list_fuzz = @import("users_list.zig");
+const users_choose_fuzz = @import("users_choose.zig");
 const net_reply_fuzz = @import("net_reply.zig");
 const esi_limits_fuzz = @import("esi_limits.zig");
 const sso_keys_fuzz = @import("sso_keys.zig");
@@ -1260,6 +1266,7 @@ pub fn main() FuzzError!void {
     try jwt_fuzz.run(seed);
     try users_fuzz.run(seed);
     try users_list_fuzz.run(seed);
+    try users_choose_fuzz.run(seed);
     try net_reply_fuzz.run(seed);
     try esi_limits_fuzz.run(seed);
     try sso_keys_fuzz.run(seed);
