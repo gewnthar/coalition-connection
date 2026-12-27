@@ -1296,6 +1296,7 @@ fn worldEvents(wl: *Workload) void {
 }
 
 /// A login stores a token: a new row, or one that replaces a row whose scopes it covers.
+/// What was read stays, and so does the structures list a running inventory walk asks from.
 fn grant(w: *World, index: u32) void {
     const c = &w.characters[index];
     const held: u16 = if (w.chance(70)) all_scopes else @intCast(1 + w.draw(all_scopes));
@@ -1303,7 +1304,7 @@ fn grant(w: *World, index: u32) void {
     w.counts.grants += 1;
     if (held != all_scopes) w.counts.partial_grants += 1;
     w.stamps += 1;
-    c.* = .{ .token = true, .scopes = held, .stamp = w.stamps, .rows = c.rows, .data = c.data, .version = c.version, .blueprint_version = c.blueprint_version, .inventory = c.inventory, .colonies = c.colonies, .listed = c.listed, .gone = c.gone };
+    c.* = .{ .token = true, .scopes = held, .stamp = w.stamps, .rows = c.rows, .data = c.data, .version = c.version, .blueprint_version = c.blueprint_version, .inventory = c.inventory, .colonies = c.colonies, .listed = c.listed, .gone = c.gone, .wanted_len = c.wanted_len, .wanted = c.wanted };
     // A new grant clears refused marks, and makes the due row due at once.
     for (&c.rows) |*row| if (row.*) |*r| {
         r.refused = false;
