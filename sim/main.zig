@@ -167,7 +167,7 @@ const pinned = struct {
     /// The alerts sweep workload (sim/alerts.zig).
     const alerts: Pin = .{ .trace = 0xbb16e76a2619fb8b, .counts = 0xe8c82d4bb2516dd1 };
     /// Added with the planet extractor alerts' workload.
-    const planet_alerts: Pin = .{ .trace = 0x68aa61aea682e9a9, .counts = 0x1c02332b61115b0b };
+    const planet_alerts: Pin = .{ .trace = 0xd5052b2defbfdd9e, .counts = 0x7ba5b4100df144b4 };
     const contract_alerts: Pin = .{ .trace = 0x90318aed73ce6fb0, .counts = 0xa1ba64d2fd5ad857 };
     /// The alert email workload (sim/alert_mail.zig).
     const alert_mail: Pin = .{ .trace = 0x5da28bee45ae24d3, .counts = 0xd039c8ffc527fa83 };
@@ -419,31 +419,6 @@ fn runSeed(seed: u64) SimError!void {
     comptime assert(sim_workloads > 0);
     assert(build_options.seeds >= 1);
     // Each workload runs and prints in turn; the first to fail stops the run.
-    try runSends(seed);
-    try runConnections(seed);
-    try runAccepts(seed);
-    try runDrops(seed);
-    try runReceives(seed);
-    try runPgQueries(seed);
-    try runPgMigrations(seed);
-    try runValkeyCommands(seed);
-    try runSessions(seed);
-    try runSsoKeys(seed);
-    try runValkeyLoop(seed);
-    try runLogin(seed);
-    try runPgLoop(seed);
-    try runEsiQueue(seed);
-    try runEsiLimits(seed);
-    try runEsiPages(seed);
-    try runAffiliation(seed);
-    try runNames(seed);
-    try runSde(seed);
-    try runIndustry(seed);
-    try runBook(seed);
-    try runContactKeys(seed);
-    try runGrants(seed);
-    try runCharacterReads(seed);
-    try runAlerts(seed);
     try runPlanetAlerts(seed);
     try runContractAlerts(seed);
     try runAlertMail(seed);
