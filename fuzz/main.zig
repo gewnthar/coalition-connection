@@ -1266,6 +1266,7 @@ pub fn main() FuzzError!void {
 /// Every target on one seed, in turn; the first to fail stops the run.
 fn runSeed(seed: u64) FuzzError!void {
     assert(build_options.seeds >= 1);
+    assert(seed -% build_options.seed < build_options.seeds);
     comptime assert(cc.constants.fuzz_iterations_max > 0);
     comptime assert(http_buffer_size > 0);
     try runQueue(seed);

@@ -416,17 +416,39 @@ pub fn main() SimError!void {
 
 /// Every workload on one seed, in turn; the first to fail stops the run.
 fn runSeed(seed: u64) SimError!void {
-    comptime assert(sim_workloads > 0);
     assert(build_options.seeds >= 1);
+    assert(seed -% build_options.seed < build_options.seeds);
     // Each workload runs and prints in turn; the first to fail stops the run.
+    try runSends(seed);
+    try runConnections(seed);
+    try runAccepts(seed);
+    try runDrops(seed);
+    try runReceives(seed);
+    try runPgQueries(seed);
+    try runPgMigrations(seed);
+    try runValkeyCommands(seed);
+    try runSessions(seed);
+    try runSsoKeys(seed);
+    try runValkeyLoop(seed);
+    try runLogin(seed);
+    try runPgLoop(seed);
+    try runEsiQueue(seed);
+    try runEsiLimits(seed);
+    try runEsiPages(seed);
+    try runAffiliation(seed);
+    try runNames(seed);
+    try runSde(seed);
+    try runIndustry(seed);
+    try runBook(seed);
+    try runContactKeys(seed);
+    try runGrants(seed);
+    try runCharacterReads(seed);
+    try runAlerts(seed);
     try runPlanetAlerts(seed);
     try runContractAlerts(seed);
     try runAlertMail(seed);
     try runAlertHooks(seed);
 }
-
-/// How many workloads runSeed runs.
-const sim_workloads: u32 = 29;
 
 /// Runs the placeholder send workload above on its own table and prints what it did.
 fn runSends(seed: u64) SimError!void {
