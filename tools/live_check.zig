@@ -40,6 +40,8 @@ const wait_ms: i32 = 30_000;
 /// How long a step waits for what it expects: the sweeps take turns once a minute.
 const step_wait_s: u32 = 6 * 60;
 const poll_s: u32 = 5;
+/// How often the last reads move back, and the pages are opened, while a step waits.
+const reads_hurry_s: u32 = 20;
 
 const Step = struct { name: []const u8, run: *const fn (check: *Check) anyerror!void };
 
@@ -271,6 +273,9 @@ const Check = struct {
     one: Person,
     two: Person,
     started: u64,
+    /// When the last reads were last moved back (`hurry`).
+    reads_hurried: u64 = 0,
+    pages_opened: u64 = 0,
 
     fn init(check: *Check, work: []const u8, port: u16, server: i32, psql: []const ?[*:0]const u8, environ: []const ?[*:0]const u8) !void {
         assert(port > 0);
@@ -465,20 +470,24 @@ const Check = struct {
         linux.exit_group(127);
     }
 
-    /// Moves every due time back, so the sweeps take what they would take hours from now.
+    /// Moves every due time back, so the sweeps take what they would take hours from now:
+    /// the watches', the Discord posts', the affiliations', and the caches' expiry.
     fn hurry(check: *Check) !void {
         assert(check.started > 0);
-        // A part is read again only once its cache expired and its gap since the last read
-        // passed (src/esi/character_parts.zig): both move back, the skill queue's read no
-        // further than its judge's hour of freshness allows, and last time in game's past its
-        // 20 hours. Routes by number (src/esi/route.zig): 2 the skill queue, 8 online.
         _ = try check.sql("UPDATE esi_reads SET expires_at = now() - interval '1 second' WHERE expires_at > now();" ++
-            "UPDATE esi_reads SET read_at = now() - CASE route WHEN 2 THEN interval '301 seconds' WHEN 8 THEN interval '21 hours' " ++
-            "ELSE interval '61 minutes' END WHERE read_at > now() - CASE route WHEN 2 THEN interval '301 seconds' " ++
-            "WHEN 8 THEN interval '21 hours' ELSE interval '61 minutes' END;" ++
             "UPDATE alert_watches SET due_at = now() - interval '1 second' WHERE due_at > now();" ++
             "UPDATE alert_hooks SET due_at = now() - interval '1 second' WHERE due_at > now();" ++
-            "UPDATE alert_hooks SET not_before = NULL WHERE not_before > now();" ++
+            "UPDATE alert_hooks SET not_before = NULL WHERE not_before > now();");
+        if (nowSeconds() < check.reads_hurried + reads_hurry_s) return;
+        check.reads_hurried = nowSeconds();
+        // A part is read again only once its gap since the last read passed too
+        // (src/esi/character_parts.zig): the last reads move back, the skill queue's no
+        // further than its judge's hour of freshness allows, and last time in game's past its
+        // 20 hours. Routes by number (src/esi/route.zig): 2 the skill queue, 8 online. Not
+        // every round, so the reads stay within ESI's rate limits, as a pilot's would.
+        _ = try check.sql("UPDATE esi_reads SET read_at = now() - CASE route WHEN 2 THEN interval '301 seconds' WHEN 8 THEN interval '21 hours' " ++
+            "ELSE interval '61 minutes' END WHERE read_at > now() - CASE route WHEN 2 THEN interval '301 seconds' " ++
+            "WHEN 8 THEN interval '21 hours' ELSE interval '61 minutes' END;" ++
             "UPDATE characters SET affiliation_due_at = now() - interval '1 second' WHERE affiliation_due_at > now();");
     }
 
@@ -590,8 +599,11 @@ const routes_unasked = [_][]const u8{
 /// request. The pages read what they show when a pilot opens them, as a browser does.
 fn everyListRead(check: *Check) !bool {
     assert(check.started > 0);
-    inline for (.{ &check.one, &check.two }) |person| {
-        inline for (.{ "/my-characters", "/inventory", "/planets" }) |target| _ = try check.page(person, "GET", target, "");
+    if (nowSeconds() >= check.pages_opened + reads_hurry_s) {
+        check.pages_opened = nowSeconds();
+        inline for (.{ &check.one, &check.two }) |person| {
+            inline for (.{ "/my-characters", "/inventory", "/planets" }) |target| _ = try check.page(person, "GET", target, "");
+        }
     }
     const response = try check.standIn("GET", "/_control/stats", "");
     var lines = std.mem.splitScalar(u8, response.body, '\n');
@@ -756,9 +768,9 @@ fn printTold(label: []const u8, got: *const Told, from: u32) void {
 }
 
 /// Waits until each person has been told what `expected_one` and `expected_two` say, once
-/// each and nothing more, on the notifications page and on Discord alike; then waits for a
-/// sweep's round more and checks nothing else came.
-fn expectTold(check: *Check, expected_one: []const []const u8, expected_two: []const []const u8) !void {
+/// each and nothing more, on the notifications page and on Discord alike; then, when asked,
+/// waits for a sweep's round more and checks nothing else came.
+fn expectTold(check: *Check, expected_one: []const []const u8, expected_two: []const []const u8, settle_after: Settle) !void {
     assert(expected_one.len + expected_two.len > 0);
     const deadline = nowSeconds() + step_wait_s;
     var rounds: u32 = 0;
@@ -771,12 +783,14 @@ fn expectTold(check: *Check, expected_one: []const []const u8, expected_two: []c
         _ = try toldAll(check, expected_one, expected_two, true);
         return error.Timeout;
     }
-    var settle: u32 = 0;
-    while (settle < settle_s / poll_s) : (settle += 1) {
-        try check.hurry();
-        sleepSeconds(poll_s);
+    if (settle_after == .settle) {
+        var settle: u32 = 0;
+        while (settle < settle_s / poll_s) : (settle += 1) {
+            try check.hurry();
+            sleepSeconds(poll_s);
+        }
+        if (!try toldAll(check, expected_one, expected_two, true)) return error.ToldMore;
     }
-    if (!try toldAll(check, expected_one, expected_two, true)) return error.ToldMore;
     check.one.page_seen += @intCast(expected_one.len);
     check.one.posts_seen += @intCast(expected_one.len);
     check.two.page_seen += @intCast(expected_two.len);
@@ -785,6 +799,11 @@ fn expectTold(check: *Check, expected_one: []const []const u8, expected_two: []c
 
 /// A sweep's round, and the batch of Discord posts it gathers.
 const settle_s: u32 = 75;
+
+/// Whether a step waits a round more to see nothing else is told. Only the last step that
+/// tells needs to: each step's check takes exactly the alerts told since the last, so
+/// anything told twice or late shows there.
+const Settle = enum { settle, next_step_checks };
 
 fn toldOne(check: *Check, person: *const Person, expected: []const []const u8, report: bool) !bool {
     assert(person.session_len > 0);
@@ -833,12 +852,14 @@ fn stepOneTold(check: *Check) !void {
         try std.fmt.bufPrint(&buffer[0], "Live Pilot One: Skill queue ends within a day, at {s}", .{minute(t + 20 * 3600, &queue)}),
         try std.fmt.bufPrint(&buffer[1], "Live Pilot One: An extractor stops within 4 hours, at {s} on System 30000142, Plasma planet", .{minute(t + 3 * 3600, &extractor)}),
     };
-    try expectTold(check, &expected, &.{});
+    try expectTold(check, &expected, &.{}, .next_step_checks);
 }
 
 /// The title that must stay plain text: a mention of everyone, a link, HTML and a mark
 /// that turns the text's direction.
 const tricky_title = "@everyone see https://example.org <b>now</b> \u{202E}lirpa";
+/// The tricky title as the alerts tell it: the direction mark is a space.
+const tricky_told = "@everyone see https://example.org <b>now</b>  lirpa";
 
 fn stepEvents(check: *Check) !void {
     assert(check.one.session_len > 0);
@@ -863,8 +884,8 @@ fn stepEvents(check: *Check) !void {
     var b: [12][256]u8 = undefined;
     const one = [_][]const u8{
         try std.fmt.bufPrint(&b[0], "Live Pilot One: Skill queue has stopped (it ended {s})", .{minute(t - 120, &times[0])}),
-        "Live Pilot One: An extractor has stopped on System 30000142, Plasma planet",
-        "Live Pilot One: New contract from Live Outsider: " ++ tricky_title ++ ", 12,500,000 ISK",
+        try std.fmt.bufPrint(&b[5], "Live Pilot One: An extractor has stopped on System 30000142, Plasma planet (it ended {s})", .{minute(t - 120, &times[0])}),
+        "Live Pilot One: New contract from Live Outsider: " ++ tricky_told ++ ", 12,500,000 ISK",
         "Live Pilot One: Contract accepted by Live Outsider: Live accepted, 2,500,000 ISK",
         "Live Pilot One: Contract finished by Live Outsider: Live finished, 12,500,000 ISK",
         "Live Pilot One: Contract rejected by Live Outsider: Live rejected, 12,500,000 ISK",
@@ -878,7 +899,7 @@ fn stepEvents(check: *Check) !void {
         try std.fmt.bufPrint(&b[4], "Live Pilot Two: An extractor stops within 4 hours, at {s} on System 30000142, Plasma planet", .{minute(t + 3 * 3600, &times[0])}),
         "Live Pilot Two: New contract from Live Outsider: Live corporation, 12,500,000 ISK",
     };
-    try expectTold(check, &one, &two);
+    try expectTold(check, &one, &two, .next_step_checks);
     try check.trickyPlain();
 }
 
@@ -890,7 +911,7 @@ fn stepSecondCharacter(check: *Check) !void {
     try check.login(&check.one, live.pilot_alt);
     const one = [_][]const u8{"*: New contract from Live Outsider: Live arrival, 12,500,000 ISK"};
     const two = [_][]const u8{"Live Pilot Two: New contract from Live Outsider: Live arrival, 12,500,000 ISK"};
-    try expectTold(check, &one, &two);
+    try expectTold(check, &one, &two, .next_step_checks);
 }
 
 fn stepManyPages(check: *Check) !void {
@@ -927,7 +948,7 @@ fn stepLeaves(check: *Check) !void {
     var contract: [512]u8 = undefined;
     try check.control(try std.fmt.bufPrint(&contract, "contract corp {d} 180000801 item_exchange outstanding {d} {d} 0 {d} {d} Live after the move\n", .{ live.corp_one, live.outsider, live.corp_one, t, t + 7 * 86_400 }));
     const one = [_][]const u8{"*: New contract from Live Outsider: Live after the move, 12,500,000 ISK"};
-    try expectTold(check, &one, &.{});
+    try expectTold(check, &one, &.{}, .settle);
 }
 
 fn movedSeen(check: *Check) !bool {

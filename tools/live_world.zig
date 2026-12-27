@@ -40,6 +40,9 @@ pub const Character = struct {
     queue_end: u64 = 0,
     /// When its extractor stops.
     extractor_end: u64 = 0,
+    /// When its colony last changed, as EVE's list says: the app reads a colony's layout
+    /// again only once that moves. 0 until the check sets an extractor.
+    colony_update: u64 = 0,
 };
 
 pub const Contract = struct {
@@ -465,7 +468,7 @@ pub fn planets(world: *World, request: *const Request, answer: *Answer) void {
     const c = own(world, request, answer) orelse return;
     assert(answer.status == 200);
     var update: [20]u8 = undefined;
-    answer.body.print("[{{\"planet_id\":{d},\"planet_type\":\"plasma\",\"solar_system_id\":{d},\"upgrade_level\":4,\"last_update\":\"{s}\",\"num_pins\":2,\"owner_id\":{d}}}]", .{ planet_id, system_id, isoDate(world.started - 3600, &update), c.id }) catch unreachable;
+    answer.body.print("[{{\"planet_id\":{d},\"planet_type\":\"plasma\",\"solar_system_id\":{d},\"upgrade_level\":4,\"last_update\":\"{s}\",\"num_pins\":2,\"owner_id\":{d}}}]", .{ planet_id, system_id, isoDate(@max(c.colony_update, world.started - 3600), &update), c.id }) catch unreachable;
     answer.cache_s = 600;
     answer.group = "char-industry";
 }
@@ -642,6 +645,7 @@ fn controlLine(world: *World, line: []const u8) !void {
         c.queue_end = value;
     } else if (std.mem.eql(u8, verb, "extractor")) {
         c.extractor_end = value;
+        c.colony_update = world.now();
     } else if (std.mem.eql(u8, verb, "corp")) {
         c.left = c.corp;
         c.corp = @intCast(value);
@@ -703,7 +707,8 @@ test "a page number reads from the query, and a bad one is 0" {
 test "the check's commands change the world, and a malformed one changes nothing" {
     const world = try std.testing.allocator.create(World);
     defer std.testing.allocator.destroy(world);
-    try init(world, 1_800_000_000, "ab" ** 256);
+    const modulus: [512]u8 = @splat('a');
+    try init(world, 1_800_000_000, &modulus);
     try controlLine(world, "queue 2112000001 1800003600");
     try std.testing.expectEqual(@as(u64, 1_800_003_600), world.character(pilot_one).?.queue_end);
     try controlLine(world, "corp 2112000002 98000002");

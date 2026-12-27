@@ -239,7 +239,7 @@ fn writeAnswer(world: *live.World, request: *const Request, answer: *Answer, out
         }
     }
     if (answer.group) |group| {
-        out.print("X-Ratelimit-Group: {s}\r\nX-Ratelimit-Limit: 150/15m\r\nX-Ratelimit-Remaining: 148\r\nX-Ratelimit-Used: 2\r\n", .{group}) catch unreachable;
+        out.print("X-Ratelimit-Group: {s}\r\nX-Ratelimit-Limit: 600/15m\r\nX-Ratelimit-Remaining: 598\r\nX-Ratelimit-Used: 2\r\n", .{group}) catch unreachable;
     }
     if (answer.location) |location| out.print("Location: {s}\r\n", .{location}) catch unreachable;
     const sent = if (unchanged) "" else body;
