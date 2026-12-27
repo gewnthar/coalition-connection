@@ -256,7 +256,8 @@ pub fn wordsSql(comptime a: []const u8) []const u8 {
 
 /// The WHEN of `wordsSql` for a contract's alert: who (for what someone did), the title or
 /// else the type, cut to fit the line, and the price (a courier contract's reward), from the contract as last
-/// read; "Contract <ID>" once it is gone, or the character left the corporation. A name
+/// read; "contract <ID>" once it is gone, or the character left the corporation, after
+/// "someone: " where the alert names who did it. A name
 /// not yet known is its ID.
 fn contractWordsSql(comptime a: []const u8) []const u8 {
     return comptime words: {
@@ -282,7 +283,8 @@ fn contractWordsSql(comptime a: []const u8) []const u8 {
             "LATERAL (SELECT greatest(0, {[bytes]d} - octet_length(p.who) - octet_length(p.amount)) AS room) q " ++
             "WHERE ct.corporation = ({[a]s}.kind = {[corp]d}) " ++
             "AND ct.owner_id = CASE WHEN {[a]s}.kind = {[own]d} THEN {[a]s}.character_id ELSE (SELECT oc.corporation_id FROM characters oc " ++
-            "WHERE oc.character_id = {[a]s}.character_id) END AND ct.contract_id = {[a]s}.about_id), 'Contract ' || {[a]s}.about_id), {[chars]d})", .{
+            "WHERE oc.character_id = {[a]s}.character_id) END AND ct.contract_id = {[a]s}.about_id), CASE WHEN {[a]s}.event BETWEEN {[new]d} AND {[failed]d} THEN 'someone: ' ELSE '' END || " ++
+            "'contract ' || {[a]s}.about_id), {[chars]d})", .{
             .chars = contract_words_chars_max,
             // The title is cut to what the line leaves after who and how much, so the
             // amount always shows; a name keeps at most EVE's 37 characters.

@@ -292,5 +292,5 @@ test "contract alerts: migration 30 knows every kind and every event" {
     try testing.expect(std.mem.find(u8, schema_sql, "(VALUES (1, 1, 2::int8), (2, 4, 512::int8), (3, 5, 1024::int8), (4, 5, 2048::int8))") != null);
     const words = kinds.wordsSql("a");
     try testing.expect(std.mem.find(u8, words, "WHEN a.kind IN (3, 4) THEN") != null);
-    try testing.expect(std.mem.find(u8, words, "'Contract ' || a.about_id)") != null);
+    try testing.expect(std.mem.find(u8, words, "'someone: ' ELSE '' END || 'contract ' || a.about_id)") != null);
 }
