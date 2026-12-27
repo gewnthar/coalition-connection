@@ -479,13 +479,14 @@ fn act(w: *Workload, user: u32) void {
             }
         },
         60...66 => giveAddress(w, user),
-        67...69 => person.confirmed = !person.confirmed,
+        // Only an address can be confirmed: someone who never gave one stays unconfirmed.
+        67...69 => person.confirmed = person.address > 0 and !person.confirmed,
         70...72 => person.alerts_on = !person.alerts_on,
         73...79 => if (w.alerts_len > 0) {
             w.alerts[w.prng.random().uintLessThan(u32, w.alerts_len)].live = false;
         },
         80...99 => {
-            person.confirmed = true;
+            person.confirmed = person.address > 0;
             person.alerts_on = true;
             person.email_on = true;
         },
