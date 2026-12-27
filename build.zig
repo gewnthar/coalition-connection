@@ -11,13 +11,23 @@ const assert = std.debug.assert;
 //                             startup-trip harness
 //   zig build fuzz -Dseed=N   seeded fuzz run (fuzz/main.zig)
 //   zig build sim -Dseed=N    seeded deterministic simulation run (sim/main.zig)
+//   -Dseeds=K                 with fuzz or sim: K seeds one after another, from -Dseed on,
+//                             in one build of the runner
 
 const package = @import("build.zig.zon");
+
+/// The most seeds one fuzz or simulation run takes (-Dseeds): a weekly run takes 20.
+const seeds_max: u32 = 1000;
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .safe });
     const seed = b.option(u64, "seed", "Seed for the fuzz and simulation runs, and a further seed for the server differential test") orelse 0x5eed;
+    const seeds = b.option(u32, "seeds", "How many seeds the fuzz and simulation runs take, one after another from -Dseed") orelse 1;
+    if (seeds == 0 or seeds > seeds_max) {
+        std.debug.print("-Dseeds takes 1 to {d}, not {d}\n", .{ seeds_max, seeds });
+        std.process.exit(2);
+    }
 
     const root = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
@@ -40,7 +50,7 @@ pub fn build(b: *std.Build) void {
 
     const server = addServer(b, root, target, optimize, test_step);
     addRanges(b, root, target, optimize, test_step);
-    addRunners(b, root, target, optimize, seed);
+    addRunners(b, root, target, optimize, seed, seeds);
     addStartupTrip(b, target, test_step);
     addRules(b, test_step);
     addSpeedPlans(b, root, target, optimize, test_step);
@@ -268,7 +278,10 @@ fn addRunners(
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     seed: u64,
+    seeds: u32,
 ) void {
+    assert(seeds >= 1);
+    assert(seeds <= seeds_max);
     const runners = [_]Runner{
         .{ .name = "fuzz", .path = "fuzz/main.zig", .description = "Run the seeded fuzzer" },
         .{ .name = "sim", .path = "sim/main.zig", .description = "Run a seeded simulation" },
@@ -278,6 +291,7 @@ fn addRunners(
     assert(root.root_source_file != null);
     const options = b.addOptions();
     options.addOption(u64, "seed", seed);
+    options.addOption(u32, "seeds", seeds);
     const options_module = options.createModule();
     for (runners) |runner| {
         const module = b.createModule(.{

@@ -1248,7 +1248,24 @@ fn runConfigThread(seed: u64, failure: *?FuzzError, finished: *bool) void {
 }
 
 pub fn main() FuzzError!void {
-    const seed: u64 = build_options.seed;
+    const first: u64 = build_options.seed;
+    const seeds: u32 = build_options.seeds;
+    comptime assert(seeds >= 1);
+    if (seeds > 1) std.debug.print("fuzz: {d} seeds from {d}\n", .{ seeds, first });
+    var index: u32 = 0;
+    while (index < seeds) : (index += 1) {
+        const seed = first +% index;
+        runSeed(seed) catch |err| {
+            if (seeds > 1) std.debug.print("fuzz: seed={d} failed; replay with: zig build fuzz -Dseed={d}\n", .{ seed, seed });
+            return err;
+        };
+    }
+    assert(index == seeds);
+}
+
+/// Every target on one seed, in turn; the first to fail stops the run.
+fn runSeed(seed: u64) FuzzError!void {
+    assert(build_options.seeds >= 1);
     comptime assert(cc.constants.fuzz_iterations_max > 0);
     comptime assert(http_buffer_size > 0);
     try runQueue(seed);

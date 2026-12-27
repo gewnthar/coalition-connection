@@ -397,9 +397,27 @@ fn checkEnd(run: *const Run) SimError!void {
 }
 
 pub fn main() SimError!void {
-    const seed: u64 = build_options.seed;
+    const first: u64 = build_options.seed;
+    const seeds: u32 = build_options.seeds;
+    comptime assert(seeds >= 1);
     comptime assert(fault_percent <= constants.sim_fault_percent_max);
     comptime assert(2 * drain_ticks < outstanding_window);
+    if (seeds > 1) std.debug.print("sim: {d} seeds from {d}\n", .{ seeds, first });
+    var index: u32 = 0;
+    while (index < seeds) : (index += 1) {
+        const seed = first +% index;
+        runSeed(seed) catch |err| {
+            if (seeds > 1) std.debug.print("sim: seed={d} failed; replay with: zig build sim -Dseed={d}\n", .{ seed, seed });
+            return err;
+        };
+    }
+    assert(index == seeds);
+}
+
+/// Every workload on one seed, in turn; the first to fail stops the run.
+fn runSeed(seed: u64) SimError!void {
+    comptime assert(sim_workloads > 0);
+    assert(build_options.seeds >= 1);
     // Each workload runs and prints in turn; the first to fail stops the run.
     try runSends(seed);
     try runConnections(seed);
@@ -431,6 +449,9 @@ pub fn main() SimError!void {
     try runAlertMail(seed);
     try runAlertHooks(seed);
 }
+
+/// How many workloads runSeed runs.
+const sim_workloads: u32 = 29;
 
 /// Runs the placeholder send workload above on its own table and prints what it did.
 fn runSends(seed: u64) SimError!void {
