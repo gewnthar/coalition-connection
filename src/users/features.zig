@@ -82,6 +82,12 @@ pub const all = [_]Feature{
         .reads = "The contracts of each character and of its corporation: who they are with, what they are worth and where they stand.",
         .scopes = scopeBits(&.{ "esi-contracts.read_character_contracts.v1", "esi-contracts.read_corporation_contracts.v1" }),
     },
+    .{
+        .id = 6,
+        .name = "Corporation projects",
+        .reads = "The projects of each character's corporation: what they are called, how far they are, what they pay and when they end.",
+        .scopes = scopeBits(&.{"esi-corporations.read_projects.v1"}),
+    },
 };
 
 /// Every feature's bit.
@@ -279,7 +285,10 @@ test "features: the table maps numbers to scopes, and unknown numbers are refuse
     const contracts = try byId(5);
     try testing.expectEqualStrings("Contracts", contracts.name);
     try testing.expectEqual(@as(scopes.Mask, 0b1100_0000_0000), contracts.scopes);
-    try testing.expectEqual(scopes.known, mine.scopes | online.scopes | inventory.scopes | planets.scopes | contracts.scopes);
+    const projects = try byId(6);
+    try testing.expectEqualStrings("Corporation projects", projects.name);
+    try testing.expectEqual(@as(scopes.Mask, 0b1_0000_0000_0000), projects.scopes);
+    try testing.expectEqual(scopes.known, mine.scopes | online.scopes | inventory.scopes | planets.scopes | contracts.scopes | projects.scopes);
     try testing.expectError(error.FeatureUnknown, byId(0));
     try testing.expectError(error.FeatureUnknown, byId(all.len + 1));
     try testing.expectEqual(@as(Set, 0b10), try setOf(2));
@@ -289,16 +298,17 @@ test "features: the table maps numbers to scopes, and unknown numbers are refuse
     try testing.expectEqual(@as(Set, 0b1110), try setOf(14));
     try testing.expectEqual(@as(Set, 0b11110), try setOf(30));
     try testing.expectEqual(@as(Set, 0b111110), try setOf(62));
-    try testing.expectError(error.FeatureUnknown, setOf(64));
+    try testing.expectEqual(@as(Set, 0b1111110), try setOf(126));
+    try testing.expectError(error.FeatureUnknown, setOf(128));
     try testing.expectError(error.FeatureUnknown, setOf(-2));
 }
 
 test "features: the statements log each change, and a set's parameters are checked" {
-    try testing.expect(std.mem.find(u8, SetFeatures.text, "CASE feature WHEN 1 THEN 'My characters' WHEN 2 THEN 'Last time in game' WHEN 3 THEN 'Inventory' WHEN 4 THEN 'Planets' WHEN 5 THEN 'Contracts' ELSE") != null);
+    try testing.expect(std.mem.find(u8, SetFeatures.text, "CASE feature WHEN 1 THEN 'My characters' WHEN 2 THEN 'Last time in game' WHEN 3 THEN 'Inventory' WHEN 4 THEN 'Planets' WHEN 5 THEN 'Contracts' WHEN 6 THEN 'Corporation projects' ELSE") != null);
     try testing.expect(std.mem.find(u8, SetFeatures.text, "'feature.chosen'") != null);
     try testing.expect(std.mem.find(u8, SetFeatures.text, "'feature.dropped'") != null);
     try testing.expect(std.mem.find(u8, RemoveAccess.text, "'access.removed'") != null);
-    try testing.expect(std.mem.find(u8, RemoveAccess.text, "CASE WHEN scopes & 31 = 31 THEN 'My characters' END, CASE WHEN scopes & 32 = 32 THEN 'Last time in game' END, CASE WHEN scopes & 448 = 448 THEN 'Inventory' END, CASE WHEN scopes & 512 = 512 THEN 'Planets' END, CASE WHEN scopes & 3072 = 3072 THEN 'Contracts' END") != null);
+    try testing.expect(std.mem.find(u8, RemoveAccess.text, "CASE WHEN scopes & 31 = 31 THEN 'My characters' END, CASE WHEN scopes & 32 = 32 THEN 'Last time in game' END, CASE WHEN scopes & 448 = 448 THEN 'Inventory' END, CASE WHEN scopes & 512 = 512 THEN 'Planets' END, CASE WHEN scopes & 3072 = 3072 THEN 'Contracts' END, CASE WHEN scopes & 4096 = 4096 THEN 'Corporation projects' END") != null);
     try testing.expect(std.mem.find(u8, SetFeatures.text, "ELSE 'feature ' || feature END") != null);
     const parameters = try setParameters(4, known);
     try testing.expectEqual(@as(i64, 4), parameters[0].?.int8);
@@ -312,15 +322,16 @@ test "features: a set's scopes, what a token covers, and the names logged" {
     try testing.expectEqual(scopes.known, scopesFor(known));
     try testing.expectEqual(known, covered(known, scopes.known));
     // One scope short covers nothing of its feature, and the other feature still counts.
-    try testing.expectEqual(@as(Set, 0b111100), covered(known, scopes.known & ~@as(scopes.Mask, 1)));
-    try testing.expectEqual(@as(Set, 0b110110), covered(known, scopes.known & ~@as(scopes.Mask, 0b1000_0000)));
-    try testing.expectEqual(@as(Set, 0b101110), covered(known, scopes.known & ~@as(scopes.Mask, 0b10_0000_0000)));
+    try testing.expectEqual(@as(Set, 0b1111100), covered(known, scopes.known & ~@as(scopes.Mask, 1)));
+    try testing.expectEqual(@as(Set, 0b1110110), covered(known, scopes.known & ~@as(scopes.Mask, 0b1000_0000)));
+    try testing.expectEqual(@as(Set, 0b1101110), covered(known, scopes.known & ~@as(scopes.Mask, 0b10_0000_0000)));
     // Contracts needs both its scopes.
-    try testing.expectEqual(@as(Set, 0b11110), covered(known, scopes.known & ~@as(scopes.Mask, 0b1000_0000_0000)));
+    try testing.expectEqual(@as(Set, 0b1011110), covered(known, scopes.known & ~@as(scopes.Mask, 0b1000_0000_0000)));
+    try testing.expectEqual(@as(Set, 0b111110), covered(known, scopes.known & ~@as(scopes.Mask, 0b1_0000_0000_0000)));
     try testing.expectEqual(@as(Set, 0b10), covered(known, 31));
     try testing.expectEqual(@as(Set, 0), covered(0, scopes.known));
     var buffer: [names_text_size_max]u8 = undefined;
-    try testing.expectEqualStrings("My characters, Last time in game, Inventory, Planets, Contracts", try namesText(known, &buffer));
+    try testing.expectEqualStrings("My characters, Last time in game, Inventory, Planets, Contracts, Corporation projects", try namesText(known, &buffer));
     try testing.expectEqualStrings("Inventory", try namesText(0b1000, &buffer));
     try testing.expectEqualStrings("Last time in game", try namesText(0b100, &buffer));
     try testing.expectEqualStrings("", try namesText(0, &buffer));

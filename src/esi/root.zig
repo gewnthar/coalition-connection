@@ -56,6 +56,7 @@ pub const inventory_store = @import("inventory_store.zig");
 pub const inventory_walk = @import("inventory_walk.zig");
 pub const planets = @import("planets.zig");
 pub const contracts = @import("contracts.zig");
+pub const projects = @import("projects.zig");
 pub const contracts_store = @import("contracts_store.zig");
 pub const contracts_walk = @import("contracts_walk.zig");
 pub const planets_store = @import("planets_store.zig");
@@ -96,6 +97,7 @@ test {
     _ = inventory_walk;
     _ = planets;
     _ = contracts;
+    _ = projects;
     _ = contracts_store;
     _ = contracts_walk;
     _ = planets_store;
