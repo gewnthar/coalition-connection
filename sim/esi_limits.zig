@@ -41,7 +41,7 @@ const ns = std.time.ns_per_s;
 const ticks_total: u32 = 9_000;
 const drain_ticks_max: u32 = 2_000;
 const characters: u64 = 4;
-const groups: u32 = 4;
+const groups: u32 = 5;
 /// Each group's limit, as the headers say it.
 const limit_text = "30/1m";
 const limit_count: u32 = 30;
@@ -53,7 +53,7 @@ const pool_slots: u32 = 32;
 const fnv_offset: u64 = 0xcbf29ce484222325;
 const fnv_prime: u64 = 0x100000001b3;
 
-const group_names = [groups][]const u8{ "char-detail", "char-location", "char-wallet", "universe" };
+const group_names = [groups][]const u8{ "char-detail", "char-location", "char-wallet", "universe", "corp-project" };
 const odd_waits = [_]?[]const u8{ "0", "7", "99999", "abc", null };
 
 pub const Counts = struct {
@@ -205,6 +205,8 @@ fn groupOf(r: route.Route) ?u32 {
         // A route of its own: the client learns its group from its first answer, so its
         // first request may go while another group's bucket is closed.
         .structure => 3,
+        // The projects' list and details share a group of their own, as ESI's spec says.
+        .corporation_projects, .corporation_project => 4,
         else => 2,
     };
 }
@@ -244,6 +246,8 @@ fn enqueueOne(wl: *Workload) Error!void {
         .ids = if (info.body and !info.items) &.{ 90000001, 90000002 } else &.{},
         .items = if (info.items) &.{1_000_000_000_001} else &.{},
         .token = if (info.token) "tok.en" else null,
+        .cursor = if (info.cursor) "0" else null,
+        .project = if (info.subject == .project) "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0" else null,
     };
     const ticket = wl.q.enqueue(.{ .tag = tag, .lane = lane, .params = params }, w.now()) catch |err| switch (err) {
         error.QueueFull => {

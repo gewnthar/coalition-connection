@@ -173,6 +173,10 @@ const Entry = struct {
     buffer: u8 = no_buffer,
     token_len: u16 = 0,
     etag_len: u8 = 0,
+    /// The cursor's bytes kept in `Queue.cursors`; 0 for none.
+    cursor_len: u8 = 0,
+    /// A project's UUID is kept in `Queue.projects`.
+    project: bool = false,
     /// Retries made that count toward `esi_retries_max`.
     retries: u8 = 0,
     /// A retry waits in its lane until this time.
@@ -194,6 +198,8 @@ pub fn Queue(comptime Outgoing: type) type {
         entries: [entries_max]Entry,
         tokens: [entries_max][route.token_size_max]u8,
         etags: [entries_max][route.etag_size_max]u8,
+        cursors: [entries_max][route.cursor_size_max]u8,
+        projects: [entries_max][route.uuid_size]u8,
         ids: [entries_max]Body,
         free: [entries_max]u16,
         free_len: u32,
@@ -216,6 +222,8 @@ pub fn Queue(comptime Outgoing: type) type {
             self.entries = @splat(.{});
             @memset(std.mem.sliceAsBytes(&self.tokens), 0);
             @memset(std.mem.sliceAsBytes(&self.etags), 0);
+            @memset(std.mem.sliceAsBytes(&self.cursors), 0);
+            @memset(std.mem.sliceAsBytes(&self.projects), 0);
             for (&self.free, 0..) |*slot, index| slot.* = @intCast(entries_max - 1 - index);
             self.free_len = entries_max;
             self.lanes = .{ .{}, .{} };
@@ -264,6 +272,9 @@ pub fn Queue(comptime Outgoing: type) type {
             if (params.token) |token| @memcpy(self.tokens[index][0..token_len], token);
             const etag_len: u8 = if (params.etag) |etag| @intCast(etag.len) else 0;
             if (params.etag) |etag| @memcpy(self.etags[index][0..etag_len], etag);
+            const cursor_len: u8 = if (params.cursor) |cursor| @intCast(cursor.len) else 0;
+            if (params.cursor) |cursor| @memcpy(self.cursors[index][0..cursor_len], cursor);
+            if (params.project) |project| self.projects[index] = project.*;
             const generation = entry.generation;
             entry.* = .{
                 .generation = generation,
@@ -276,6 +287,8 @@ pub fn Queue(comptime Outgoing: type) type {
                 .deadline = now + if (request.lane == .live) live_deadline_ns else background_deadline_ns,
                 .token_len = token_len,
                 .etag_len = etag_len,
+                .cursor_len = cursor_len,
+                .project = params.project != null,
             };
             self.link(index);
             self.open += 1;
@@ -628,6 +641,8 @@ pub fn Queue(comptime Outgoing: type) type {
             var params = entry.params;
             params.token = if (entry.token_len > 0) self.tokens[index][0..entry.token_len] else null;
             params.etag = if (entry.etag_len > 0) self.etags[index][0..entry.etag_len] else null;
+            params.cursor = if (entry.cursor_len > 0) self.cursors[index][0..entry.cursor_len] else null;
+            params.project = if (entry.project) &self.projects[index] else null;
             const length = route.write(&buffers.request, params);
             entry.at_pool = true;
             const tag = self.poolTag(index);

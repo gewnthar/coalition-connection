@@ -63,6 +63,7 @@ pub const coming = [_][]const u8{
 };
 
 comptime {
+    @setEvalBranchQuota(10_000);
     assert(entries.len == std.enums.values(Route).len);
     for (entries, 0..) |entry, at| {
         assert(@backingInt(entry.route) == at);

@@ -33,6 +33,8 @@ const planets_store = @import("planets_store.zig");
 const planets_walk = @import("planets_walk.zig");
 const contracts_store = @import("contracts_store.zig");
 const contracts_walk = @import("contracts_walk.zig");
+const projects_store = @import("projects_store.zig");
+const projects_walk = @import("projects_walk.zig");
 
 const slots_max = reads.running_max;
 
@@ -72,6 +74,7 @@ const Exchange = struct {
     texts: inventory_store.Texts = .{},
     colony_texts: planets_store.Texts = .{},
     contract_texts: contracts_store.Texts = .{},
+    project_texts: projects_store.Texts = .{},
 };
 
 /// Generic over `Storage`: the driver, or a test's stand-in with its `stopping` and
@@ -182,6 +185,49 @@ fn startQuery(exchange: *Exchange, writer: *wire.Writer) Error!query.Query {
         .inventory => |step| return startInventory(exchange, step, writer),
         .planets => |step| return startPlanets(exchange, step, writer),
         .contracts => |step| return startContracts(exchange, step, writer),
+        .projects => |step| return startProjects(exchange, step, writer),
+    }
+}
+
+fn startProjects(exchange: *Exchange, step: projects_walk.Job, writer: *wire.Writer) Error!query.Query {
+    assert(exchange.job.? == .projects);
+    assert(exchange.rows == 0);
+    switch (step) {
+        .begin => |b| return query.startExtended(writer, projects_store.Begin, &projects_store.beginParameters(b.character_id, b.user_id)),
+        .page => |p| return query.startExtended(writer, projects_store.StorePage, &projects_store.pageParameters(p.head, p.rows, p.after, &exchange.project_texts)),
+        .restart => |r| return query.startExtended(writer, projects_store.Restart, &projects_store.restartParameters(r.head)),
+        .due => |d| {
+            d.out.count = 0;
+            return query.startExtended(writer, projects_store.DueDetails, &projects_store.dueParameters(d.head));
+        },
+        .detail => |d| return query.startExtended(writer, projects_store.StoreDetail, &projects_store.detailParameters(d.head, d.number, d.project)),
+        .switch_read => |w| return query.startExtended(writer, projects_store.Switch, &projects_store.switchParameters(w.head, w.expires)),
+        .stop => |w| return query.startExtended(writer, projects_store.Stop, &projects_store.stopParameters(w.head, w.failure, w.expires)),
+        .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.character_id, r.user_id, .corp_projects)),
+    }
+}
+
+/// One row of a projects read's statement: `Begin`'s and `DueDetails`' are decoded into
+/// the walk; every other returns the character's ID, which is all a row says.
+fn takeProjectsRow(exchange: *Exchange, step: projects_walk.Job, row: *query.Row) Error!void {
+    assert(exchange.job.? == .projects);
+    assert(exchange.failure == null);
+    switch (step) {
+        .begin => |b| {
+            if (row.columns != 3) return error.RowInvalid;
+            var fields: [3]?[]const u8 = undefined;
+            for (&fields) |*field| field.* = try row.field();
+            try projects_store.decodeBegin(&fields, b.out);
+        },
+        .due => |d| {
+            if (row.columns != 2) return error.RowInvalid;
+            const number = try row.field();
+            const due = try projects_store.decodeDue(number, try row.field()) orelse return;
+            if (d.out.count >= projects_walk.details_max) return error.RowInvalid;
+            d.out.rows[d.out.count] = due;
+            d.out.count += 1;
+        },
+        else => if (row.columns != 1) return error.RowInvalid,
     }
 }
 
@@ -265,6 +311,7 @@ fn takeRow(exchange: *Exchange, row: *query.Row) Error!void {
             // Every other step returns the character's ID, which is all a row says.
             else => if (row.columns != 1) return error.RowInvalid,
         },
+        .projects => |step| try takeProjectsRow(exchange, step, row),
         .planets => |step| {
             assert(row.columns == 1);
             switch (step) {

@@ -164,6 +164,9 @@ const Workload = struct {
 
 const ids = [_]u32{ 90000001, 90000002, 98000001 };
 const items = [_]u64{ 1_000_000_000_001, std.math.maxInt(i64) };
+/// Cursors a projects list may read after: the start, a plain one, and one escaped.
+const cursors = [_][]const u8{ "0", "MjAyNg", "a+b/c=" };
+const project_id = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 
 fn enqueueOne(wl: *Workload) Error!void {
     const w = &wl.world;
@@ -180,6 +183,8 @@ fn enqueueOne(wl: *Workload) Error!void {
         .ids = if (row.body and !row.items) ids[0 .. 1 + w.draw(ids.len)] else &.{},
         .items = if (row.items) &items else &.{},
         .token = if (row.token) "eyJ.sim-token_x" else null,
+        .cursor = if (row.cursor) cursors[w.draw(cursors.len)] else null,
+        .project = if (row.subject == .project) project_id else null,
     };
     const tag = w.tag_next;
     w.tag_next += 1;
