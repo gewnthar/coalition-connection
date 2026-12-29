@@ -959,12 +959,12 @@ fn movedSeen(check: *Check) !bool {
 
 /// The tables that hold what was read of the characters, and the alerts' state.
 const read_tables = [_][]const u8{
-    "character_skills",     "character_queue",      "character_state",       "character_online",
-    "character_inventory",  "character_items",      "character_item_rows",   "character_item_places",
-    "character_item_names", "character_structures", "character_blueprints",  "character_planets",
-    "planet_colonies",      "planet_pins",          "planet_contents",       "contracts",
-    "contract_lists",       "contract_watch_lists", "contract_alert_states", "planet_alert_states",
-    "alert_watches",        "alerts",
+    "character_skills",     "character_queue",       "character_state",     "character_online",
+    "character_inventory",  "character_items",       "character_item_rows", "character_item_names",
+    "character_structures", "character_blueprints",  "character_planets",   "planet_colonies",
+    "planet_pins",          "planet_contents",       "contracts",           "contract_lists",
+    "contract_watch_lists", "contract_alert_states", "planet_alert_states", "alert_watches",
+    "alerts",
 };
 
 fn stepUnticks(check: *Check) !void {
