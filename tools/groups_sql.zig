@@ -42,6 +42,7 @@ const checked = .{
     .{ "contracts_batch", app.esi.contracts_store.StoreBatch },
     .{ "contracts_switch", app.esi.contracts_store.Switch },
     .{ "contracts_stop", app.esi.contracts_store.Stop },
+    .{ "project_alerts_claim", app.alerts.projects_watch.Claim },
     .{ "projects_begin", app.esi.projects_store.Begin },
     .{ "projects_page", app.esi.projects_store.StorePage },
     .{ "projects_restart", app.esi.projects_store.Restart },

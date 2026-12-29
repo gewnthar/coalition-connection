@@ -963,7 +963,7 @@ fn stepManyPages(check: *Check) !void {
     try check.waitFor("the notice of too many pages gone", tooManyGone);
 }
 
-const too_many_notice = "run to more than 5 pages at EVE";
+const too_many_notice = "run to more pages at EVE than this site reads at once (5 for contracts";
 
 fn tooManyShown(check: *Check) !bool {
     assert(check.one.session_len > 0);

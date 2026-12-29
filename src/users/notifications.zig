@@ -43,15 +43,18 @@ pub const Error = users.Error || account.Error || query.Error || kinds.Error || 
     QueryRefused,
 };
 
-/// How many contracts lists the person's watches read whose last read was given up for
-/// too many pages (src/esi/contracts_store.zig): their own characters', and each
-/// corporation's once, through the keys.
+/// How many contracts and projects lists the person's watches read whose last read was
+/// given up for too many pages (src/esi/contracts_store.zig, src/esi/projects_store.zig):
+/// their own characters' contracts, and each corporation's once, through the keys.
 const stopped_lists_sql = std.fmt.comptimePrint("((SELECT count(*) FROM characters c JOIN alert_watches w ON w.character_id = c.character_id AND w.kind = {[own]d} " ++
     "JOIN contract_lists l ON NOT l.corporation AND l.owner_id = c.character_id WHERE c.user_id = u.id AND l.failure = {[too_many]d}) + " ++
     "(SELECT count(DISTINCT l.owner_id) FROM characters c JOIN alert_watches w ON w.character_id = c.character_id AND w.kind = {[corp]d} " ++
-    "JOIN contract_lists l ON l.corporation AND l.owner_id = c.corporation_id WHERE c.user_id = u.id AND l.failure = {[too_many]d}))::int8", .{
+    "JOIN contract_lists l ON l.corporation AND l.owner_id = c.corporation_id WHERE c.user_id = u.id AND l.failure = {[too_many]d}) + " ++
+    "(SELECT count(DISTINCT l.corporation_id) FROM characters c JOIN alert_watches w ON w.character_id = c.character_id AND w.kind = {[projects]d} " ++
+    "JOIN project_lists l ON l.corporation_id = c.corporation_id WHERE c.user_id = u.id AND l.failure = {[too_many]d}))::int8", .{
     .own = kinds.contracts_own,
     .corp = kinds.contracts_corp,
+    .projects = kinds.projects_corp,
     .too_many = @backingInt(contracts_store.Failure.too_many),
 });
 
@@ -389,7 +392,7 @@ test "notifications: rows decode with named errors" {
     try testing.expectError(error.ValueInvalid, job.takeRow(&bad_character));
     var bad_row = testRow(&buffer, &.{ &int(i16, 4), null, &int(i64, 9), null, null, null, null, null, null, null, null });
     try testing.expectError(error.ValueInvalid, job.takeRow(&bad_row));
-    var other = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 32), &int(i64, 2), &int(i64, 0), null, &int(i16, 0), &int(i16, 0), &int(i64, 0), null });
+    var other = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 64), &int(i64, 2), &int(i64, 0), null, &int(i16, 0), &int(i16, 0), &int(i64, 0), null });
     var fresh: Job = undefined;
     fresh.init(5, .read, 0, 0, 0, 0);
     try testing.expectError(error.KindUnknown, fresh.takeRow(&other));
