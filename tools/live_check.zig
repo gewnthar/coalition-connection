@@ -387,8 +387,28 @@ const Check = struct {
     }
 
     /// Signs `character` in through /login and the callback, as a browser would; with a
-    /// session, the character joins that person.
+    /// session, the character joins that person. The server takes connections before its
+    /// Postgres driver is attached, and answers a callback 503 until then: a browser would
+    /// try again, so the check does too, from /login, for at most `login_tries`.
     fn login(check: *Check, person: *Person, character: u32) !void {
+        assert(character > 0);
+        assert(person.session_len <= person.session.len);
+        var tries: u32 = 0;
+        while (tries < login_tries) : (tries += 1) {
+            check.loginOnce(person, character) catch |err| switch (err) {
+                error.LoginUnavailable => {
+                    sleepSeconds(1);
+                    continue;
+                },
+                else => return err,
+            };
+            assert(person.session_len > 0);
+            return;
+        }
+        return error.LoginRefused;
+    }
+
+    fn loginOnce(check: *Check, person: *Person, character: u32) !void {
         assert(character > 0);
         assert(person.session_len <= person.session.len);
         var cookies: [192]u8 = undefined;
@@ -411,6 +431,7 @@ const Check = struct {
         const callback = try std.fmt.bufPrint(&target, "/sso/callback?code=c{d}&state={s}", .{ character, state });
         const both = if (session.len > 0) try std.fmt.bufPrint(&jar, "__Host-login={s}; {s}", .{ wait, session }) else try std.fmt.bufPrint(&jar, "__Host-login={s}", .{wait});
         const back = try check.app("GET", callback, both, "");
+        if (back.status == 503) return error.LoginUnavailable;
         if (back.status != 302) {
             std.debug.print("live-check: the callback answered {d}: {s}\n", .{ back.status, back.body[0..@min(back.body.len, 400)] });
             return error.LoginRefused;
@@ -797,6 +818,9 @@ fn expectTold(check: *Check, expected_one: []const []const u8, expected_two: []c
 
 /// A sweep's round, and the batch of Discord posts it gathers.
 const settle_s: u32 = 75;
+
+/// A login answered 503 is tried again once a second, this many times at most.
+const login_tries: u32 = 60;
 
 /// Whether a step waits a round more to see nothing else is told. Only the last step that
 /// tells needs to: each step's check takes exactly the alerts told since the last, so
