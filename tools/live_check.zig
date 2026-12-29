@@ -451,13 +451,21 @@ const Check = struct {
         var to_child: [2]i32 = undefined;
         var from_child: [2]i32 = undefined;
         if (linux.errno(linux.pipe2(&to_child, .{ .CLOEXEC = true })) != .SUCCESS) return error.PipeFailed;
-        if (linux.errno(linux.pipe2(&from_child, .{ .CLOEXEC = true })) != .SUCCESS) return error.PipeFailed;
+        if (linux.errno(linux.pipe2(&from_child, .{ .CLOEXEC = true })) != .SUCCESS) {
+            closeBoth(to_child);
+            return error.PipeFailed;
+        }
         const pid = linux.fork();
-        if (linux.errno(pid) != .SUCCESS) return error.ForkFailed;
+        if (linux.errno(pid) != .SUCCESS) {
+            closeBoth(to_child);
+            closeBoth(from_child);
+            return error.ForkFailed;
+        }
         if (pid == 0) check.execPsql(to_child[0], from_child[1]);
         _ = linux.close(to_child[0]);
         _ = linux.close(from_child[1]);
-        writeAll(to_child[1], text) catch {};
+        // A psql that stopped early closes its input: the wait below reports it.
+        const written = if (writeAll(to_child[1], text)) true else |_| false;
         _ = linux.close(to_child[1]);
         var len: usize = 0;
         var calls: u32 = 0;
@@ -475,7 +483,17 @@ const Check = struct {
             std.debug.print("live-check: psql failed on: {s}\n", .{text});
             return error.SqlFailed;
         }
+        if (!written) return error.SqlWriteFailed;
+        // A full buffer may have cut the answer short: never judge on part of it.
+        if (len == check.sql_out.len) return error.SqlAnswerTooLong;
         return std.mem.trimEnd(u8, check.sql_out[0..len], "\n");
+    }
+
+    fn closeBoth(fds: [2]i32) void {
+        assert(fds[0] >= 0);
+        assert(fds[1] >= 0);
+        _ = linux.close(fds[0]);
+        _ = linux.close(fds[1]);
     }
 
     fn execPsql(check: *Check, stdin: i32, stdout: i32) noreturn {

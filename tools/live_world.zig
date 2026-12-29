@@ -200,8 +200,10 @@ fn bearer(request: *const Request) ?u32 {
     decoder.decode(decoded[0..len], encoded) catch return null;
     const sub = "\"sub\":\"CHARACTER:EVE:";
     const at = std.mem.find(u8, decoded[0..len], sub) orelse return null;
-    const digits = decoded[at + sub.len ..][0..10];
-    assert(digits.len == 10);
+    const start = at + sub.len;
+    if (len - start < 10) return null;
+    const digits = decoded[start..][0..10];
+    assert(start + digits.len <= len);
     return std.fmt.parseInt(u32, digits, 10) catch null;
 }
 
@@ -637,7 +639,7 @@ fn controlLine(world: *World, line: []const u8) !void {
     const id = try std.fmt.parseInt(u64, words.next() orelse return error.Malformed, 10);
     const value = try std.fmt.parseInt(u64, words.next() orelse return error.Malformed, 10);
     if (std.mem.eql(u8, verb, "pages")) {
-        world.pages[World.corpIndex(id) orelse return error.Malformed] = @intCast(value);
+        world.pages[World.corpIndex(id) orelse return error.Malformed] = std.math.cast(@TypeOf(world.pages[0]), value) orelse return error.Malformed;
         return;
     }
     const c = world.character(id) orelse return error.Malformed;
@@ -648,7 +650,7 @@ fn controlLine(world: *World, line: []const u8) !void {
         c.colony_update = world.now();
     } else if (std.mem.eql(u8, verb, "corp")) {
         c.left = c.corp;
-        c.corp = @intCast(value);
+        c.corp = std.math.cast(@TypeOf(c.corp), value) orelse return error.Malformed;
     } else return error.Malformed;
     assert(c.id == id);
 }

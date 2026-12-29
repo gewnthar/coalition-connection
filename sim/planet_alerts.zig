@@ -266,9 +266,11 @@ const Reads = struct {
     fn startWaiting(r: *Reads) void {
         const count = r.waiting_len;
         assert(count <= sweep_mod.claim_max);
-        const waiting = r.waiting;
+        // Compacted in place: the write index never passes the read index.
         r.waiting_len = 0;
-        for (waiting[0..count]) |next| {
+        for (0..count) |read_at| {
+            const next = r.waiting[read_at];
+            assert(r.waiting_len <= read_at);
             var free: ?usize = null;
             for (r.pending, 0..) |slot, at| {
                 if (slot == null and free == null) free = at;
