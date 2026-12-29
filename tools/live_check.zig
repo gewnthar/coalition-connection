@@ -513,14 +513,12 @@ const Check = struct {
         assert(check.one.session_len > 0);
         const page_body = (try check.page(&check.one, "GET", "/notifications", "")).body;
         const page_at = std.mem.find(u8, page_body, "@everyone see") orelse return error.TrickyMissing;
-        std.debug.print("live-check: the page shows {s}\n", .{page_body[page_at..@min(page_body.len, page_at + 120)]});
         if (std.mem.find(u8, page_body, "<b>now") != null) return error.TrickyHtml;
         const posts = (try check.standIn("GET", "/_control/discord", "")).body;
         const post_at = std.mem.find(u8, posts, "everyone see") orelse return error.TrickyMissing;
         const line_start = if (std.mem.findScalarLast(u8, posts[0..post_at], '\n')) |at| at + 1 else 0;
         const line_end = std.mem.findScalarPos(u8, posts, post_at, '\n') orelse posts.len;
         const line = posts[line_start..line_end];
-        std.debug.print("live-check: Discord got {s}\n", .{posts[post_at -| 4..@min(posts.len, post_at + 120)]});
         if (std.mem.find(u8, line, "\"allowed_mentions\":{\"parse\":[]}") == null) return error.TrickyMention;
         if (std.mem.find(u8, line, "\"flags\":4") == null) return error.TrickyLink;
     }
