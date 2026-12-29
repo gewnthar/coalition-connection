@@ -164,8 +164,9 @@ const pinned = struct {
     /// The scope-grant workload (sim/grants.zig); moved when Inventory added two scopes,
     /// and when Planets added one.
     const grants: Pin = .{ .trace = 0xa100711852de5a51, .counts = 0xc2bfe8ed7039874f };
-    /// The alerts sweep workload (sim/alerts.zig).
-    const alerts: Pin = .{ .trace = 0xbb16e76a2619fb8b, .counts = 0xe8c82d4bb2516dd1 };
+    /// The alerts sweep workload (sim/alerts.zig); moved when a job for a character whose
+    /// read runs waited for it, as the real read jobs keep it.
+    const alerts: Pin = .{ .trace = 0xe047996d33d3446a, .counts = 0x5fc2ee1917bbff8d };
     /// Added with the planet extractor alerts' workload.
     const planet_alerts: Pin = .{ .trace = 0xd5052b2defbfdd9e, .counts = 0x7ba5b4100df144b4 };
     const contract_alerts: Pin = .{ .trace = 0x90318aed73ce6fb0, .counts = 0xa1ba64d2fd5ad857 };
