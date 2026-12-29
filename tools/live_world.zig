@@ -158,7 +158,7 @@ fn civil(seconds: u64) Civil {
         .month = @intCast(month),
         .day = @intCast(day),
         .hour = @intCast(rest / 3600),
-        .minute = @intCast(rest % 3600 / 60),
+        .minute = @intCast((rest % 3600) / 60),
         .second = @intCast(rest % 60),
         .weekday = @intCast((days + 4) % 7),
     };

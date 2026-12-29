@@ -106,6 +106,7 @@ zig build live-check --release=safe
 zig-out/bin/coalition-connection migrate "$work/config.zon" "$work/owner-password"
 
 pids=""
+# shellcheck disable=SC2329 # Called by the EXIT trap.
 stop() {
     for pid in $pids; do kill -TERM "$pid" 2> /dev/null || true; done
 }
