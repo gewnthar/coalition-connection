@@ -512,7 +512,7 @@ const Check = struct {
     fn trickyPlain(check: *Check) !void {
         assert(check.one.session_len > 0);
         const page_body = (try check.page(&check.one, "GET", "/notifications", "")).body;
-        const page_at = std.mem.find(u8, page_body, "@everyone see") orelse return error.TrickyMissing;
+        if (std.mem.find(u8, page_body, "@everyone see") == null) return error.TrickyMissing;
         if (std.mem.find(u8, page_body, "<b>now") != null) return error.TrickyHtml;
         const posts = (try check.standIn("GET", "/_control/discord", "")).body;
         const post_at = std.mem.find(u8, posts, "everyone see") orelse return error.TrickyMissing;
