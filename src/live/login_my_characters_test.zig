@@ -33,7 +33,7 @@ test "login: My characters lists the person's characters grouped by label, and s
     const page = body(&f);
     try testing.expect(std.mem.find(u8, page, "<a href=\"/my-characters/90000001\">Ann Bee</a>") != null);
     // Names are escaped, and the labelled group comes before "No label".
-    const alts = std.mem.find(u8, page, "<th colspan=\"10\">Alts</th>").?;
+    const alts = std.mem.find(u8, page, "<th colspan=\"11\">Alts</th>").?;
     const cid = std.mem.find(u8, page, "Cid &lt;Dee&gt;").?;
     const none = std.mem.find(u8, page, "No label").?;
     try testing.expect(alts < cid and cid < none);
@@ -42,8 +42,8 @@ test "login: My characters lists the person's characters grouped by label, and s
     try testing.expect(std.mem.find(u8, page, "Times are in UTC") != null);
     try testing.expect(std.mem.find(u8, page, "http-equiv=\"refresh\"") == null);
     try testing.expect(std.mem.find(u8, page, "Characters: 2. Skill points: 0. Wallets: 0.00 ISK.") != null);
-    // Ticked, with no token: every part needs a grant.
-    f.world.users.userRow(user).?.features = 1 << 1;
+    // Ticked, with no token: every part needs a grant, the industry jobs too.
+    f.world.users.userRow(user).?.features = (1 << 1) | (1 << 7);
     try testing.expectEqual(http_response.Status.ok, try f.ask(1, get("/my-characters")));
     try testing.expect(std.mem.find(u8, body(&f), "not ticked") == null);
     try testing.expect(std.mem.find(u8, body(&f), "needs a grant") != null);

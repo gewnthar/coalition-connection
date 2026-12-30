@@ -53,6 +53,9 @@ pub const Part = enum(u8) {
     wallet,
     /// Last time in game: read once a day by the sweep, never for the pilot's own page.
     online,
+    /// Industry jobs: the list as one answer, read for the pilot's own page and by the
+    /// industry job alerts' sweep (src/esi/industry_jobs.zig).
+    industry_jobs,
     /// A character's own contracts, every page as one read (src/esi/contracts_walk.zig):
     /// read by the contract alerts' sweep alone. Its route's esi_reads row vouches for the
     /// whole read.
@@ -86,6 +89,7 @@ pub const Part = enum(u8) {
             .corp_projects => .corporation_projects,
             .planets => .planets,
             .inventory => .assets,
+            .industry_jobs => .industry_jobs,
         };
     }
 
@@ -98,6 +102,7 @@ pub const Part = enum(u8) {
             .planets => 4,
             .contracts, .corp_contracts => 5,
             .corp_projects => 6,
+            .industry_jobs => 7,
         };
         assert(result >= 1);
         assert((result == 1) == (@backingInt(part) < 5));
@@ -119,6 +124,7 @@ pub const Part = enum(u8) {
             .corp_projects => comptime scopes.bitOf("esi-corporations.read_projects.v1").?,
             .inventory => comptime scopes.bitOf("esi-assets.read_assets.v1").? | scopes.bitOf("esi-characters.read_blueprints.v1").? |
                 scopes.bitOf("esi-universe.read_structures.v1").?,
+            .industry_jobs => comptime scopes.bitOf("esi-industry.read_character_jobs.v1").?,
         };
     }
 
@@ -126,7 +132,8 @@ pub const Part = enum(u8) {
     pub fn gap(part: Part) i64 {
         const result: i64 = switch (part) {
             .location, .ship => constants.character_read_fast_gap_s,
-            .skills, .skillqueue, .wallet => constants.character_read_slow_gap_s,
+            // ESI keeps the jobs for 5 minutes, as it does skills.
+            .skills, .skillqueue, .wallet, .industry_jobs => constants.character_read_slow_gap_s,
             .online => constants.character_online_gap_s,
             .inventory => constants.inventory_read_gap_s,
             .planets => constants.planets_read_gap_s,

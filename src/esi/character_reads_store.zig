@@ -35,6 +35,7 @@ const contracts_store = @import("contracts_store.zig");
 const contracts_walk = @import("contracts_walk.zig");
 const projects_store = @import("projects_store.zig");
 const projects_walk = @import("projects_walk.zig");
+const industry_jobs_store = @import("industry_jobs_store.zig");
 
 const slots_max = reads.running_max;
 
@@ -75,6 +76,7 @@ const Exchange = struct {
     colony_texts: planets_store.Texts = .{},
     contract_texts: contracts_store.Texts = .{},
     project_texts: projects_store.Texts = .{},
+    job_texts: industry_jobs_store.Texts = .{},
 };
 
 /// Generic over `Storage`: the driver, or a test's stand-in with its `stopping` and
@@ -180,6 +182,7 @@ fn startQuery(exchange: *Exchange, writer: *wire.Writer) Error!query.Query {
         .ship => |s| return query.startExtended(writer, store.StoreShip, &store.shipParameters(s.meta.character_id, s.meta.user_id, s.meta.etag, s.meta.expires, s.ship)),
         .wallet => |w| return query.startExtended(writer, store.StoreWallet, &store.walletParameters(w.meta.character_id, w.meta.user_id, w.meta.etag, w.meta.expires, w.cents)),
         .online => |o| return query.startExtended(writer, store.StoreOnline, &store.onlineParameters(o.meta.character_id, o.meta.user_id, o.meta.etag, o.meta.expires, o.seen)),
+        .jobs => |j| return query.startExtended(writer, industry_jobs_store.StoreJobs, &industry_jobs_store.jobsParameters(j.meta.character_id, j.meta.user_id, j.meta.etag, j.meta.expires, j.list, &exchange.job_texts)),
         .unchanged => |u| return query.startExtended(writer, store.Unchanged, &store.unchangedParameters(u.character_id, u.part, u.expires)),
         .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.character_id, r.user_id, r.part)),
         .inventory => |step| return startInventory(exchange, step, writer),

@@ -951,13 +951,10 @@ fn apply(w: *World, job: reads.Job) u32 {
         },
         .inventory => |inventory_step| return applyInventory(w, inventory_step),
         .planets => |planets_step| return applyPlanets(w, planets_step),
-        // No contracts part is ever due here: a job that asks to store one is a fault.
-        .contracts => {
-            w.fail("a contracts store with no contracts part due", .{});
-            return 0;
-        },
-        .projects => {
-            w.fail("a projects store with no projects part due", .{});
+        // No contracts, projects or industry jobs part is ever due here (nobody ticks their
+        // features): a job that asks to store one is a fault.
+        .contracts, .projects, .jobs => {
+            w.fail("a {s} store with no such part due", .{@tagName(std.meta.activeTag(job))});
             return 0;
         },
     }

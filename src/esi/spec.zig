@@ -15,6 +15,7 @@ const industry = @import("industry.zig");
 const planets = @import("planets.zig");
 const contracts = @import("contracts.zig");
 const projects = @import("projects.zig");
+const industry_jobs = @import("industry_jobs.zig");
 
 const Route = route.Route;
 
@@ -51,6 +52,7 @@ pub const entries = [_]Entry{
     .{ .route = .corporation_contracts, .scope = "esi-contracts.read_corporation_contracts.v1", .fields = &contracts.spec_fields },
     .{ .route = .corporation_projects, .scope = projects_scope, .fields = &projects.listing_spec_fields },
     .{ .route = .corporation_project, .scope = projects_scope, .fields = &projects.detail_spec_fields },
+    .{ .route = .industry_jobs, .scope = "esi-industry.read_character_jobs.v1", .fields = &industry_jobs.spec_fields },
 };
 
 const planets_scope = "esi-planets.manage_planets.v1";
@@ -58,9 +60,7 @@ const projects_scope = "esi-corporations.read_projects.v1";
 
 /// Routes the app means to read next: their whole spec text is printed. A path ending in
 /// "/" names every route below it too.
-pub const coming = [_][]const u8{
-    "/characters/{character_id}/industry/jobs",
-};
+pub const coming = [_][]const u8{};
 
 comptime {
     @setEvalBranchQuota(10_000);
@@ -126,6 +126,7 @@ test "spec: each route's path is the spec's, its IDs named" {
     try testing.expectEqualStrings("/characters/{character_id}/planets", pathOf(&entries[@backingInt(Route.planets)], &buffer));
     try testing.expectEqualStrings("/corporations/{corporation_id}/projects", pathOf(&entries[@backingInt(Route.corporation_projects)], &buffer));
     try testing.expectEqualStrings("/corporations/{corporation_id}/projects/{project_id}", pathOf(&entries[@backingInt(Route.corporation_project)], &buffer));
+    try testing.expectEqualStrings("/characters/{character_id}/industry/jobs", pathOf(&entries[@backingInt(Route.industry_jobs)], &buffer));
     try testing.expectEqualStrings("post", methodOf(&entries[@backingInt(Route.names)]));
     try testing.expectEqualStrings("get", methodOf(&entries[@backingInt(Route.wallet)]));
 }

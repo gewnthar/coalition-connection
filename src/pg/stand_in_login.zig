@@ -504,7 +504,7 @@ fn featuresAudit(store: *Users, user: i64, action: []const u8, count: u32) void 
 /// The column types of the My characters statements (src/users/my_characters.zig, whose
 /// tests check these against them), one letter each: b bool, 2 int2, 8 int8, t text. The
 /// stand-in is built on its own, so it can't import them.
-pub const my_list_types = "8tt8t8t88t2888t8tb8tt88bt" ++ "88b" ++ "88b" ++ "88b" ++ "88b" ++ "88b";
+pub const my_list_types = "8tt8t8t88t2888t8tb8tt88bt" ++ "88b" ++ "88b" ++ "88b" ++ "88b" ++ "88b" ++ "888b" ++ "88b";
 pub const my_detail_types = "28t22888";
 /// The column types of the inventory page's statements (src/users/inventory.zig, whose
 /// tests check these against them).
@@ -528,6 +528,8 @@ pub const setup_types = "tbb8t88";
 pub const inactive_types = "tt8b888888b";
 /// The feature whose tick lets every part be read (src/esi/character_store.zig).
 pub const my_feature_id: u6 = 1;
+/// The feature whose tick lets industry jobs be read (src/esi/industry_jobs_store.zig).
+pub const industry_feature_id: u6 = 7;
 
 /// A RowDescription for `types`, each column named "c", in binary format.
 fn describe(comptime types: []const u8) []const u8 {
@@ -630,6 +632,18 @@ pub fn listMine(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 
             try out.int(i32, 1);
             try out.bytes(&.{0});
         }
+        // Industry jobs: none running or done, the person's tick, nothing read.
+        for (0..2) |_| {
+            try out.int(i32, 8);
+            try out.int(i64, 0);
+        }
+        try out.int(i32, -1);
+        try out.int(i32, 1);
+        try out.bytes(&.{@intFromBool((user.features & (@as(i64, 1) << industry_feature_id)) != 0)});
+        try out.int(i32, -1);
+        try out.int(i32, -1);
+        try out.int(i32, 1);
+        try out.bytes(&.{0});
         out.finish();
     }
     return null;

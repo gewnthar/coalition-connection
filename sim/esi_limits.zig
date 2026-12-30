@@ -207,6 +207,8 @@ fn groupOf(r: route.Route) ?u32 {
         .structure => 3,
         // The projects' list and details share a group of their own, as ESI's spec says.
         .corporation_projects, .corporation_project => 4,
+        // Industry jobs have a group of their own too.
+        .industry_jobs => 5,
         else => 2,
     };
 }

@@ -96,6 +96,9 @@ pub const Route = enum(u8) {
     /// GET /corporations/{corporation_id}/projects/{project_id}: one project's details,
     /// its end among them (esi-corporations.read_projects.v1).
     corporation_project,
+    /// GET /characters/{character_id}/industry/jobs: the character's running jobs and those
+    /// done but not delivered (esi-industry.read_character_jobs.v1). Not paged.
+    industry_jobs,
 
     pub fn info(route: Route) Info {
         return switch (route) {
@@ -120,6 +123,7 @@ pub const Route = enum(u8) {
             .corporation_contracts => .{ .method = .get, .before = "/corporations/", .after = "/contracts", .subject = .corporation, .token = true, .paged = true, .body = false },
             .corporation_projects => .{ .method = .get, .before = "/corporations/", .after = "/projects", .subject = .corporation, .token = true, .paged = false, .body = false, .cursor = true },
             .corporation_project => .{ .method = .get, .before = "/corporations/", .after = "/projects/", .subject = .project, .token = true, .paged = false, .body = false },
+            .industry_jobs => character("/industry/jobs", false),
         };
     }
 };

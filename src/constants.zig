@@ -149,8 +149,8 @@ pub const login_links_max: u32 = 16;
 
 /// The login routes' copy of one link job: the checked character, its row, the user's
 /// main's name, the sealed refresh token it stores, and the query's state. Reason: they
-/// come to under 1216 bytes; src/live/login.zig checks it at compile time.
-pub const login_link_size_max: u32 = 1216;
+/// come to under 1280 bytes; src/live/login.zig checks it at compile time.
+pub const login_link_size_max: u32 = 1280;
 
 /// Character lists the login routes hold at once (src/live/login.zig): one per characters
 /// page being read from Postgres or written out, and, once the config names first admins,
@@ -279,11 +279,10 @@ pub const login_contacts_max: u32 = 8;
 pub const login_contact_size_max: u32 = 10 * 1024;
 
 /// The characters page, written once per answer into one buffer the login routes hold,
-/// which the other pages share. Reason: the longest is the groups page (src/live/groups_page.zig):
-/// its fixed parts, 64 requests and 64 joinable groups, each with a name, a main and a note
-/// or description escaped at their longest, and the pilot's 256 groups and requests come
-/// to under 512 KiB; src/live/login.zig checks it at compile time.
-pub const login_characters_page_size_max: u32 = 512 * 1024;
+/// which the other pages share. Reason: the longest is the characters page
+/// (src/live/login_characters.zig): its 64 rows, each with a form to grant every feature,
+/// come to under 576 KiB; src/live/login.zig checks it at compile time.
+pub const login_characters_page_size_max: u32 = 576 * 1024;
 
 /// The login routes' state for one waiting request, one per connection table entry.
 /// Reason: two tokens, a key, a code of `sso_code_size_max`, two session IDs, a session's
@@ -882,6 +881,21 @@ pub const projects_details_max: u32 = 20;
 /// Days a project is kept after it ended; an active one stays while its list does, as ESI
 /// lists it again only when it changes. Reason: as contracts.
 pub const projects_kept_days: u32 = 40;
+
+/// Industry jobs kept for one character, stored whole in one statement. Reason: EVE lets a
+/// character run at most 11 jobs of each of its three kinds (manufacturing, science and
+/// reactions) at once, 33 in all; 64 leave room for finished ones that wait to be
+/// delivered, and more is refused by name.
+pub const industry_jobs_max: u32 = 64;
+
+/// Seconds between two industry job alerts for one character, at the least. Reason: a row
+/// of short jobs ending one after another sends one alert, not one each.
+pub const industry_alert_gap_s: u32 = 1_800;
+
+/// Seconds between two of the sweep's reads of a watched character's jobs, at most.
+/// Reason: twice an hour finds new jobs, and the reads stay far inside ESI's 600 requests
+/// in 15 minutes.
+pub const industry_read_gap_max_s: u32 = 1_800;
 
 /// Rows one inventory page shows (src/live/inventory_page.zig). Reason: 500 rows of names
 /// at their longest fit the page's buffer and the job's copy; the page links to the next.

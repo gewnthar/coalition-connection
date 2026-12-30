@@ -3,7 +3,9 @@
 //!
 //!   `/my-characters` has one row per character, grouped by account label (those with
 //!   none last, under "No label"): name, corporation, alliance, skill points, the skill in
-//!   training and when it ends, when the queue ends, place, ship and wallet, then totals of
+//!   training and when it ends, when the queue ends, place, ship, wallet and industry jobs
+//!   (how many run, how many are done and wait to be delivered, and when the next one is
+//!   done), then totals of
 //!   characters, skill points and ISK. Every column heading is a link that sorts by it
 //!   (`?sort=<column>`, again for Z to A with `&order=desc`); missing values sort last
 //!   either way. `/my-characters/<id>` has that character's skills by name with their
@@ -40,9 +42,9 @@ pub const path = "/my-characters";
 pub const reload_s: u32 = 5;
 
 /// What a column sorts by; the first is the default.
-pub const Sort = enum(u8) { name, corporation, alliance, sp, training, ends, queue, place, ship, wallet };
+pub const Sort = enum(u8) { name, corporation, alliance, sp, training, ends, queue, place, ship, wallet, industry };
 
-const headings = [_][]const u8{ "Name", "Corporation", "Alliance", "Skill points", "Training", "Ends", "Queue ends", "Place", "Ship", "Wallet" };
+const headings = [_][]const u8{ "Name", "Corporation", "Alliance", "Skill points", "Training", "Ends", "Queue ends", "Place", "Ship", "Wallet", "Industry jobs" };
 
 comptime {
     assert(headings.len == std.enums.values(Sort).len);
@@ -75,7 +77,19 @@ pub const Status = union(enum) {
 pub fn status(mine: *const Mine, part: Part, ticked: bool, held: bool, now: i64) Status {
     assert(mine.id > 0);
     assert(@backingInt(part) < mine.stored.len);
-    const stored = mine.stored[@backingInt(part)];
+    return statusOf(mine, part, mine.stored[@backingInt(part)], ticked, held, now);
+}
+
+/// The industry jobs' status for a character, as `status` for a part of My characters.
+pub fn industryStatus(mine: *const Mine, held: bool, now: i64) Status {
+    assert(mine.id > 0);
+    assert(@as(u32, mine.industry.running) + mine.industry.done <= @import("../constants.zig").industry_jobs_max);
+    return statusOf(mine, .industry_jobs, mine.industry.stored, mine.industry.ticked, held, now);
+}
+
+fn statusOf(mine: *const Mine, part: Part, stored: parts.Stored, ticked: bool, held: bool, now: i64) Status {
+    assert(mine.id > 0);
+    assert(stored.read_at == null or stored.read_at.? >= 0);
     if (!ticked) return .not_ticked;
     const granted = mine.scopes orelse return .needs_grant;
     if (!parts.wanted(part, true, granted & scopes.known)) return .needs_grant;
@@ -91,7 +105,7 @@ pub fn anyDue(mine: *const Mine, ticked: bool, now: i64) bool {
     for (parts.mine) |part| {
         if (parts.wanted(part, ticked, granted) and parts.due(part, mine.stored[@backingInt(part)], now)) return true;
     }
-    return false;
+    return parts.wanted(.industry_jobs, mine.industry.ticked, granted) and parts.due(.industry_jobs, mine.industry.stored, now);
 }
 
 /// The sort and order a query names; anything else is the default.
@@ -143,9 +157,9 @@ const heading_links: [2][headings.len]html.Markup = links: {
     break :links links;
 };
 const table_head_end = html.markup("</tr></thead>\n<tbody>\n");
-const group_start = html.markup("<tr><th colspan=\"10\">");
+const group_start = html.markup("<tr><th colspan=\"11\">");
 const group_end = html.markup("</th></tr>\n");
-const group_none = html.markup("<tr><th colspan=\"10\">No label</th></tr>\n");
+const group_none = html.markup("<tr><th colspan=\"11\">No label</th></tr>\n");
 const row_start = html.markup("<tr><td>");
 const row_name_end = html.markup("</a></td>");
 const cell_start = html.markup("<td>");
@@ -274,6 +288,7 @@ fn numberKey(mine: *const Mine, sort: Sort) ?i64 {
         .ends => mine.training_ends,
         .queue => mine.queue_ends,
         .wallet => mine.wallet_cents,
+        .industry => mine.industry.next,
         else => unreachable,
     };
 }
@@ -282,7 +297,7 @@ fn numberKey(mine: *const Mine, sort: Sort) ?i64 {
 fn columnOrder(order: *const Order, a: *const Mine, b: *const Mine) std.math.Order {
     assert(order.job.count <= rows_max);
     assert(a.id != b.id or a == b);
-    const numeric = order.sort == .sp or order.sort == .ends or order.sort == .queue or order.sort == .wallet;
+    const numeric = order.sort == .sp or order.sort == .ends or order.sort == .queue or order.sort == .wallet or order.sort == .industry;
     if (numeric) {
         const left = numberKey(a, order.sort);
         const right = numberKey(b, order.sort);
@@ -452,6 +467,7 @@ fn writeRow(writer: *html.Writer, job: *const Job, mine: *const Mine, view: *con
     try writePartCell(writer, status(mine, .location, job.ticked, held, view.now), writePlace, .{mine});
     try writePartCell(writer, status(mine, .ship, job.ticked, held, view.now), writeShip, .{mine});
     try writePartCell(writer, status(mine, .wallet, job.ticked, held, view.now), writeWallet, .{mine});
+    try writePartCell(writer, industryStatus(mine, held, view.now), writeIndustry, .{ mine, zone });
     try writer.raw(row_end);
 }
 
@@ -498,6 +514,22 @@ fn writeShip(writer: *html.Writer, mine: *const Mine) html.render.Error!void {
     if (mine.ship_name_len == 0) return;
     try writer.text(": ");
     try writer.text(mine.shipNameSlice());
+}
+
+/// "2 running, 1 done, next at <time>", leaving out what is none; "no jobs" for none at all.
+fn writeIndustry(writer: *html.Writer, mine: *const Mine, zone: ?*const tz.Zone) html.render.Error!void {
+    const industry = &mine.industry;
+    assert((industry.next == null) == (industry.running == 0));
+    assert(writer.context == .text);
+    if (industry.running == 0 and industry.done == 0) return writer.text("no jobs");
+    var text: [64]u8 = undefined;
+    if (industry.running > 0) try writer.text(std.fmt.bufPrint(&text, "{d} running", .{industry.running}) catch unreachable);
+    if (industry.running > 0 and industry.done > 0) try writer.text(", ");
+    if (industry.done > 0) try writer.text(std.fmt.bufPrint(&text, "{d} done", .{industry.done}) catch unreachable);
+    const next = industry.next orelse return;
+    var time: [32]u8 = undefined;
+    try writer.text(", next at ");
+    try writer.text(timeText(&time, zone, next));
 }
 
 fn writeWallet(writer: *html.Writer, mine: *const Mine) html.render.Error!void {
@@ -808,4 +840,47 @@ test "my characters page: a structure shows the name a character of the person w
     writer = .init(&place.buffer);
     try writePlace(&writer, mine);
     try testing.expectEqualStrings("Fort &lt;1&gt;", writer.written());
+}
+
+test "my characters page: industry jobs say how many run and are done, the next end, or why they are missing" {
+    const place = struct {
+        var mine: Mine = undefined;
+        var buffer: [256]u8 = undefined;
+    };
+    const mine = &place.mine;
+    const now: i64 = 1_800_000_000;
+    testMine(mine, 1, "Ann", now - 600);
+    try testing.expectEqual(Status.not_ticked, industryStatus(mine, false, now));
+    mine.industry.ticked = true;
+    // The token holds My characters' scopes only: Industry jobs need a grant.
+    try testing.expectEqual(Status.needs_grant, industryStatus(mine, false, now));
+    mine.scopes = mine.scopes.? | Part.industry_jobs.scope();
+    try testing.expectEqual(Status.not_answering, industryStatus(mine, false, now));
+    try testing.expectEqual(Status.not_read_yet, industryStatus(mine, true, now));
+    // Due, as never read: the page asks for a read though every other part is fresh.
+    testMine(mine, 1, "Ann", now - 30);
+    mine.scopes = mine.scopes.? | Part.industry_jobs.scope();
+    mine.industry.ticked = true;
+    try testing.expect(anyDue(mine, true, now));
+    mine.industry.stored = .{ .read_at = now - 30, .expires_at = now + 270 };
+    try testing.expect(!anyDue(mine, true, now));
+    try testing.expectEqual(Status{ .age = 30 }, industryStatus(mine, false, now));
+    mine.industry.stored.refused = true;
+    try testing.expectEqual(Status.refused, industryStatus(mine, false, now));
+    var writer: html.Writer = .init(&place.buffer);
+    try writeIndustry(&writer, mine, null);
+    try testing.expectEqualStrings("no jobs", writer.written());
+    mine.industry.done = 1;
+    writer = .init(&place.buffer);
+    try writeIndustry(&writer, mine, null);
+    try testing.expectEqualStrings("1 done", writer.written());
+    mine.industry.running = 2;
+    mine.industry.next = 1_800_003_600;
+    writer = .init(&place.buffer);
+    try writeIndustry(&writer, mine, null);
+    try testing.expectEqualStrings("2 running, 1 done, next at 2027-01-15 09:00", writer.written());
+    mine.industry.done = 0;
+    writer = .init(&place.buffer);
+    try writeIndustry(&writer, mine, null);
+    try testing.expectEqualStrings("2 running, next at 2027-01-15 09:00", writer.written());
 }

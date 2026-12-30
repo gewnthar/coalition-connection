@@ -41,6 +41,7 @@ const parts = @import("../esi/character_parts.zig");
 const store = @import("../esi/character_store.zig");
 const structures_store = @import("../esi/structures_store.zig");
 const names = @import("../esi/names.zig");
+const industry_store = @import("../esi/industry_jobs_store.zig");
 
 pub const rows_max = users.characters_per_user_max;
 pub const skills_max = parts.skills_max;
@@ -110,6 +111,7 @@ pub const Mine = struct {
     /// The token's known scopes, or null with no token.
     scopes: ?u64,
     stored: [parts.mine.len]parts.Stored,
+    industry: Industry,
 
     pub fn nameSlice(mine: *const Mine) []const u8 {
         assert(mine.name_len > 0 and mine.name_len <= users.name_size_max);
@@ -122,6 +124,23 @@ pub const Mine = struct {
         return mine.ship_name[0..mine.ship_name_len];
     }
 };
+
+/// A character's industry jobs as My characters shows them, from what the last read kept.
+pub const Industry = struct {
+    /// The person ticked Industry jobs.
+    ticked: bool = false,
+    stored: parts.Stored = .{},
+    /// Jobs running: active, their end not yet passed.
+    running: u16 = 0,
+    /// Jobs done and waiting to be delivered.
+    done: u16 = 0,
+    /// The next end of a running job (Unix seconds), if any.
+    next: ?i64 = null,
+};
+
+/// Columns of a list row after the parts': the jobs running and done, the next end, the
+/// tick of Industry jobs and the jobs' esi_reads row.
+const industry_columns: u16 = 7;
 
 pub const Skill = struct { id: u32, name: EveName, trained: u8, active: u8, points: i64 };
 pub const Queued = struct { id: u32, name: EveName, level: u8, position: u16, starts: ?i64, finishes: ?i64 };
@@ -168,6 +187,10 @@ pub const List = query.Statement(
             columns = columns ++ partColumns(part);
             joins = joins ++ partJoin(part);
         }
+        columns = columns ++ ", " ++ industry_store.card_columns ++
+            std.fmt.comptimePrint(", EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = c.user_id AND f.feature = {d})", .{industry_store.feature_id}) ++
+            partColumns(.industry_jobs);
+        joins = joins ++ partJoin(.industry_jobs);
         break :blk columns ++ joins ++ std.fmt.comptimePrint(" WHERE c.user_id = $1 AND ($2 = 0 OR c.character_id = $2) " ++
             "ORDER BY c.label NULLS LAST, c.name, c.character_id LIMIT {d}", .{rows_max + 1});
     },
@@ -175,13 +198,14 @@ pub const List = query.Statement(
     &listTypes(),
 );
 
-fn listTypes() [head_columns + part_columns * parts.mine.len]query.Type {
-    var types: [head_columns + part_columns * parts.mine.len]query.Type = undefined;
+fn listTypes() [head_columns + part_columns * parts.mine.len + industry_columns]query.Type {
+    var types: [head_columns + part_columns * parts.mine.len + industry_columns]query.Type = undefined;
     types[0..head_columns].* = .{
         .int8, .text, .text, .int8, .text, .int8, .text, .int8, .int8, .text, .int2, .int8, .int8,
         .int8, .text, .int8, .text, .bool, .int8, .text, .text, .int8, .int8, .bool, .text,
     };
     for (0..parts.mine.len) |index| types[head_columns + index * part_columns ..][0..part_columns].* = .{ .int8, .int8, .bool };
+    types[head_columns + part_columns * parts.mine.len ..].* = .{ .int8, .int8, .int8, .bool, .int8, .int8, .bool };
     return types;
 }
 
@@ -205,7 +229,7 @@ pub const Detail = query.Statement(
 );
 
 comptime {
-    assert(List.column_types.len == head_columns + part_columns * parts.mine.len);
+    assert(List.column_types.len == head_columns + part_columns * parts.mine.len + industry_columns);
 }
 
 pub const Phase = enum(u8) { listing, detailing };
@@ -303,6 +327,7 @@ pub const Job = struct {
         const ticked = try boolOf(try row.field());
         const timezone = try account.decodeTimezone(try row.field());
         for (&mine.stored) |*stored| stored.* = try decodeStored(row);
+        try decodeIndustry(&mine.industry, row);
         // The statement reads the tick and the timezone once for every row.
         if (job.count > 0 and (ticked != job.ticked or !std.mem.eql(u8, timezone.slice(), job.timezone.slice())))
             return error.ValueInvalid;
@@ -386,6 +411,28 @@ fn decodeHead(mine: *Mine, row: *query.Row) Error!void {
     const held = try row.field();
     mine.scopes = if (held) |bytes| try users.decodeScopes(bytes) else null;
     assert(row.taken == head_columns - 2);
+}
+
+fn decodeIndustry(industry: *Industry, row: *query.Row) Error!void {
+    assert(row.taken == head_columns + part_columns * parts.mine.len);
+    assert(row.columns == row.taken + industry_columns);
+    industry.running = try countOf(try row.field());
+    industry.done = try countOf(try row.field());
+    industry.next = try optionalInt(try row.field());
+    industry.ticked = try boolOf(try row.field());
+    industry.stored = try decodeStored(row);
+    // No more jobs than one read keeps.
+    if (@as(u32, industry.running) + industry.done > industry_store.jobs_max) return error.ValueInvalid;
+    if ((industry.next == null) != (industry.running == 0)) return error.ValueInvalid;
+}
+
+/// A count of jobs, at most what one read keeps.
+fn countOf(field: ?[]const u8) Error!u16 {
+    const value = try intOf(i64, field);
+    if (value < 0 or value > industry_store.jobs_max) return error.ValueInvalid;
+    const result: u16 = @intCast(value);
+    assert(result <= industry_store.jobs_max);
+    return result;
 }
 
 fn decodeStored(row: *query.Row) Error!parts.Stored {
@@ -532,6 +579,41 @@ pub fn testListRow(out: *TestRow, id: i64, name: []const u8, wallet: ?i64, read_
         }
         out.boolean(false);
     }
+    // Industry jobs: two running, one done, the next end; ticked, read with the parts.
+    out.int(i64, 2);
+    out.int(i64, 1);
+    out.int(i64, 1_800_003_600);
+    out.boolean(true);
+    if (read_at) |at| {
+        out.int(i64, at);
+        out.int(i64, at + 300);
+    } else {
+        out.null_();
+        out.null_();
+    }
+    out.boolean(false);
+}
+
+test "my characters: a row's industry jobs decode, and counts past one read's are refused" {
+    var job: Job = undefined;
+    job.init(7, 0);
+    var built: TestRow = .{};
+    testListRow(&built, 90000001, "Ann Bee", 12345, 1_700_000_000);
+    var row = built.row();
+    try job.takeRow(&row);
+    const industry = job.rows[0].industry;
+    try testing.expect(industry.ticked);
+    try testing.expectEqual(@as(u16, 2), industry.running);
+    try testing.expectEqual(@as(u16, 1), industry.done);
+    try testing.expectEqual(@as(?i64, 1_800_003_600), industry.next);
+    try testing.expectEqual(@as(?i64, 1_700_000_000), industry.stored.read_at);
+    var bytes: [8]u8 = undefined;
+    std.mem.writeInt(i64, &bytes, 65, .big);
+    try testing.expectError(error.ValueInvalid, countOf(&bytes));
+    std.mem.writeInt(i64, &bytes, -1, .big);
+    try testing.expectError(error.ValueInvalid, countOf(&bytes));
+    std.mem.writeInt(i64, &bytes, 64, .big);
+    try testing.expectEqual(@as(u16, 64), try countOf(&bytes));
 }
 
 test "my characters: a list row decodes every column it carries" {

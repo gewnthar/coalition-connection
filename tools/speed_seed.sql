@@ -397,3 +397,34 @@ INSERT INTO alerts (user_id, character_id, kind, event, about_at, about_id, made
 SELECT c.user_id, w.character_id, 5, 10 + p.number % 5, CASE WHEN p.number % 5 = 4 THEN p.ends_at END, p.number, now() - interval '2 hours'
 FROM alert_watches w JOIN characters c ON c.character_id = w.character_id JOIN projects p ON p.corporation_id = c.corporation_id
 WHERE w.kind = 5 AND p.number % 100 = 0;
+
+-- Industry jobs for the same 3,000 characters: the most one read keeps, 64 each, of every
+-- status, half running with an end soon or far and the rest done, with the alert kind
+-- watched (its watches come by the triggers), spread over the sweep's round at both steps,
+-- the jobs each watch was told of, when each last told, and an alert with its words for a
+-- tenth of them.
+INSERT INTO user_features (user_id, feature)
+SELECT DISTINCT user_id, 7 FROM characters WHERE character_id BETWEEN 90001001 AND 90004000;
+UPDATE esi_tokens SET scopes = scopes | 8192 WHERE character_id BETWEEN 90001001 AND 90004000;
+INSERT INTO character_industry_jobs (character_id, job_id, activity, blueprint_type_id, product_type_id, runs, starts_at, ends_at, status)
+SELECT 90000000 + c, c * 100 + k, 1 + k % 11, 691, CASE WHEN k % 4 <> 0 THEN 587 END, 1 + k, now() - interval '1 day',
+    now() + (k - 32) * interval '10 minutes', CASE WHEN k % 9 = 0 THEN 3 WHEN k % 7 = 0 THEN 4 ELSE 0 END
+FROM generate_series(1001, 4000) AS c, generate_series(1, 64) AS k;
+INSERT INTO esi_reads (route, subject, page, expires_at, read_at)
+SELECT 21, 90000000 + c, 0, now() + (c % 300) * interval '1 second', now() - (c % 1200) * interval '1 second' FROM generate_series(1001, 4000) AS c;
+INSERT INTO alert_choices (user_id, kind)
+SELECT DISTINCT user_id, 6 FROM characters WHERE character_id BETWEEN 90001001 AND 90004000;
+UPDATE alert_watches SET due_at = now() + (character_id % 1200) * interval '1 second', step = character_id % 2, state = 0
+WHERE kind = 6;
+INSERT INTO industry_alert_marks (character_id, kind, told_at)
+SELECT character_id, kind, CASE WHEN character_id % 3 = 0 THEN now() - (character_id % 3600) * interval '1 second' END
+FROM alert_watches WHERE kind = 6;
+INSERT INTO industry_alert_jobs (character_id, kind, job_id)
+SELECT w.character_id, w.kind, j.job_id FROM alert_watches w JOIN character_industry_jobs j ON j.character_id = w.character_id
+WHERE w.kind = 6 AND j.ends_at <= now() AND j.job_id % 2 = 0;
+WITH made AS (INSERT INTO alerts (user_id, character_id, kind, event, about_at, made_at)
+    SELECT c.user_id, w.character_id, 6, 15, now() - interval '3 hours', now() - interval '2 hours'
+    FROM alert_watches w JOIN characters c ON c.character_id = w.character_id WHERE w.kind = 6 AND w.character_id % 10 = 0
+    RETURNING id, character_id)
+INSERT INTO industry_alert_words (alert_id, jobs, type_id, activity, runs)
+SELECT id, 1 + character_id % 64, 587, 1 + character_id % 11, 10 FROM made;
