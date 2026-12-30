@@ -70,6 +70,7 @@ const names_workload = @import("names.zig");
 const alerts_workload = @import("alerts.zig");
 const planet_alerts_workload = @import("planet_alerts.zig");
 const contract_alerts_workload = @import("contract_alerts.zig");
+const project_alerts_workload = @import("project_alerts.zig");
 const sde_workload = @import("sde.zig");
 const industry_workload = @import("industry.zig");
 const book_workload = @import("book.zig");
@@ -170,6 +171,8 @@ const pinned = struct {
     /// Added with the planet extractor alerts' workload.
     const planet_alerts: Pin = .{ .trace = 0xd5052b2defbfdd9e, .counts = 0x7ba5b4100df144b4 };
     const contract_alerts: Pin = .{ .trace = 0x90318aed73ce6fb0, .counts = 0xa1ba64d2fd5ad857 };
+    /// Added with the project alerts workload.
+    const project_alerts: Pin = .{ .trace = 0xb06768f39f777fe0, .counts = 0x04238091f01ce7ce };
     /// The alert email workload (sim/alert_mail.zig).
     const alert_mail: Pin = .{ .trace = 0x5da28bee45ae24d3, .counts = 0xd039c8ffc527fa83 };
     /// The Discord alert workload (sim/alert_hooks.zig).
@@ -448,6 +451,7 @@ fn runSeed(seed: u64) SimError!void {
     try runAlerts(seed);
     try runPlanetAlerts(seed);
     try runContractAlerts(seed);
+    try runProjectAlerts(seed);
     try runAlertMail(seed);
     try runAlertHooks(seed);
 }
@@ -802,6 +806,19 @@ fn runPlanetAlerts(seed: u64) SimError!void {
     try checkPinned(seed, "planet alerts", "trace", a.trace, pinned.planet_alerts.trace);
     try checkPinned(seed, "planet alerts", "counts", digest(a), pinned.planet_alerts.counts);
     std.debug.print("sim: planet alerts trace={x:0>16} ok\n", .{a.trace});
+}
+
+/// Runs the project alerts' workload (sim/project_alerts.zig) and prints what it did.
+fn runProjectAlerts(seed: u64) SimError!void {
+    const a = project_alerts_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the project alerts workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: project alerts reads={d} switched={d} stopped={d} gone={d} esi_down={d} restarts={d} too_many={d} abandoned={d} details={d} ends_moved={d}\n", .{ a.reads, a.switched, a.stopped, a.gone, a.esi_down, a.restarts, a.too_many, a.abandoned, a.details, a.ends_moved });
+    std.debug.print("sim: project alerts moves={d} unticks={d} judged={d} noted={d} told={d} ending={d}\n", .{ a.moves, a.unticks, a.judged, a.noted, a.told, a.told_ending });
+    try checkPinned(seed, "project alerts", "trace", a.trace, pinned.project_alerts.trace);
+    try checkPinned(seed, "project alerts", "counts", digest(a), pinned.project_alerts.counts);
+    std.debug.print("sim: project alerts trace={x:0>16} ok\n", .{a.trace});
 }
 
 /// Runs the contract alerts' workload (sim/contract_alerts.zig) and prints what it did.
