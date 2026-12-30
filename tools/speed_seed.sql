@@ -437,10 +437,10 @@ SELECT id, 1 + character_id % 64, 587, 1 + character_id % 11, 10 FROM made;
 INSERT INTO user_features (user_id, feature)
 SELECT DISTINCT user_id, 8 FROM characters WHERE character_id BETWEEN 90001001 AND 90004000;
 UPDATE esi_tokens SET scopes = scopes | 49152 WHERE character_id BETWEEN 90001001 AND 90004000;
-INSERT INTO character_dens (character_id, den_id, planet_id, detail_at, type_id, state, skyhook_id, skyhook_corporation_id,
-    skyhook_planet_id, infomorphs, anarchy, anarchy_level, development, development_level, reinforced_until)
+INSERT INTO character_dens (character_id, den_id, planet_id, detail_at, type_id, state, infomorphs, anarchy, anarchy_level,
+    development, development_level, reinforced_until)
 SELECT 90000000 + c, 1046336000000 + c * 100 + d, 40000000 + d, now() - (d * 300) * interval '1 second', 587, CASE WHEN d % 5 = 0 THEN 3 ELSE 1 END,
-    1046335000000 + c * 100 + d, 98000001, 40000000 + d, d * 10, d, d % 6, d * 2, d % 6, CASE WHEN d % 4 = 0 THEN now() + d * interval '1 hour' END
+    d * 10, d, d % 6, d * 2, d % 6, CASE WHEN d % 4 = 0 THEN now() + d * interval '1 hour' END
 FROM generate_series(1001, 4000) AS c, generate_series(1, 16) AS d;
 INSERT INTO character_den_operations (character_id, operation_id, den_id, detail_at, dungeon_type_id, expires_at, state)
 SELECT 90000000 + c, ('00000000-0000-0000-' || lpad(c::text, 4, '0') || '-' || lpad(o::text, 12, '0'))::uuid, 1046336000000 + c * 100 + 1 + o % 16,

@@ -3,7 +3,7 @@
 //!
 //! Job:
 //!   `character_dens` holds each den as ESI last listed it (ID and planet) and, once read,
-//!   its detail: type, state, skyhook, infomorphs, both evolution amounts and levels, and
+//!   its detail: type, state, infomorphs, both evolution amounts and levels, and
 //!   when a reinforcement ends. `character_den_operations` holds each operation the dens
 //!   offer (UUID and den) and, once read, its dungeon, expiry and state.
 //!   `character_den_reads` notes when the list was last read whole, when the last read
@@ -98,9 +98,6 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\    detail_at timestamptz,
     \\    type_id int8 CHECK (type_id BETWEEN 1 AND {[id]d}),
     \\    state int2 CHECK (state BETWEEN 0 AND {[state]d}),
-    \\    skyhook_id int8 CHECK (skyhook_id BETWEEN 1 AND {[item]d}),
-    \\    skyhook_corporation_id int8 CHECK (skyhook_corporation_id BETWEEN 1 AND {[id]d}),
-    \\    skyhook_planet_id int8 CHECK (skyhook_planet_id BETWEEN 1 AND {[id]d}),
     \\    infomorphs int8 CHECK (infomorphs BETWEEN 0 AND {[amount]d}),
     \\    anarchy int8 CHECK (anarchy BETWEEN 0 AND {[amount]d}),
     \\    anarchy_level int2 CHECK (anarchy_level BETWEEN 0 AND {[level]d}),
@@ -201,15 +198,14 @@ pub const DueDens = query.Statement(
     &.{ .int8, .text },
 );
 
-/// Den $3's detail: type $4, state $5, skyhook $6 of corporation $7 on planet $8,
-/// infomorphs $9, anarchy $10 at level $11, development $12 at level $13, and the end of
-/// its reinforcement $14 (Unix seconds, null for none).
+/// Den $3's detail: type $4, state $5, infomorphs $6, anarchy $7 at level $8, development
+/// $9 at level $10, and the end of its reinforcement $11 (Unix seconds, null for none). Its
+/// skyhook is read but not kept: neither the page nor the alerts use it.
 pub const StoreDen = query.Statement(
-    guard ++ ", kept AS (UPDATE character_dens d SET detail_at = now(), type_id = $4, state = $5, skyhook_id = $6, " ++
-        "skyhook_corporation_id = $7, skyhook_planet_id = $8, infomorphs = $9, anarchy = $10, anarchy_level = $11, " ++
-        "development = $12, development_level = $13, reinforced_until = to_timestamp($14) FROM ok " ++
+    guard ++ ", kept AS (UPDATE character_dens d SET detail_at = now(), type_id = $4, state = $5, infomorphs = $6, " ++
+        "anarchy = $7, anarchy_level = $8, development = $9, development_level = $10, reinforced_until = to_timestamp($11) FROM ok " ++
         "WHERE d.character_id = ok.character_id AND d.den_id = $3) SELECT character_id FROM ok",
-    &.{ .int8, .int8, .int8, .int8, .int2, .int8, .int8, .int8, .int8, .int8, .int2, .int8, .int2, .int8 },
+    &.{ .int8, .int8, .int8, .int8, .int2, .int8, .int8, .int2, .int8, .int2, .int8 },
     &.{.int8},
 );
 
@@ -327,16 +323,15 @@ pub fn listParameters(character_id: u32, user_id: u64, list: []const dens.Listed
 
 pub fn denParameters(character_id: u32, user_id: u64, den_id: u64, den: *const dens.Den) StoreDen.Parameters {
     assert(den_id >= 1 and den_id <= route.item_id_max);
-    assert(den.type_id >= 1 and den.skyhook_id >= 1);
+    assert(den.type_id >= 1 and den.infomorphs >= 0);
     const first = head(character_id, user_id);
     return .{
-        first[0],                                        first[1],
-        .{ .int8 = @intCast(den_id) },                   .{ .int8 = den.type_id },
-        .{ .int2 = @backingInt(den.state) },             .{ .int8 = @intCast(den.skyhook_id) },
-        .{ .int8 = den.skyhook_corporation_id },         .{ .int8 = den.skyhook_planet_id },
-        .{ .int8 = den.infomorphs },                     .{ .int8 = den.anarchy },
-        .{ .int2 = @backingInt(den.anarchy_level) },     .{ .int8 = den.development },
-        .{ .int2 = @backingInt(den.development_level) }, if (den.reinforced_until) |end| .{ .int8 = end } else null,
+        first[0],                                                   first[1],
+        .{ .int8 = @intCast(den_id) },                              .{ .int8 = den.type_id },
+        .{ .int2 = @backingInt(den.state) },                        .{ .int8 = den.infomorphs },
+        .{ .int8 = den.anarchy },                                   .{ .int2 = @backingInt(den.anarchy_level) },
+        .{ .int8 = den.development },                               .{ .int2 = @backingInt(den.development_level) },
+        if (den.reinforced_until) |end| .{ .int8 = end } else null,
     };
 }
 
@@ -488,11 +483,12 @@ test "dens store: a den's and an operation's parameters, a reinforcement's end o
     var den: dens.Den = .{ .type_id = 85230, .state = .paused, .skyhook_id = 2, .skyhook_corporation_id = 3, .skyhook_planet_id = 4, .infomorphs = 100, .anarchy_level = .level0, .development_level = .level2, .reinforced_until = 1_798_740_000 };
     const parameters = denParameters(7, 3, 1046336290101, &den);
     try testing.expectEqual(@as(i16, 2), parameters[4].?.int2);
-    try testing.expectEqual(@as(i16, 1), parameters[10].?.int2);
-    try testing.expectEqual(@as(i16, 3), parameters[12].?.int2);
-    try testing.expectEqual(@as(i64, 1_798_740_000), parameters[13].?.int8);
+    try testing.expectEqual(@as(i64, 100), parameters[5].?.int8);
+    try testing.expectEqual(@as(i16, 1), parameters[7].?.int2);
+    try testing.expectEqual(@as(i16, 3), parameters[9].?.int2);
+    try testing.expectEqual(@as(i64, 1_798_740_000), parameters[10].?.int8);
     den.reinforced_until = null;
-    try testing.expect(denParameters(7, 3, 1, &den)[13] == null);
+    try testing.expect(denParameters(7, 3, 1, &den)[10] == null);
     const operation: dens.Operation = .{ .dungeon_type_id = 12345, .expires = 1_771_848_000, .state = .available };
     const op = operationParameters(7, 3, "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", &operation);
     try testing.expectEqual(@as(i16, 1), op[5].?.int2);

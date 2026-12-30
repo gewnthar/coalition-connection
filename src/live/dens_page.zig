@@ -210,6 +210,11 @@ fn writeReads(writer: *html.Writer, job: *const Job, view: *const View) html.ren
                 try writer.text(who.nameSlice());
                 try writer.raw(missing_middle);
                 try writer.text(mine_page.reasonText(value));
+                // A read that never ended whole still says why it stopped.
+                if (who.failure) |failure| {
+                    try writer.text("; the last read stopped, ");
+                    try writer.text(failureText(failure));
+                }
                 try writer.raw(sentence_end);
                 continue;
             },
@@ -271,6 +276,9 @@ fn writeDen(writer: *html.Writer, job: *const Job, lines: []const Line, now: i64
         try writer.raw(item_start);
         try writer.text("Operation ");
         try writer.text(operationStateText(operation.operation_state));
+        if (operation.dungeon_type_id > 0) {
+            try writer.text(std.fmt.bufPrint(&digits, " (dungeon {d})", .{operation.dungeon_type_id}) catch unreachable);
+        }
         if (operation.expires) |at| {
             var when: [48]u8 = undefined;
             try writer.text(if (at > now) ", expires " else ", expired ");
@@ -372,10 +380,12 @@ test "dens page: a den with its state, levels and reinforcement, and its operati
     const view: View = .{ .now = now_s, .held = &static.held };
     const page = render(&static.buffer, job, &view);
     try testing.expect(contains(page, "<h2>Planet 40009081, Mercenary Den</h2>\n<p>Ann &lt;Pilot&gt;: paused, 1,200 infomorphs, anarchy level 1 (3), development level unknown (50); reinforced, the reinforcement ends in 2 h 0 min.</p>"));
-    try testing.expect(contains(page, "<li>Operation available, expires in 1 d 0 h</li>"));
+    try testing.expect(contains(page, "<li>Operation available (dungeon 9), expires in 1 d 0 h</li>"));
     try testing.expect(contains(page, "<p>Ann &lt;Pilot&gt;: not read yet.</p>"));
-    try testing.expect(contains(page, "<h2>A den no longer listed</h2>\n<p>Ann &lt;Pilot&gt;.</p>\n<ul>\n<li>Operation unknown, expires"));
+    try testing.expect(contains(page, "<h2>A den no longer listed</h2>\n<p>Ann &lt;Pilot&gt;.</p>\n<ul>\n<li>Operation unknown (dungeon 9), expires"));
     try testing.expect(contains(page, "<p>Bob: not shown, "));
+    job.who[1].failure = .too_many;
+    try testing.expect(contains(render(&static.buffer, job, &view), "; the last read stopped, it has more dens or operations than are read.</p>"));
     try testing.expect(contains(page, "<p>Ann &lt;Pilot&gt;: the last read stopped, it has more dens or operations than are read.</p>"));
     try testing.expect(contains(page, "<p>Read from EVE "));
     try testing.expect(contains(page, "<p>Characters being read now: 1."));

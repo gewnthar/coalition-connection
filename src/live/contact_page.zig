@@ -519,11 +519,11 @@ const privacy_page = html.markup(
     \\be read again, EVE's version tag, and when EVE last refused them. A read replaces the jobs kept; a job EVE no
     \\longer lists goes. These go with the character, its token or your tick of Industry jobs.</li>
     \\<li>For each character read for Mercenary dens: up to 16 of its dens, each with its ID and planet, and once
-    \\read, its type, state, skyhook (ID, corporation and planet), infomorphs, anarchy and development (each an
-    \\amount and a level), when a reinforcement ends, and when that was read; and up to 32 of the operations they
+    \\read, its type, state, infomorphs, anarchy and development (each an
+    \\amount and a level), when a reinforcement ends, and when that was read (its skyhook is not kept); and up to 32 of the operations they
     \\offer, each with its ID and den, and once read, its dungeon, when it expires, its state and when that was
-    \\read. With them: when the list was last read whole, when a read last ended whole, why the last one that
-    \\didn't stopped (too many dens or operations, or an answer that failed), when the operations were last read,
+    \\read. With them: when the list was last read whole, when a read last ended whole, why and when the last one
+    \\that didn't stopped (too many dens or operations, or an answer that failed), when the operations were last read,
     \\when EVE says they may be read again, and when EVE last refused them. A list read whole replaces the dens or
     \\operations kept; one EVE no longer lists goes. These go with the character, its token or your tick of
     \\Mercenary dens.</li>

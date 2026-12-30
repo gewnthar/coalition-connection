@@ -52,7 +52,7 @@ INSERT INTO user_features (user_id, feature) VALUES (:bob, 8);
 SELECT count(*) FROM character_dens;
 SELECT '-- both details due; one stored, reinforced; then only the other';
 EXECUTE dens_duedens(90000001, :ann);
-EXECUTE dens_storeden(90000001, :ann, 1046336290101, 85230, 2, 1046336290000, 98000001, 40009081, 100, 0, 1, 50, 3,
+EXECUTE dens_storeden(90000001, :ann, 1046336290101, 85230, 2, 100, 0, 1, 50, 3,
     extract(epoch FROM now() + interval '1 day')::int8);
 SELECT den_id, type_id, state, infomorphs, anarchy_level, development, development_level, reinforced_until > now() FROM character_dens WHERE detail_at IS NOT NULL;
 EXECUTE dens_duedens(90000001, :ann);
@@ -60,7 +60,7 @@ SELECT '-- an hour on, it is due again, after the one never read';
 UPDATE character_dens SET detail_at = now() - interval '1 hour' WHERE den_id = 1046336290101;
 EXECUTE dens_duedens(90000001, :ann);
 SELECT '-- a den of another character is no detail of this one';
-EXECUTE dens_storeden(90000001, :ann, 999, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, NULL);
+EXECUTE dens_storeden(90000001, :ann, 999, 1, 1, 1, 1, 1, 1, 1, NULL);
 SELECT count(*) FROM character_dens WHERE den_id = 999 OR type_id = 1;
 SELECT '-- the operations: both due, one stored available and one completed';
 EXECUTE dens_storeoperations(90000001, :ann, '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0,0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f1', '1046336290101,1046336290102');
@@ -84,8 +84,13 @@ SELECT operation_id, state FROM character_den_operations;
 SELECT '-- Ann turns den alerts on: a watch for each of her characters';
 EXECUTE alerts_choose(:ann, 128, 0, 0);
 SELECT string_agg(character_id::text, ',' ORDER BY character_id) FROM alert_watches WHERE kind = 7;
-SELECT '-- a first judgment only notes what is there';
+SELECT '-- a first judgment waits while a den detail is unread, then only notes what is there';
 UPDATE character_den_reads SET read_at = now();
+UPDATE alert_watches SET step = 1, due_at = now() - interval '1 second' WHERE kind = 7;
+EXECUTE den_alerts_claim(0);
+SELECT count(*) FROM den_alert_marks;
+UPDATE character_dens SET detail_at = now(), state = 1, type_id = 85230, infomorphs = 0, anarchy = 0, anarchy_level = 0, development = 0,
+    development_level = 0 WHERE detail_at IS NULL;
 UPDATE alert_watches SET step = 1, due_at = now() - interval '1 second' WHERE kind = 7;
 EXECUTE den_alerts_claim(0);
 SELECT character_id, step, round(extract(epoch FROM due_at - now()) / 60) FROM alert_watches WHERE kind = 7 ORDER BY character_id;
@@ -98,7 +103,7 @@ EXECUTE den_alerts_claim(0);
 SELECT count(*) FROM alerts;
 SELECT '-- a new reinforcement, a den disabled and an operation available: each told once, with its words';
 UPDATE character_dens SET reinforced_until = now() + interval '2 days' WHERE den_id = 1046336290101;
-UPDATE character_dens SET detail_at = now(), state = 3, type_id = 85230, skyhook_id = 2, skyhook_corporation_id = 3, skyhook_planet_id = 40009082,
+UPDATE character_dens SET detail_at = now(), state = 3, type_id = 85230,
     infomorphs = 0, anarchy = 0, anarchy_level = 0, development = 0, development_level = 0 WHERE den_id = 1046336290102;
 INSERT INTO character_den_operations (character_id, operation_id, den_id, detail_at, dungeon_type_id, expires_at, state)
 VALUES (90000001, '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f2', 1046336290102, now(), 9, now() + interval '3 days', 1);
@@ -177,7 +182,7 @@ SELECT clock_timestamp() AS t0 \gset
 EXECUTE dens_duedens(91010000, :heavy) \g /dev/null
 SELECT pg_temp.timed('duedens', :'t0');
 SELECT clock_timestamp() AS t0 \gset
-EXECUTE dens_storeden(91010000, :heavy, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, NULL) \g /dev/null
+EXECUTE dens_storeden(91010000, :heavy, 1, 1, 1, 1, 1, 1, 1, 1, NULL) \g /dev/null
 SELECT pg_temp.timed('storeden', :'t0');
 SELECT clock_timestamp() AS t0 \gset
 EXECUTE dens_dueoperations(91010000, :heavy) \g /dev/null
@@ -236,7 +241,9 @@ t
 -- Ann turns den alerts on: a watch for each of her characters
 1
 90000001,90000002
--- a first judgment only notes what is there
+-- a first judgment waits while a den detail is unread, then only notes what is there
+||2
+0
 ||2
 90000001|0|5
 90000002|0|5

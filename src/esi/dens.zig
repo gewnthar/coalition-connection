@@ -178,7 +178,7 @@ fn mark(seen: *u32, index: u8) ParseError!void {
     const flag = @as(u32, 1) << @intCast(index);
     if ((seen.* & flag) != 0) return error.FieldInvalid;
     seen.* |= flag;
-    assert(seen.* & flag != 0);
+    assert(@popCount(seen.*) <= 16);
 }
 
 fn readInt(reader: *json.Reader, min: i64, max: i64, invalid: ParseError) ParseError!i64 {
@@ -331,7 +331,12 @@ fn parseAmount(reader: *json.Reader, level: ?*Level) ParseError!i64 {
     var seen: u32 = 0;
     var members: u32 = 0;
     while (try nextMember(reader, &.{ "amount", "level" }, members)) |index| : (members += 1) {
-        if (index == 2 or (index == 1 and level == null)) continue;
+        if (index == 2) continue;
+        if (index == 1 and level == null) {
+            // A level where none is read is skipped, as any member the parser doesn't use.
+            reader.skip() catch return error.AnswerSyntax;
+            continue;
+        }
         try mark(&seen, index);
         if (index == 0) {
             amount = try readInt(reader, 0, amount_max, error.NumberInvalid);
@@ -579,6 +584,8 @@ test "dens: a bad detail is refused by name" {
     const head = "{\"id\":9,\"type_id\":1,\"state\":\"Running\",\"skyhook\":{\"id\":2,\"corporation_id\":3,\"planet_id\":4},\"infomorphs\":{\"amount\":";
     const tail = "},\"evolution\":{\"anarchy\":{\"amount\":1,\"level\":\"Level1\"},\"development\":{\"amount\":2,\"level\":\"Level1\"}}}";
     try parseDen(head ++ "5" ++ tail, &den);
+    try parseDen(head ++ "5,\"level\":\"Level1\"" ++ tail, &den);
+    try testing.expectEqual(@as(i64, 5), den.infomorphs);
     try testing.expectError(error.NumberInvalid, parseDen(head ++ "-1" ++ tail, &den));
     try testing.expectError(error.NumberInvalid, parseDen(head ++ "1000000000001" ++ tail, &den));
     try testing.expectError(error.AnswerSyntax, parseDen(head ++ "1.5" ++ tail, &den));

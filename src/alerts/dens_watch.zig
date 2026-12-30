@@ -106,11 +106,16 @@ pub const schema_sql = std.fmt.comptimePrint(
 /// wait, less ESI's cache), whether EVE refused the read since the last grant, and whether
 /// it has judged before (columns character_id, fresh, refused, judged).
 const seen_sql = std.fmt.comptimePrint(
-    "seen AS (SELECT d.character_id, coalesce((SELECT r.read_at >= d.due_at - interval '{[back]d} seconds' FROM character_den_reads r " ++
+    "raw AS (SELECT d.character_id, coalesce((SELECT r.read_at >= d.due_at - interval '{[back]d} seconds' FROM character_den_reads r " ++
         "WHERE r.character_id = d.character_id), false) AND NOT EXISTS (SELECT 1 FROM esi_reads e WHERE e.route = {[route]d} " ++
         "AND e.subject = d.character_id AND e.page = 0 AND e.refused_at IS NOT NULL) AS fresh, EXISTS (SELECT 1 FROM esi_reads e " ++
         "WHERE e.route = {[route]d} AND e.subject = d.character_id AND e.page = 0 AND e.refused_at IS NOT NULL) AS refused, " ++
-        "m.character_id IS NOT NULL AS judged FROM due d LEFT JOIN den_alert_marks m ON m.character_id = d.character_id AND m.kind = {[kind]d}), ",
+        "m.character_id IS NOT NULL AS judged FROM due d LEFT JOIN den_alert_marks m ON m.character_id = d.character_id AND m.kind = {[kind]d}), " ++
+        // A first judgment waits for every den's and operation's detail, so it notes them
+        // all: one noted before its detail was read would be told later as new.
+        "seen AS (SELECT s.character_id, s.fresh AND (s.judged OR (NOT EXISTS (SELECT 1 FROM character_dens x WHERE x.character_id = s.character_id " ++
+        "AND x.detail_at IS NULL) AND NOT EXISTS (SELECT 1 FROM character_den_operations o WHERE o.character_id = s.character_id " ++
+        "AND o.detail_at IS NULL))) AS fresh, s.refused, s.judged FROM raw s), ",
     .{ .back = constants.alerts_judge_wait_s + cache_s, .route = store.route_number, .kind = kind },
 );
 

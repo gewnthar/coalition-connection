@@ -272,7 +272,9 @@ pub const Walk = struct {
             return;
         }
         if (got.status != 200) return walk.skipOrStop();
-        walk.expires = @max(walk.expires, cache.expiresAt(got.headers.expires, wall));
+        // Only the operations' list vouches for the read: the dens' answers are kept for an
+        // hour, and taking their Expires would hold the operations back as long.
+        if (walk.step == .operations_ask) walk.expires = cache.expiresAt(got.headers.expires, wall);
         switch (walk.step) {
             .list_ask => {
                 walk.listed_count = dens.parseDens(got.body, &walk.listed) catch |err| return walk.stop(failureOf(err));
@@ -486,4 +488,40 @@ test "dens walk: a detail that is gone, unreadable or refused by the queue is sk
     _ = try expectStore(walk, .stop);
     walk.onStored(1);
     try testing.expectEqual(Result.stopped, walk.result);
+}
+
+test "dens walk: only the operations' list vouches for the read, not the dens' hour" {
+    const static = struct {
+        var walk: Walk = .{};
+    };
+    const walk = &static.walk;
+    var buffer: [512]u8 = undefined;
+    walk.start(7, 3, .live);
+    const began = try expectStore(walk, .begin);
+    began.begin.out.* = true;
+    walk.onStored(1);
+    try expectAsk(walk, .dens, 0);
+    // ESI keeps the dens' list and their details for an hour.
+    var hour: answer.Response = .{ .status = 200, .body = list_body, .headers = .{ .expires = "Fri, 15 Jan 2027 09:00:00 GMT" } };
+    walk.onAnswer(&hour, 1_800_000_000);
+    _ = try expectStore(walk, .list);
+    walk.onStored(1);
+    const due = try expectStore(walk, .due_dens);
+    due.due_dens.out.count = 1;
+    due.due_dens.out.ids[0] = 11;
+    walk.onStored(1);
+    try expectAsk(walk, .den, 11);
+    hour.body = denBody(&buffer, 11);
+    walk.onAnswer(&hour, 1_800_000_000);
+    _ = try expectStore(walk, .den);
+    walk.onStored(1);
+    try expectAsk(walk, .den_operations, 0);
+    respond(walk, 200, "{\"operations\":[]}");
+    _ = try expectStore(walk, .operations);
+    walk.onStored(1);
+    _ = try expectStore(walk, .due_operations);
+    walk.onStored(1);
+    const switched = try expectStore(walk, .switch_read);
+    // The operations' answer gave no Expires: its default, a minute, not the dens' hour.
+    try testing.expectEqual(@as(i64, 1_800_000_060), switched.switch_read.expires);
 }
