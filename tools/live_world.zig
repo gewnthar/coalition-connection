@@ -38,6 +38,8 @@ pub const Character = struct {
     left: u32 = 0,
     /// When its skill queue ends; 0 for an empty queue.
     queue_end: u64 = 0,
+    /// When its one industry job ends; 0 for none.
+    job_end: u64 = 0,
     /// When its extractor stops.
     extractor_end: u64 = 0,
     /// When its colony last changed, as EVE's list says: the app reads a colony's layout
@@ -360,6 +362,32 @@ pub fn skillQueue(world: *World, request: *const Request, answer: *Answer) void 
     var start: [20]u8 = undefined;
     var finish: [20]u8 = undefined;
     answer.body.print("[{{\"queue_position\":0,\"skill_id\":3402,\"finished_level\":5,\"start_date\":\"{s}\",\"finish_date\":\"{s}\",\"training_start_sp\":45255,\"level_start_sp\":45255,\"level_end_sp\":256000}}]", .{ isoDate(world.started - 86_400, &start), isoDate(c.queue_end, &finish) }) catch unreachable;
+}
+
+pub const job_id: u32 = 229136101;
+pub const job_runs: u32 = 10;
+
+/// GET /characters/{id}/industry/jobs, as the spec says: no paging, finished jobs left out;
+/// the character's one job building Rifters while it has one, else none.
+pub fn industryJobs(world: *World, request: *const Request, answer: *Answer) void {
+    const c = own(world, request, answer) orelse return;
+    assert(answer.status == 200);
+    answer.cache_s = 300;
+    answer.group = "char-industry";
+    if (c.job_end == 0) return answer.body.writeAll("[]") catch unreachable;
+    var start: [20]u8 = undefined;
+    var end: [20]u8 = undefined;
+    answer.body.print("[{{\"activity_id\":1,\"blueprint_id\":1015116533326,\"blueprint_location_id\":{[station]d},\"blueprint_type_id\":691," ++
+        "\"cost\":118.01,\"duration\":3600,\"end_date\":\"{[end]s}\",\"facility_id\":{[station]d},\"installer_id\":{[who]d},\"job_id\":{[job]d}," ++
+        "\"licensed_runs\":200,\"output_location_id\":{[station]d},\"probability\":1,\"product_type_id\":587,\"runs\":{[runs]d}," ++
+        "\"start_date\":\"{[start]s}\",\"station_id\":{[station]d},\"status\":\"active\"}}]", .{
+        .station = station_id,
+        .end = isoDate(c.job_end, &end),
+        .who = c.id,
+        .job = job_id,
+        .runs = job_runs,
+        .start = isoDate(world.started - 3600, &start),
+    }) catch unreachable;
 }
 
 pub fn location(world: *World, request: *const Request, answer: *Answer) void {
@@ -724,6 +752,8 @@ fn controlLine(world: *World, line: []const u8) !void {
     const c = world.character(id) orelse return error.Malformed;
     if (std.mem.eql(u8, verb, "queue")) {
         c.queue_end = value;
+    } else if (std.mem.eql(u8, verb, "job")) {
+        c.job_end = value;
     } else if (std.mem.eql(u8, verb, "extractor")) {
         c.extractor_end = value;
         c.colony_update = world.now();

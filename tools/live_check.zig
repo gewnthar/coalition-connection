@@ -19,8 +19,11 @@
 //!   4. a corporation with more than 5 pages, which the notifications page says;
 //!   5. both people tick Corporation projects: the first read only notes, and a project
 //!      half done is told once to each;
-//!   6. a character leaves its corporation;
-//!   7. the ticks go one by one, and the tables that held what was read are empty.
+//!   6. both people tick Industry jobs: the first read only notes, and a job done is told
+//!      once, with the exact words on the notifications page and in the Discord post, and
+//!      My characters says it is done;
+//!   7. a character leaves its corporation;
+//!   8. the ticks go one by one, and the tables that held what was read are empty.
 //! At the end the stand-in must have refused nothing it didn't mean to; tools/live_check.sh
 //! then checks the server is alive and stops with exit 0, its log holds only the warnings
 //! tools/live_check_warnings.txt lists, and Postgres logged no error.
@@ -53,8 +56,9 @@ const steps = [_]Step{
     .{ .name = "three: a second character joins as a contract arrives", .run = stepSecondCharacter },
     .{ .name = "four: a corporation with more than 5 pages", .run = stepManyPages },
     .{ .name = "five: corporation projects, the first read only noted", .run = stepProjects },
-    .{ .name = "six: a character leaves its corporation", .run = stepLeaves },
-    .{ .name = "seven: the ticks go one by one", .run = stepUnticks },
+    .{ .name = "six: industry jobs, the first read only noted", .run = stepIndustry },
+    .{ .name = "seven: a character leaves its corporation", .run = stepLeaves },
+    .{ .name = "eight: the ticks go one by one", .run = stepUnticks },
 };
 
 pub fn main(init: std.process.Init.Minimal) u8 {
@@ -1002,6 +1006,43 @@ fn projectHalfTold(check: *Check) !bool {
     return true;
 }
 
+fn stepIndustry(check: *Check) !void {
+    assert(check.one.session_len > 0);
+    var commands: [64]u8 = undefined;
+    try check.control(try std.fmt.bufPrint(&commands, "job {d} {d}\n", .{ live.pilot_one, nowSeconds() + 3600 }));
+    inline for (.{ &check.one, &check.two }) |person| {
+        _ = try check.page(person, "POST", "/characters/features", "feature=1&feature=2&feature=3&feature=4&feature=5&feature=6&feature=7");
+        _ = try check.page(person, "POST", "/notifications/kinds", "kind=1&kind=2&kind=3&kind=4&kind=5&kind=6&discord=1&discord=2&discord=3&discord=4&discord=6");
+    }
+    try check.waitFor("the industry jobs read and only noted", jobsNoted);
+    try check.control(try std.fmt.bufPrint(&commands, "job {d} {d}\n", .{ live.pilot_one, nowSeconds() - 60 }));
+    try check.waitFor("a job done told once", jobDoneTold);
+}
+
+/// Every industry jobs watch judged a read, the one job is kept, and nothing was told.
+fn jobsNoted(check: *Check) !bool {
+    assert(check.started > 0);
+    const out = try check.sql("SELECT (SELECT count(*) FROM industry_alert_marks) = (SELECT count(*) FROM alert_watches WHERE kind = 6) " ++
+        "AND (SELECT count(*) FROM alert_watches WHERE kind = 6) > 0 AND (SELECT count(*) FROM character_industry_jobs) = 1 " ++
+        "AND NOT EXISTS (SELECT 1 FROM alerts WHERE kind = 6)");
+    return std.mem.startsWith(u8, out, "t");
+}
+
+/// No static data is loaded here, so the product is named by its type's ID.
+const job_done = std.fmt.comptimePrint("1 industry job is done: Type 587, {d} runs", .{live.job_runs});
+
+fn jobDoneTold(check: *Check) !bool {
+    assert(check.one.session_len > 0);
+    // The words hold nothing the page or Discord escapes.
+    if (std.mem.find(u8, (try check.page(&check.one, "GET", "/notifications", "")).body, job_done) == null) return false;
+    if (std.mem.find(u8, (try check.standIn("GET", "/_control/discord", "")).body, job_done) == null) return false;
+    if (std.mem.find(u8, (try check.page(&check.one, "GET", "/my-characters", "")).body, "1 done") == null) return false;
+    // Told once, to the job's own person alone.
+    const out = try check.sql("SELECT count(*) || ' ' || count(DISTINCT user_id) FROM alerts WHERE kind = 6");
+    if (!std.mem.startsWith(u8, out, "1 1")) return error.JobToldTwice;
+    return true;
+}
+
 const too_many_notice = "run to more pages at EVE than this site reads at once (5 for contracts";
 
 fn tooManyShown(check: *Check) !bool {
@@ -1038,13 +1079,14 @@ fn movedSeen(check: *Check) !bool {
 
 /// The tables that hold what was read of the characters, and the alerts' state.
 const read_tables = [_][]const u8{
-    "character_skills",     "character_queue",       "character_state",     "character_online",
-    "character_inventory",  "character_items",       "character_item_rows", "character_item_names",
-    "character_structures", "character_blueprints",  "character_planets",   "planet_colonies",
-    "planet_pins",          "planet_contents",       "contracts",           "contract_lists",
-    "contract_watch_lists", "contract_alert_states", "planet_alert_states", "alert_watches",
-    "alerts",               "projects",              "project_lists",       "project_watch_lists",
-    "project_alert_states",
+    "character_skills",     "character_queue",         "character_state",     "character_online",
+    "character_inventory",  "character_items",         "character_item_rows", "character_item_names",
+    "character_structures", "character_blueprints",    "character_planets",   "planet_colonies",
+    "planet_pins",          "planet_contents",         "contracts",           "contract_lists",
+    "contract_watch_lists", "contract_alert_states",   "planet_alert_states", "alert_watches",
+    "alerts",               "projects",                "project_lists",       "project_watch_lists",
+    "project_alert_states", "character_industry_jobs", "industry_alert_jobs", "industry_alert_marks",
+    "industry_alert_words",
 };
 
 fn stepUnticks(check: *Check) !void {
