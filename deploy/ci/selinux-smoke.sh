@@ -357,10 +357,16 @@ check_backup_restore() {
     [ "$after" = "$before" ] || fail "the restored rows differ: before $before after $after"
 
     as_user systemctl --user start coalition-connection.service nginx.service || fail "the app didn't start on the restored data"
+    # The ranges refresh's test moved the client's interface to the trusted zone; back in the
+    # public zone, the page comes through the forward again, as a visitor's request would.
+    firewall-cmd -q --zone=public --change-interface=smoke0 || fail "firewalld didn't move the client's interface back"
     polls=0
-    until page=$(request "$inside" "$web_port" 2> /dev/null) && case "$page" in *'<title>Coalition Connection</title>'*) true ;; *) false ;; esac; do
+    until page=$(request "$inside" "$web_port" 2>&1) && case "$page" in *'<title>Coalition Connection</title>'*) true ;; *) false ;; esac; do
         polls=$((polls + 1))
-        [ "$polls" -lt 60 ] || fail "the restored app didn't answer with its page: $page"
+        if [ "$polls" -ge 60 ]; then
+            as_user systemctl --user status coalition-connection.service nginx.service >&2 || true
+            fail "the restored app didn't answer with its page: $page"
+        fi
         sleep 1
     done
     check_app_role
