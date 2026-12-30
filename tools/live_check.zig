@@ -308,7 +308,7 @@ const Check = struct {
 
     fn runAll(check: *Check) u8 {
         assert(check.started > 0);
-        assert(steps.len == 6);
+        assert(steps.len == 8);
         check.waitReady() catch |err| {
             std.debug.print("live-check: the server never served: {t}\n", .{err});
             return 1;
@@ -637,6 +637,11 @@ fn percent(text: []const u8, out: []u8) ![]const u8 {
 const routes_unasked = [_][]const u8{
     "esi.evetech.net/characters/{}/wallet/journal",
     "esi.evetech.net/characters/{}/assets/names",
+    // Corporation projects are ticked only in their own step, which checks they were read.
+    "esi.evetech.net/corporations/{}/projects",
+    "esi.evetech.net/corporations/{}/projects/{}",
+    // So are industry jobs.
+    "esi.evetech.net/characters/{}/industry/jobs",
 };
 
 /// Every list read: each route of the stand-in's (but its own and those above) answered a

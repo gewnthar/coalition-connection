@@ -284,6 +284,11 @@ fn takeRow(exchange: *Exchange, row: *query.Row) Error!void {
             .structures => structures_store.per_read_max,
             else => 1,
         },
+        // The details due, then the row that says the list was found.
+        .projects => |step| switch (step) {
+            .due => projects_walk.details_max + 1,
+            else => 1,
+        },
         else => 1,
     };
     if (exchange.rows == rows_max) return error.RowsTooMany;
@@ -590,4 +595,41 @@ test "character reads store: inventory steps go with their lists, a read number 
     backend.idRow(0);
     try testing.expectError(error.ExchangeFailed, run.feed(&backend));
     try testing.expectError(error.StoreFailed, run.done(error.ExchangeFailed));
+}
+
+/// A `DueDetails` row: a project's number and ID, or the closing row (number 0, NULL).
+fn dueRow(backend: *Backend, number: i64, id: ?[]const u8) void {
+    assert(number >= 0);
+    assert((number == 0) == (id == null));
+    var body: [2 + 4 + 8 + 4 + 64]u8 = undefined;
+    std.mem.writeInt(i16, body[0..2], 2, .big);
+    std.mem.writeInt(i32, body[2..6], 8, .big);
+    std.mem.writeInt(i64, body[6..14], number, .big);
+    std.mem.writeInt(i32, body[14..18], if (id) |text| @intCast(text.len) else -1, .big);
+    const len: usize = if (id) |text| text.len else 0;
+    if (id) |text| @memcpy(body[18..][0..len], text);
+    backend.message('D', body[0 .. 18 + len]);
+}
+
+test "character reads store: a projects read's details due come back each, with the closing row" {
+    const static = struct {
+        var run: Run = .{};
+        var due: projects_walk.DueList = .{};
+    };
+    const run = &static.run;
+    run.store.init(&run.storage);
+    const head: projects_store.Head = .{ .character_id = 9, .user_id = 4, .corporation_id = 98_000_001, .read = 2 };
+    const id = "00000000-0000-0000-0000-00000000000a";
+    try run.begin(0, .{ .projects = .{ .due = .{ .head = head, .out = &static.due } } });
+    try testing.expect(run.written("LIMIT 20"));
+    var backend: Backend = .{};
+    backend.head(&.{ @backingInt(query.Type.int8), @backingInt(query.Type.text) });
+    var at: i64 = 1;
+    while (at <= projects_walk.details_max) : (at += 1) dueRow(&backend, at, id);
+    dueRow(&backend, 0, null);
+    backend.end("SELECT 21\x00");
+    try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try run.feed(&backend));
+    try testing.expectEqual(@as(u32, projects_walk.details_max + 1), try run.done({}));
+    try testing.expectEqual(@as(u8, projects_walk.details_max), static.due.count);
+    try testing.expectEqualStrings(id, &static.due.rows[0].id);
 }
