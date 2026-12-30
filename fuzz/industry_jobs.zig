@@ -92,6 +92,9 @@ fn writeJob(random: std.Random, w: *W, job: *const Job, fault: ?Fault) W.Error!v
     random.shuffle(u8, &order);
     // The required member a missing-field fault leaves out.
     const missing: u8 = if (fault == .field_missing) random.uintAtMost(u8, 6) else 255;
+    // Which value an ID or number fault breaks: 0 the product (an ID past the bound) or the
+    // activity, 1 the job's ID (0) or runs past the bound, 2 the blueprint (0) or no runs.
+    const variant = random.uintLessThan(u8, 3);
     try w.writeByte('{');
     var first = true;
     for (order) |member| {
@@ -100,20 +103,24 @@ fn writeJob(random: std.Random, w: *W, job: *const Job, fault: ?Fault) W.Error!v
         if (!first) try w.writeByte(',');
         first = false;
         try space(random, w);
-        try writeMember(random, w, job, member, fault);
+        try writeMember(random, w, job, member, if (fault) |f| .{ .fault = f, .variant = variant } else null);
         try space(random, w);
     }
     try w.writeByte('}');
 }
 
-fn writeMember(random: std.Random, w: *W, job: *const Job, member: u8, fault: ?Fault) W.Error!void {
+const Broken = struct { fault: Fault, variant: u8 };
+
+fn writeMember(random: std.Random, w: *W, job: *const Job, member: u8, broken: ?Broken) W.Error!void {
+    const fault: ?Fault = if (broken) |b| b.fault else null;
+    const variant: u8 = if (broken) |b| b.variant else 255;
     assert(member < 12);
     const statuses = [_][]const u8{ "active", "cancelled", "delivered", "paused", "ready", "reverted" };
     switch (member) {
-        0 => try w.print("\"job_id\":{d}", .{job.job_id}),
-        1 => try w.print("\"activity_id\":{d}", .{if (fault == .number) jobs.activity_max + 1 else job.activity}),
-        2 => try w.print("\"blueprint_type_id\":{d}", .{job.blueprint_type_id}),
-        3 => try w.print("\"runs\":{d}", .{job.runs}),
+        0 => try w.print("\"job_id\":{d}", .{if (fault == .id and variant == 1) 0 else job.job_id}),
+        1 => try w.print("\"activity_id\":{d}", .{if (fault == .number and variant == 0) jobs.activity_max + 1 else job.activity}),
+        2 => try w.print("\"blueprint_type_id\":{d}", .{if (fault == .id and variant == 2) 0 else job.blueprint_type_id}),
+        3 => try w.print("\"runs\":{d}", .{if (fault == .number and variant == 1) @as(u64, jobs.runs_max) + 1 else if (fault == .number and variant == 2) 0 else job.runs}),
         4 => {
             try w.writeAll("\"start_date\":");
             if (fault == .date) try w.writeAll("\"2026-12-30 10:00:00\"") else try writeDate(w, job.start);
@@ -123,7 +130,7 @@ fn writeMember(random: std.Random, w: *W, job: *const Job, member: u8, fault: ?F
             try writeDate(w, job.end);
         },
         6 => try w.print("\"status\":\"{s}\"", .{if (fault == .status) "finished" else statuses[@backingInt(job.status)]}),
-        7 => try w.print("\"product_type_id\":{d}", .{if (fault == .id) @as(u64, jobs.id_max) + 1 else job.product_type_id}),
+        7 => try w.print("\"product_type_id\":{d}", .{if (fault == .id and variant == 0) @as(u64, jobs.id_max) + 1 else job.product_type_id}),
         8 => try w.print("\"blueprint_id\":{d},\"blueprint_location_id\":60003760", .{random.int(u40)}),
         9 => try w.print("\"facility_id\":{d},\"installer_id\":{d},\"duration\":{d}", .{ random.int(u40), random.int(u31), random.int(u24) }),
         10 => try w.writeAll("\"cost\":118.01,\"probability\":1,\"licensed_runs\":200"),

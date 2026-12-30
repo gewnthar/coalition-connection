@@ -5,7 +5,7 @@
 # (src/esi/industry_jobs_store.zig). Then the alerts (src/alerts/industry_watch.zig): a
 # first judgment that only notes, a done job told once with its words, a second one within
 # 30 minutes held until the gap has passed, a paused job and a delivered one never told, a
-# read not made lately or refused, and the watch's notes gone with the choice.
+# job that ended only after the read waiting for the next one, a read not made lately or refused, and the watch's notes gone with the choice.
 #
 # Usage: zig build groups-sql 2> groups.sql && sh tools/industry_jobs_check.sh groups.sql
 # $1 is what `zig build groups-sql` prints. psql connects as the PG* variables say, to an
@@ -80,6 +80,7 @@ SELECT '-- two jobs end together: one alert names the first, its words kept with
 UPDATE character_industry_jobs SET ends_at = now() - interval '2 minutes' WHERE job_id = 32;
 INSERT INTO character_industry_jobs (character_id, job_id, activity, blueprint_type_id, product_type_id, runs, starts_at, ends_at, status) VALUES
     (90000001, 34, 4, 691, NULL, 1, now() - interval '1 day', now() - interval '1 minute', 0);
+UPDATE esi_reads SET read_at = now() WHERE subject = 90000001;
 UPDATE alert_watches SET step = 1, due_at = now() - interval '1 second' WHERE kind = 6 AND character_id = 90000001;
 EXECUTE industry_alerts_claim(0);
 SELECT kind, event, round(extract(epoch FROM now() - about_at) / 60) FROM alerts;
@@ -87,6 +88,7 @@ SELECT jobs, type_id, activity, runs FROM industry_alert_words;
 EXECUTE notes_read(:ann) \g | cut -d'|' -f1-9
 SELECT string_agg(job_id::text, ',' ORDER BY job_id) FROM industry_alert_jobs WHERE character_id = 90000001;
 SELECT '-- judged again at once: nothing more';
+UPDATE esi_reads SET read_at = now() WHERE subject = 90000001;
 UPDATE alert_watches SET step = 1, due_at = now() - interval '1 second' WHERE kind = 6 AND character_id = 90000001;
 EXECUTE industry_alerts_claim(0);
 SELECT count(*) FROM alerts;
@@ -94,6 +96,7 @@ SELECT '-- another ends within 30 minutes: held, and read again when the gap has
 INSERT INTO character_industry_jobs (character_id, job_id, activity, blueprint_type_id, product_type_id, runs, starts_at, ends_at, status) VALUES
     (90000001, 35, 8, 691, 587, 3, now() - interval '1 day', now() - interval '1 minute', 0);
 UPDATE industry_alert_marks SET told_at = now() - interval '20 minutes' WHERE character_id = 90000001;
+UPDATE esi_reads SET read_at = now() WHERE subject = 90000001;
 UPDATE alert_watches SET step = 1, due_at = now() - interval '1 second' WHERE kind = 6 AND character_id = 90000001;
 EXECUTE industry_alerts_claim(0);
 SELECT count(*), (SELECT count(*) FROM industry_alert_jobs WHERE job_id = 35) FROM alerts;
@@ -101,6 +104,7 @@ SELECT round(extract(epoch FROM due_at - now()) / 60) FROM alert_watches WHERE k
 SELECT '-- the gap passed, but the pilot delivered it meanwhile: never told, and the told ones forgotten once gone';
 UPDATE industry_alert_marks SET told_at = now() - interval '31 minutes' WHERE character_id = 90000001;
 DELETE FROM character_industry_jobs WHERE job_id IN (31, 35);
+UPDATE esi_reads SET read_at = now() WHERE subject = 90000001;
 UPDATE alert_watches SET step = 1, due_at = now() - interval '1 second' WHERE kind = 6 AND character_id = 90000001;
 EXECUTE industry_alerts_claim(0);
 SELECT count(*) FROM alerts;
@@ -108,9 +112,19 @@ SELECT string_agg(job_id::text, ',' ORDER BY job_id) FROM industry_alert_jobs WH
 SELECT '-- the gap passed with a job waiting: told';
 INSERT INTO character_industry_jobs (character_id, job_id, activity, blueprint_type_id, product_type_id, runs, starts_at, ends_at, status) VALUES
     (90000001, 36, 9, 691, NULL, 1, now() - interval '1 day', now() - interval '1 minute', 0);
+UPDATE esi_reads SET read_at = now() WHERE subject = 90000001;
 UPDATE alert_watches SET step = 1, due_at = now() - interval '1 second' WHERE kind = 6 AND character_id = 90000001;
 EXECUTE industry_alerts_claim(0);
 SELECT count(*) FROM alerts;
+SELECT '-- a job that ended only after the read: not told, and read again five minutes on';
+INSERT INTO character_industry_jobs (character_id, job_id, activity, blueprint_type_id, product_type_id, runs, starts_at, ends_at, status) VALUES
+    (90000001, 38, 1, 691, 587, 1, now() - interval '1 day', now() - interval '1 minute', 0);
+UPDATE industry_alert_marks SET told_at = now() - interval '1 hour' WHERE character_id = 90000001;
+UPDATE esi_reads SET read_at = now() - interval '2 minutes' WHERE subject = 90000001;
+UPDATE alert_watches SET step = 1, due_at = now() - interval '1 second' WHERE kind = 6 AND character_id = 90000001;
+EXECUTE industry_alerts_claim(0);
+SELECT count(*), (SELECT count(*) FROM industry_alert_jobs WHERE job_id = 38),
+    (SELECT round(extract(epoch FROM due_at - now()) / 60) FROM alert_watches WHERE kind = 6 AND character_id = 90000001) FROM alerts;
 SELECT '-- a read not made lately: nothing judged, read again 20 minutes on; a refused one a day on';
 INSERT INTO character_industry_jobs (character_id, job_id, activity, blueprint_type_id, product_type_id, runs, starts_at, ends_at, status) VALUES
     (90000001, 37, 1, 691, 587, 1, now() - interval '1 day', now() - interval '1 minute', 0);
@@ -121,6 +135,7 @@ EXECUTE industry_alerts_claim(0);
 SELECT count(*) FROM alerts;
 SELECT character_id, round(extract(epoch FROM due_at - now()) / 60) FROM alert_watches WHERE kind = 6 ORDER BY character_id;
 UPDATE esi_reads SET read_at = now(), refused_at = now() WHERE subject = 90000001;
+UPDATE esi_reads SET read_at = now() WHERE subject = 90000001;
 UPDATE alert_watches SET step = 1, due_at = now() - interval '1 second' WHERE kind = 6 AND character_id = 90000001;
 EXECUTE industry_alerts_claim(0);
 SELECT count(*), (SELECT round(extract(epoch FROM due_at - now()) / 3600) FROM alert_watches WHERE kind = 6 AND character_id = 90000001) FROM alerts;
@@ -188,6 +203,9 @@ cat > "$work/want.txt" <<'WANT'
 -- the gap passed with a job waiting: told
 ||1
 2
+-- a job that ended only after the read: not told, and read again five minutes on
+||1
+2|0|5
 -- a read not made lately: nothing judged, read again 20 minutes on; a refused one a day on
 ||2
 2

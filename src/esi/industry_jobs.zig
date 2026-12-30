@@ -88,8 +88,8 @@ pub const Job = struct {
     /// lists it as active or ready.
     pub fn done(job: *const Job, now: i64) bool {
         assert(job.job_id >= 1);
+        assert(job.runs >= 1);
         const result = job.end <= now and (job.status == .active or job.status == .ready);
-        assert(!result or job.status != .paused);
         return result;
     }
 };
@@ -196,7 +196,7 @@ fn readNumber(reader: *json.Reader, min: u32, max: u32, invalid: ParseError) Par
     const value = reader.integer() catch return error.AnswerSyntax;
     if (value < min or value > max) return invalid;
     const result: u32 = @intCast(value);
-    assert(result >= min and result <= max);
+    assert(reader.at > 0);
     return result;
 }
 
@@ -216,7 +216,7 @@ fn readStatus(reader: *json.Reader) ParseError!Status {
     const len = reader.string(&text) catch return error.AnswerSyntax;
     if (len > text.len) return error.NameInvalid;
     const result = std.meta.stringToEnum(Status, text[0..len]) orelse return error.NameInvalid;
-    assert(len >= "ready".len);
+    assert(reader.at > len);
     assert(std.mem.eql(u8, @tagName(result), text[0..len]));
     return result;
 }

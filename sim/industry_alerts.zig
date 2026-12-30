@@ -20,7 +20,7 @@
 //! Checked as the run goes:
 //!   - nobody is told that a job is done when ESI already said otherwise: a told job was
 //!     listed as active or ready, its end passed, by a read made since its watch was
-//!     claimed, and was not delivered before that read;
+//!     claimed, and was not delivered before that read; a refused read is never judged;
 //!   - a paused job is never told, and no job is told twice while its character is watched;
 //!   - two alerts for one character are at least 30 minutes apart;
 //!   - by a calm's end every job done a while ago and still listed is told, or was noted by
@@ -86,6 +86,7 @@ pub const Counts = struct {
     reads_stored: u64 = 0,
     reads_failed: u64 = 0,
     reads_refused: u64 = 0,
+    refused_judged: u64 = 0,
     reads_dropped: u64 = 0,
     noted: u64 = 0,
     alerts: u64 = 0,
@@ -154,6 +155,9 @@ const Character = struct {
     real: [slots_max]Job = @splat(.{}),
     stored: [slots_max]Job = @splat(.{}),
     read_at: ?i64 = null,
+    /// EVE refused the last read: marked until a read is stored, the token granted again,
+    /// or the tick goes.
+    refused: bool = false,
     watch: ?Watch = null,
     alerts: u32 = 0,
     last_alert_at: ?i64 = null,
@@ -215,6 +219,7 @@ const World = struct {
             if (!w.ticked[user] or !c.token) {
                 c.stored = @splat(.{});
                 c.read_at = null;
+                c.refused = false;
             }
             assert(c.watch != null or c.alerts == 0);
         }
@@ -378,13 +383,15 @@ fn finishOnline(wl: *Workload) void {
     wl.online.onClaimed(.{ .rows = limit, .full = true }, w.now(), w.wall());
 }
 
-/// Tells the stored done jobs not yet told, as the statement does, checking each against
-/// what ESI listed: done at the read, and not delivered before it.
+/// Tells the stored jobs done at the read and not yet told, as the statement does, checking
+/// each against what ESI listed: not delivered before the read.
 fn tell(w: *World, c: *Character, now: i64) void {
     const held = &c.watch.?;
+    const read_at = c.read_at.?;
+    assert(read_at <= now);
     var count: u32 = 0;
     for (c.stored) |job| {
-        if (!job.done(now) or held.hasTold(job.id)) continue;
+        if (!job.done(read_at) or held.hasTold(job.id)) continue;
         if (held.judged) {
             for (c.real) |real| {
                 if (real.id == job.id and real.delivered_at != null and real.delivered_at.? <= c.read_at.?) w.broken = true;
@@ -399,24 +406,21 @@ fn tell(w: *World, c: *Character, now: i64) void {
     if (c.last_alert_at) |last| if (now - last < gap_s) {
         w.broken = true;
     };
-    if (c.read_at.? < held.claimed_at - cache_s) w.broken = true;
     held.told_at = now;
     c.last_alert_at = now;
     c.alerts += 1;
     w.counts.alerts += 1;
-    // Whether one of them was delivered between the read and now: told all the same, as
-    // ESI listed it then.
-    for (c.real) |real| {
-        if (real.delivered_at) |at| if (at > c.read_at.? and held.hasTold(real.id)) {
-            w.counts.delivered_before_judging += 1;
-        };
-    }
 }
 
 fn judgeOne(w: *World, c: *Character, index: u32) void {
     const held = &c.watch.?;
     const now = w.wall();
     held.judge = false;
+    if (c.refused) {
+        w.counts.refused_judged += 1;
+        held.due_at = now + day_s;
+        return;
+    }
     const fresh = if (c.read_at) |at| at >= held.claimed_at - cache_s else false;
     if (!fresh) {
         w.counts.stale += 1;
@@ -426,9 +430,11 @@ fn judgeOne(w: *World, c: *Character, index: u32) void {
     const open = if (held.told_at) |at| at <= now - gap_s else true;
     var waiting = false;
     var next: i64 = most_s;
+    const read_at = c.read_at.?;
     for (c.stored) |job| {
-        if (job.done(now) and !held.hasTold(job.id)) waiting = true;
-        if (job.listed() and job.status == .active and job.ends > now) next = @min(next, job.ends - now);
+        if (job.done(read_at) and !held.hasTold(job.id)) waiting = true;
+        // A job that ended after the read is read again soon: the clamp makes it ESI's cache.
+        if (job.listed() and job.status == .active and job.ends > read_at) next = @min(next, job.ends - now);
     }
     if (!held.judged or open) tell(w, c, now) else if (waiting) {
         w.counts.held += 1;
@@ -482,14 +488,17 @@ fn finishReads(wl: *Workload) void {
         }
         if (!w.calm and w.chance(5)) {
             w.counts.reads_refused += 1;
+            if (c.token and w.ticked[World.userOf(index) - 1]) c.refused = true;
             continue;
         }
-        if (!c.token or !w.ticked[World.userOf(index) - 1]) {
+        // A refused part is not due until a new grant: the job asks for nothing.
+        if (!c.token or !w.ticked[World.userOf(index) - 1] or c.refused) {
             w.counts.reads_dropped += 1;
             continue;
         }
         for (c.real, &c.stored) |real, *stored| stored.* = if (real.listed()) real else .{};
         c.read_at = w.wall();
+        c.refused = false;
         w.counts.reads_stored += 1;
     }
     // A job that waited for its character's running one starts once that one ends.
@@ -515,6 +524,10 @@ fn changeJob(w: *World) void {
         },
         2 => job.status = if (job.ends <= now and job.status == .active) .ready else job.status,
         else => {
+            // Done and not yet told by its watch: the next read must find it gone.
+            if (job.done(now)) if (c.watch) |held| if (held.judged and !held.hasTold(job.id)) {
+                w.counts.delivered_before_judging += 1;
+            };
             job.delivered_at = now;
             w.counts.delivered += 1;
         },
@@ -541,7 +554,7 @@ fn storm(wl: *Workload) void {
     if (w.chance(1)) restart(wl);
 }
 
-/// The calm's start: every choice and tick on, no job paused, and a few characters' jobs
+/// The calm's start: every choice and tick on, every refusal cleared, no job paused, and a few characters' jobs
 /// that end within hours, two of each 15 minutes apart, so the calm sees each run, then
 /// end, the second within the gap after the first one's alert.
 fn endSoon(w: *World) void {
@@ -549,6 +562,8 @@ fn endSoon(w: *World) void {
     w.chose = @splat(true);
     w.ticked = @splat(true);
     for (&w.characters) |*c| {
+        // Every pilot grants again, which clears EVE's refusals.
+        c.refused = false;
         for (&c.real) |*job| {
             if (job.status == .paused) job.status = .active;
         }

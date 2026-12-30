@@ -430,9 +430,7 @@ fn decodeIndustry(industry: *Industry, row: *query.Row) Error!void {
 fn countOf(field: ?[]const u8) Error!u16 {
     const value = try intOf(i64, field);
     if (value < 0 or value > industry_store.jobs_max) return error.ValueInvalid;
-    const result: u16 = @intCast(value);
-    assert(result <= industry_store.jobs_max);
-    return result;
+    return @intCast(value);
 }
 
 fn decodeStored(row: *query.Row) Error!parts.Stored {

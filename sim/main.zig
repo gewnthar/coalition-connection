@@ -176,7 +176,7 @@ const pinned = struct {
     /// Added with the project alerts workload.
     const project_alerts: Pin = .{ .trace = 0x32f24a1ae56dc972, .counts = 0x858012fd3c0d97b7 };
     /// Added with the industry job alerts workload.
-    const industry_alerts: Pin = .{ .trace = 0x37758fee19413e6b, .counts = 0x5ff23b2ab05d8fa9 };
+    const industry_alerts: Pin = .{ .trace = 0xa65dadb0e97574af, .counts = 0xd67c19e4b35f9222 };
     /// The alert email workload (sim/alert_mail.zig).
     const alert_mail: Pin = .{ .trace = 0x5da28bee45ae24d3, .counts = 0xd039c8ffc527fa83 };
     /// The Discord alert workload (sim/alert_hooks.zig).
@@ -836,7 +836,7 @@ fn runIndustryAlerts(seed: u64) SimError!void {
     std.debug.print("sim: industry alerts forgotten={d} changes={d} restarts={d} committed={d} calms={d}\n", .{ a.forgotten, a.changes, a.restarts, a.restarts_committed, a.calms_checked });
     if (seed == pinned_seed) {
         // The pinned run reaches every outcome.
-        const reached = [_]u64{ a.claim_failures, a.stale, a.reads_failed, a.reads_refused, a.reads_dropped, a.noted, a.alerts, a.held, a.paused, a.delivered, a.delivered_before_judging, a.forgotten, a.restarts, a.restarts_committed, a.calms_checked, a.online_started };
+        const reached = [_]u64{ a.claim_failures, a.stale, a.reads_failed, a.reads_refused, a.reads_dropped, a.refused_judged, a.noted, a.alerts, a.held, a.paused, a.delivered, a.delivered_before_judging, a.forgotten, a.restarts, a.restarts_committed, a.calms_checked, a.online_started };
         for (reached) |count| if (count == 0) return error.InvariantBroken;
     }
     try checkPinned(seed, "industry alerts", "trace", a.trace, pinned.industry_alerts.trace);

@@ -14,9 +14,10 @@
 //!   character's jobs; then the same statement judges each watch on the jobs stored, in
 //!   one statement, so a restart can neither lose an alert nor tell it twice.
 //!
-//!   A job is done when its end has passed and ESI still lists it as active or ready; a
-//!   paused one never is. Only a read made since the watch was claimed (less ESI's 5
-//!   minutes of cache) is judged, so a job the pilot delivered before then is never told.
+//!   A job is done when its end has passed and ESI still lists it as active or ready, at a
+//!   read made after its end; a paused one never is. Only a read made since the watch was
+//!   claimed (less ESI's 5 minutes of cache) is judged, so a job the pilot delivered before
+//!   then is never told.
 //!   One alert a character for every job done and not yet told, however many end
 //!   together, naming the one that ended first; the next comes `industry_alert_gap_s`
 //!   later at the soonest, and the jobs that end meanwhile wait for it. A watch's first
@@ -109,17 +110,19 @@ const seen_sql = std.fmt.comptimePrint(
     "seen AS (SELECT d.character_id, coalesce((SELECT r.read_at >= d.due_at - interval '{[back]d} seconds' AND r.refused_at IS NULL " ++
         "FROM esi_reads r WHERE r.route = {[route]d} AND r.subject = d.character_id AND r.page = 0), false) AS fresh, " ++
         "EXISTS (SELECT 1 FROM esi_reads r WHERE r.route = {[route]d} AND r.subject = d.character_id AND r.page = 0 " ++
-        "AND r.refused_at IS NOT NULL) AS refused, m.character_id IS NOT NULL AS judged, " ++
+        "AND r.refused_at IS NOT NULL) AS refused, (SELECT r.read_at FROM esi_reads r WHERE r.route = {[route]d} AND r.subject = d.character_id " ++
+        "AND r.page = 0) AS read_at, m.character_id IS NOT NULL AS judged, " ++
         "(m.told_at IS NULL OR m.told_at <= now() - interval '{[gap]d} seconds') AS open, m.told_at " ++
         "FROM due d LEFT JOIN industry_alert_marks m ON m.character_id = d.character_id AND m.kind = {[kind]d}), ",
     .{ .back = constants.alerts_judge_wait_s + cache_s, .route = store.route_number, .gap = gap_s, .kind = kind },
 );
 
-/// Each job of a freshly read due watch that is done and not yet told, through the keys.
+/// Each job of a freshly read due watch that was done at the read and not yet told,
+/// through the keys: one whose end passed only after the read waits for the next.
 const done_sql = std.fmt.comptimePrint(
     "done AS (SELECT s.character_id, j.job_id, j.activity, coalesce(j.product_type_id, j.blueprint_type_id) AS type_id, j.runs, j.ends_at " ++
         "FROM seen s JOIN character_industry_jobs j ON j.character_id = s.character_id WHERE s.fresh " ++
-        "AND j.status IN ({[active]d}, {[ready]d}) AND j.ends_at <= now() AND NOT EXISTS (SELECT 1 FROM industry_alert_jobs t " ++
+        "AND j.status IN ({[active]d}, {[ready]d}) AND j.ends_at <= s.read_at AND NOT EXISTS (SELECT 1 FROM industry_alert_jobs t " ++
         "WHERE t.character_id = j.character_id AND t.kind = {[kind]d} AND t.job_id = j.job_id)), " ++
         // What a watch tells now: all its done jobs, when it has judged before and its gap
         // has passed; noted quietly on its first judgment.
@@ -131,12 +134,13 @@ const done_sql = std.fmt.comptimePrint(
 
 /// When a judged watch is next read: a day on when EVE refused its jobs, the longest gap
 /// on when they weren't read lately, else at the next end of a running job or when the gap
-/// lets waiting jobs be told, between ESI's cache and the longest gap away. The longest gap
+/// lets waiting jobs be told, between ESI's cache and the longest gap away. A job that
+/// ended after the read counts as the next end, so it is read again soon. The longest gap
 /// is `read_gap_max_s` less the judge's wait, which comes after each read.
 const next_sql = std.fmt.comptimePrint(
     "CASE WHEN s.refused THEN now() + interval '{[day]d} seconds' WHEN NOT s.fresh THEN now() + interval '{[most]d} seconds' " ++
         "ELSE now() + least(greatest(least(coalesce((SELECT min(j.ends_at) FROM character_industry_jobs j WHERE j.character_id = s.character_id " ++
-        "AND j.status = {[active]d} AND j.ends_at > now()) - now(), interval '{[most]d} seconds'), " ++
+        "AND j.status = {[active]d} AND j.ends_at > s.read_at) - now(), interval '{[most]d} seconds'), " ++
         "CASE WHEN s.judged AND NOT s.open AND EXISTS (SELECT 1 FROM done x WHERE x.character_id = s.character_id) " ++
         "THEN s.told_at + interval '{[gap]d} seconds' - now() ELSE interval '{[most]d} seconds' END), " ++
         "interval '{[cache]d} seconds'), interval '{[most]d} seconds') END",
@@ -200,7 +204,7 @@ test "industry alerts: the judge tells done jobs once, by a fresh read, and keep
     try testing.expect(std.mem.find(u8, text, "r.route = 21") != null);
     try testing.expect(std.mem.find(u8, text, "r.read_at >= d.due_at - interval '900 seconds' AND r.refused_at IS NULL") != null);
     try testing.expect(std.mem.find(u8, text, "m.told_at <= now() - interval '1800 seconds'") != null);
-    try testing.expect(std.mem.find(u8, text, "j.status IN (0, 4) AND j.ends_at <= now()") != null);
+    try testing.expect(std.mem.find(u8, text, "j.status IN (0, 4) AND j.ends_at <= s.read_at") != null);
     try testing.expect(std.mem.find(u8, text, "ORDER BY x.ends_at, x.job_id LIMIT 1) f ON true WHERE s.judged AND s.open") != null);
     try testing.expect(std.mem.find(u8, text, "WHERE NOT s.judged OR s.open ON CONFLICT DO NOTHING") != null);
     try testing.expect(std.mem.find(u8, text, "interval '300 seconds'), interval '1200 seconds') END") != null);

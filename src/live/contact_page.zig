@@ -574,7 +574,8 @@ const privacy_page = html.markup(
     \\With Industry jobs on, for each character whose token holds esi-industry.read_character_jobs.v1 while you
     \\have Industry jobs ticked, its jobs are also read in the background, as the jobs above are kept, twice an
     \\hour at least and when a job is due to end (a day on after EVE refuses them). For each character watched:
-    \\which jobs it was told about, until EVE no longer lists them, and when it was last told. An alert about jobs
+    \\which jobs it was told about or found done when first watched, until EVE no longer lists them, that it was
+    \\looked at once, and when it was last told. An alert about jobs
     \\keeps how many were done and the first one's product (or blueprint) type, activity and runs, and goes as the
     \\others do.</li>
     \\<li>When you last logged in here, noted at each login.</li>
@@ -888,7 +889,7 @@ test "contact page: the privacy page is whole and fits a response" {
     // Industry jobs (src/esi/industry_jobs_store.zig, src/alerts/industry_watch.zig): the scope, what is kept, how long.
     try testing.expect(std.mem.find(u8, page, "Industry jobs reads each character's industry jobs") != null);
     try testing.expect(std.mem.find(u8, page, "up to 64 of its jobs, each with its ID, activity, blueprint\ntype, product type, runs, start, end and status") != null);
-    try testing.expect(std.mem.find(u8, page, "which jobs it was told about, until EVE no longer lists them, and when it was last told") != null);
+    try testing.expect(std.mem.find(u8, page, "which jobs it was told about or found done when first watched, until EVE no longer lists them, that it was\nlooked at once, and when it was last told") != null);
     // Alerts (src/alerts/watch.zig): the choice, the background reads, and how long alerts stay.
     try testing.expect(std.mem.find(u8, page, "its skill queue is also read in the background about once a day") != null);
     try testing.expect(std.mem.find(u8, page, "deleted\nafter 30 days") != null);
