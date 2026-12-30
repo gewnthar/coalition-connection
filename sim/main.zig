@@ -71,6 +71,7 @@ const alerts_workload = @import("alerts.zig");
 const planet_alerts_workload = @import("planet_alerts.zig");
 const contract_alerts_workload = @import("contract_alerts.zig");
 const project_alerts_workload = @import("project_alerts.zig");
+const industry_alerts_workload = @import("industry_alerts.zig");
 const sde_workload = @import("sde.zig");
 const industry_workload = @import("industry.zig");
 const book_workload = @import("book.zig");
@@ -149,12 +150,13 @@ const pinned = struct {
     /// The ESI queue workload (sim/esi_queue.zig); moved when POST /universe/names joined
     /// the routes it draws from, again when GET /characters/{id}/online did, and with the
     /// inventory routes, again with GET /universe/structures/{id}, with the price routes,
-    /// with the planets routes, and with the projects routes.
-    const esi_queue: Pin = .{ .trace = 0x74d252fd0cb77136, .counts = 0x8b763bf15cfd22ad };
+    /// with the planets routes, with the projects routes, and with the industry jobs route.
+    const esi_queue: Pin = .{ .trace = 0x360a38917273f82a, .counts = 0xc388e1ff27764aa3 };
     /// The ESI rate-limit workload (sim/esi_limits.zig); moved with the queue's, and when
     /// structures' route joined with a group of its own, again with the price routes, and
-    /// with the planets routes, and with the projects routes, which share a group.
-    const esi_limits: Pin = .{ .trace = 0x1ae3be42b79cf91c, .counts = 0xa3fea64d74539a42 };
+    /// with the planets routes, with the projects routes, which share a group, and with the
+    /// industry jobs route, in a group of its own.
+    const esi_limits: Pin = .{ .trace = 0x7af6265f54281845, .counts = 0x67b0ea7338a16e8c };
     /// The ESI paged-read workload (sim/esi_pages.zig).
     const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
     /// The affiliation sweep workload (sim/affiliation.zig).
@@ -163,8 +165,8 @@ const pinned = struct {
     /// the sweep.
     const contact_keys: Pin = .{ .trace = 0x4186fdfa7cccc0ad, .counts = 0xc552aed24122dadc };
     /// The scope-grant workload (sim/grants.zig); moved when Inventory added two scopes,
-    /// when Planets added one, and when Corporation projects did.
-    const grants: Pin = .{ .trace = 0xb9489186273a9f84, .counts = 0xbfc8155768b54be2 };
+    /// when Planets added one, when Corporation projects did, and when Industry jobs did.
+    const grants: Pin = .{ .trace = 0x8bdad31fe34599a6, .counts = 0xe81412f54d05db40 };
     /// The alerts sweep workload (sim/alerts.zig); moved when a job for a character whose
     /// read runs waited for it, as the real read jobs keep it.
     const alerts: Pin = .{ .trace = 0xe047996d33d3446a, .counts = 0x5fc2ee1917bbff8d };
@@ -173,6 +175,8 @@ const pinned = struct {
     const contract_alerts: Pin = .{ .trace = 0x90318aed73ce6fb0, .counts = 0xa1ba64d2fd5ad857 };
     /// Added with the project alerts workload.
     const project_alerts: Pin = .{ .trace = 0x32f24a1ae56dc972, .counts = 0x858012fd3c0d97b7 };
+    /// Added with the industry job alerts workload.
+    const industry_alerts: Pin = .{ .trace = 0x37758fee19413e6b, .counts = 0x5ff23b2ab05d8fa9 };
     /// The alert email workload (sim/alert_mail.zig).
     const alert_mail: Pin = .{ .trace = 0x5da28bee45ae24d3, .counts = 0xd039c8ffc527fa83 };
     /// The Discord alert workload (sim/alert_hooks.zig).
@@ -191,8 +195,8 @@ const pinned = struct {
     /// the sweep came to send the next one at once, and when each read came to ask for the
     /// names of the structures its items are in, when planets became a part, and when a
     /// claimed character that has a job came to be read after it, and when projects became
-    /// a part.
-    const character_reads: Pin = .{ .trace = 0x321b4232c7b82e08, .counts = 0x0520dcf4a86b4d56 };
+    /// a part, and when industry jobs did.
+    const character_reads: Pin = .{ .trace = 0xe815a3b8f9c602ee, .counts = 0xe5bb824b0b9e5fdc };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -452,6 +456,7 @@ fn runSeed(seed: u64) SimError!void {
     try runPlanetAlerts(seed);
     try runContractAlerts(seed);
     try runProjectAlerts(seed);
+    try runIndustryAlerts(seed);
     try runAlertMail(seed);
     try runAlertHooks(seed);
 }
@@ -819,6 +824,24 @@ fn runProjectAlerts(seed: u64) SimError!void {
     try checkPinned(seed, "project alerts", "trace", a.trace, pinned.project_alerts.trace);
     try checkPinned(seed, "project alerts", "counts", digest(a), pinned.project_alerts.counts);
     std.debug.print("sim: project alerts trace={x:0>16} ok\n", .{a.trace});
+}
+
+/// Runs the industry job alerts' workload (sim/industry_alerts.zig) and prints what it did.
+fn runIndustryAlerts(seed: u64) SimError!void {
+    const a = industry_alerts_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the industry job alerts workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: industry alerts judged={d} stale={d} noted={d} alerts={d} jobs={d} held={d} started={d} paused={d} delivered={d} delivered_before_judging={d}\n", .{ a.judged, a.stale, a.noted, a.alerts, a.jobs_told, a.held, a.started, a.paused, a.delivered, a.delivered_before_judging });
+    std.debug.print("sim: industry alerts forgotten={d} changes={d} restarts={d} committed={d} calms={d}\n", .{ a.forgotten, a.changes, a.restarts, a.restarts_committed, a.calms_checked });
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ a.claim_failures, a.stale, a.reads_failed, a.reads_refused, a.reads_dropped, a.noted, a.alerts, a.held, a.paused, a.delivered, a.delivered_before_judging, a.forgotten, a.restarts, a.restarts_committed, a.calms_checked, a.online_started };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "industry alerts", "trace", a.trace, pinned.industry_alerts.trace);
+    try checkPinned(seed, "industry alerts", "counts", digest(a), pinned.industry_alerts.counts);
+    std.debug.print("sim: industry alerts trace={x:0>16} ok\n", .{a.trace});
 }
 
 /// Runs the contract alerts' workload (sim/contract_alerts.zig) and prints what it did.
