@@ -277,6 +277,7 @@ pub const lists = Lists{
         .{ .name = "admin.inactivity.ListInactive", .table = "user_features", .reason = unseen },
         .{ .name = "admin.inactivity.ListInactive", .table = "contact_addresses", .reason = unseen },
         .{ .name = "admin.group_reads.ReadGroup", .table = "users", .reason = "a group can hold most people: hashing them once beats a lookup a member" },
+        .{ .name = "admin.user_reads.ListUsers", .table = "users", .reason = "the count without a search stops after 1,001 people, however Postgres reads them" },
         .{ .name = "admin.group_reads.ListRequests", .table = "group_requests", .reason = everyone },
         .{ .name = "admin.group_reads.ListRequests", .table = "users", .reason = everyone },
         .{ .name = "admin.group_reads.ListRequests", .table = "characters", .reason = everyone },

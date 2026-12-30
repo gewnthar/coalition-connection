@@ -120,7 +120,7 @@ fn listUsersText() []const u8 {
         "CASE WHEN NOT $5 THEN p.id END, CASE WHEN $5 THEN p.main END COLLATE \"C\" DESC NULLS FIRST, CASE WHEN $5 THEN p.id END DESC" ++
         std.fmt.comptimePrint(" LIMIT {d}) ", .{take_max}) ++
         "SELECT k.id, k.main, (SELECT count(*) FROM characters c WHERE c.user_id = k.id), " ++
-        std.fmt.comptimePrint("CASE WHEN $1 = '' THEN (SELECT count(*) FROM (SELECT 1 FROM users LIMIT {d}) a) ", .{users_counted_max + 1}) ++
+        std.fmt.comptimePrint("CASE WHEN $1 = '' THEN (SELECT count(*) FROM (SELECT 1 FROM users ORDER BY id LIMIT {d}) a) ", .{users_counted_max + 1}) ++
         "ELSE (SELECT count(*) FROM admin_users) END FROM admin_kept k ORDER BY k.main COLLATE \"C\" NULLS LAST, k.id";
     assert(std.mem.count(u8, text, " UNION ALL ") == 5);
     assert(std.mem.count(u8, text, take) == 7);
@@ -578,7 +578,7 @@ test "user reads: the statements name their CTEs and compare with starts_with" {
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, ListUsers.text, "OFFSET"));
     try testing.expect(std.mem.find(u8, ListUsers.text, "OFFSET 0) f)") != null);
     try testing.expect(std.mem.find(u8, ListUsers.text, "OVER ()") == null);
-    try testing.expect(std.mem.find(u8, ListUsers.text, "FROM users LIMIT 1001") != null);
+    try testing.expect(std.mem.find(u8, ListUsers.text, "FROM users ORDER BY id LIMIT 1001") != null);
     try testing.expect(std.mem.find(u8, ListUsers.text, "LIKE") == null);
     // Nothing secret is read about a person.
     for ([_][]const u8{ ListUsers.text, ReadUser.text }) |text| {
