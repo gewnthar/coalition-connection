@@ -21,6 +21,7 @@ trap 'rm -rf "$work"' EXIT
 # shellcheck disable=SC2086 # $PSQL is a command line, split into its words.
 grep -v '^PREPARE ' "$sql" | $psql -X -q -v ON_ERROR_STOP=1 > /dev/null
 
+# shellcheck disable=SC2086 # $PSQL is a command line, split into its words.
 {
     grep '^PREPARE ' "$sql"
     cat <<'SQL'
@@ -150,7 +151,6 @@ SELECT (SELECT count(*) FROM alert_watches), (SELECT count(*) FROM industry_aler
 DELETE FROM user_features WHERE user_id = :ann AND feature = 7;
 SELECT (SELECT count(*) FROM character_industry_jobs), (SELECT count(*) FROM esi_reads WHERE route = 21);
 SQL
-    # shellcheck disable=SC2086
 } | $psql -X -q -tA -v ON_ERROR_STOP=1 > "$work/got.txt"
 
 cat > "$work/want.txt" <<'WANT'
