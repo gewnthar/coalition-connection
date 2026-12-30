@@ -240,8 +240,12 @@ fn stepUsers(random: std.Random, counts: *Counts) Error!void {
 }
 
 /// The value of a field the builder wrote once, for the model.
-fn fieldOf(query: []const u8, comptime name: []const u8) []const u8 {
-    const start = (std.mem.find(u8, query, name ++ "=") orelse unreachable) + name.len + 1;
+fn fieldOf(query: []const u8, name: []const u8) []const u8 {
+    var key: [16]u8 = undefined;
+    assert(name.len < key.len);
+    @memcpy(key[0..name.len], name);
+    key[name.len] = '=';
+    const start = (std.mem.find(u8, query, key[0 .. name.len + 1]) orelse unreachable) + name.len + 1;
     const end = std.mem.findScalarPos(u8, query, start, '&') orelse query.len;
     assert(start <= end);
     assert(end <= query.len);
