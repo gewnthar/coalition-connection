@@ -52,6 +52,16 @@ const checked = .{
     .{ "projects_stop", app.esi.projects_store.Stop },
     .{ "industry_alerts_claim", app.alerts.industry_watch.Claim },
     .{ "industry_jobs_store", app.esi.industry_jobs_store.StoreJobs },
+    .{ "den_alerts_claim", app.alerts.dens_watch.Claim },
+    .{ "dens_begin", app.esi.dens_store.Begin },
+    .{ "dens_storelist", app.esi.dens_store.StoreList },
+    .{ "dens_duedens", app.esi.dens_store.DueDens },
+    .{ "dens_storeden", app.esi.dens_store.StoreDen },
+    .{ "dens_storeoperations", app.esi.dens_store.StoreOperations },
+    .{ "dens_dueoperations", app.esi.dens_store.DueOperations },
+    .{ "dens_storeoperation", app.esi.dens_store.StoreOperation },
+    .{ "dens_switch", app.esi.dens_store.Switch },
+    .{ "dens_stop", app.esi.dens_store.Stop },
     .{ "my_characters_list", app.users.my_characters.List },
     .{ "planets_who", app.users.planets.WhoList },
     .{ "planets_lines", app.users.planets.Lines },
@@ -92,7 +102,10 @@ pub fn main() void {
         });
     }
     inline for (checked) |pair| {
-        comptime assert(std.mem.findScalar(u8, pair[1].text, '\n') == null);
+        comptime {
+            @setEvalBranchQuota(200_000);
+            assert(std.mem.findScalar(u8, pair[1].text, '\n') == null);
+        }
         std.debug.print("PREPARE {s} ({s}) AS {s};\n", .{ pair[0], comptime typeNames(pair[1].parameter_types), pair[1].text });
     }
     // A statement with no parameters.

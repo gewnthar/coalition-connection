@@ -371,7 +371,7 @@ pub fn writeText(out: *[text_size_max]u8, origin: []const u8, person: *const Per
 /// One alert's line: when it was made, the character, and what happened.
 fn writeLine(writer: *std.Io.Writer, alert: *const Listed, zone: ?*const tz.Zone) void {
     // Every kind `decodeListed` lets through has its words here.
-    comptime assert(kinds.all.len == 6);
+    comptime assert(kinds.all.len == 7);
     assert(kinds.eventFits(alert.kind, @backingInt(alert.event)));
     const start = writer.end;
     var time: [32]u8 = undefined;

@@ -35,8 +35,10 @@ pub const Method = enum(u8) { get, post };
 /// (`Params.structure`), read with the token of character `Params.subject`, or one of the
 /// character's colonies: its ID, then `after`, then the planet's (`Params.planet`).
 /// A `.project` route names the corporation (`Params.subject`), then `after`, then the
-/// project's UUID (`Params.project`).
-pub const Subject = enum(u8) { none, character, structure, colony, corporation, project };
+/// project's UUID (`Params.project`). A `.den` route names the character, then `after`,
+/// then the den's item ID (`Params.structure`); an `.operation` route the character, then
+/// `after`, then the operation's UUID (`Params.project`).
+pub const Subject = enum(u8) { none, character, structure, colony, corporation, project, den, operation };
 
 pub const Info = struct {
     method: Method,
@@ -99,6 +101,18 @@ pub const Route = enum(u8) {
     /// GET /characters/{character_id}/industry/jobs: the character's running jobs and those
     /// done but not delivered (esi-industry.read_character_jobs.v1). Not paged.
     industry_jobs,
+    /// GET /characters/{character_id}/structures/mercenary-dens: the character's mercenary
+    /// dens (esi-structures.read_character.v1). Not paged.
+    dens,
+    /// GET /characters/{character_id}/structures/mercenary-dens/{mercenary_den_id}: one
+    /// den's state, skyhook, infomorphs and evolution (esi-structures.read_character.v1).
+    den,
+    /// GET /characters/{character_id}/mercenary-tactical-operations: the operations the
+    /// character's dens offer (esi-activities.read_character.v1). Not paged.
+    den_operations,
+    /// GET /characters/{character_id}/mercenary-tactical-operations/{operation_id}: one
+    /// operation's dungeon, expiry and state (esi-activities.read_character.v1).
+    den_operation,
 
     pub fn info(route: Route) Info {
         return switch (route) {
@@ -124,6 +138,10 @@ pub const Route = enum(u8) {
             .corporation_projects => .{ .method = .get, .before = "/corporations/", .after = "/projects", .subject = .corporation, .token = true, .paged = false, .body = false, .cursor = true },
             .corporation_project => .{ .method = .get, .before = "/corporations/", .after = "/projects/", .subject = .project, .token = true, .paged = false, .body = false },
             .industry_jobs => character("/industry/jobs", false),
+            .dens => character("/structures/mercenary-dens", false),
+            .den => .{ .method = .get, .before = "/characters/", .after = "/structures/mercenary-dens/", .subject = .den, .token = true, .paged = false, .body = false },
+            .den_operations => character("/mercenary-tactical-operations", false),
+            .den_operation => .{ .method = .get, .before = "/characters/", .after = "/mercenary-tactical-operations/", .subject = .operation, .token = true, .paged = false, .body = false },
         };
     }
 };
@@ -197,10 +215,10 @@ pub fn check(params: Params) ParamError!void {
     } else if (row.token) return error.TokenMissing;
     const wants_subject = row.subject != .none;
     if (wants_subject != (params.subject != 0) or params.subject > id_max) return error.SubjectInvalid;
-    if ((row.subject == .structure) != (params.structure != 0) or params.structure > item_id_max) return error.SubjectInvalid;
+    if ((row.subject == .structure or row.subject == .den) != (params.structure != 0) or params.structure > item_id_max) return error.SubjectInvalid;
     if ((row.subject == .colony) != (params.planet != 0) or params.planet > id_max) return error.SubjectInvalid;
     if (row.paged != (params.page != 0) or params.page > pages_max) return error.PageInvalid;
-    if ((row.subject == .project) != (params.project != null)) return error.SubjectInvalid;
+    if ((row.subject == .project or row.subject == .operation) != (params.project != null)) return error.SubjectInvalid;
     if (params.project) |project| if (!uuidValid(project)) return error.SubjectInvalid;
     if (row.cursor != (params.cursor != null)) return error.CursorInvalid;
     if (params.cursor) |cursor| if (!cursorValid(cursor)) return error.CursorInvalid;
@@ -323,11 +341,12 @@ pub fn write(buffer: *[request_size_max]u8, params: Params) u32 {
     w.text(row.before);
     switch (row.subject) {
         .none => {},
-        .character, .colony, .corporation, .project => w.number(params.subject),
+        .character, .colony, .corporation, .project, .den, .operation => w.number(params.subject),
         .structure => w.number(params.structure),
     }
     w.text(row.after);
     if (row.subject == .colony) w.number(params.planet);
+    if (row.subject == .den) w.number(params.structure);
     if (params.project) |project| w.text(project);
     if (params.cursor) |cursor| {
         w.text(cursor_prefix);
@@ -448,7 +467,7 @@ test "route: no path ends in a slash" {
     for (std.enums.values(Route)) |r| {
         const row = r.info();
         // A structure's or planet's ID ends its path.
-        if (row.subject == .structure or row.subject == .colony or row.subject == .project) {
+        if (row.subject == .structure or row.subject == .colony or row.subject == .project or row.subject == .den or row.subject == .operation) {
             try testing.expect(row.after.len == 0 or row.after[row.after.len - 1] == '/');
             continue;
         }
@@ -522,6 +541,24 @@ test "route: a colony's path names the character, then the planet" {
     try testing.expectError(error.SubjectInvalid, check(.{ .route = .colony, .subject = 7, .planet = id_max + 1, .token = "t" }));
     try testing.expectError(error.SubjectInvalid, check(.{ .route = .planets, .subject = 7, .planet = 40_000_002, .token = "t" }));
     try testing.expectError(error.TokenMissing, check(.{ .route = .colony, .subject = 7, .planet = 40_000_002 }));
+}
+
+test "route: a den's path names the character, then the den; an operation's its UUID" {
+    const uuid = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+    try expectWrite(.{ .route = .den, .subject = 7, .structure = 1046336290101, .token = "t" }, "GET /characters/7/structures/mercenary-dens/1046336290101 HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    try expectWrite(.{ .route = .dens, .subject = 7, .token = "t" }, "GET /characters/7/structures/mercenary-dens HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    try expectWrite(.{ .route = .den_operation, .subject = 7, .project = uuid, .token = "t" }, "GET /characters/7/mercenary-tactical-operations/" ++ uuid ++ " HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    try expectWrite(.{ .route = .den_operations, .subject = 7, .token = "t" }, "GET /characters/7/mercenary-tactical-operations HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .den, .subject = 7, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .den, .subject = 7, .structure = item_id_max + 1, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .dens, .subject = 7, .structure = 1, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .den_operation, .subject = 7, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .den_operations, .subject = 7, .project = uuid, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .den_operation, .subject = 7, .project = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1fZ", .token = "t" }));
 }
 
 test "route: a structure's path names it, with the character's token" {

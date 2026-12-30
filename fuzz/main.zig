@@ -151,6 +151,10 @@
 //!   industry_jobs  lists of a character's industry jobs drawn from a model, read back
 //!                  exactly; named faults give their errors, and a cut or a changed byte
 //!                  gives an error or a result inside every bound (see fuzz/industry_jobs.zig).
+//!   dens           mercenary dens' and operations' lists and details drawn from a model,
+//!                  read back exactly, unknown words as unknown; named faults give their
+//!                  errors, and a cut or a changed byte gives an error or a result inside every
+//!                  bound (see fuzz/dens.zig).
 //!   names          POST /universe/names answers drawn from a model, kept or left out by
 //!                  category and name, read back exactly; named faults give their errors,
 //!                  and a cut or a changed byte gives an error or a result inside every
@@ -212,6 +216,7 @@ const planets_fuzz = @import("planets.zig");
 const contracts_fuzz = @import("contracts.zig");
 const projects_fuzz = @import("projects.zig");
 const industry_jobs_fuzz = @import("industry_jobs.zig");
+const dens_fuzz = @import("dens.zig");
 const webhook_fuzz = @import("webhook.zig");
 const names_fuzz = @import("names.zig");
 const sde_fuzz = @import("sde.zig");
@@ -1315,6 +1320,7 @@ fn runSeed(seed: u64) FuzzError!void {
     try contracts_fuzz.run(seed);
     try projects_fuzz.run(seed);
     try industry_jobs_fuzz.run(seed);
+    try dens_fuzz.run(seed);
     try webhook_fuzz.run(seed);
     try names_fuzz.run(seed);
     try sde_fuzz.run(seed);

@@ -1128,6 +1128,8 @@ fn Serving(comptime IO: type) type {
         const ProjectAlertsSweep = cc.esi.online_sweep.Sweep(ProjectAlertsStore, Reads);
         const IndustryAlertsStore = cc.esi.online_sweep.Store(Server.Storage, cc.esi.online_sweep.industry_spec);
         const IndustryAlertsSweep = cc.esi.online_sweep.Sweep(IndustryAlertsStore, Reads);
+        const DenAlertsStore = cc.esi.online_sweep.Store(Server.Storage, cc.esi.online_sweep.dens_spec);
+        const DenAlertsSweep = cc.esi.online_sweep.Sweep(DenAlertsStore, Reads);
         const SdeStore = cc.sde.store.Store(Server.Storage);
         const SdeLoader = cc.sde.loader.Loader(Outgoing, SdeStore);
         const name = if (IO == Real) "io_uring ring" else "epoll";
@@ -1198,6 +1200,8 @@ fn Serving(comptime IO: type) type {
         project_alerts: ProjectAlertsSweep,
         industry_alerts_store: IndustryAlertsStore,
         industry_alerts: IndustryAlertsSweep,
+        den_alerts_store: DenAlertsStore,
+        den_alerts: DenAlertsSweep,
         /// EVE's static data: the loader, its store, and the one stream it reads on the
         /// outgoing pool.
         sde_store: SdeStore,
@@ -1226,7 +1230,10 @@ fn Serving(comptime IO: type) type {
             self.project_alerts.init(&self.project_alerts_store, &self.reads, self.io.now());
             self.industry_alerts_store.init(&self.storage);
             self.industry_alerts.init(&self.industry_alerts_store, &self.reads, self.io.now());
+            self.den_alerts_store.init(&self.storage);
+            self.den_alerts.init(&self.den_alerts_store, &self.reads, self.io.now());
             assert(!self.online.claiming and !self.corp_contract_alerts.claiming and !self.project_alerts.claiming and !self.industry_alerts.claiming);
+            assert(!self.den_alerts.claiming);
         }
 
         fn serve(startup: *cc.StartupAllocator, config: *const cc.config.Config, stop: *Stop, outbound: *Outbound) RunError!void {
@@ -1385,6 +1392,7 @@ fn Serving(comptime IO: type) type {
             self.corp_contract_alerts.tick(now);
             self.project_alerts.tick(now);
             self.industry_alerts.tick(now);
+            self.den_alerts.tick(now);
             self.sde.tick(now);
             self.shelf.tick(now);
         }
@@ -1398,6 +1406,7 @@ fn Serving(comptime IO: type) type {
                 done.tag == cc.esi.online_sweep.alerts_spec.job_tag or done.tag == cc.esi.online_sweep.planets_spec.job_tag or
                 done.tag == cc.esi.online_sweep.contracts_spec.job_tag or done.tag == cc.esi.online_sweep.corp_contracts_spec.job_tag or
                 done.tag == cc.esi.online_sweep.projects_spec.job_tag or done.tag == cc.esi.online_sweep.industry_spec.job_tag or
+                done.tag == cc.esi.online_sweep.dens_spec.job_tag or
                 done.tag == cc.sde.store.job_tag or done.tag == cc.alerts.mail_sweep.job_tag or
                 done.tag == cc.alerts.hook_sweep.job_tag or done.tag == cc.industry.shelf.job_tag);
             if (cc.esi.character_reads_store.isJobTag(done.tag)) {
@@ -1425,6 +1434,8 @@ fn Serving(comptime IO: type) type {
                 self.project_alerts.onClaimed(self.project_alerts_store.onDone(done), now, self.login.unixNow(now));
             } else if (done.tag == cc.esi.online_sweep.industry_spec.job_tag) {
                 self.industry_alerts.onClaimed(self.industry_alerts_store.onDone(done), now, self.login.unixNow(now));
+            } else if (done.tag == cc.esi.online_sweep.dens_spec.job_tag) {
+                self.den_alerts.onClaimed(self.den_alerts_store.onDone(done), now, self.login.unixNow(now));
             } else if (done.tag == cc.sde.store.job_tag) {
                 self.sde.onStored(self.sde_store.onDone(done), now);
             } else if (done.tag == cc.industry.shelf.job_tag) {

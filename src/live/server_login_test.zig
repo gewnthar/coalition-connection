@@ -42,7 +42,7 @@ const Run = struct {
     server: Server,
 
     fn setUp(run: *Run) !void {
-        run.startup = .init(testing.allocator, 32 * 1024 * 1024);
+        run.startup = .init(testing.allocator, 34 * 1024 * 1024);
         run.gpa = run.startup.allocator();
         run.table = try connections.Table.initReserved(run.gpa, clients + slots + pg_slots, slots + pg_slots);
         run.world = .init(&run.table, 11);

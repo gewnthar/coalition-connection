@@ -337,13 +337,13 @@ test "postgres driver: the server's role check waits for its version and refuses
 
 test "postgres driver: a schema one step behind, as structures' names left it, runs only the last-seen step" {
     const Migrator = migrate.Migrator(&migrate.schema);
-    // The newest step adds industry jobs and their alerts, on top of 31, which added
-    // corporation projects and their alerts.
+    // The newest step adds mercenary dens and their alerts, on top of 32, which added
+    // industry jobs and their alerts.
     const newest = migrate.schema[migrate.schema.len - 1];
-    try testing.expectEqual(@as(u32, 32), newest.version);
-    try testing.expectEqualStrings(@import("../esi/industry_jobs_store.zig").schema_sql ++ ";\n" ++ @import("../alerts/industry_watch.zig").schema_sql, newest.sql);
+    try testing.expectEqual(@as(u32, 33), newest.version);
+    try testing.expectEqualStrings(@import("../esi/dens_store.zig").schema_sql ++ ";\n" ++ @import("../alerts/dens_watch.zig").schema_sql, newest.sql);
     const before = migrate.schema[migrate.schema.len - 2].sql;
-    try testing.expectEqualStrings(@import("../esi/projects_store.zig").schema_sql ++ ";\n" ++ @import("../alerts/projects_watch.zig").schema_sql, before);
+    try testing.expectEqualStrings(@import("../esi/industry_jobs_store.zig").schema_sql ++ ";\n" ++ @import("../alerts/industry_watch.zig").schema_sql, before);
     var f: Fixture = undefined;
     try f.setUp(1);
     defer f.tearDown();

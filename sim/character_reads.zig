@@ -107,10 +107,10 @@ const reply_ticks_max: u32 = 3;
 const store_ticks_max: u32 = 2;
 const lost_ticks: u32 = queue.live_deadline_ns / tick_ns + 5;
 const parts_count: u32 = parts.all.len;
-/// The scopes a grant here may hold: every one but the contracts lists', the projects' and
-/// the industry jobs', whose parts are never due here.
+/// The scopes a grant here may hold: every one but the contracts lists', the projects',
+/// the industry jobs' and the mercenary dens', whose parts are never due here.
 const all_scopes: u16 = scopes.known & ~@as(u16, @intCast(parts.Part.contracts.scope() | parts.Part.corp_contracts.scope() |
-    parts.Part.corp_projects.scope() | parts.Part.industry_jobs.scope()));
+    parts.Part.corp_projects.scope() | parts.Part.industry_jobs.scope() | parts.Part.dens.scope()));
 /// Last time in game's index among the parts.
 const online_part: u32 = @backingInt(parts.Part.online);
 /// Inventory's index among the parts: the last.
@@ -147,9 +147,10 @@ comptime {
     assert(calm_settle_ticks > lost_ticks + 10 * (reply_ticks_max + store_ticks_max + 2));
     assert(id_base + characters_max <= parts.id_max);
     assert(characters_max % users_max == 0);
-    assert(online_part == parts_count - 7 and planets_part == parts_count - 2 and inventory_part == parts_count - 1);
+    assert(online_part == parts_count - 8 and planets_part == parts_count - 2 and inventory_part == parts_count - 1);
     assert(industry_part == online_part + 1 and contracts_part == online_part + 2);
     assert(corp_contracts_part == online_part + 3 and corp_projects_part == online_part + 4);
+    assert(@backingInt(parts.Part.dens) == online_part + 5);
     assert(scopes.known <= std.math.maxInt(u16));
     assert(calm_check_ticks < calm_online_ticks);
 }
@@ -562,7 +563,7 @@ const World = struct {
         if (!c.linked or !c.token) return 0;
         var due: u16 = 0;
         for (0..parts_count) |p| {
-            if (p == contracts_part or p == corp_contracts_part or p == corp_projects_part or p == industry_part) continue;
+            if (p == contracts_part or p == corp_contracts_part or p == corp_projects_part or p == industry_part or p == @backingInt(parts.Part.dens)) continue;
             if ((p == online_part) != (kind == .sweep) or !w.tickedFor(index, p)) continue;
             if (!grants(c.scopes, p)) continue;
             const gap: i64 = if (p == inventory_part or p == planets_part) 3_600 else if (p == online_part) 72_000 else if (p == 2 or p == 3) 60 else 300;
@@ -956,9 +957,9 @@ fn apply(w: *World, job: reads.Job) u32 {
         },
         .inventory => |inventory_step| return applyInventory(w, inventory_step),
         .planets => |planets_step| return applyPlanets(w, planets_step),
-        // No contracts, projects or industry jobs part is ever due here (nobody ticks their
-        // features): a job that asks to store one is a fault.
-        .contracts, .projects, .jobs => {
+        // No contracts, projects, industry jobs or dens part is ever due here (nobody ticks
+        // their features): a job that asks to store one is a fault.
+        .contracts, .projects, .jobs, .dens => {
             w.fail("a {s} store with no such part due", .{@tagName(std.meta.activeTag(job))});
             return 0;
         },

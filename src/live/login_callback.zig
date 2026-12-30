@@ -641,6 +641,7 @@ const page_links = html.markup(
     \\<p><a href="/inventory">Inventory: everything your characters own, and where</a></p>
     \\<p><a href="/build">Build: can I build it, and what does it take</a></p>
     \\<p><a href="/planets">Planets: your colonies, and the planners</a></p>
+    \\<p><a href="/dens">Mercenary dens: your dens and the operations they offer</a></p>
     \\<p><a href="/notifications">Notifications</a>
 );
 const page_notes_new = html.markup(" (");

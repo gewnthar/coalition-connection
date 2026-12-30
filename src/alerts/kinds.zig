@@ -92,6 +92,14 @@ pub const all = [_]Kind{
         .scope = parts.Part.industry_jobs.scope(),
         .part = .industry_jobs,
     },
+    .{
+        .id = 7,
+        .name = "Mercenary dens",
+        .tells = "When a character's mercenary den is reinforced, disabled or gone, and when one offers a new operation.",
+        .feature = parts.Part.dens.feature(),
+        .scope = parts.Part.dens.scope(),
+        .part = .dens,
+    },
 };
 
 /// Kind 1's number, which the judging statement knows.
@@ -106,6 +114,8 @@ pub const contracts_corp: u6 = 4;
 pub const projects_corp: u6 = 5;
 /// Kind 6, a character's industry jobs (src/alerts/industry_watch.zig).
 pub const industry_jobs_done: u6 = 6;
+/// Kind 7, a character's mercenary dens (src/alerts/dens_watch.zig).
+pub const mercenary_dens: u6 = 7;
 
 /// What happened, as stored in an alert's event: a queue or extractor ending soon or
 /// stopped (kinds 1 and 2), or what became of a contract (kinds 3 and 4).
@@ -134,12 +144,20 @@ pub const Event = enum(u8) {
     project_ending = 14,
     /// One or more industry jobs are done.
     jobs_done = 15,
+    /// A mercenary den is reinforced: its time is when the reinforcement ends.
+    den_reinforced = 16,
+    den_disabled = 17,
+    /// A den no longer listed by a whole read.
+    den_gone = 18,
+    /// A den offers an operation not told before: its time is when the operation expires.
+    den_operation = 19,
 };
 
 /// Whether an alert of `kind` may say `event`, a number read back from storage.
 pub fn eventFits(kind: u6, event: i64) bool {
     assert(kind >= 1 and kind <= all.len);
-    assert(@backingInt(Event.jobs_done) < 16);
+    assert(@backingInt(Event.den_operation) < 32);
+    if (kind == mercenary_dens) return event >= @backingInt(Event.den_reinforced) and event <= @backingInt(Event.den_operation);
     if (kind == industry_jobs_done) return event == @backingInt(Event.jobs_done);
     if (isContracts(kind)) return event >= @backingInt(Event.new) and event <= @backingInt(Event.courier_due);
     if (kind == projects_corp) return event >= @backingInt(Event.project_new) and event <= @backingInt(Event.project_ending);
@@ -157,7 +175,7 @@ pub fn isContracts(kind: u6) bool {
 pub fn hasWords(kind: u6) bool {
     assert(kind >= 1);
     assert(kind <= all.len);
-    return kind == planet_extractors or isContracts(kind) or kind == projects_corp or kind == industry_jobs_done;
+    return kind == planet_extractors or isContracts(kind) or kind == projects_corp or kind == industry_jobs_done or kind == mercenary_dens;
 }
 
 /// What a contract alert says before the contract's words, by event; an expiring or due
@@ -183,6 +201,7 @@ fn contractPrefix(event: Event) []const u8 {
 comptime {
     assert(contract_prefixes.len == @backingInt(Event.courier_due) - @backingInt(Event.new) + 1);
     assert(project_prefixes.len == @backingInt(Event.project_ending) - @backingInt(Event.project_new) + 1);
+    assert(den_prefixes.len == @backingInt(Event.den_operation) - @backingInt(Event.den_reinforced) + 1);
 }
 
 /// What a project alert says before the project's words, by event; an ending one puts its
@@ -195,6 +214,22 @@ const project_prefixes = [_][]const u8{
     "Corporation project ends within a day, at ",
 };
 
+/// What a den alert says before the den's words, by event; a reinforced one and an
+/// operation put their time and `contract_at_end` between.
+const den_prefixes = [_][]const u8{
+    "Mercenary den reinforced until ",
+    "Mercenary den disabled: ",
+    "Mercenary den gone: ",
+    "New mercenary operation, expires ",
+};
+
+fn denPrefix(event: Event) []const u8 {
+    assert(@backingInt(event) >= @backingInt(Event.den_reinforced));
+    const prefix = den_prefixes[@backingInt(event) - @backingInt(Event.den_reinforced)];
+    assert(prefix[prefix.len - 1] == ' ');
+    return prefix;
+}
+
 fn projectPrefix(event: Event) []const u8 {
     assert(@backingInt(event) >= @backingInt(Event.project_new));
     const prefix = project_prefixes[@backingInt(event) - @backingInt(Event.project_new)];
@@ -205,7 +240,7 @@ fn projectPrefix(event: Event) []const u8 {
 /// The longest prefix of any contract or project alert.
 const prefix_size_max: u32 = longest: {
     var longest: u32 = 0;
-    for (contract_prefixes ++ project_prefixes) |prefix| longest = @max(longest, prefix.len);
+    for (contract_prefixes ++ project_prefixes ++ den_prefixes) |prefix| longest = @max(longest, prefix.len);
     break :longest longest;
 };
 
@@ -222,7 +257,13 @@ pub fn writeWords(writer: *std.Io.Writer, kind: u6, event: Event, about: ?[]cons
     assert((planet.len > 0) == hasWords(kind));
     const start = writer.end;
     const stopped = event == .stopped;
-    if (kind == industry_jobs_done) {
+    if (kind == mercenary_dens) {
+        writer.writeAll(denPrefix(event)) catch unreachable;
+        if (event == .den_reinforced or event == .den_operation) {
+            writer.print("{s}" ++ contract_at_end, .{about orelse queue_ending_unknown}) catch unreachable;
+        }
+        writer.writeAll(planet) catch unreachable;
+    } else if (kind == industry_jobs_done) {
         // The words from storage say it all: how many, which, and how many more.
         writer.writeAll(planet) catch unreachable;
     } else if (kind == projects_corp) {
@@ -315,7 +356,7 @@ pub fn wordsSql(comptime a: []const u8) []const u8 {
         const result = std.fmt.comptimePrint("CASE WHEN {[a]s}.kind = {[kind]d} THEN coalesce((SELECT coalesce(left(sy.name, {[chars]d}), 'System ' || pc.system_id) || ', ' || " ++
             "{[types]s} END || ' planet' FROM character_planets cp JOIN planet_colonies pc ON pc.character_id = cp.character_id " ++
             "AND pc.read = cp.shown AND pc.planet_id = {[a]s}.about_id LEFT JOIN sde_systems sy ON sy.id = pc.system_id " ++
-            "WHERE cp.character_id = {[a]s}.character_id), 'Planet ' || {[a]s}.about_id) " ++ contractWordsSql(a) ++ " " ++ projectWordsSql(a) ++ " " ++ jobsWordsSql(a) ++ " END", .{ .a = a, .kind = planet_extractors, .types = types, .chars = planet_system_chars_max });
+            "WHERE cp.character_id = {[a]s}.character_id), 'Planet ' || {[a]s}.about_id) " ++ contractWordsSql(a) ++ " " ++ projectWordsSql(a) ++ " " ++ jobsWordsSql(a) ++ " " ++ densWordsSql(a) ++ " END", .{ .a = a, .kind = planet_extractors, .types = types, .chars = planet_system_chars_max });
         assert(result.len > a.len);
         break :words result;
     };
@@ -441,6 +482,16 @@ fn jobsWordsSql(comptime a: []const u8) []const u8 {
     };
 }
 
+/// The WHEN of `wordsSql` for a den alert: the planet the alert kept.
+fn densWordsSql(comptime a: []const u8) []const u8 {
+    return comptime words: {
+        assert(a.len > 0);
+        const result = std.fmt.comptimePrint("WHEN {[a]s}.kind = {[kind]d} THEN coalesce('the den on planet ' || {[a]s}.about_id, 'a den')", .{ .a = a, .kind = mercenary_dens });
+        assert(result.len > a.len);
+        break :words result;
+    };
+}
+
 /// Every kind's bit.
 pub const known: Set = set: {
     var bits: Set = 0;
@@ -457,8 +508,8 @@ comptime {
         // Numbered from 1 with no gaps, never 63: every set is a positive int8.
         assert(kind.id == index + 1 and kind.id <= 62);
         assert(kind.name.len > 0 and kind.tells.len > 0);
-        // The scope is the part's and one of its feature's.
-        assert(@popCount(kind.scope) == 1 and kind.scope == kind.part.scope());
+        // The scope is the part's and its feature's: one, or both of Mercenary dens'.
+        assert(@popCount(kind.scope) == @as(u8, if (kind.part == .dens) 2 else 1) and kind.scope == kind.part.scope());
         const feature = features.byId(kind.feature) catch unreachable;
         assert((feature.scopes & kind.scope) != 0 and kind.feature == kind.part.feature());
         // Names and sentences go into a page's markup as they are.
@@ -520,8 +571,9 @@ test "kinds: the table maps numbers to features and parts, and unknown numbers a
     try testing.expectEqual(@as(Set, 6), try setOf(6));
     try testing.expectEqual(@as(Set, 30), try setOf(30));
     try testing.expectEqual(@as(Set, 126), try setOf(126));
-    try testing.expectError(error.KindUnknown, setOf(128));
-    try testing.expectEqualStrings("CASE kind WHEN 1 THEN 'Skill queues' WHEN 2 THEN 'Planet extractors' WHEN 3 THEN 'Contracts' WHEN 4 THEN 'Corporation contracts' WHEN 5 THEN 'Corporation projects' WHEN 6 THEN 'Industry jobs' ELSE 'kind ' || kind END", nameCase("kind"));
+    try testing.expectEqual(@as(Set, 254), try setOf(254));
+    try testing.expectError(error.KindUnknown, setOf(256));
+    try testing.expectEqualStrings("CASE kind WHEN 1 THEN 'Skill queues' WHEN 2 THEN 'Planet extractors' WHEN 3 THEN 'Contracts' WHEN 4 THEN 'Corporation contracts' WHEN 5 THEN 'Corporation projects' WHEN 6 THEN 'Industry jobs' WHEN 7 THEN 'Mercenary dens' ELSE 'kind ' || kind END", nameCase("kind"));
     const extractors = try byId(2);
     try testing.expectEqual(parts.Part.planets, extractors.part);
     try testing.expectEqual(@as(u6, 4), extractors.feature);
@@ -560,4 +612,21 @@ test "kinds: an industry jobs alert says its words from storage, and only event 
     // Manufacturing and an activity EVE hasn't named say none; the others say theirs.
     try testing.expect(std.mem.find(u8, words, "CASE w.activity WHEN 3 THEN ', time research' WHEN 4 THEN ', material research' WHEN 5 THEN ', copying' " ++
         "WHEN 8 THEN ', invention' WHEN 9 THEN ', reaction' WHEN 11 THEN ', reaction' ELSE '' END") != null);
+}
+
+test "kinds: a den alert says its event, a reinforcement's or operation's time, and only events 16 to 19 fit" {
+    var buffer: [words_size_max]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    writeWords(&writer, mercenary_dens, .den_reinforced, "2026-12-31 18:00", "the den on planet 40009081");
+    try testing.expectEqualStrings("Mercenary den reinforced until 2026-12-31 18:00: the den on planet 40009081", writer.buffered());
+    writer = .fixed(&buffer);
+    writeWords(&writer, mercenary_dens, .den_gone, null, "the den on planet 40009081");
+    try testing.expectEqualStrings("Mercenary den gone: the den on planet 40009081", writer.buffered());
+    writer = .fixed(&buffer);
+    writeWords(&writer, mercenary_dens, .den_operation, null, "a den");
+    try testing.expectEqualStrings("New mercenary operation, expires an unknown time: a den", writer.buffered());
+    try testing.expect(eventFits(mercenary_dens, 16) and eventFits(mercenary_dens, 19));
+    try testing.expect(!eventFits(mercenary_dens, 15) and !eventFits(mercenary_dens, 20) and !eventFits(industry_jobs_done, 16));
+    try testing.expect(hasWords(mercenary_dens) and !isContracts(mercenary_dens));
+    try testing.expect(std.mem.find(u8, wordsSql("a"), "WHEN a.kind = 7 THEN coalesce('the den on planet ' || a.about_id, 'a den')") != null);
 }

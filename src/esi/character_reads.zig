@@ -60,6 +60,7 @@ const walk_mod = @import("inventory_walk.zig");
 const colonies_mod = @import("planets_walk.zig");
 const contracts_mod = @import("contracts_walk.zig");
 const projects_mod = @import("projects_walk.zig");
+const dens_mod = @import("dens_walk.zig");
 const industry_jobs = @import("industry_jobs.zig");
 
 pub const running_max = constants.character_reads_running_max;
@@ -90,7 +91,9 @@ comptime {
     // An ended contracts or projects read goes on to the part after it, which is never
     // past the end.
     assert(@backingInt(parts.Part.corp_contracts) + 1 == @backingInt(parts.Part.corp_projects));
-    assert(@backingInt(parts.Part.corp_projects) + 1 == @backingInt(parts.Part.planets));
+    assert(@backingInt(parts.Part.corp_projects) + 1 == @backingInt(parts.Part.dens));
+    // An ended dens read goes on to the planets, the part after it.
+    assert(@backingInt(parts.Part.dens) + 1 == @backingInt(parts.Part.planets));
 }
 
 pub fn esiTag(slot: u8) u64 {
@@ -118,9 +121,9 @@ pub fn isRefreshTag(tag: u64) bool {
 }
 
 /// Whether a sweep reads `part`: last time in game (src/esi/online.zig), or an alert's
-/// skill queue, colonies or industry jobs (src/alerts/watch.zig).
+/// skill queue, colonies, industry jobs or mercenary dens (src/alerts/watch.zig).
 pub fn isSweepPart(part: Part) bool {
-    const result = part == .online or part == .skillqueue or part == .planets or part == .industry_jobs or isSweepOnly(part);
+    const result = part == .online or part == .skillqueue or part == .planets or part == .industry_jobs or part == .dens or isSweepOnly(part);
     assert(!result or part.gap() > 0);
     return result;
 }
@@ -135,7 +138,7 @@ pub fn isSweepOnly(part: Part) bool {
 }
 
 /// The sweeps' parts, in the order the turn goes round.
-const sweep_parts = [_]Part{ .online, .skillqueue, .planets, .industry_jobs, .contracts, .corp_contracts, .corp_projects };
+const sweep_parts = [_]Part{ .online, .skillqueue, .planets, .industry_jobs, .dens, .contracts, .corp_contracts, .corp_projects };
 
 /// How the sweeps share the `sweep_max` jobs. A claim that is out holds the room it asked
 /// for until it ends, so another sweep never claims the same slots. A sweep that asked for
@@ -245,6 +248,8 @@ pub const Job = union(enum) {
     contracts: contracts_mod.Job,
     /// A step of a corporation projects read (src/esi/projects_walk.zig).
     projects: projects_mod.Job,
+    /// A step of a mercenary dens read (src/esi/dens_walk.zig).
+    dens: dens_mod.Job,
 };
 
 pub const StoreError = error{StoreFailed};
@@ -291,7 +296,7 @@ pub const Counts = struct {
 
 pub const Requested = enum(u8) { queued, already };
 
-const Phase = enum(u8) { free, plan, refresh, save_token, forget, ask, store_part, inventory, planets, contracts, projects };
+const Phase = enum(u8) { free, plan, refresh, save_token, forget, ask, store_part, inventory, planets, contracts, projects, dens };
 
 const Data = union {
     skills: [parts.skills_max]parts.Skill,
@@ -339,6 +344,10 @@ const Slot = struct {
     project_walk: projects_mod.Walk = .{},
     /// The projects walk's action that couldn't go yet: sent again on the next tick.
     project_action: projects_mod.Action = undefined,
+    /// The mercenary dens read, while the part asked for is the dens.
+    den_walk: dens_mod.Walk = .{},
+    /// The dens walk's action that couldn't go yet: sent again on the next tick.
+    den_action: dens_mod.Action = undefined,
 };
 
 const Waiting = struct { character_id: u32, user_id: u64 };
@@ -574,6 +583,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 .planets => self.coloniesStep(index, now, wall),
                 .contracts => self.contractsStep(index, now, wall),
                 .projects => self.projectsStep(index, now, wall),
+                .dens => self.densStep(index, now, wall),
             }
         }
 
@@ -621,6 +631,10 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 slot.project_walk.onStored(result catch null);
                 return self.projectsStep(index, now, wall);
             }
+            if (slot.phase == .dens) {
+                slot.den_walk.onStored(result catch null);
+                return self.densStep(index, now, wall);
+            }
             const rows = result catch {
                 switch (slot.phase) {
                     .store_part => {
@@ -645,7 +659,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                     self.countStored(slot);
                     self.nextPart(index, now, wall);
                 },
-                .free, .refresh, .ask, .inventory, .planets, .contracts, .projects => unreachable,
+                .free, .refresh, .ask, .inventory, .planets, .contracts, .projects, .dens => unreachable,
             }
         }
 
@@ -733,6 +747,11 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                     slot.contract_walk.start(slot.character_id, slot.user_id, part == .corp_contracts, if (slot.sweep) .background else .live);
                     return self.contractsStep(index, now, wall);
                 }
+                if (part == .dens) {
+                    slot.phase = .dens;
+                    slot.den_walk.start(slot.character_id, slot.user_id, if (slot.sweep) .background else .live);
+                    return self.densStep(index, now, wall);
+                }
                 if (part == .planets) {
                     slot.phase = .planets;
                     slot.colonies.start(slot.character_id, slot.user_id, if (slot.sweep) .background else .live);
@@ -780,7 +799,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             assert(answer.tag >= esi_tag_base and answer.tag < esi_tag_base + running_max);
             const index: u8 = @intCast(answer.tag - esi_tag_base);
             const slot = &self.slots[index];
-            assert((slot.phase == .ask or slot.phase == .inventory or slot.phase == .planets or slot.phase == .contracts or slot.phase == .projects) and slot.submitted);
+            assert((slot.phase == .ask or slot.phase == .inventory or slot.phase == .planets or slot.phase == .contracts or slot.phase == .projects or slot.phase == .dens) and slot.submitted);
             assert(std.meta.eql(slot.ticket, answer.ticket));
             slot.submitted = false;
             if (slot.phase == .inventory) {
@@ -806,6 +825,14 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                     self.esi.release(answer.ticket);
                 } else |err| slot.contract_walk.onAnswer(err, wall);
                 return self.contractsStep(index, now, wall);
+            }
+            if (slot.phase == .dens) {
+                if (answer.result) |*response| {
+                    // The walk parses the body into the slot: the queue's buffer can go.
+                    slot.den_walk.onAnswer(response, wall);
+                    self.esi.release(answer.ticket);
+                } else |err| slot.den_walk.onAnswer(err, wall);
+                return self.densStep(index, now, wall);
             }
             if (slot.phase == .planets) {
                 if (answer.result) |*response| {
@@ -885,7 +912,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                     return .{ .jobs = .{ .meta = meta, .list = slot.data.jobs[0..count] } };
                 },
                 // Read by their walks, never as one answer.
-                .inventory, .planets, .contracts, .corp_contracts, .corp_projects => unreachable,
+                .inventory, .planets, .contracts, .corp_contracts, .corp_projects, .dens => unreachable,
             }
         }
 
@@ -1097,6 +1124,59 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             slot.part = @fromBackingInt(at + 1);
         }
 
+        /// Sends the dens walk's next action; one that can't go now stays for the next tick.
+        /// An ask the queue refuses for good is skipped or stops the walk, which then turns
+        /// to a store or another ask: a detail refused leads to the next detail, at most
+        /// `details_max` dens and `operations_max` operations of them, then a store.
+        fn densStep(self: *Self, index: u8, now: u64, wall: i64) void {
+            const slot = &self.slots[index];
+            assert(slot.phase == .dens and !slot.submitted);
+            assert(slot.access_len > 0);
+            var passes: u32 = 0;
+            while (passes < @as(u32, dens_mod.details_max) + dens_mod.operations_max + 3) : (passes += 1) {
+                if (!slot.den_walk.running()) return self.densEnded(index);
+                if (!slot.den_walk.out) slot.den_action = slot.den_walk.next();
+                switch (slot.den_action) {
+                    .store => |job| return self.submit(index, .{ .dens = job }, now),
+                    .ask => |a| {
+                        slot.ticket = self.esi.enqueue(.{
+                            .tag = esiTag(index),
+                            .lane = a.lane,
+                            .params = .{ .route = a.route, .subject = slot.character_id, .structure = a.den, .project = a.operation, .token = slot.access[0..slot.access_len] },
+                            .stored = .{ .expires = 0, .wall = wall },
+                        }, now) catch |err| switch (err) {
+                            error.QueueFull => return,
+                            else => {
+                                slot.den_walk.onRefusedAsk();
+                                continue;
+                            },
+                        };
+                        slot.submitted = true;
+                        self.counts.asked[@backingInt(slot.part)] += 1;
+                        return;
+                    },
+                }
+            } else unreachable;
+        }
+
+        /// The dens read ended: count it, then on to the next due part at the next tick, as
+        /// a projects read does.
+        fn densEnded(self: *Self, index: u8) void {
+            const slot = &self.slots[index];
+            assert(slot.phase == .dens and !slot.den_walk.running());
+            assert(slot.part == .dens and !slot.submitted);
+            const at = @backingInt(slot.part);
+            switch (slot.den_walk.result) {
+                .switched => self.counts.stored[at] += 1,
+                .refused => self.counts.refused[at] += 1,
+                .stopped, .store_failed => self.counts.failed[at] += 1,
+                .gone => return self.end(index, .gone),
+            }
+            // The dens are never the last part: planets and inventory come after.
+            slot.phase = .ask;
+            slot.part = @fromBackingInt(at + 1);
+        }
+
         /// Ends the slot's job: wipes every secret it held and frees it.
         fn end(self: *Self, index: u8, outcome: Outcome) void {
             const slot = &self.slots[index];
@@ -1131,7 +1211,8 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 }
                 // One job a character.
                 for (self.slots[at + 1 ..]) |*other| assert(other.phase == .free or other.character_id != slot.character_id);
-                if (slot.phase == .ask or slot.phase == .store_part or slot.phase == .inventory or slot.phase == .planets or slot.phase == .contracts or slot.phase == .projects) assert(slot.access_len > 0);
+                if (slot.phase == .ask or slot.phase == .store_part or slot.phase == .inventory or slot.phase == .planets or slot.phase == .contracts or slot.phase == .projects or slot.phase == .dens) assert(slot.access_len > 0);
+                if (slot.phase == .dens) assert(slot.den_walk.running() and slot.part == .dens);
                 if (slot.phase == .projects) assert(slot.project_walk.running() and slot.part == .corp_projects);
                 if (slot.phase == .contracts) assert(slot.contract_walk.running() and (slot.part == .contracts or slot.part == .corp_contracts));
                 if (slot.phase == .inventory) assert(slot.walk.running() and slot.part == .inventory);

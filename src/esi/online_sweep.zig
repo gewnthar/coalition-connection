@@ -31,6 +31,7 @@ const planets_watch = @import("../alerts/planets_watch.zig");
 const contracts_watch = @import("../alerts/contracts_watch.zig");
 const projects_watch = @import("../alerts/projects_watch.zig");
 const industry_watch = @import("../alerts/industry_watch.zig");
+const dens_watch = @import("../alerts/dens_watch.zig");
 const Part = @import("character_parts.zig").Part;
 
 pub const claim_max = online.claim_max;
@@ -65,11 +66,13 @@ pub const corp_contracts_spec: Spec = .{ .name = "corporation contract alerts sw
 pub const projects_spec: Spec = .{ .name = "corporation project alerts sweep", .part = .corp_projects, .job_tag = 0x0a16, .Claim = projects_watch.Claim, .judges = true };
 /// Alerts' industry jobs (src/alerts/industry_watch.zig).
 pub const industry_spec: Spec = .{ .name = "industry job alerts sweep", .part = .industry_jobs, .job_tag = 0x0a17, .Claim = industry_watch.Claim, .judges = true };
+/// Alerts' mercenary dens (src/alerts/dens_watch.zig).
+pub const dens_spec: Spec = .{ .name = "mercenary den alerts sweep", .part = .dens, .job_tag = 0x0a18, .Claim = dens_watch.Claim, .judges = true };
 /// The online claim's tag, as before.
 pub const job_tag: u64 = online_spec.job_tag;
 
 comptime {
-    for (.{ online_spec, alerts_spec, planets_spec, contracts_spec, corp_contracts_spec, projects_spec, industry_spec }) |spec| {
+    for (.{ online_spec, alerts_spec, planets_spec, contracts_spec, corp_contracts_spec, projects_spec, industry_spec, dens_spec }) |spec| {
         assert(spec.job_tag < 1 << 16);
         assert(spec.Claim.column_types.len == @as(usize, if (spec.judges) 3 else 2));
         for (.{
