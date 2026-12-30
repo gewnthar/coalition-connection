@@ -22,6 +22,7 @@ const scopes = @import("../sso/scopes.zig");
 const parts = @import("../esi/character_parts.zig");
 const planets = @import("../esi/planets.zig");
 const contracts = @import("../esi/contracts.zig");
+const projects = @import("../esi/projects.zig");
 
 /// A set of kinds: bit `n` is the kind numbered `n`. Bit 0 is never used.
 pub const Set = u64;
@@ -74,6 +75,14 @@ pub const all = [_]Kind{
         .scope = parts.Part.corp_contracts.scope(),
         .part = .corp_contracts,
     },
+    .{
+        .id = 5,
+        .name = "Corporation projects",
+        .tells = "When a project of a character's corporation starts, is half done, is completed, or is closed or expires before it was done, and a day before an active one ends.",
+        .feature = parts.Part.corp_projects.feature(),
+        .scope = parts.Part.corp_projects.scope(),
+        .part = .corp_projects,
+    },
 };
 
 /// Kind 1's number, which the judging statement knows.
@@ -84,6 +93,8 @@ pub const planet_extractors: u6 = 2;
 /// (src/alerts/contracts_watch.zig).
 pub const contracts_own: u6 = 3;
 pub const contracts_corp: u6 = 4;
+/// Kind 5, a character's corporation's projects (src/alerts/projects_watch.zig).
+pub const projects_corp: u6 = 5;
 
 /// What happened, as stored in an alert's event: a queue or extractor ending soon or
 /// stopped (kinds 1 and 2), or what became of a contract (kinds 3 and 4).
@@ -101,13 +112,23 @@ pub const Event = enum(u8) {
     expiring = 8,
     /// A courier contract it took is due within a day.
     courier_due = 9,
+    /// A project of the corporation seen for the first time, active.
+    project_new = 10,
+    /// An active project half done.
+    project_half = 11,
+    project_completed = 12,
+    /// Closed, or expired, before it was done.
+    project_closed = 13,
+    /// An active project ends within a day.
+    project_ending = 14,
 };
 
 /// Whether an alert of `kind` may say `event`, a number read back from storage.
 pub fn eventFits(kind: u6, event: i64) bool {
     assert(kind >= 1 and kind <= all.len);
-    assert(@backingInt(Event.courier_due) < 16);
+    assert(@backingInt(Event.project_ending) < 16);
     if (isContracts(kind)) return event >= @backingInt(Event.new) and event <= @backingInt(Event.courier_due);
+    if (kind == projects_corp) return event >= @backingInt(Event.project_new) and event <= @backingInt(Event.project_ending);
     return event == @backingInt(Event.ending) or event == @backingInt(Event.stopped);
 }
 
@@ -122,7 +143,7 @@ pub fn isContracts(kind: u6) bool {
 pub fn hasWords(kind: u6) bool {
     assert(kind >= 1);
     assert(kind <= all.len);
-    return kind == planet_extractors or isContracts(kind);
+    return kind == planet_extractors or isContracts(kind) or kind == projects_corp;
 }
 
 /// What a contract alert says before the contract's words, by event; an expiring or due
@@ -147,7 +168,32 @@ fn contractPrefix(event: Event) []const u8 {
 
 comptime {
     assert(contract_prefixes.len == @backingInt(Event.courier_due) - @backingInt(Event.new) + 1);
+    assert(project_prefixes.len == @backingInt(Event.project_ending) - @backingInt(Event.project_new) + 1);
 }
+
+/// What a project alert says before the project's words, by event; an ending one puts its
+/// time and `contract_at_end` between. A closed one's words say "closed" or "expired".
+const project_prefixes = [_][]const u8{
+    "New corporation project: ",
+    "Corporation project half done: ",
+    "Corporation project completed: ",
+    "Corporation project ",
+    "Corporation project ends within a day, at ",
+};
+
+fn projectPrefix(event: Event) []const u8 {
+    assert(@backingInt(event) >= @backingInt(Event.project_new));
+    const prefix = project_prefixes[@backingInt(event) - @backingInt(Event.project_new)];
+    assert(prefix[prefix.len - 1] == ' ');
+    return prefix;
+}
+
+/// The longest prefix of any contract or project alert.
+const prefix_size_max: u32 = longest: {
+    var longest: u32 = 0;
+    for (contract_prefixes ++ project_prefixes) |prefix| longest = @max(longest, prefix.len);
+    break :longest longest;
+};
 
 /// What a planet extractors alert says, after the planet: an extractor stops within 4
 /// hours, at a time; or one has stopped, at a time.
@@ -162,7 +208,11 @@ pub fn writeWords(writer: *std.Io.Writer, kind: u6, event: Event, about: ?[]cons
     assert((planet.len > 0) == hasWords(kind));
     const start = writer.end;
     const stopped = event == .stopped;
-    if (isContracts(kind)) {
+    if (kind == projects_corp) {
+        writer.writeAll(projectPrefix(event)) catch unreachable;
+        if (event == .project_ending) writer.print("{s}" ++ contract_at_end, .{about orelse queue_ending_unknown}) catch unreachable;
+        writer.writeAll(planet) catch unreachable;
+    } else if (isContracts(kind)) {
         writer.writeAll(contractPrefix(event)) catch unreachable;
         if (event == .expiring or event == .courier_due) {
             writer.print("{s}" ++ contract_at_end, .{about orelse queue_ending_unknown}) catch unreachable;
@@ -217,7 +267,7 @@ pub fn wordsSize(planet: u32) u32 {
     assert(planet >= about_words_size_max);
     assert(planet <= 2 * about_words_size_max);
     return @intCast(@max(
-        contract_prefixes[contract_prefixes.len - 1].len + 32 + contract_at_end.len + planet,
+        prefix_size_max + 32 + contract_at_end.len + planet,
         queue_ending.len + @max(32, queue_ending_unknown.len),
         queue_stopped.len + queue_stopped_at.len + 32 + queue_stopped_at_end.len,
         extractor_ending.len + @max(32, queue_ending_unknown.len) + extractor_on.len + planet,
@@ -248,7 +298,7 @@ pub fn wordsSql(comptime a: []const u8) []const u8 {
         const result = std.fmt.comptimePrint("CASE WHEN {[a]s}.kind = {[kind]d} THEN coalesce((SELECT coalesce(left(sy.name, {[chars]d}), 'System ' || pc.system_id) || ', ' || " ++
             "{[types]s} END || ' planet' FROM character_planets cp JOIN planet_colonies pc ON pc.character_id = cp.character_id " ++
             "AND pc.read = cp.shown AND pc.planet_id = {[a]s}.about_id LEFT JOIN sde_systems sy ON sy.id = pc.system_id " ++
-            "WHERE cp.character_id = {[a]s}.character_id), 'Planet ' || {[a]s}.about_id) " ++ contractWordsSql(a) ++ " END", .{ .a = a, .kind = planet_extractors, .types = types, .chars = planet_system_chars_max });
+            "WHERE cp.character_id = {[a]s}.character_id), 'Planet ' || {[a]s}.about_id) " ++ contractWordsSql(a) ++ " " ++ projectWordsSql(a) ++ " END", .{ .a = a, .kind = planet_extractors, .types = types, .chars = planet_system_chars_max });
         assert(result.len > a.len);
         break :words result;
     };
@@ -297,6 +347,41 @@ fn contractWordsSql(comptime a: []const u8) []const u8 {
             .failed = @backingInt(Event.failed),
             .types = types,
             .courier = @backingInt(contracts.Type.courier),
+        });
+        assert(result.len > a.len);
+        break :words result;
+    };
+}
+
+/// The WHEN of `wordsSql` for a project's alert, from the project as last read: its name
+/// and, by event, what is to do and what it pays, how far it is, or "closed" or "expired"
+/// and how far it got. The name is cut to what the line leaves, so the numbers always
+/// show; "a project no longer kept" once it is gone, or the character left its
+/// corporation.
+fn projectWordsSql(comptime a: []const u8) []const u8 {
+    return comptime words: {
+        assert(a.len > 0);
+        const number = "'FM999,999,999,999,999,990'";
+        const result = std.fmt.comptimePrint("WHEN {[a]s}.kind = {[kind]d} THEN left(coalesce((SELECT q.head || " ++
+            "CASE WHEN octet_length(left(p.name, q.room)) <= q.room THEN left(p.name, q.room) ELSE left(p.name, q.room / 4) END || q.tail " ++
+            "FROM projects p, LATERAL (SELECT to_char(p.current, {[number]s}) || ' of ' || to_char(p.desired, {[number]s}) AS done) d, " ++
+            "LATERAL (SELECT CASE WHEN {[a]s}.event = {[closed]d} THEN CASE WHEN p.state = {[expired]d} THEN 'expired' ELSE 'closed' END " ++
+            "|| ' at ' || d.done || ': ' ELSE '' END AS head, CASE {[a]s}.event WHEN {[new]d} THEN ', ' || to_char(p.desired, {[number]s}) || ' to do' || " ++
+            "CASE WHEN p.reward_cents > 0 THEN ', ' || to_char(p.reward_cents / 100, {[number]s}) || ' ISK' ELSE '' END " ++
+            "WHEN {[half]d} THEN ', ' || d.done WHEN {[ending]d} THEN ', ' || d.done ELSE '' END AS tail) t, " ++
+            "LATERAL (SELECT t.head, t.tail, greatest(0, {[bytes]d} - octet_length(t.head) - octet_length(t.tail)) AS room) q " ++
+            "WHERE p.number = {[a]s}.about_id AND p.corporation_id = (SELECT oc.corporation_id FROM characters oc " ++
+            "WHERE oc.character_id = {[a]s}.character_id)), 'a project no longer kept'), {[chars]d})", .{
+            .a = a,
+            .kind = projects_corp,
+            .number = number,
+            .closed = @backingInt(Event.project_closed),
+            .expired = @backingInt(projects.State.expired),
+            .new = @backingInt(Event.project_new),
+            .half = @backingInt(Event.project_half),
+            .ending = @backingInt(Event.project_ending),
+            .bytes = about_words_size_max,
+            .chars = contract_words_chars_max,
         });
         assert(result.len > a.len);
         break :words result;
@@ -381,9 +466,30 @@ test "kinds: the table maps numbers to features and parts, and unknown numbers a
     try testing.expectError(error.KindUnknown, setOf(1));
     try testing.expectEqual(@as(Set, 6), try setOf(6));
     try testing.expectEqual(@as(Set, 30), try setOf(30));
-    try testing.expectError(error.KindUnknown, setOf(32));
-    try testing.expectEqualStrings("CASE kind WHEN 1 THEN 'Skill queues' WHEN 2 THEN 'Planet extractors' WHEN 3 THEN 'Contracts' WHEN 4 THEN 'Corporation contracts' ELSE 'kind ' || kind END", nameCase("kind"));
+    try testing.expectEqual(@as(Set, 62), try setOf(62));
+    try testing.expectError(error.KindUnknown, setOf(64));
+    try testing.expectEqualStrings("CASE kind WHEN 1 THEN 'Skill queues' WHEN 2 THEN 'Planet extractors' WHEN 3 THEN 'Contracts' WHEN 4 THEN 'Corporation contracts' WHEN 5 THEN 'Corporation projects' ELSE 'kind ' || kind END", nameCase("kind"));
     const extractors = try byId(2);
     try testing.expectEqual(parts.Part.planets, extractors.part);
     try testing.expectEqual(@as(u6, 4), extractors.feature);
+}
+
+test "kinds: a project alert says its event, an ending one its time, and only events 10 to 14 fit" {
+    var buffer: [words_size_max]u8 = undefined;
+    const cases = [_]struct { event: Event, about: ?[]const u8, expected: []const u8 }{
+        .{ .event = .project_new, .about = null, .expected = "New corporation project: Mine, 50,000 to do, 12,500,000 ISK" },
+        .{ .event = .project_half, .about = null, .expected = "Corporation project half done: Mine, 26,000 of 50,000" },
+        .{ .event = .project_completed, .about = null, .expected = "Corporation project completed: Mine" },
+        .{ .event = .project_closed, .about = null, .expected = "Corporation project closed at 31,000 of 50,000: Mine" },
+        .{ .event = .project_ending, .about = "2026-12-30 10:00", .expected = "Corporation project ends within a day, at 2026-12-30 10:00: Mine, 31,000 of 50,000" },
+    };
+    const words = [_][]const u8{ "Mine, 50,000 to do, 12,500,000 ISK", "Mine, 26,000 of 50,000", "Mine", "closed at 31,000 of 50,000: Mine", "Mine, 31,000 of 50,000" };
+    for (cases, words) |case, said| {
+        var writer: std.Io.Writer = .fixed(&buffer);
+        writeWords(&writer, projects_corp, case.event, case.about, said);
+        try testing.expectEqualStrings(case.expected, writer.buffered());
+    }
+    try testing.expect(eventFits(projects_corp, 10) and eventFits(projects_corp, 14));
+    try testing.expect(!eventFits(projects_corp, 9) and !eventFits(projects_corp, 15) and !eventFits(projects_corp, 1));
+    try testing.expect(!eventFits(contracts_corp, 10) and hasWords(projects_corp) and !isContracts(projects_corp));
 }

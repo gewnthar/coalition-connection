@@ -85,9 +85,13 @@ pub const schema_sql = std.fmt.comptimePrint(
     .events = @backingInt(Event.courier_due),
     .own = kinds.contracts_own,
     .corp = kinds.contracts_corp,
-    .sync = watch.syncSql(&kinds.all),
-    .person = watch.personSql(&kinds.all),
+    .sync = watch.syncSql(migration30_kinds),
+    .person = watch.personSql(migration30_kinds),
 });
+
+/// The kinds there were when migration 30 ran: its text never changes, and migration 31
+/// replaces its functions with ones that know every kind (src/alerts/projects_watch.zig).
+const migration30_kinds = kinds.all[0..4];
 
 /// The SQL of one event's test for contract `ct` and watch `s` (columns character_id,
 /// user_id, owner), whose own characters `mine(x)` finds.
@@ -114,7 +118,7 @@ fn eventSql(comptime kind: u8, comptime event: Event) []const u8 {
         .courier_due => std.fmt.comptimePrint("ct.type = {d} AND ct.status = {d} AND ct.acceptor_id = s.owner AND {s}", .{
             @backingInt(contracts.Type.courier), st(.in_progress), soonSql("ct.accepted_at + ct.days_to_complete * interval '1 day'"),
         }),
-        .ending, .stopped => unreachable,
+        else => unreachable,
     };
 }
 
@@ -231,6 +235,20 @@ fn claimedSql(comptime kind: u8) []const u8 {
     if (kind == kinds.contracts_own) {
         return "claimed AS (" ++ step ++ pick ++ ")) RETURNING w.character_id, c.user_id), picked AS (SELECT character_id, user_id FROM claimed) ";
     }
+    return corpClaimedSql(kind, contracts_store.corporation_route);
+}
+
+/// The claim of a kind that reads a corporation's list once, however many watch it
+/// (kinds 4 and 5): takes up to $1 due watches at step read to step judge, with every
+/// other watch at step read of their corporations, and picks one character of each
+/// corporation, one whose read of route `route_number` was not refused first.
+pub fn corpClaimedSql(comptime kind: u8, comptime route_number: u8) []const u8 {
+    comptime assert(kind == kinds.contracts_corp or kind == kinds.projects_corp);
+    comptime assert(constants.alerts_judge_wait_s > 0);
+    const pick = std.fmt.comptimePrint("SELECT character_id FROM alert_watches WHERE kind = {d} AND step = 0 AND due_at <= now() " ++
+        "ORDER BY due_at, character_id LIMIT $1 FOR UPDATE SKIP LOCKED", .{kind});
+    const step = std.fmt.comptimePrint("UPDATE alert_watches w SET step = 1, due_at = now() + interval '{d} seconds' FROM characters c " ++
+        "WHERE c.character_id = w.character_id AND w.kind = {d} AND w.character_id = ANY (ARRAY(", .{ constants.alerts_judge_wait_s, kind });
     // The watches picked, with every other watch at step read of their corporations, due
     // or not, so a corporation's watchers come to share one round and one read. A watch
     // whose character has no corporation yet is claimed too, and judged as not read.
@@ -244,7 +262,7 @@ fn claimedSql(comptime kind: u8) []const u8 {
         .pick = pick,
         .step = step,
         .kind = kind,
-        .route = contracts_store.corporation_route,
+        .route = route_number,
     });
 }
 

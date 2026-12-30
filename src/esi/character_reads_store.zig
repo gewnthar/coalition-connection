@@ -33,6 +33,8 @@ const planets_store = @import("planets_store.zig");
 const planets_walk = @import("planets_walk.zig");
 const contracts_store = @import("contracts_store.zig");
 const contracts_walk = @import("contracts_walk.zig");
+const projects_store = @import("projects_store.zig");
+const projects_walk = @import("projects_walk.zig");
 
 const slots_max = reads.running_max;
 
@@ -72,6 +74,7 @@ const Exchange = struct {
     texts: inventory_store.Texts = .{},
     colony_texts: planets_store.Texts = .{},
     contract_texts: contracts_store.Texts = .{},
+    project_texts: projects_store.Texts = .{},
 };
 
 /// Generic over `Storage`: the driver, or a test's stand-in with its `stopping` and
@@ -182,6 +185,49 @@ fn startQuery(exchange: *Exchange, writer: *wire.Writer) Error!query.Query {
         .inventory => |step| return startInventory(exchange, step, writer),
         .planets => |step| return startPlanets(exchange, step, writer),
         .contracts => |step| return startContracts(exchange, step, writer),
+        .projects => |step| return startProjects(exchange, step, writer),
+    }
+}
+
+fn startProjects(exchange: *Exchange, step: projects_walk.Job, writer: *wire.Writer) Error!query.Query {
+    assert(exchange.job.? == .projects);
+    assert(exchange.rows == 0);
+    switch (step) {
+        .begin => |b| return query.startExtended(writer, projects_store.Begin, &projects_store.beginParameters(b.character_id, b.user_id)),
+        .page => |p| return query.startExtended(writer, projects_store.StorePage, &projects_store.pageParameters(p.head, p.rows, p.after, &exchange.project_texts)),
+        .restart => |r| return query.startExtended(writer, projects_store.Restart, &projects_store.restartParameters(r.head)),
+        .due => |d| {
+            d.out.count = 0;
+            return query.startExtended(writer, projects_store.DueDetails, &projects_store.dueParameters(d.head));
+        },
+        .detail => |d| return query.startExtended(writer, projects_store.StoreDetail, &projects_store.detailParameters(d.head, d.number, d.project)),
+        .switch_read => |w| return query.startExtended(writer, projects_store.Switch, &projects_store.switchParameters(w.head, w.expires)),
+        .stop => |w| return query.startExtended(writer, projects_store.Stop, &projects_store.stopParameters(w.head, w.failure, w.expires)),
+        .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.character_id, r.user_id, .corp_projects)),
+    }
+}
+
+/// One row of a projects read's statement: `Begin`'s and `DueDetails`' are decoded into
+/// the walk; every other returns the character's ID, which is all a row says.
+fn takeProjectsRow(exchange: *Exchange, step: projects_walk.Job, row: *query.Row) Error!void {
+    assert(exchange.job.? == .projects);
+    assert(exchange.failure == null);
+    switch (step) {
+        .begin => |b| {
+            if (row.columns != 3) return error.RowInvalid;
+            var fields: [3]?[]const u8 = undefined;
+            for (&fields) |*field| field.* = try row.field();
+            try projects_store.decodeBegin(&fields, b.out);
+        },
+        .due => |d| {
+            if (row.columns != 2) return error.RowInvalid;
+            const number = try row.field();
+            const due = try projects_store.decodeDue(number, try row.field()) orelse return;
+            if (d.out.count >= projects_walk.details_max) return error.RowInvalid;
+            d.out.rows[d.out.count] = due;
+            d.out.count += 1;
+        },
+        else => if (row.columns != 1) return error.RowInvalid,
     }
 }
 
@@ -235,6 +281,11 @@ fn takeRow(exchange: *Exchange, row: *query.Row) Error!void {
             .structures => structures_store.per_read_max,
             else => 1,
         },
+        // The details due, then the row that says the list was found.
+        .projects => |step| switch (step) {
+            .due => projects_walk.details_max + 1,
+            else => 1,
+        },
         else => 1,
     };
     if (exchange.rows == rows_max) return error.RowsTooMany;
@@ -265,6 +316,7 @@ fn takeRow(exchange: *Exchange, row: *query.Row) Error!void {
             // Every other step returns the character's ID, which is all a row says.
             else => if (row.columns != 1) return error.RowInvalid,
         },
+        .projects => |step| try takeProjectsRow(exchange, step, row),
         .planets => |step| {
             assert(row.columns == 1);
             switch (step) {
@@ -540,4 +592,41 @@ test "character reads store: inventory steps go with their lists, a read number 
     backend.idRow(0);
     try testing.expectError(error.ExchangeFailed, run.feed(&backend));
     try testing.expectError(error.StoreFailed, run.done(error.ExchangeFailed));
+}
+
+/// A `DueDetails` row: a project's number and ID, or the closing row (number 0, NULL).
+fn dueRow(backend: *Backend, number: i64, id: ?[]const u8) void {
+    assert(number >= 0);
+    assert((number == 0) == (id == null));
+    var body: [2 + 4 + 8 + 4 + 64]u8 = undefined;
+    std.mem.writeInt(i16, body[0..2], 2, .big);
+    std.mem.writeInt(i32, body[2..6], 8, .big);
+    std.mem.writeInt(i64, body[6..14], number, .big);
+    std.mem.writeInt(i32, body[14..18], if (id) |text| @intCast(text.len) else -1, .big);
+    const len: usize = if (id) |text| text.len else 0;
+    if (id) |text| @memcpy(body[18..][0..len], text);
+    backend.message('D', body[0 .. 18 + len]);
+}
+
+test "character reads store: a projects read's details due come back each, with the closing row" {
+    const static = struct {
+        var run: Run = .{};
+        var due: projects_walk.DueList = .{};
+    };
+    const run = &static.run;
+    run.store.init(&run.storage);
+    const head: projects_store.Head = .{ .character_id = 9, .user_id = 4, .corporation_id = 98_000_001, .read = 2 };
+    const id = "00000000-0000-0000-0000-00000000000a";
+    try run.begin(0, .{ .projects = .{ .due = .{ .head = head, .out = &static.due } } });
+    try testing.expect(run.written("LIMIT 20"));
+    var backend: Backend = .{};
+    backend.head(&.{ @backingInt(query.Type.int8), @backingInt(query.Type.text) });
+    var at: i64 = 1;
+    while (at <= projects_walk.details_max) : (at += 1) dueRow(&backend, at, id);
+    dueRow(&backend, 0, null);
+    backend.end("SELECT 21\x00");
+    try testing.expectEqual(driver.Exchange.Step{ .done = .idle }, try run.feed(&backend));
+    try testing.expectEqual(@as(u32, projects_walk.details_max + 1), try run.done({}));
+    try testing.expectEqual(@as(u8, projects_walk.details_max), static.due.count);
+    try testing.expectEqualStrings(id, &static.due.rows[0].id);
 }

@@ -107,9 +107,9 @@ const reply_ticks_max: u32 = 3;
 const store_ticks_max: u32 = 2;
 const lost_ticks: u32 = queue.live_deadline_ns / tick_ns + 5;
 const parts_count: u32 = parts.all.len;
-/// The scopes a grant here may hold: every one but the contracts lists', whose parts are
-/// never due here.
-const all_scopes: u16 = scopes.known & ~@as(u16, @intCast(parts.Part.contracts.scope() | parts.Part.corp_contracts.scope()));
+/// The scopes a grant here may hold: every one but the contracts lists' and the
+/// projects', whose parts are never due here.
+const all_scopes: u16 = scopes.known & ~@as(u16, @intCast(parts.Part.contracts.scope() | parts.Part.corp_contracts.scope() | parts.Part.corp_projects.scope()));
 /// Last time in game's index among the parts.
 const online_part: u32 = @backingInt(parts.Part.online);
 /// Inventory's index among the parts: the last.
@@ -120,6 +120,8 @@ const planets_part: u32 = @backingInt(parts.Part.planets);
 /// sim/contract_alerts.zig drives; never due here.
 const contracts_part: u32 = @backingInt(parts.Part.contracts);
 const corp_contracts_part: u32 = @backingInt(parts.Part.corp_contracts);
+/// The projects' index: read by the project alerts' sweep alone (sim/project_alerts.zig).
+const corp_projects_part: u32 = @backingInt(parts.Part.corp_projects);
 /// The planets the model's colonies are on: this plus 1, and plus 2 in an even version.
 const planet_base: u32 = 40_000_000;
 /// Colony rows one character's model keeps at most: two reads of two colonies, with room.
@@ -141,8 +143,8 @@ comptime {
     assert(calm_settle_ticks > lost_ticks + 10 * (reply_ticks_max + store_ticks_max + 2));
     assert(id_base + characters_max <= parts.id_max);
     assert(characters_max % users_max == 0);
-    assert(online_part == parts_count - 5 and planets_part == parts_count - 2 and inventory_part == parts_count - 1);
-    assert(contracts_part == online_part + 1 and corp_contracts_part == online_part + 2);
+    assert(online_part == parts_count - 6 and planets_part == parts_count - 2 and inventory_part == parts_count - 1);
+    assert(contracts_part == online_part + 1 and corp_contracts_part == online_part + 2 and corp_projects_part == online_part + 3);
     assert(scopes.known <= std.math.maxInt(u16));
     assert(calm_check_ticks < calm_online_ticks);
 }
@@ -555,7 +557,7 @@ const World = struct {
         if (!c.linked or !c.token) return 0;
         var due: u16 = 0;
         for (0..parts_count) |p| {
-            if (p == contracts_part or p == corp_contracts_part) continue;
+            if (p == contracts_part or p == corp_contracts_part or p == corp_projects_part) continue;
             if ((p == online_part) != (kind == .sweep) or !w.tickedFor(index, p)) continue;
             if (!grants(c.scopes, p)) continue;
             const gap: i64 = if (p == inventory_part or p == planets_part) 3_600 else if (p == online_part) 72_000 else if (p == 2 or p == 3) 60 else 300;
@@ -954,6 +956,10 @@ fn apply(w: *World, job: reads.Job) u32 {
             w.fail("a contracts store with no contracts part due", .{});
             return 0;
         },
+        .projects => {
+            w.fail("a projects store with no projects part due", .{});
+            return 0;
+        },
     }
 }
 
@@ -1288,9 +1294,9 @@ fn worldEvents(wl: *Workload) void {
         },
         else => {},
     }
-    // Only the parts read here change: the contracts lists are skipped.
-    const drawn = w.draw(parts_count - 2);
-    c.version[if (drawn >= contracts_part) drawn + 2 else drawn] += @intFromBool(w.chance(20));
+    // Only the parts read here change: the contracts lists and the projects are skipped.
+    const drawn = w.draw(parts_count - 3);
+    c.version[if (drawn >= contracts_part) drawn + 3 else drawn] += @intFromBool(w.chance(20));
     c.blueprint_version += @intFromBool(w.chance(3));
     w.fold(index);
 }

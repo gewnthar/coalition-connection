@@ -34,7 +34,9 @@ pub const Method = enum(u8) { get, post };
 /// What a route's path names: nothing, the character (`Params.subject`), a structure
 /// (`Params.structure`), read with the token of character `Params.subject`, or one of the
 /// character's colonies: its ID, then `after`, then the planet's (`Params.planet`).
-pub const Subject = enum(u8) { none, character, structure, colony, corporation };
+/// A `.project` route names the corporation (`Params.subject`), then `after`, then the
+/// project's UUID (`Params.project`).
+pub const Subject = enum(u8) { none, character, structure, colony, corporation, project };
 
 pub const Info = struct {
     method: Method,
@@ -51,6 +53,9 @@ pub const Info = struct {
     body: bool,
     /// The body holds item IDs (`Params.items`), not 32-bit IDs.
     items: bool = false,
+    /// The route takes a cursor (`Params.cursor`) and is asked for its longest page of
+    /// every state: `?after=<cursor>&limit=<projects_page_rows_max>&state=All`.
+    cursor: bool = false,
 };
 
 pub const Route = enum(u8) {
@@ -85,6 +90,12 @@ pub const Route = enum(u8) {
     /// GET /corporations/{corporation_id}/contracts: the same for a corporation, with a
     /// member's token (esi-contracts.read_corporation_contracts.v1). Paged.
     corporation_contracts,
+    /// GET /corporations/{corporation_id}/projects: a corporation's projects, with a
+    /// member's token (esi-corporations.read_projects.v1). Cursor-paged.
+    corporation_projects,
+    /// GET /corporations/{corporation_id}/projects/{project_id}: one project's details,
+    /// its end among them (esi-corporations.read_projects.v1).
+    corporation_project,
 
     pub fn info(route: Route) Info {
         return switch (route) {
@@ -107,6 +118,8 @@ pub const Route = enum(u8) {
             .colony => .{ .method = .get, .before = "/characters/", .after = "/planets/", .subject = .colony, .token = true, .paged = false, .body = false },
             .character_contracts => character("/contracts", true),
             .corporation_contracts => .{ .method = .get, .before = "/corporations/", .after = "/contracts", .subject = .corporation, .token = true, .paged = true, .body = false },
+            .corporation_projects => .{ .method = .get, .before = "/corporations/", .after = "/projects", .subject = .corporation, .token = true, .paged = false, .body = false, .cursor = true },
+            .corporation_project => .{ .method = .get, .before = "/corporations/", .after = "/projects/", .subject = .project, .token = true, .paged = false, .body = false },
         };
     }
 };
@@ -131,6 +144,9 @@ pub const ParamError = error{
     SubjectInvalid,
     /// The page is out of range, or given to a route that isn't paged.
     PageInvalid,
+    /// The cursor is empty, too long, or holds a byte outside visible ASCII, or is given
+    /// to a route without one, or missing from a route with one.
+    CursorInvalid,
     /// The body's IDs are missing, too many or out of range, or given to a route without
     /// a body, or of the other kind than the route's.
     IdsInvalid,
@@ -154,10 +170,18 @@ pub const Params = struct {
     token: ?[]const u8 = null,
     /// The ETag the caller stored from its last read, sent as If-None-Match.
     etag: ?[]const u8 = null,
+    /// The cursor a `.cursor` route reads after, as ESI gave it ("0" for the start).
+    cursor: ?[]const u8 = null,
+    /// The project a `.project` route's path names: a UUID in its 36-character form.
+    project: ?*const [uuid_size]u8 = null,
 };
 
+/// Characters of a UUID written out: 32 hex digits and four dashes.
+pub const uuid_size: u32 = 36;
+pub const cursor_size_max = constants.projects_cursor_size_max;
+
 /// Checks every number, the token and the ETag against the route's row, in the order of
-/// the error set: token, subject, page, IDs, ETag.
+/// the error set: token, subject, page, cursor, IDs, ETag.
 pub fn check(params: Params) ParamError!void {
     const row = params.route.info();
     assert(row.before.len > 0);
@@ -172,6 +196,10 @@ pub fn check(params: Params) ParamError!void {
     if ((row.subject == .structure) != (params.structure != 0) or params.structure > item_id_max) return error.SubjectInvalid;
     if ((row.subject == .colony) != (params.planet != 0) or params.planet > id_max) return error.SubjectInvalid;
     if (row.paged != (params.page != 0) or params.page > pages_max) return error.PageInvalid;
+    if ((row.subject == .project) != (params.project != null)) return error.SubjectInvalid;
+    if (params.project) |project| if (!uuidValid(project)) return error.SubjectInvalid;
+    if (row.cursor != (params.cursor != null)) return error.CursorInvalid;
+    if (params.cursor) |cursor| if (!cursorValid(cursor)) return error.CursorInvalid;
     if ((row.body and !row.items) != (params.ids.len != 0) or params.ids.len > ids_max) return error.IdsInvalid;
     if ((row.body and row.items) != (params.items.len != 0) or params.items.len > items_max) return error.IdsInvalid;
     for (params.ids) |id| {
@@ -199,6 +227,41 @@ comptime {
     assert(token_size_max > 0);
 }
 
+/// A UUID in its written form: lowercase or uppercase hex digits, dashes at 8, 13, 18, 23.
+pub fn uuidValid(text: *const [uuid_size]u8) bool {
+    for (text, 0..) |byte, at| {
+        const dash = at == 8 or at == 13 or at == 18 or at == 23;
+        if (dash != (byte == '-')) return false;
+        if (!dash and !std.ascii.isHex(byte)) return false;
+    }
+    assert(text[8] == '-' and text[23] == '-');
+    assert(text[13] == '-' and text[18] == '-');
+    return true;
+}
+
+/// A cursor goes into the query percent-encoded, so any visible ASCII is safe; nothing
+/// else is taken.
+pub fn cursorValid(cursor: []const u8) bool {
+    if (cursor.len == 0 or cursor.len > cursor_size_max) return false;
+    for (cursor) |byte| {
+        if (byte < 0x21 or byte > 0x7e) return false;
+    }
+    assert(cursor.len >= 1);
+    assert(cursor[0] != ' ');
+    return true;
+}
+
+fn upperHex(nibble: u8) u8 {
+    assert(nibble < 16);
+    const result: u8 = if (nibble < 10) '0' + nibble else 'A' + nibble - 10;
+    assert(std.ascii.isHex(result));
+    return result;
+}
+
+fn unreserved(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '.' or byte == '_' or byte == '~';
+}
+
 fn tokenValid(token: []const u8) bool {
     if (token.len == 0 or token.len > token_size_max) return false;
     for (token) |byte| {
@@ -218,6 +281,8 @@ const etag_prefix = "If-None-Match: ";
 const body_headers = "Content-Type: application/json\r\nContent-Length: ";
 const closing = "Connection: close\r\n\r\n";
 const page_prefix = "?page=";
+const cursor_prefix = "?after=";
+const cursor_suffix = std.fmt.comptimePrint("&limit={d}&state=All", .{constants.projects_page_rows_max});
 /// Ten digits hold any ID up to `id_max`.
 const id_digits_max: u32 = 10;
 /// Nineteen digits hold any item ID up to `item_id_max`.
@@ -228,7 +293,8 @@ const worst_case: u32 = blk: {
     var longest_path: u32 = 0;
     for (std.enums.values(Route)) |route| {
         const row = route.info();
-        const path = row.before.len + row.after.len + item_digits_max + id_digits_max + page_prefix.len + 5;
+        const path = row.before.len + row.after.len + item_digits_max + id_digits_max + page_prefix.len + 5 + uuid_size +
+            cursor_prefix.len + 3 * cursor_size_max + cursor_suffix.len;
         longest_path = @max(longest_path, path);
     }
     const line = "POST ".len + longest_path + " HTTP/1.1\r\n".len;
@@ -253,11 +319,17 @@ pub fn write(buffer: *[request_size_max]u8, params: Params) u32 {
     w.text(row.before);
     switch (row.subject) {
         .none => {},
-        .character, .colony, .corporation => w.number(params.subject),
+        .character, .colony, .corporation, .project => w.number(params.subject),
         .structure => w.number(params.structure),
     }
     w.text(row.after);
     if (row.subject == .colony) w.number(params.planet);
+    if (params.project) |project| w.text(project);
+    if (params.cursor) |cursor| {
+        w.text(cursor_prefix);
+        w.escaped(cursor);
+        w.text(cursor_suffix);
+    }
     if (row.paged) {
         w.text(page_prefix);
         w.number(params.page);
@@ -327,6 +399,23 @@ const Writer = struct {
         w.at += @intCast(bytes.len);
     }
 
+    /// Writes `bytes` with every byte but the unreserved ones as %XX.
+    fn escaped(w: *Writer, bytes: []const u8) void {
+        assert(bytes.len <= cursor_size_max);
+        assert(3 * bytes.len <= request_size_max - w.at);
+        const start = w.at;
+        for (bytes) |byte| {
+            if (unreserved(byte)) {
+                w.buffer[w.at] = byte;
+                w.at += 1;
+            } else {
+                w.buffer[w.at..][0..3].* = .{ '%', upperHex(byte >> 4), upperHex(byte & 0xf) };
+                w.at += 3;
+            }
+        }
+        assert(w.at - start >= bytes.len);
+    }
+
     fn number(w: *Writer, value: u64) void {
         const count = digits(value);
         assert(count <= request_size_max - w.at);
@@ -355,7 +444,7 @@ test "route: no path ends in a slash" {
     for (std.enums.values(Route)) |r| {
         const row = r.info();
         // A structure's or planet's ID ends its path.
-        if (row.subject == .structure or row.subject == .colony) {
+        if (row.subject == .structure or row.subject == .colony or row.subject == .project) {
             try testing.expect(row.after.len == 0 or row.after[row.after.len - 1] == '/');
             continue;
         }
@@ -391,6 +480,32 @@ test "route: contracts page, a corporation's by its ID with a member's token" {
     try testing.expectError(error.TokenMissing, check(.{ .route = .corporation_contracts, .subject = 98_000_001, .page = 1 }));
     try testing.expectError(error.SubjectInvalid, check(.{ .route = .corporation_contracts, .page = 1, .token = "t" }));
     try testing.expectError(error.PageInvalid, check(.{ .route = .character_contracts, .subject = 7, .token = "t" }));
+}
+
+test "route: projects take a cursor, escaped, and one project its UUID" {
+    try expectWrite(.{ .route = .corporation_projects, .subject = 98_000_001, .cursor = "0", .token = "t" }, "GET /corporations/98000001/projects?after=0&limit=100&state=All HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    try expectWrite(.{ .route = .corporation_projects, .subject = 98_000_001, .cursor = "a+b/c=&d", .token = "t" }, "GET /corporations/98000001/projects?after=a%2Bb%2Fc%3D%26d&limit=100&state=All HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    const uuid = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+    try expectWrite(.{ .route = .corporation_project, .subject = 98_000_001, .project = uuid, .token = "t" }, "GET /corporations/98000001/projects/" ++ uuid ++ " HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    try testing.expectError(error.CursorInvalid, check(.{ .route = .corporation_projects, .subject = 1, .token = "t" }));
+    try testing.expectError(error.CursorInvalid, check(.{ .route = .corporation_projects, .subject = 1, .cursor = "", .token = "t" }));
+    try testing.expectError(error.CursorInvalid, check(.{ .route = .corporation_projects, .subject = 1, .cursor = "a b", .token = "t" }));
+    try testing.expectError(error.CursorInvalid, check(.{ .route = .corporation_projects, .subject = 1, .cursor = &too_long_cursor, .token = "t" }));
+    try testing.expectError(error.CursorInvalid, check(.{ .route = .corporation_contracts, .subject = 1, .page = 1, .cursor = "0", .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .corporation_project, .subject = 1, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .corporation_project, .subject = 1, .project = "0f1e2d3c-4b5a-6978-8796_a5b4c3d2e1f0", .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .corporation_project, .subject = 1, .project = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1fg", .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .corporation_projects, .subject = 1, .cursor = "0", .project = uuid, .token = "t" }));
+    // The longest cursor, every byte escaped, still fits a request.
+    const static = struct {
+        var buffer: [request_size_max]u8 = undefined;
+    };
+    const longest: [cursor_size_max]u8 = @splat('%');
+    const length = write(&static.buffer, .{ .route = .corporation_projects, .subject = id_max, .cursor = &longest, .token = "t" });
+    try testing.expect(std.mem.find(u8, static.buffer[0..length], "%25%25") != null);
 }
 
 test "route: a colony's path names the character, then the planet" {
@@ -529,3 +644,5 @@ test "route: digits counts every width" {
     try testing.expectEqual(@as(u32, 2), digits(10));
     try testing.expectEqual(@as(u32, 10), digits(id_max));
 }
+
+const too_long_cursor: [cursor_size_max + 1]u8 = @splat('x');

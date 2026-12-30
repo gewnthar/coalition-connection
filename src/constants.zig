@@ -853,6 +853,36 @@ pub const contracts_read_gap_s: u32 = 900;
 /// for 30 days; ten more cover a list that couldn't be read for a while.
 pub const contracts_kept_days: u32 = 40;
 
+/// Projects one page of ESI's corporation projects holds, and the limit the app asks for.
+/// Reason: ESI gives 10 to 100 a page.
+pub const projects_page_rows_max: u32 = 100;
+
+/// Pages one read of a corporation's projects may take. Reason: a first read walks every
+/// project the corporation ever kept, a thousand is far past a busy one's, and more is a
+/// named error the notifications page tells; a later read usually takes one empty page.
+pub const projects_pages_max: u16 = 10;
+
+/// Bytes of a project's name kept. Reason: as a contract's title, someone else's short
+/// text, cut at a character's edge.
+pub const projects_name_size_max: u32 = contracts_title_size_max;
+
+/// Bytes of an ESI cursor kept. Reason: ESI's cursors are short opaque strings; this is
+/// room for one many times their size, and a longer one is refused by name.
+pub const projects_cursor_size_max: u32 = 128;
+
+/// The largest progress a project may name. Reason: past any project EVE allows, and it
+/// still fits an int8 with room for the sums the alerts make.
+pub const projects_progress_max: u64 = 1_000_000_000_000_000;
+
+/// Project details read in one round of a corporation's read, at most. Reason: the detail
+/// is the only place a project's end shows; twenty keep a read within the two routes'
+/// 600 requests in 15 minutes, and the rest wait for the next rounds.
+pub const projects_details_max: u32 = 20;
+
+/// Days a project is kept after it ended; an active one stays while its list does, as ESI
+/// lists it again only when it changes. Reason: as contracts.
+pub const projects_kept_days: u32 = 40;
+
 /// Rows one inventory page shows (src/live/inventory_page.zig). Reason: 500 rows of names
 /// at their longest fit the page's buffer and the job's copy; the page links to the next.
 pub const inventory_list_rows_max: u32 = 500;

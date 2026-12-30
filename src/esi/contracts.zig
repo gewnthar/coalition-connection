@@ -219,7 +219,7 @@ fn readField(reader: *json.Reader, contract: *Contract, field: Field) ParseError
         .date_expired => contract.expires = try readDate(reader),
         .date_accepted => contract.accepted = try readDate(reader),
         .date_completed => contract.completed = try readDate(reader),
-        .title => try readTitle(reader, contract),
+        .title => contract.title_len = try readText(reader, &contract.title),
         .price => contract.price_cents = try readIsk(reader),
         .reward => contract.reward_cents = try readIsk(reader),
         .collateral => contract.collateral_cents = try readIsk(reader),
@@ -267,7 +267,7 @@ fn readName(comptime Enum: type, reader: *json.Reader) ParseError!Enum {
     return result;
 }
 
-fn readDate(reader: *json.Reader) ParseError!i64 {
+pub fn readDate(reader: *json.Reader) ParseError!i64 {
     if (!reader.atString()) return error.AnswerSyntax;
     var text: [32]u8 = undefined;
     const len = reader.string(&text) catch return error.AnswerSyntax;
@@ -279,7 +279,7 @@ fn readDate(reader: *json.Reader) ParseError!i64 {
 }
 
 /// An ISK amount, as cents rounded to the nearest.
-fn readIsk(reader: *json.Reader) ParseError!u64 {
+pub fn readIsk(reader: *json.Reader) ParseError!u64 {
     const value = reader.float() catch return error.AnswerSyntax;
     if (!(value >= 0) or value > @as(f64, @floatFromInt(isk_max))) return error.NumberInvalid;
     const cents: u64 = @intFromFloat(@round(value * 100));
@@ -308,9 +308,10 @@ fn hidden(point: u21) bool {
     return result;
 }
 
-/// Keeps the title's first `title_size_max` bytes, cut at a character's edge, with every
-/// control character made a space.
-fn readTitle(reader: *json.Reader, contract: *Contract) ParseError!void {
+/// Keeps someone else's text (a contract's title, a project's name) into `out`: its first
+/// `title_size_max` bytes, cut at a character's edge, with every control character made a
+/// space. Returns the bytes kept.
+pub fn readText(reader: *json.Reader, out: *[title_size_max]u8) ParseError!u8 {
     if (!reader.atString()) return error.AnswerSyntax;
     // One byte past the bound shows whether the cut falls inside a character.
     var text: [title_size_max + 1]u8 = undefined;
@@ -327,22 +328,23 @@ fn readTitle(reader: *json.Reader, contract: *Contract) ParseError!void {
     // space; one space is never longer than what it replaces.
     var view = std.unicode.Utf8View.initUnchecked(text[0..len]);
     var it = view.iterator();
-    var out: u32 = 0;
+    const kept = out;
+    var at: u32 = 0;
     var steps: u32 = 0;
     while (steps < len) : (steps += 1) {
         const piece = it.nextCodepointSlice() orelse break;
         const point = std.unicode.utf8Decode(piece) catch return error.AnswerSyntax;
         if (hidden(point)) {
-            contract.title[out] = ' ';
-            out += 1;
+            kept[at] = ' ';
+            at += 1;
         } else {
-            @memcpy(contract.title[out..][0..piece.len], piece);
-            out += @intCast(piece.len);
+            @memcpy(kept[at..][0..piece.len], piece);
+            at += @intCast(piece.len);
         }
     }
-    contract.title_len = @intCast(out);
-    assert(contract.title_len <= len);
-    assert(std.unicode.utf8ValidateSlice(contract.titleSlice()));
+    assert(at <= len);
+    assert(std.unicode.utf8ValidateSlice(kept[0..at]));
+    return @intCast(at);
 }
 
 // ---- Tests -------------------------------------------------------------------------------

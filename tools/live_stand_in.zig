@@ -88,6 +88,8 @@ const routes = [_]Route{
     .{ .host = "esi.evetech.net", .method = "GET", .path = "/characters/{}/planets/{}", .handler = live.planet },
     .{ .host = "esi.evetech.net", .method = "GET", .path = "/characters/{}/contracts", .handler = live.ownContracts },
     .{ .host = "esi.evetech.net", .method = "GET", .path = "/corporations/{}/contracts", .handler = live.corpContracts },
+    .{ .host = "esi.evetech.net", .method = "GET", .path = "/corporations/{}/projects", .handler = live.corpProjects },
+    .{ .host = "esi.evetech.net", .method = "GET", .path = "/corporations/{}/projects/{}", .handler = live.corpProject },
     .{ .host = "sde.evetech.net", .method = "GET", .path = "/tranquility/latest/", .handler = live.staticData },
     .{ .host = "discord.com", .method = "POST", .path = "/api/webhooks/{}/{}", .handler = live.discordPost },
     .{ .host = "127.0.0.1", .method = "POST", .path = "/_control", .handler = live.control },

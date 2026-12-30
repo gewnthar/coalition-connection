@@ -57,8 +57,10 @@ const times_in = html.markup("<p>Times are in ");
 const times_end = html.markup(".</p>\n");
 const times_utc = html.markup("<p>Times are in UTC. Set a timezone on <a href=\"/account\">your account page</a> to see your own.</p>\n");
 const none = html.markup("<p>No alerts yet.</p>\n");
-const lists_stopped = html.markup("<p>Some of your characters' or their corporations' contracts run to more than " ++
-    std.fmt.comptimePrint("{d}", .{constants.contracts_pages_max}) ++ " pages at EVE, more than this site reads: no alert is told about them until there are fewer.</p>\n");
+const lists_stopped = html.markup("<p>Some of your characters' or their corporations' contracts or projects run to more pages at EVE " ++
+    std.fmt.comptimePrint("than this site reads at once ({d} for contracts, {d} for projects). ", .{ constants.contracts_pages_max, constants.projects_pages_max }) ++
+    "No alert is told about those contracts until there are fewer; projects are read on from where the last read stopped, " ++
+    "and told about once a read reaches their end.</p>\n");
 const seen_start = html.markup("<form method=\"post\" action=\"" ++ seen_path ++ "\"><input type=\"hidden\" name=\"up_to\"");
 const seen_end = html.markup("><button type=\"submit\">Mark all as read</button></form>\n");
 const table_start = html.markup("<table>\n<thead><tr><th>When</th><th>Character</th><th>What happened</th><th></th></tr></thead>\n<tbody>\n");
@@ -214,7 +216,7 @@ fn writeAlert(writer: *html.Writer, alert: *const Alert, seen_id: i64, zone: ?*c
     try writer.text(alert.nameSlice());
     try writer.raw(link_end);
     try writer.raw(cell);
-    comptime assert(kinds.all.len == 4);
+    comptime assert(kinds.all.len == 5);
     assert(kinds.eventFits(alert.kind, @backingInt(alert.event)));
     // The words go in as text, escaped: a planet's carry a system's name.
     var words: [kinds.words_size_max]u8 = undefined;
@@ -363,14 +365,14 @@ test "notifications page: alerts newest first, new ones marked, names escaped, t
     try testing.expect(contains(page, "value=\"1\" checked> Skill queues</label>"));
     try testing.expect(contains(page, "It needs My characters ticked on <a href=\"/characters\">"));
     // The feature ticked and nothing chosen: no note, an empty box; no alerts: none listed.
-    job.ticked = 2 | 16 | 32;
+    job.ticked = 2 | 16 | 32 | 64;
     job.chosen = 0;
     job.count = 0;
     const empty = render(&static.buffer, job, false, false);
     try testing.expect(contains(empty, "<p>No alerts yet.</p>"));
-    try testing.expect(!contains(empty, "more than this site reads"));
+    try testing.expect(!contains(empty, "than this site reads"));
     job.lists_stopped = 1;
-    try testing.expect(contains(render(&static.buffer, job, false, false), "more than 5 pages at EVE, more than this site reads"));
+    try testing.expect(contains(render(&static.buffer, job, false, false), "than this site reads at once (5 for contracts, 10 for projects)"));
     job.lists_stopped = 0;
     try testing.expect(!contains(empty, "up_to"));
     try testing.expect(contains(empty, "value=\"1\"> Skill queues</label>"));
@@ -470,13 +472,13 @@ test "notifications page: forms parse only what the page sends" {
     try testing.expectEqual(@as(?Choice, .{ .set = 2, .emailed = 2 }), kindsOfForm("email=1"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind=1&kind=1"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("email=1&email=1"));
-    try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind=5"));
-    try testing.expectEqual(@as(?Choice, null), kindsOfForm("email=5"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind=6"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("email=6"));
     try testing.expectEqual(@as(?Choice, .{ .set = 6, .emailed = 4 }), kindsOfForm("kind=1&email=2"));
     try testing.expectEqual(@as(?Choice, .{ .set = 2, .emailed = 2, .discord = 2 }), kindsOfForm("kind=1&email=1&discord=1"));
     try testing.expectEqual(@as(?Choice, .{ .set = 2, .discord = 2 }), kindsOfForm("discord=1"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("discord=1&discord=1"));
-    try testing.expectEqual(@as(?Choice, null), kindsOfForm("discord=5"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("discord=6"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind="));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("other=1"));
     try testing.expectEqual(@as(?i64, 42), upToOfForm("up_to=42"));

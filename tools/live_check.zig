@@ -17,8 +17,10 @@
 //!   3. a second character with a lower ID joins as a contract arrives, and its person is
 //!      told once;
 //!   4. a corporation with more than 5 pages, which the notifications page says;
-//!   5. a character leaves its corporation;
-//!   6. the ticks go one by one, and the tables that held what was read are empty.
+//!   5. Corporation projects, ticked in step one: the first read only noted, and a
+//!      project half done is told once to each;
+//!   6. a character leaves its corporation;
+//!   7. the ticks go one by one, and the tables that held what was read are empty.
 //! At the end the stand-in must have refused nothing it didn't mean to; tools/live_check.sh
 //! then checks the server is alive and stops with exit 0, its log holds only the warnings
 //! tools/live_check_warnings.txt lists, and Postgres logged no error.
@@ -50,8 +52,9 @@ const steps = [_]Step{
     .{ .name = "two: every event of every kind told once", .run = stepEvents },
     .{ .name = "three: a second character joins as a contract arrives", .run = stepSecondCharacter },
     .{ .name = "four: a corporation with more than 5 pages", .run = stepManyPages },
-    .{ .name = "five: a character leaves its corporation", .run = stepLeaves },
-    .{ .name = "six: the ticks go one by one", .run = stepUnticks },
+    .{ .name = "five: a corporation project half done, told once to each", .run = stepProjects },
+    .{ .name = "six: a character leaves its corporation", .run = stepLeaves },
+    .{ .name = "seven: the ticks go one by one", .run = stepUnticks },
 };
 
 pub fn main(init: std.process.Init.Minimal) u8 {
@@ -301,7 +304,7 @@ const Check = struct {
 
     fn runAll(check: *Check) u8 {
         assert(check.started > 0);
-        assert(steps.len == 6);
+        assert(steps.len == 7);
         check.waitReady() catch |err| {
             std.debug.print("live-check: the server never served: {t}\n", .{err});
             return 1;
@@ -598,6 +601,8 @@ fn stepEverything(check: *Check) !void {
         \\extractor {[alt]d} {[later]d}
         \\
     , .{ .one = live.pilot_one, .two = live.pilot_two, .alt = live.pilot_alt, .one_queue = t + 20 * 3600, .one_extractor = t + 3 * 3600, .far = t + 10 * 86_400, .later = t + 2 * 86_400 }));
+    var project: [64]u8 = undefined;
+    try check.control(try std.fmt.bufPrint(&project, "project {d} 10\n", .{live.corp_one}));
     try check.login(&check.one, live.pilot_one);
     try check.login(&check.two, live.pilot_two);
     inline for (.{ &check.one, &check.two }) |person| try tickEverything(check, person);
@@ -607,8 +612,8 @@ fn stepEverything(check: *Check) !void {
 
 fn tickEverything(check: *Check, person: *Person) !void {
     assert(person.session_len > 0);
-    _ = try check.page(person, "POST", "/characters/features", "feature=1&feature=2&feature=3&feature=4&feature=5");
-    _ = try check.page(person, "POST", "/notifications/kinds", "kind=1&kind=2&kind=3&kind=4&discord=1&discord=2&discord=3&discord=4");
+    _ = try check.page(person, "POST", "/characters/features", "feature=1&feature=2&feature=3&feature=4&feature=5&feature=6");
+    _ = try check.page(person, "POST", "/notifications/kinds", "kind=1&kind=2&kind=3&kind=4&kind=5&discord=1&discord=2&discord=3&discord=4&discord=5");
     var body: [256]u8 = undefined;
     var escaped: [256]u8 = undefined;
     const hook = try percent(person.webhook, &escaped);
@@ -963,7 +968,29 @@ fn stepManyPages(check: *Check) !void {
     try check.waitFor("the notice of too many pages gone", tooManyGone);
 }
 
-const too_many_notice = "run to more than 5 pages at EVE";
+/// The projects were ticked in step one with everything else, and read there; nothing was
+/// told of them since. Now the project is half done: each person is told once.
+fn stepProjects(check: *Check) !void {
+    assert(check.one.session_len > 0);
+    try check.waitFor("the projects read and only noted", projectsNoted);
+    var commands: [64]u8 = undefined;
+    try check.control(try std.fmt.bufPrint(&commands, "project {d} 60\n", .{live.corp_one}));
+    const told = [_][]const u8{"*: " ++ project_half};
+    try expectTold(check, &told, &told, .settle);
+}
+
+/// Every projects watch noted the list, its project's end was read, and nothing was told.
+fn projectsNoted(check: *Check) !bool {
+    assert(check.started > 0);
+    const out = try check.sql("SELECT (SELECT count(*) FROM project_watch_lists) = (SELECT count(*) FROM alert_watches WHERE kind = 5) " ++
+        "AND (SELECT count(*) FROM alert_watches WHERE kind = 5) > 0 AND (SELECT count(*) FROM projects WHERE ends_at IS NOT NULL) = 1 " ++
+        "AND NOT EXISTS (SELECT 1 FROM alerts WHERE kind = 5)");
+    return std.mem.startsWith(u8, out, "t");
+}
+
+const project_half = "Corporation project half done: " ++ live.project_name ++ ", 60 of 100";
+
+const too_many_notice = "run to more pages at EVE than this site reads at once (5 for contracts";
 
 fn tooManyShown(check: *Check) !bool {
     assert(check.one.session_len > 0);
@@ -1004,7 +1031,8 @@ const read_tables = [_][]const u8{
     "character_structures", "character_blueprints",  "character_planets",   "planet_colonies",
     "planet_pins",          "planet_contents",       "contracts",           "contract_lists",
     "contract_watch_lists", "contract_alert_states", "planet_alert_states", "alert_watches",
-    "alerts",
+    "alerts",               "projects",              "project_lists",       "project_watch_lists",
+    "project_alert_states",
 };
 
 fn stepUnticks(check: *Check) !void {
