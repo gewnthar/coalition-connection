@@ -1390,6 +1390,7 @@ fn Serving(comptime IO: type) type {
                 done.tag == cc.esi.online_sweep.job_tag or cc.esi.character_reads_store.isJobTag(done.tag) or
                 done.tag == cc.esi.online_sweep.alerts_spec.job_tag or done.tag == cc.esi.online_sweep.planets_spec.job_tag or
                 done.tag == cc.esi.online_sweep.contracts_spec.job_tag or done.tag == cc.esi.online_sweep.corp_contracts_spec.job_tag or
+                done.tag == cc.esi.online_sweep.projects_spec.job_tag or
                 done.tag == cc.sde.store.job_tag or done.tag == cc.alerts.mail_sweep.job_tag or
                 done.tag == cc.alerts.hook_sweep.job_tag or done.tag == cc.industry.shelf.job_tag);
             if (cc.esi.character_reads_store.isJobTag(done.tag)) {
