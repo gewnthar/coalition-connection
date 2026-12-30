@@ -64,6 +64,7 @@ pub const GroupAction = stand_in_groups.GroupAction;
 pub const GroupRead = stand_in_groups.GroupRead;
 pub const Groups = stand_in_groups.Groups;
 pub const admin_rows_max = stand_in_groups.admin_rows_max;
+pub const admin_counted_max = stand_in_groups.admin_counted_max;
 const groupActionOf = stand_in_groups.groupActionOf;
 const groupReadOf = stand_in_groups.groupReadOf;
 pub const group_name_size_max = stand_in_groups.group_name_size_max;
@@ -279,7 +280,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "WITH named AS (UPDATE users SET main_character_id = coalesce(main_character_id, $2)", .kind = .name_main },
         .{ .start = "WITH stored AS (INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext, scopes)", .kind = .store_token },
         .{ .start = "SELECT c.character_id, c.name, coalesce(c.character_id = u.main_character_id, false), c.label, coalesce(t.scopes, 0)", .kind = .list_characters },
-        .{ .start = "SELECT c.character_id, c.name, c.label, c.corporation_id, nc.name", .kind = .my_characters },
+        .{ .start = "SELECT c.character_id, c.name, c.label, c.corporation_id, (SELECT n.name FROM eve_names n", .kind = .my_characters },
         .{ .start = "SELECT 1::int2, k.skill_id, n.name", .kind = .my_detail },
         .{ .start = "SELECT c.character_id, c.name, tok.scopes, EXISTS", .kind = .inventory_who },
         .{ .start = "WITH sn AS (SELECT DISTINCT ON (k.structure_id) k.structure_id, k.name", .kind = .inventory_rows },

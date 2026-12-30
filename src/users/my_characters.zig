@@ -149,48 +149,70 @@ const head_columns: u16 = 25;
 const part_columns: u16 = 3;
 
 fn partColumns(comptime part: Part) []const u8 {
-    const r = std.fmt.comptimePrint("r{d}", .{@backingInt(part)});
-    return ", extract(epoch FROM " ++ r ++ ".read_at)::int8, extract(epoch FROM " ++ r ++ ".expires_at)::int8, " ++
-        "coalesce(" ++ r ++ ".refused_at IS NOT NULL, false)";
+    const r = std.fmt.comptimePrint("rr.r{d}", .{@backingInt(part)});
+    return ", extract(epoch FROM " ++ r ++ "_read)::int8, extract(epoch FROM " ++ r ++ "_expires)::int8, " ++
+        "coalesce(" ++ r ++ "_refused, false)";
 }
 
-fn partJoin(comptime part: Part) []const u8 {
+/// One part's esi_reads row as three aggregates of the one lateral read: each route has at
+/// most one row for page 0 (the key is route, subject, page), so `max` is that row's value.
+fn partAggregates(comptime part: Part) []const u8 {
     const r = std.fmt.comptimePrint("r{d}", .{@backingInt(part)});
-    return std.fmt.comptimePrint(" LEFT JOIN esi_reads {s} ON {s}.route = {d} AND {s}.subject = c.character_id AND {s}.page = 0", .{
-        r, r, @backingInt(part.routeOf()), r, r,
-    });
+    const when = std.fmt.comptimePrint(" FILTER (WHERE x.route = {d})", .{@backingInt(part.routeOf())});
+    return "max(x.read_at)" ++ when ++ " AS " ++ r ++ "_read, max(x.expires_at)" ++ when ++ " AS " ++ r ++ "_expires, " ++
+        "bool_or(x.refused_at IS NOT NULL)" ++ when ++ " AS " ++ r ++ "_refused";
+}
+
+/// A name looked up by its key in a scalar subquery: a join for each of the six names made
+/// the planner weigh every join order, and planning took most of the page's time.
+fn nameOf(comptime table: []const u8, comptime key: []const u8) []const u8 {
+    comptime assert(table.len > 0 and key.len > 0);
+    comptime assert(std.mem.findScalar(u8, table ++ key, ';') == null);
+    return "(SELECT n.name FROM " ++ table ++ " n WHERE n.id = " ++ key ++ ")";
+}
+
+/// Every part's esi_reads row, read in one lateral subquery through the table's key.
+fn readsLateral() []const u8 {
+    var aggregates: []const u8 = "";
+    var routes: []const u8 = "";
+    for (parts.mine ++ [_]Part{.industry_jobs}, 0..) |part, index| {
+        const comma = if (index == 0) "" else ", ";
+        aggregates = aggregates ++ comma ++ partAggregates(part);
+        routes = routes ++ comma ++ std.fmt.comptimePrint("{d}", .{@backingInt(part.routeOf())});
+    }
+    assert(std.mem.count(u8, aggregates, " FILTER ") == 3 * (parts.mine.len + 1));
+    assert(std.mem.count(u8, routes, ",") == parts.mine.len);
+    return " LEFT JOIN LATERAL (SELECT " ++ aggregates ++ " FROM esi_reads x WHERE x.route IN (" ++ routes ++
+        ") AND x.subject = c.character_id AND x.page = 0) rr ON true";
 }
 
 /// Person $1's characters, or only character $2 when it is not 0, ordered by label (none
-/// last) and name.
+/// last) and name. The planner sees seven relations; names are scalar lookups.
 pub const List = query.Statement(
     blk: {
-        var columns: []const u8 = "SELECT c.character_id, c.name, c.label, c.corporation_id, nc.name, c.alliance_id, na.name, " ++
-            "s.total_sp, t.skill_id, nt.name, t.level, extract(epoch FROM t.finishes_at)::int8, " ++
+        @setEvalBranchQuota(20_000);
+        var columns: []const u8 = "SELECT c.character_id, c.name, c.label, c.corporation_id, " ++ nameOf("eve_names", "c.corporation_id") ++
+            ", c.alliance_id, " ++ nameOf("eve_names", "c.alliance_id") ++ ", " ++
+            "s.total_sp, t.skill_id, " ++ nameOf("sde_types", "t.skill_id") ++ ", t.level, extract(epoch FROM t.finishes_at)::int8, " ++
             "(SELECT extract(epoch FROM max(q.finishes_at))::int8 FROM character_queue q " ++
             "WHERE q.character_id = c.character_id AND q.finishes_at > now()), " ++
-            "s.system_id, nsy.name, s.station_id, coalesce(nst.name, nsk.name), coalesce(s.structure_id IS NOT NULL, false), " ++
-            "s.ship_type_id, nsh.name, s.ship_name, s.wallet_cents, tok.scopes, " ++
+            "s.system_id, " ++ nameOf("sde_systems", "s.system_id") ++ ", s.station_id, coalesce(" ++ nameOf("eve_names", "s.station_id") ++
+            ", nsk.name), coalesce(s.structure_id IS NOT NULL, false), " ++
+            "s.ship_type_id, " ++ nameOf("sde_types", "s.ship_type_id") ++ ", s.ship_name, s.wallet_cents, tok.scopes, " ++
             std.fmt.comptimePrint("EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = c.user_id AND f.feature = {d}), ", .{store.feature_id}) ++
             "u.timezone";
-        var joins: []const u8 = " FROM characters c JOIN users u ON u.id = c.user_id " ++
+        const joins: []const u8 = " FROM characters c JOIN users u ON u.id = c.user_id " ++
             "LEFT JOIN character_state s ON s.character_id = c.character_id " ++
             "LEFT JOIN LATERAL (SELECT q.skill_id, q.level, q.finishes_at FROM character_queue q " ++
             "WHERE q.character_id = c.character_id AND (q.finishes_at IS NULL OR q.finishes_at > now()) " ++
             "ORDER BY q.position LIMIT 1) t ON true " ++
             "LEFT JOIN esi_tokens tok ON tok.character_id = c.character_id " ++
-            "LEFT JOIN eve_names nc ON nc.id = c.corporation_id LEFT JOIN eve_names na ON na.id = c.alliance_id " ++
-            "LEFT JOIN sde_types nt ON nt.id = t.skill_id LEFT JOIN sde_systems nsy ON nsy.id = s.system_id " ++
-            "LEFT JOIN eve_names nst ON nst.id = s.station_id LEFT JOIN sde_types nsh ON nsh.id = s.ship_type_id " ++
-            "LEFT JOIN " ++ structures_store.personName("c.user_id", "s.structure_id", "s.structure_id IS NOT NULL") ++ " nsk ON true";
-        for (parts.mine) |part| {
-            columns = columns ++ partColumns(part);
-            joins = joins ++ partJoin(part);
-        }
+            "LEFT JOIN " ++ structures_store.personName("c.user_id", "s.structure_id", "s.structure_id IS NOT NULL") ++ " nsk ON true" ++
+            readsLateral();
+        for (parts.mine) |part| columns = columns ++ partColumns(part);
         columns = columns ++ ", " ++ industry_store.card_columns ++
             std.fmt.comptimePrint(", EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = c.user_id AND f.feature = {d})", .{industry_store.feature_id}) ++
             partColumns(.industry_jobs);
-        joins = joins ++ partJoin(.industry_jobs);
         break :blk columns ++ joins ++ std.fmt.comptimePrint(" WHERE c.user_id = $1 AND ($2 = 0 OR c.character_id = $2) " ++
             "ORDER BY c.label NULLS LAST, c.name, c.character_id LIMIT {d}", .{rows_max + 1});
     },
@@ -724,7 +746,11 @@ test "my characters: the statements filter on the person and name each ID" {
     try testing.expect(std.mem.find(u8, List.text, "WHERE c.user_id = $1 AND ($2 = 0 OR c.character_id = $2)") != null);
     try testing.expect(std.mem.find(u8, Detail.text, "c.user_id = $1 AND c.character_id = $2") != null);
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, Detail.text, "c.user_id = $1"));
-    try testing.expect(std.mem.find(u8, List.text, "sde_types nsh ON nsh.id = s.ship_type_id") != null);
-    try testing.expect(std.mem.find(u8, List.text, "sde_systems nsy ON nsy.id = s.system_id") != null);
+    try testing.expect(std.mem.find(u8, List.text, "(SELECT n.name FROM sde_types n WHERE n.id = s.ship_type_id)") != null);
+    try testing.expect(std.mem.find(u8, List.text, "(SELECT n.name FROM sde_systems n WHERE n.id = s.system_id)") != null);
+    // One lateral read of esi_reads, no join for each part, and no join for a name.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, List.text, "esi_reads"));
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, List.text, "JOIN eve_names"));
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, List.text, "JOIN sde_"));
     try testing.expect(std.mem.find(u8, Detail.text, "sde_types n ON n.id = k.skill_id") != null);
 }

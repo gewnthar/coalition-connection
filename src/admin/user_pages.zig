@@ -73,17 +73,21 @@ const user_row_size_max: u32 = user_row_start.trusted_bytes.len + value_attribut
 const pager_start = html.markup("<p>");
 const pager_end = html.markup("</p>\n");
 const pager_form = html.markup(" <form method=\"get\" action=\"/admin/users\"><input type=\"hidden\" name=\"name\"");
-const pager_page = html.markup("><button type=\"submit\" name=\"page\"");
-const pager_older = html.markup(">Older</button></form>");
-const pager_newer = html.markup(">Newer</button></form>");
+const pager_main = html.markup("><input type=\"hidden\" name=\"main\"");
+const pager_before = html.markup("><button type=\"submit\" name=\"before\"");
+const pager_after = html.markup("><button type=\"submit\" name=\"after\"");
+const pager_previous = html.markup(">Previous</button></form>");
+const pager_next = html.markup(">Next</button></form>");
 const pager_text_size_max: u32 = 64;
 const pager_size_max: u32 = pager_start.trusted_bytes.len + pager_text_size_max + pager_end.trusted_bytes.len +
-    2 * (pager_form.trusted_bytes.len + value_attribute + reads.search_size_max * escape + pager_page.trusted_bytes.len +
-        value_attribute + 10 + pager_older.trusted_bytes.len);
+    2 * (pager_form.trusted_bytes.len + value_attribute + reads.search_size_max * escape + pager_main.trusted_bytes.len +
+        value_attribute + users.name_size_max * escape + pager_before.trusted_bytes.len + value_attribute + id_digits_max +
+        pager_previous.trusted_bytes.len);
 
 comptime {
-    assert(std.fmt.count("Showing {d} to {d} of {d}.", .{ reads.users_total_max, reads.users_total_max, reads.users_total_max }) <= pager_text_size_max);
-    assert(pager_older.trusted_bytes.len == pager_newer.trusted_bytes.len);
+    assert(std.fmt.count("More than {d} in all.", .{reads.users_total_max}) <= pager_text_size_max);
+    assert(pager_before.trusted_bytes.len >= pager_after.trusted_bytes.len);
+    assert(pager_previous.trusted_bytes.len >= pager_next.trusted_bytes.len);
 }
 
 pub const users_page_size_max: u32 = users_start.trusted_bytes.len + value_attribute + reads.search_size_max * escape +
@@ -94,12 +98,13 @@ pub const users_page_size_max: u32 = users_start.trusted_bytes.len + value_attri
 /// Writes the people list, the page `query` asks for, from its read.
 pub fn renderUsers(buffer: []u8, job: *const reads.UsersJob, query: *const reads.UsersQuery) html.render.Error![]const u8 {
     assert(buffer.len > 0);
-    assert(query.page <= reads.users_page_max);
+    assert(query == &job.input or query.cursor.first() == job.input.cursor.first());
     var writer: html.Writer = .init(buffer);
     try writer.raw(users_start);
     try writer.attribute("value", query.search.slice());
     try writer.raw(search_end);
-    const rows = job.listed();
+    const page = reads.shown(job);
+    const rows = page.rows;
     if (rows.len == 0) {
         if (query.search.len == 0) try writer.raw(users_none) else try writer.raw(users_unmatched);
     } else {
@@ -107,7 +112,7 @@ pub fn renderUsers(buffer: []u8, job: *const reads.UsersJob, query: *const reads
         for (rows) |*row| try userRow(&writer, row);
         try writer.raw(table_end);
     }
-    try pager(&writer, query, @intCast(rows.len), job.total);
+    try pager(&writer, query, &page, job.total);
     try writer.raw(page_end);
     const written = writer.written();
     assert(std.mem.endsWith(u8, written, "</html>\n"));
@@ -128,38 +133,46 @@ fn userRow(writer: *html.Writer, row: *const reads.UserRow) html.render.Error!vo
     try writer.raw(row_end);
 }
 
-/// Writes which rows the page shows and the buttons to the older and newer pages, each
+/// Writes how many people there are and the buttons to the pages before and after, each
 /// keeping the search, when there are any.
-fn pager(writer: *html.Writer, query: *const reads.UsersQuery, count: u32, total: u64) html.render.Error!void {
-    assert(count <= rows_max and count <= total);
+fn pager(writer: *html.Writer, query: *const reads.UsersQuery, page: *const reads.Shown, total: u64) html.render.Error!void {
+    assert(page.rows.len <= rows_max and page.rows.len <= total);
     assert(writer.context == .text);
-    const first: u64 = @as(u64, query.page) * rows_max;
-    // Only a first page may be empty: a page past the rows is answered as not found.
-    assert(count > 0 or query.page == 0);
-    if (count == 0) return;
+    if (page.rows.len == 0) return;
     var text: [pager_text_size_max]u8 = undefined;
     try writer.raw(pager_start);
-    try writer.text(std.fmt.bufPrint(&text, "Showing {d} to {d} of {d}.", .{ first + 1, first + count, total }) catch unreachable);
-    if (query.page > 0) {
-        try pagerButton(writer, query, query.page - 1);
-        try writer.raw(pager_older);
+    const counted = if (query.search.len > 0)
+        std.fmt.bufPrint(&text, "{d} found.", .{total})
+    else if (total > reads.users_counted_max)
+        std.fmt.bufPrint(&text, "More than {d} in all.", .{reads.users_counted_max})
+    else
+        std.fmt.bufPrint(&text, "{d} in all.", .{total});
+    try writer.text(counted catch unreachable);
+    if (page.previous) {
+        try pagerButton(writer, query, &page.rows[0], true);
+        try writer.raw(pager_previous);
     }
-    if (first + count < total) {
-        try pagerButton(writer, query, query.page + 1);
-        try writer.raw(pager_newer);
+    if (page.next) {
+        try pagerButton(writer, query, &page.rows[page.rows.len - 1], false);
+        try writer.raw(pager_next);
     }
     try writer.raw(pager_end);
 }
 
-/// Writes the start of a button that opens page `page` of the same search, up to its label.
-fn pagerButton(writer: *html.Writer, query: *const reads.UsersQuery, page: u32) html.render.Error!void {
-    assert(page <= reads.users_page_max);
+/// Writes the start of a button that opens the page before or after `row` of the same
+/// search, up to its label.
+fn pagerButton(writer: *html.Writer, query: *const reads.UsersQuery, row: *const reads.UserRow, before: bool) html.render.Error!void {
+    assert(row.user > 0 and row.user <= std.math.maxInt(i64));
     assert(writer.context == .text);
     var digits: [id_digits_max]u8 = undefined;
     try writer.raw(pager_form);
     try writer.attribute("value", query.search.slice());
-    try writer.raw(pager_page);
-    try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{page}) catch unreachable);
+    if (row.main.slice()) |name| {
+        try writer.raw(pager_main);
+        try writer.attribute("value", name);
+    }
+    if (before) try writer.raw(pager_before) else try writer.raw(pager_after);
+    try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{row.user}) catch unreachable);
 }
 
 // ---- One person --------------------------------------------------------------------------
@@ -294,18 +307,18 @@ test "user pages: every page at its longest fits its bound" {
     defer testing.allocator.free(buffer);
     const list = try testing.allocator.create(reads.UsersJob);
     defer testing.allocator.destroy(list);
-    var query: reads.UsersQuery = .{ .page = 1 };
+    var query: reads.UsersQuery = .{ .cursor = .{ .id = big, .main = longestMain() } };
     query.search.len = reads.search_size_max;
     @memset(&query.search.bytes, '"');
-    list.* = .init(query);
+    list.* = .init(.of(query.search, query.cursor));
     list.done = true;
-    list.count = rows_max;
+    list.count = reads.take_max;
     list.total = reads.users_total_max;
     for (&list.rows) |*row| row.* = .{ .user = big, .main = longestMain(), .characters = reads.characters_max };
-    const users_page = try renderUsers(buffer, list, &query);
+    const users_page = try renderUsers(buffer, list, &list.input);
     try testing.expect(users_page.len <= users_page_size_max);
-    try testing.expect(std.mem.find(u8, users_page, ">Older</button>") != null);
-    try testing.expect(std.mem.find(u8, users_page, ">Newer</button>") != null);
+    try testing.expect(std.mem.find(u8, users_page, ">Previous</button>") != null);
+    try testing.expect(std.mem.find(u8, users_page, ">Next</button>") != null);
     const person = try testing.allocator.create(reads.UserJob);
     defer testing.allocator.destroy(person);
     person.* = .init(big);
@@ -325,22 +338,41 @@ test "user pages: every page at its longest fits its bound" {
 
 test "user pages: the list keeps its search, and a person's groups link only for the groups permission" {
     var buffer: [16 * 1024]u8 = undefined;
-    var query: reads.UsersQuery = .{ .search = try reads.parseSearch("a%22b"), .page = 0 };
-    var list: reads.UsersJob = .init(query);
+    var list: reads.UsersJob = .init(.of(try reads.parseSearch("a%22b"), .{}));
     list.done = true;
     list.total = 0;
-    const empty = try renderUsers(&buffer, &list, &query);
+    const empty = try renderUsers(&buffer, &list, &list.input);
     try testing.expect(std.mem.find(u8, empty, "<input name=\"name\" value=\"a&quot;b\">") != null);
     try testing.expect(std.mem.find(u8, empty, "No one has a character whose name starts with that.") != null);
-    try testing.expect(std.mem.find(u8, empty, "Showing") == null);
-    query.search = .{};
-    list.count = 1;
-    list.total = 65;
-    list.rows[0] = .{ .user = 9, .main = .{}, .characters = 0 };
-    const page = try renderUsers(&buffer, &list, &query);
+    try testing.expect(std.mem.find(u8, empty, " found.") == null);
+    // A first page with a row past it: a button to the next page, after its last person,
+    // who has no main; the count is capped without a search.
+    list.input = .of(.{}, .{});
+    list.count = reads.take_max;
+    list.total = reads.users_counted_max + 1;
+    for (list.rows[0..reads.take_max], 1..) |*row, id| row.* = .{ .user = id, .main = try reads.MainName.read("Ann"), .characters = 1 };
+    list.rows[rows_max - 1] = .{ .user = 9, .main = .{}, .characters = 0 };
+    const page = try renderUsers(&buffer, &list, &list.input);
     try testing.expect(std.mem.find(u8, page, "name=\"id\" value=\"9\">(no main)</button></form></td><td>0</td></tr>") != null);
-    try testing.expect(std.mem.find(u8, page, "Showing 1 to 1 of 65.") != null);
-    try testing.expect(std.mem.find(u8, page, "name=\"name\" value=\"\"><button type=\"submit\" name=\"page\" value=\"1\">Newer</button>") != null);
+    try testing.expect(std.mem.find(u8, page, "value=\"65\"") == null);
+    try testing.expect(std.mem.find(u8, page, "More than 1000 in all.") != null);
+    try testing.expect(std.mem.find(u8, page, "Previous") == null);
+    try testing.expect(std.mem.find(u8, page, "name=\"name\" value=\"\"><button type=\"submit\" name=\"after\" value=\"9\">Next</button>") != null);
+    // The page before a person: the row past it is the first, and a button to the page
+    // before keeps the first shown person's main; the page after is there.
+    list.input = .of(try reads.parseSearch("an"), .{ .id = 70, .main = try reads.MainName.read("Zed"), .before = true });
+    list.total = 80;
+    const before = try renderUsers(&buffer, &list, &list.input);
+    try testing.expect(std.mem.find(u8, before, "value=\"1\"") == null);
+    try testing.expect(std.mem.find(u8, before, "80 found.") != null);
+    try testing.expect(std.mem.find(u8, before, "name=\"name\" value=\"an\"><input type=\"hidden\" name=\"main\" value=\"Ann\">" ++
+        "<button type=\"submit\" name=\"before\" value=\"2\">Previous</button>") != null);
+    try testing.expect(std.mem.find(u8, before, "name=\"after\" value=\"65\">Next</button>") != null);
+    // At the start: no row past the page, so no button before it.
+    list.count = 3;
+    const start = try renderUsers(&buffer, &list, &list.input);
+    try testing.expect(std.mem.find(u8, start, "Previous") == null);
+    try testing.expect(std.mem.find(u8, start, "name=\"after\" value=\"3\">Next</button>") != null);
     var person: reads.UserJob = .init(9);
     person.done = true;
     person.found = true;

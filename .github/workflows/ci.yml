@@ -112,6 +112,11 @@ jobs:
           docker exec groups-race createdb -h 127.0.0.1 -U postgres dens
           PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d dens" \
             sh tools/dens_check.sh "$RUNNER_TEMP/groups.sql"
+          # The people list's pages and search, in a database of their own.
+          shellcheck tools/people_check.sh
+          docker exec groups-race createdb -h 127.0.0.1 -U postgres people
+          PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d people" \
+            sh tools/people_check.sh "$RUNNER_TEMP/groups.sql"
 
       - name: The app's image starts as its unit runs it, on epoll under the default seccomp
         run: |

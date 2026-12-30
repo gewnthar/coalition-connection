@@ -5,11 +5,16 @@
 //! Job:
 //!   `ListUsers` reads one page of people, `rows_max` a page, by their main's name (byte
 //!   for byte, those with no main last, then by ID): each one's main and how many
-//!   characters they have, with the count of all of them so the page knows whether more
-//!   are left. With a search, only people who hold a character whose name starts with it,
-//!   ignoring case, are read, each once however many of their characters match. The
-//!   comparison is `starts_with` on the lowered names, so nothing typed acts as a pattern;
-//!   an empty search reads everyone.
+//!   characters they have, and how many there are in all. A page starts after the last
+//!   person shown (its main's name and ID), or ends before the first one shown for the
+//!   page before, so a page reads only its own rows through an index (migration 34),
+//!   never every person; one row past the page tells whether more are left. Without a
+//!   search the count stops at `users_counted_max` + 1, which the page shows as more than
+//!   that. With a search, only people who hold a character whose name starts with it,
+//!   ignoring case, are read, each once however many of their characters match, starting
+//!   from the characters found. The comparison is `starts_with` on the lowered names,
+//!   inside the range of names that start with the lowered search, so nothing typed acts
+//!   as a pattern; an empty search reads everyone.
 //!
 //!   `ReadUser` reads one person in one statement, in three parts: the person's own row
 //!   (their leave), then every character (the main first, then by name) with its account
@@ -34,7 +39,7 @@
 //! the driver hands back its end.
 //!
 //! Limits (src/constants.zig): admin_group_rows_max, users_max, characters_per_user_max,
-//! groups_per_user_max.
+//! groups_per_user_max; `users_counted_max` here.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -53,9 +58,12 @@ pub const rows_max: u32 = reads.rows_max;
 pub const MainName = reads.MainName;
 pub const characters_max: u32 = constants.characters_per_user_max;
 pub const groups_max: u32 = constants.groups_per_user_max;
-/// The most people the list can hold, and its last page.
+/// The most people the list can hold.
 pub const users_total_max: u64 = constants.users_max;
-pub const users_page_max: u32 = @intCast((users_total_max - 1) / rows_max);
+/// The most people the list counts without a search; past it the page says "more than".
+pub const users_counted_max: u64 = 1_000;
+/// Rows a page reads: the page and one more, which tells whether more are left.
+pub const take_max: u32 = rows_max + 1;
 /// Bytes of a search: a character's name at its longest.
 pub const search_size_max: u32 = users.name_size_max;
 
@@ -63,22 +71,67 @@ comptime {
     assert(characters_max > 0 and characters_max <= std.math.maxInt(u16));
     assert(groups_max > 0 and groups_max <= std.math.maxInt(u16));
     assert(search_size_max <= std.math.maxInt(u8));
-    // The offset of the last page fits int8 and the page number fits u32.
-    assert(@as(u64, users_page_max) * rows_max < users_total_max);
+    // The count's cap is a number the list can reach and more than a page.
+    assert(users_counted_max < users_total_max and users_counted_max > take_max);
 }
 
-/// One page of people: the search ($1, empty for everyone) and the offset ($2). Each row is
-/// a person's ID, their main's name (NULL with no main), how many characters they have, and
-/// how many people the search finds in all.
-pub const ListUsers = query.Statement(std.fmt.comptimePrint(
-    "WITH admin_users AS (SELECT u.id, m.name AS main, count(*) OVER () AS total FROM users u " ++
-        "LEFT JOIN characters m ON m.user_id = u.id AND m.character_id = u.main_character_id " ++
-        "WHERE $1 = '' OR EXISTS (SELECT 1 FROM characters s WHERE s.user_id = u.id AND starts_with(lower(s.name), lower($1))) " ++
-        "ORDER BY m.name COLLATE \"C\" NULLS LAST, u.id LIMIT {d} OFFSET $2) " ++
-        "SELECT a.id, a.main, (SELECT count(*) FROM characters k WHERE k.user_id = a.id), a.total " ++
-        "FROM admin_users a ORDER BY a.main COLLATE \"C\" NULLS LAST, a.id",
-    .{rows_max},
-), &.{ .text, .int8 }, &.{ .int8, .text, .int8, .int8 });
+/// The people list's rows after or before a person: the lowered search ($1, empty for
+/// everyone) and the end of the range of names it starts ($2, empty with no search), the
+/// person's main's name ($3, NULL when they have none; empty with $4 = 0 for the first
+/// page) and ID ($4), and whether the page ends before them ($5) rather than starts after
+/// them. Each row is a person's ID, their main's name (NULL with no main), how many
+/// characters they have, and how many people there are (without a search, up to
+/// `users_counted_max` + 1). Rows come in the list's order, at most `take_max` of them:
+/// the page's and the one past it on the side read away from the person.
+///
+/// Each branch runs only for the case its guard on the bound values names, so a page
+/// reads the mains after or before the person through characters_main_order and the
+/// people without a main through users_without_main; a search reads the characters found
+/// through characters_name_prefix. Matching a main by users_by_main alone, not also by
+/// the person, keeps the planner's guess of the mains near the truth (one person in
+/// three, not one row), so it walks the index rather than every person.
+pub const ListUsers = query.Statement(listUsersText(), &.{ .text, .text, .text, .int8, .bool }, &.{ .int8, .text, .int8, .int8 });
+
+fn listUsersText() []const u8 {
+    const take = std.fmt.comptimePrint(" LIMIT {d})", .{take_max});
+    const mains = "(SELECT u.id, m.name AS main FROM characters m JOIN users u ON u.main_character_id = m.character_id WHERE $1 = '' AND ";
+    const found = "(SELECT u.id, m.name AS main FROM admin_users f JOIN users u ON u.id = f.user_id LEFT JOIN characters m " ++
+        "ON m.user_id = u.id AND m.character_id = u.main_character_id WHERE ";
+    const text = "WITH admin_users AS (SELECT DISTINCT s.user_id FROM characters s WHERE $1 <> '' " ++
+        "AND lower(s.name) COLLATE \"C\" >= $1 AND lower(s.name) COLLATE \"C\" < $2 AND starts_with(lower(s.name), lower($1))), " ++
+        "admin_page AS (" ++
+        mains ++ "NOT $5 AND $3 IS NOT NULL AND (m.name COLLATE \"C\", m.user_id) > ($3 COLLATE \"C\", $4) " ++
+        "ORDER BY m.name COLLATE \"C\", m.user_id" ++ take ++
+        " UNION ALL (SELECT u.id, NULL FROM users u WHERE $1 = '' AND NOT $5 AND u.main_character_id IS NULL " ++
+        "AND ($3 IS NOT NULL OR u.id > $4) ORDER BY u.id" ++ take ++
+        " UNION ALL " ++ mains ++ "$5 AND ($3 IS NULL OR (m.name COLLATE \"C\", m.user_id) < ($3 COLLATE \"C\", $4)) " ++
+        "ORDER BY m.name COLLATE \"C\" DESC, m.user_id DESC" ++ take ++
+        " UNION ALL (SELECT u.id, NULL FROM users u WHERE $1 = '' AND $5 AND $3 IS NULL AND u.main_character_id IS NULL " ++
+        "AND u.id < $4 ORDER BY u.id DESC" ++ take ++
+        " UNION ALL " ++ found ++ "NOT $5 AND CASE WHEN $3 IS NULL THEN m.name IS NULL AND u.id > $4 " ++
+        "ELSE m.name IS NULL OR m.name COLLATE \"C\" > $3 OR (m.name = $3 AND u.id > $4) END " ++
+        "ORDER BY m.name COLLATE \"C\" NULLS LAST, u.id" ++ take ++
+        " UNION ALL " ++ found ++ "$5 AND CASE WHEN $3 IS NULL THEN m.name IS NOT NULL OR u.id < $4 " ++
+        "ELSE m.name COLLATE \"C\" < $3 OR (m.name = $3 AND u.id < $4) END " ++
+        "ORDER BY m.name COLLATE \"C\" DESC NULLS FIRST, u.id DESC" ++ take ++ "), " ++
+        "admin_kept AS (SELECT p.id, p.main FROM admin_page p ORDER BY CASE WHEN NOT $5 THEN p.main END COLLATE \"C\" NULLS LAST, " ++
+        "CASE WHEN NOT $5 THEN p.id END, CASE WHEN $5 THEN p.main END COLLATE \"C\" DESC NULLS FIRST, CASE WHEN $5 THEN p.id END DESC" ++
+        std.fmt.comptimePrint(" LIMIT {d}) ", .{take_max}) ++
+        "SELECT k.id, k.main, (SELECT count(*) FROM characters c WHERE c.user_id = k.id), " ++
+        std.fmt.comptimePrint("CASE WHEN $1 = '' THEN (SELECT count(*) FROM (SELECT 1 FROM users LIMIT {d}) a) ", .{users_counted_max + 1}) ++
+        "ELSE (SELECT count(*) FROM admin_users) END FROM admin_kept k ORDER BY k.main COLLATE \"C\" NULLS LAST, k.id";
+    assert(std.mem.count(u8, text, " UNION ALL ") == 5);
+    assert(std.mem.count(u8, text, take) == 7);
+    return text;
+}
+
+/// The people list's indexes (migration 34): the mains in the list's order, a person by
+/// their main, the people with no main, and the lowered names a search reads a range of.
+pub const people_index_sql =
+    "CREATE INDEX characters_main_order ON characters (name COLLATE \"C\", user_id);\n" ++
+    "CREATE INDEX users_by_main ON users (main_character_id, id);\n" ++
+    "CREATE INDEX users_without_main ON users (id) WHERE main_character_id IS NULL;\n" ++
+    "CREATE INDEX characters_name_prefix ON characters ((lower(name) COLLATE \"C\"))";
 
 /// One person ($1), in three parts. Each row is (part, its number in its part from 1, ID,
 /// name, label, flag, leave start, leave end, leave note): part 0 is the person's own row,
@@ -116,6 +169,55 @@ pub const Search = struct {
     }
 };
 
+/// A search's range of lowered names: the search in lower case, and the same with its
+/// last byte one higher. The names that start with it, lowered, sort byte for byte from
+/// the first up to the second.
+pub const Range = struct {
+    lowered: [search_size_max]u8 = undefined,
+    upper: [search_size_max]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn of(search: *const Search) Range {
+        const typed = search.slice();
+        var range: Range = .{ .len = search.len };
+        for (typed, 0..) |byte, at| range.lowered[at] = std.ascii.toLower(byte);
+        @memcpy(range.upper[0..typed.len], range.lowered[0..typed.len]);
+        // Printable ASCII ends below 0x7f, so one more is still a byte of the range.
+        if (typed.len > 0) range.upper[typed.len - 1] += 1;
+        assert(range.len <= search_size_max);
+        assert(typed.len == 0 or range.upper[typed.len - 1] <= 0x7f);
+        return range;
+    }
+
+    pub fn loweredSlice(self: *const Range) []const u8 {
+        assert(self.len <= search_size_max);
+        assert(self.len == 0 or self.lowered[self.len - 1] < self.upper[self.len - 1]);
+        return self.lowered[0..self.len];
+    }
+
+    pub fn upperSlice(self: *const Range) []const u8 {
+        assert(self.len <= search_size_max);
+        assert(self.len == 0 or self.upper[self.len - 1] == self.lowered[self.len - 1] + 1);
+        return self.upper[0..self.len];
+    }
+};
+
+/// Where a page of the people list starts: after a person (or, for the page before,
+/// before them), by their main's name and ID. ID 0 is the first page.
+pub const Cursor = struct {
+    id: u64 = 0,
+    /// The person's main's name; empty when they have none.
+    main: MainName = .{},
+    /// The page ends before the person rather than starting after them.
+    before: bool = false,
+
+    pub fn first(self: *const Cursor) bool {
+        assert(self.id <= std.math.maxInt(i64));
+        assert(self.id > 0 or (self.main.len == 0 and !self.before));
+        return self.id == 0;
+    }
+};
+
 pub const QueryError = error{
     /// A field named twice or with a bad escape; a search too long or holding a byte no
     /// character's name holds; a page that isn't plain decimal or is past the last; a
@@ -138,24 +240,53 @@ pub fn parseSearch(encoded: []const u8) QueryError!Search {
     return search;
 }
 
-/// What the people list's query asks: the search and the page, 0 the first.
+/// What the people list's query asks: the search and where the page starts.
 pub const UsersQuery = struct {
     search: Search = .{},
-    page: u32 = 0,
+    cursor: Cursor = .{},
+    /// The search's range, which `of` fills from it.
+    range: Range = .{},
+
+    /// The query for a search and a cursor, with the search's range.
+    pub fn of(search: Search, cursor: Cursor) UsersQuery {
+        const result: UsersQuery = .{ .search = search, .cursor = cursor, .range = .of(&search) };
+        assert(result.range.len == result.search.len);
+        assert(result.cursor.first() or result.cursor.id > 0);
+        return result;
+    }
 };
 
-/// The people list's query: `name` and `page`, each optional; other fields are ignored.
+/// The people list's query: `name`, and `after` or `before` a person's ID with `main`, the
+/// name of their main when they have one; each optional. Other fields are ignored.
 pub fn parseUsersQuery(text: []const u8) QueryError!UsersQuery {
     assert(text.len <= constants.http_request_size_max);
     var result: UsersQuery = .{};
     if (form.value(text, "name") catch return error.QueryInvalid) |encoded| result.search = try parseSearch(encoded);
-    if (form.value(text, "page") catch return error.QueryInvalid) |digits| {
-        result.page = group_forms.pageOf(digits) catch return error.QueryInvalid;
-        if (result.page > users_page_max) return error.QueryInvalid;
-    }
-    assert(result.page <= users_page_max);
+    const after = form.value(text, "after") catch return error.QueryInvalid;
+    const before = form.value(text, "before") catch return error.QueryInvalid;
+    const main = form.value(text, "main") catch return error.QueryInvalid;
+    if (after != null and before != null) return error.QueryInvalid;
+    if (after orelse before) |digits| {
+        result.cursor.id = group_forms.idOf(digits) catch return error.QueryInvalid;
+        result.cursor.before = before != null;
+        if (main) |encoded| result.cursor.main = try parseMain(encoded);
+    } else if (main != null) return error.QueryInvalid;
+    result.range = .of(&result.search);
+    assert(result.cursor.first() == (after == null and before == null));
     assert(result.search.len <= search_size_max);
     return result;
+}
+
+/// A cursor's main's name, as a pager's `main` field carries it: decoded, then a name EVE
+/// could give.
+fn parseMain(encoded: []const u8) QueryError!MainName {
+    var buffer: [users.name_size_max * 3]u8 = undefined;
+    if (encoded.len > buffer.len) return error.QueryInvalid;
+    const decoded = form.decode(encoded, &buffer) catch return error.QueryInvalid;
+    const main = MainName.read(decoded) catch return error.QueryInvalid;
+    assert(main.len > 0);
+    assert(main.len == decoded.len);
+    return main;
 }
 
 /// The person's page's query: `id`, required; other fields are ignored.
@@ -177,7 +308,7 @@ pub const UserRow = struct {
     characters: u32,
 };
 
-/// The people list's job: its search and page.
+/// The people list's job: its search and where its page starts.
 pub const UsersJob = reads.Read(UsersSpec);
 
 const UsersSpec = struct {
@@ -186,18 +317,24 @@ const UsersSpec = struct {
     pub const Input = UsersQuery;
     pub const Head = struct {};
     pub const total_max: u64 = users_total_max;
-    pub const take: u32 = rows_max;
+    pub const take: u32 = take_max;
 
     pub fn check(input: *const Input) void {
-        assert(input.page <= users_page_max);
-        assert(input.search.len <= search_size_max);
+        assert(input.cursor.first() or input.cursor.id > 0);
+        assert(input.range.len == input.search.len);
     }
 
     pub fn parameters(input: *const Input) Statement.Parameters {
         check(input);
-        const offset: i64 = @as(i64, input.page) * rows_max;
-        assert(offset >= 0 and offset < users_total_max);
-        return .{ .{ .text = input.search.slice() }, .{ .int8 = offset } };
+        const cursor = &input.cursor;
+        // The first page starts after an empty name, which every name follows.
+        const main: ?query.Value = if (cursor.first()) .{ .text = "" } else if (cursor.main.slice()) |name| .{ .text = name } else null;
+        assert(cursor.id <= std.math.maxInt(i64));
+        assert(main != null or cursor.main.len == 0);
+        return .{
+            .{ .text = input.range.loweredSlice() }, .{ .text = input.range.upperSlice() }, main,
+            .{ .int8 = @intCast(cursor.id) },        .{ .bool = cursor.before },
+        };
     }
 
     pub fn decode(fields: *query.Row, row: *Row, head: *Head, first: bool) reads.Error!reads.Decoded {
@@ -214,6 +351,28 @@ const UsersSpec = struct {
         return .{ .total = total, .kept = true };
     }
 };
+
+/// What a people list's page shows: its rows, and whether there are pages before and after.
+pub const Shown = struct {
+    rows: []const UserRow,
+    previous: bool,
+    next: bool,
+};
+
+/// The rows a read page shows: the read holds one row past the page on the side it read
+/// away from its cursor, which only says that more are there.
+pub fn shown(job: *const UsersJob) Shown {
+    const rows = job.listed();
+    const cursor = &job.input.cursor;
+    const more = rows.len == take_max;
+    const result: Shown = if (cursor.before)
+        .{ .rows = if (more) rows[1..] else rows, .previous = more, .next = true }
+    else
+        .{ .rows = if (more) rows[0..rows_max] else rows, .previous = !cursor.first(), .next = more };
+    assert(result.rows.len <= rows_max);
+    assert(result.rows.len + @intFromBool(more) == rows.len);
+    return result;
+}
 
 // ---- One person ----------------------------------------------------------------------------
 
@@ -409,6 +568,13 @@ test "user reads: the statements name their CTEs and compare with starts_with" {
     try testing.expect(std.mem.startsWith(u8, ListUsers.text, "WITH admin_users AS ("));
     try testing.expect(std.mem.startsWith(u8, ReadUser.text, "WITH admin_user AS ("));
     try testing.expect(std.mem.find(u8, ListUsers.text, "starts_with(lower(s.name), lower($1))") != null);
+    // A search reads a range of the lowered names, which characters_name_prefix serves.
+    try testing.expect(std.mem.find(u8, ListUsers.text, "lower(s.name) COLLATE \"C\" >= $1 AND lower(s.name) COLLATE \"C\" < $2") != null);
+    try testing.expect(std.mem.find(u8, people_index_sql, "((lower(name) COLLATE \"C\"))") != null);
+    // No page is read by an offset, and no one is counted past the cap without a search.
+    try testing.expect(std.mem.find(u8, ListUsers.text, "OFFSET") == null);
+    try testing.expect(std.mem.find(u8, ListUsers.text, "OVER ()") == null);
+    try testing.expect(std.mem.find(u8, ListUsers.text, "FROM users LIMIT 1001") != null);
     try testing.expect(std.mem.find(u8, ListUsers.text, "LIKE") == null);
     // Nothing secret is read about a person.
     for ([_][]const u8{ ListUsers.text, ReadUser.text }) |text| {
@@ -416,10 +582,9 @@ test "user reads: the statements name their CTEs and compare with starts_with" {
             try testing.expect(std.mem.find(u8, text, column) == null);
         }
     }
-    try testing.expect(@as(u64, users_page_max + 1) * rows_max >= users_total_max);
-    try testing.expectEqual(@as(u32, 511), users_page_max);
     // The stand-in Postgres keeps a copy of the page's rows.
     try testing.expectEqual(rows_max, @import("../pg/stand_in.zig").admin_rows_max);
+    try testing.expectEqual(users_counted_max, @import("../pg/stand_in.zig").admin_counted_max);
 }
 
 test "user reads: a search is printable ASCII within a name's length, its outer spaces trimmed" {
@@ -435,15 +600,25 @@ test "user reads: a search is printable ASCII within a name's length, its outer 
     }
 }
 
-test "user reads: the queries take a search and a page, or a person's ID" {
-    const both = try parseUsersQuery("page=3&name=Bob");
-    try testing.expectEqual(@as(u32, 3), both.page);
+test "user reads: the queries take a search and a person to start after or end before, or a person's ID" {
+    const both = try parseUsersQuery("after=3&name=Bob&main=Ann+O%27Neil");
+    try testing.expectEqual(@as(u64, 3), both.cursor.id);
+    try testing.expect(!both.cursor.before);
+    try testing.expectEqualStrings("Ann O'Neil", both.cursor.main.slice().?);
     try testing.expectEqualStrings("Bob", both.search.slice());
-    const none = try parseUsersQuery("");
-    try testing.expectEqual(@as(u32, 0), none.page);
+    try testing.expectEqualStrings("bob", both.range.loweredSlice());
+    try testing.expectEqualStrings("boc", both.range.upperSlice());
+    const none = try parseUsersQuery("page=7");
+    try testing.expect(none.cursor.first());
     try testing.expectEqual(@as(u8, 0), none.search.len);
-    try testing.expectEqual(users_page_max, (try parseUsersQuery("page=511")).page);
-    for ([_][]const u8{ "page=512", "page=01", "page=", "name=a&name=b", "page=1&page=1", "name=%00" }) |text| {
+    const back = try parseUsersQuery("before=9");
+    try testing.expect(back.cursor.before and back.cursor.main.len == 0 and back.cursor.id == 9);
+    // A search's last byte at the top of printable ASCII still has a byte above it.
+    try testing.expectEqualStrings("a\x7f", (try parseUsersQuery("name=a~")).range.upperSlice());
+    for ([_][]const u8{
+        "after=1&before=2", "after=01",         "after=",        "after=0",         "before=-1", "main=Ann",
+        "after=1&main=",    "after=1&main=%0A", "name=a&name=b", "after=1&after=1", "name=%00",  "after=9223372036854775808",
+    }) |text| {
         try testing.expectError(error.QueryInvalid, parseUsersQuery(text));
     }
     try testing.expectEqual(@as(u64, 42), try parseUserQuery("x=1&id=42"));

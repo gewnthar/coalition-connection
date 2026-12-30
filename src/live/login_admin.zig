@@ -238,7 +238,7 @@ pub fn submitView(self: anytype, index: u32, kind: ViewKind, now: u64) void {
         .groups => held.job = .{ .groups = .init(.{ .page = wait.group_view.page }) },
         .group => held.job = .{ .group = .init(.{ .group = wait.group_view.group, .page = wait.group_view.page }) },
         .requests => held.job = .{ .requests = .init(.{ .page = wait.group_view.page }) },
-        .users => held.job = .{ .users = .init(.{ .search = wait.group_view.search, .page = wait.group_view.page }) },
+        .users => held.job = .{ .users = .init(.of(wait.group_view.search, wait.group_view.cursor())) },
         .user => held.job = .{ .user = .init(wait.group_view.user) },
         .person => held.job = .{ .person = .init(wait.group_form.add.name) },
         .change => {
@@ -309,7 +309,13 @@ pub fn onViewed(self: anytype, slot: usize, now: u64) void {
         .audit, .leave_list, .availability, .inactive, .checkin, .person, .change => null,
     };
     const whole = held.job == .group or held.job == .user;
-    const past = if (answered) |rows| rows == 0 and (whole or wait.group_view.page > 0) else false;
+    // A list's page other than its first: one past its page number, or the people list's
+    // after or before a person.
+    const later = switch (held.job) {
+        .users => |*job| !job.input.cursor.first(),
+        else => wait.group_view.page > 0,
+    };
+    const past = if (answered) |rows| rows == 0 and (whole or later) else false;
     if (past) {
         freeView(self, slot);
         return self.finish(index, .missing);
