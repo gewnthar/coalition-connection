@@ -60,7 +60,11 @@ const projects_scope = "esi-corporations.read_projects.v1";
 
 /// Routes the app means to read next: their whole spec text is printed. A path ending in
 /// "/" names every route below it too.
-pub const coming = [_][]const u8{};
+pub const coming = [_][]const u8{
+    "/characters/{character_id}/structures/",
+    "/characters/{character_id}/mercenary-tactical-operations",
+    "/characters/{character_id}/mercenary-tactical-operations/",
+};
 
 comptime {
     @setEvalBranchQuota(10_000);
