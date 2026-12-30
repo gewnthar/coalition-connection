@@ -69,6 +69,10 @@ pub const World = struct {
     contracts: [contracts_max]Contract = undefined,
     contracts_len: u32 = 0,
     pages: [corporations_max]u16 = @splat(1),
+    /// The first corporation's one project: how far it is, and the cursor it last changed
+    /// at (0 while there is none).
+    project_current: u64 = 0,
+    project_changed: u32 = 0,
     modulus: [256]u8,
     tokens: [characters_max][2048]u8 = undefined,
     token_lens: [characters_max]u16 = @splat(0),
@@ -522,6 +526,75 @@ pub fn corpContracts(world: *World, request: *const Request, answer: *Answer) vo
     answer.group = "corp-contract";
 }
 
+pub const project_id = "6f1e2d3c-4b5a-4978-8796-a5b4c3d2e1f0";
+pub const project_name = "Mine ore";
+pub const project_desired: u64 = 100;
+
+/// The character a corporation route names, when the request's token is one of its
+/// members'; otherwise a 403 (meant for a character that just left it) and null.
+fn member(world: *World, request: *const Request, answer: *Answer) ?u32 {
+    assert(request.path.len > 0);
+    const corp = pathId(request.path, 1);
+    const holder = world.character(bearer(request) orelse 0);
+    if (holder != null and holder.?.corp == corp) return @intCast(corp);
+    if (holder != null and holder.?.left == corp) world.meant += 1 else world.unexpected(request, "a corporation the token's character isn't in");
+    answer.status = 403;
+    answer.body.writeAll("{\"error\":\"Character is not in the corporation\"}") catch unreachable;
+    return null;
+}
+
+fn writeProject(world: *const World, answer: *Answer, details: bool) void {
+    assert(world.project_changed > 0);
+    var changed: [20]u8 = undefined;
+    var expires: [20]u8 = undefined;
+    answer.body.print("{{\"id\":\"{s}\",\"name\":\"{s}\",\"state\":\"Active\",\"progress\":{{\"current\":{d},\"desired\":{d}}}," ++
+        "\"reward\":{{\"initial\":12500000,\"remaining\":12500000}},\"last_modified\":\"{s}\",\"configuration\":{{\"manual\":{{}}}}", .{
+        project_id, project_name, world.project_current, project_desired, isoDate(world.started, &changed),
+    }) catch unreachable;
+    if (details) answer.body.print(",\"creator\":{{\"id\":{d},\"name\":\"Pilot\"}},\"details\":{{\"career\":\"Industrialist\",\"created\":\"{s}\"," ++
+        "\"description\":\"\",\"expires\":\"{s}\"}}", .{ pilot_one, isoDate(world.started, &changed), isoDate(world.started + 30 * 3600, &expires) }) catch unreachable;
+    answer.body.writeByte('}') catch unreachable;
+}
+
+/// GET /corporations/{id}/projects, as the spec says: from the cursor after=, the
+/// projects changed since, and the cursor of the last; the first corporation holds one
+/// project, every other none.
+pub fn corpProjects(world: *World, request: *const Request, answer: *Answer) void {
+    assert(request.path.len > 0);
+    const corp = member(world, request, answer) orelse return;
+    if (std.mem.find(u8, request.query, "limit=100") == null or std.mem.find(u8, request.query, "state=All") == null) {
+        world.unexpected(request, "a projects list asked for without limit=100 and state=All");
+    }
+    const at = std.mem.find(u8, request.query, "after=") orelse return world.unexpected(request, "a projects list asked for without a cursor");
+    var end = at + "after=".len;
+    while (end < request.query.len and request.query[end] != '&') end += 1;
+    const after = std.fmt.parseInt(u32, request.query[at + "after=".len .. end], 10) catch {
+        world.unexpected(request, "a cursor the stand-in never gave");
+        answer.status = 400;
+        return answer.body.writeAll("{\"error\":\"Invalid cursor\"}") catch unreachable;
+    };
+    answer.cache_s = 300;
+    answer.group = "corp-project";
+    answer.body.writeAll("{\"projects\":[") catch unreachable;
+    const changed = if (corp == corp_one) world.project_changed else 0;
+    if (changed > after) writeProject(world, answer, false);
+    answer.body.print("],\"cursor\":{{\"after\":\"{d}\",\"before\":\"0\"}}}}", .{@max(after, changed)}) catch unreachable;
+}
+
+/// GET /corporations/{id}/projects/{project_id}: the one project's details, or a 404.
+pub fn corpProject(world: *World, request: *const Request, answer: *Answer) void {
+    assert(request.path.len > 0);
+    const corp = member(world, request, answer) orelse return;
+    answer.group = "corp-project";
+    if (corp != corp_one or world.project_changed == 0 or !std.mem.endsWith(u8, request.path, "/" ++ project_id)) {
+        world.unexpected(request, "a project the stand-in never listed");
+        answer.status = 404;
+        return answer.body.writeAll("{\"error\":\"Project not found\"}") catch unreachable;
+    }
+    answer.cache_s = 300;
+    writeProject(world, answer, true);
+}
+
 fn pageOf(query: []const u8) u16 {
     assert(query.len < stand_in.request_size_max);
     const at = std.mem.find(u8, query, "page=") orelse return 1;
@@ -638,6 +711,12 @@ fn controlLine(world: *World, line: []const u8) !void {
     if (std.mem.eql(u8, verb, "contract")) return controlContract(world, line);
     const id = try std.fmt.parseInt(u64, words.next() orelse return error.Malformed, 10);
     const value = try std.fmt.parseInt(u64, words.next() orelse return error.Malformed, 10);
+    if (std.mem.eql(u8, verb, "project")) {
+        if (id != corp_one or value > project_desired) return error.Malformed;
+        world.project_current = value;
+        world.project_changed += 1;
+        return;
+    }
     if (std.mem.eql(u8, verb, "pages")) {
         world.pages[World.corpIndex(id) orelse return error.Malformed] = std.math.cast(@TypeOf(world.pages[0]), value) orelse return error.Malformed;
         return;

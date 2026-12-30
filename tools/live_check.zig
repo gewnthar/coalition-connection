@@ -17,8 +17,10 @@
 //!   3. a second character with a lower ID joins as a contract arrives, and its person is
 //!      told once;
 //!   4. a corporation with more than 5 pages, which the notifications page says;
-//!   5. a character leaves its corporation;
-//!   6. the ticks go one by one, and the tables that held what was read are empty.
+//!   5. both people tick Corporation projects: the first read only notes, and a project
+//!      half done is told once to each;
+//!   6. a character leaves its corporation;
+//!   7. the ticks go one by one, and the tables that held what was read are empty.
 //! At the end the stand-in must have refused nothing it didn't mean to; tools/live_check.sh
 //! then checks the server is alive and stops with exit 0, its log holds only the warnings
 //! tools/live_check_warnings.txt lists, and Postgres logged no error.
@@ -50,8 +52,9 @@ const steps = [_]Step{
     .{ .name = "two: every event of every kind told once", .run = stepEvents },
     .{ .name = "three: a second character joins as a contract arrives", .run = stepSecondCharacter },
     .{ .name = "four: a corporation with more than 5 pages", .run = stepManyPages },
-    .{ .name = "five: a character leaves its corporation", .run = stepLeaves },
-    .{ .name = "six: the ticks go one by one", .run = stepUnticks },
+    .{ .name = "five: corporation projects, the first read only noted", .run = stepProjects },
+    .{ .name = "six: a character leaves its corporation", .run = stepLeaves },
+    .{ .name = "seven: the ticks go one by one", .run = stepUnticks },
 };
 
 pub fn main(init: std.process.Init.Minimal) u8 {
@@ -963,6 +966,42 @@ fn stepManyPages(check: *Check) !void {
     try check.waitFor("the notice of too many pages gone", tooManyGone);
 }
 
+fn stepProjects(check: *Check) !void {
+    assert(check.one.session_len > 0);
+    var commands: [64]u8 = undefined;
+    try check.control(try std.fmt.bufPrint(&commands, "project {d} 10\n", .{live.corp_one}));
+    inline for (.{ &check.one, &check.two }) |person| {
+        _ = try check.page(person, "POST", "/characters/features", "feature=1&feature=2&feature=3&feature=4&feature=5&feature=6");
+        _ = try check.page(person, "POST", "/notifications/kinds", "kind=1&kind=2&kind=3&kind=4&kind=5&discord=1&discord=2&discord=3&discord=4");
+    }
+    try check.waitFor("the projects read and only noted", projectsNoted);
+    try check.control(try std.fmt.bufPrint(&commands, "project {d} 60\n", .{live.corp_one}));
+    try check.waitFor("a project half done told once to each", projectHalfTold);
+}
+
+/// Every projects watch noted the list, its project's end was read, and nothing was told.
+fn projectsNoted(check: *Check) !bool {
+    assert(check.started > 0);
+    const out = try check.sql("SELECT (SELECT count(*) FROM project_watch_lists) = (SELECT count(*) FROM alert_watches WHERE kind = 5) " ++
+        "AND (SELECT count(*) FROM alert_watches WHERE kind = 5) > 0 AND (SELECT count(*) FROM projects WHERE ends_at IS NOT NULL) = 1 " ++
+        "AND NOT EXISTS (SELECT 1 FROM alerts WHERE kind = 5)");
+    return std.mem.startsWith(u8, out, "t");
+}
+
+const project_half = "Corporation project half done: " ++ live.project_name ++ ", 60 of 100";
+
+fn projectHalfTold(check: *Check) !bool {
+    assert(check.two.session_len > 0);
+    // The words hold nothing the page escapes.
+    inline for (.{ &check.one, &check.two }) |person| {
+        if (std.mem.find(u8, (try check.page(person, "GET", "/notifications", "")).body, project_half) == null) return false;
+    }
+    // One alert a person, however many of their characters watch.
+    const out = try check.sql("SELECT count(*) || ' ' || count(DISTINCT user_id) FROM alerts WHERE kind = 5");
+    if (!std.mem.startsWith(u8, out, "2 2")) return error.ProjectToldTwice;
+    return true;
+}
+
 const too_many_notice = "run to more pages at EVE than this site reads at once (5 for contracts";
 
 fn tooManyShown(check: *Check) !bool {
@@ -1004,7 +1043,8 @@ const read_tables = [_][]const u8{
     "character_structures", "character_blueprints",  "character_planets",   "planet_colonies",
     "planet_pins",          "planet_contents",       "contracts",           "contract_lists",
     "contract_watch_lists", "contract_alert_states", "planet_alert_states", "alert_watches",
-    "alerts",
+    "alerts",               "projects",              "project_lists",       "project_watch_lists",
+    "project_alert_states",
 };
 
 fn stepUnticks(check: *Check) !void {
