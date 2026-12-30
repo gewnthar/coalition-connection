@@ -1,0 +1,14 @@
+# The nightly database backup: runs deploy/backup.sh as the service user, which dumps the
+# database into ~/backups and keeps the newest 14 dumps (docs/install.md, Backups).
+# Installed at ~/.config/systemd/user/, with the script at
+# ~/.local/libexec/coalition-connection/backup.sh; started by
+# coalition-connection-backup.timer.
+[Unit]
+Description=Coalition Connection database backup
+After=postgres.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/libexec/coalition-connection/backup.sh %h/backups 14
+Nice=10
+TimeoutStartSec=3600

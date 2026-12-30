@@ -586,6 +586,7 @@ pub fn decodeName(field: ?[]const u8) Error![]const u8 {
 // ---- Tests -------------------------------------------------------------------------------
 
 test {
+    _ = @import("install_scopes.zig");
     _ = link;
     _ = list;
     _ = my_characters;

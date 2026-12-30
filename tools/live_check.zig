@@ -44,8 +44,9 @@ const origin = "https://auth.example.org";
 const response_size_max: u32 = 2 * 1024 * 1024;
 const io_calls_max: u32 = 1 << 16;
 const wait_ms: i32 = 30_000;
-/// How long a step waits for what it expects: the sweeps take turns once a minute.
-const step_wait_s: u32 = 6 * 60;
+/// How long a step waits for what it expects: the sweeps take turns once a minute, so each
+/// new one makes the last list's turn come later. Step one takes about 6 minutes.
+const step_wait_s: u32 = 10 * 60;
 const poll_s: u32 = 5;
 /// How often the last reads move back, and the pages are opened, while a step waits.
 const reads_hurry_s: u32 = 20;
