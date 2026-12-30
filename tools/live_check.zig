@@ -17,11 +17,11 @@
 //!   3. a second character with a lower ID joins as a contract arrives, and its person is
 //!      told once;
 //!   4. a corporation with more than 5 pages, which the notifications page says;
-//!   5. both people tick Corporation projects: the first read only notes, and a project
-//!      half done is told once to each;
-//!   6. both people tick Industry jobs: the first read only notes, and a job done is told
-//!      once, with the exact words on the notifications page and in the Discord post, and
-//!      My characters says it is done;
+//!   5. Corporation projects, ticked in step one: the first read only noted, and a
+//!      project half done is told once to each;
+//!   6. Industry jobs, ticked in step one: the first read only noted, and a job done is
+//!      told once, on the notifications page and in the Discord post alike, and My
+//!      characters says it is done;
 //!   7. a character leaves its corporation;
 //!   8. the ticks go one by one, and the tables that held what was read are empty.
 //! At the end the stand-in must have refused nothing it didn't mean to; tools/live_check.sh
@@ -55,8 +55,8 @@ const steps = [_]Step{
     .{ .name = "two: every event of every kind told once", .run = stepEvents },
     .{ .name = "three: a second character joins as a contract arrives", .run = stepSecondCharacter },
     .{ .name = "four: a corporation with more than 5 pages", .run = stepManyPages },
-    .{ .name = "five: corporation projects, the first read only noted", .run = stepProjects },
-    .{ .name = "six: industry jobs, the first read only noted", .run = stepIndustry },
+    .{ .name = "five: a corporation project half done, told once to each", .run = stepProjects },
+    .{ .name = "six: an industry job done, told once", .run = stepIndustry },
     .{ .name = "seven: a character leaves its corporation", .run = stepLeaves },
     .{ .name = "eight: the ticks go one by one", .run = stepUnticks },
 };
@@ -605,6 +605,8 @@ fn stepEverything(check: *Check) !void {
         \\extractor {[alt]d} {[later]d}
         \\
     , .{ .one = live.pilot_one, .two = live.pilot_two, .alt = live.pilot_alt, .one_queue = t + 20 * 3600, .one_extractor = t + 3 * 3600, .far = t + 10 * 86_400, .later = t + 2 * 86_400 }));
+    var project: [64]u8 = undefined;
+    try check.control(try std.fmt.bufPrint(&project, "project {d} 10\njob {d} {d}\n", .{ live.corp_one, live.pilot_one, t + 3600 }));
     try check.login(&check.one, live.pilot_one);
     try check.login(&check.two, live.pilot_two);
     inline for (.{ &check.one, &check.two }) |person| try tickEverything(check, person);
@@ -614,8 +616,8 @@ fn stepEverything(check: *Check) !void {
 
 fn tickEverything(check: *Check, person: *Person) !void {
     assert(person.session_len > 0);
-    _ = try check.page(person, "POST", "/characters/features", "feature=1&feature=2&feature=3&feature=4&feature=5");
-    _ = try check.page(person, "POST", "/notifications/kinds", "kind=1&kind=2&kind=3&kind=4&discord=1&discord=2&discord=3&discord=4");
+    _ = try check.page(person, "POST", "/characters/features", "feature=1&feature=2&feature=3&feature=4&feature=5&feature=6&feature=7");
+    _ = try check.page(person, "POST", "/notifications/kinds", "kind=1&kind=2&kind=3&kind=4&kind=5&kind=6&discord=1&discord=2&discord=3&discord=4&discord=5&discord=6");
     var body: [256]u8 = undefined;
     var escaped: [256]u8 = undefined;
     const hook = try percent(person.webhook, &escaped);
@@ -637,11 +639,6 @@ fn percent(text: []const u8, out: []u8) ![]const u8 {
 const routes_unasked = [_][]const u8{
     "esi.evetech.net/characters/{}/wallet/journal",
     "esi.evetech.net/characters/{}/assets/names",
-    // Corporation projects are ticked only in their own step, which checks they were read.
-    "esi.evetech.net/corporations/{}/projects",
-    "esi.evetech.net/corporations/{}/projects/{}",
-    // So are industry jobs.
-    "esi.evetech.net/characters/{}/industry/jobs",
 };
 
 /// Every list read: each route of the stand-in's (but its own and those above) answered a
@@ -975,17 +972,15 @@ fn stepManyPages(check: *Check) !void {
     try check.waitFor("the notice of too many pages gone", tooManyGone);
 }
 
+/// The projects were ticked in step one with everything else, and read there; nothing was
+/// told of them since. Now the project is half done: each person is told once.
 fn stepProjects(check: *Check) !void {
     assert(check.one.session_len > 0);
-    var commands: [64]u8 = undefined;
-    try check.control(try std.fmt.bufPrint(&commands, "project {d} 10\n", .{live.corp_one}));
-    inline for (.{ &check.one, &check.two }) |person| {
-        _ = try check.page(person, "POST", "/characters/features", "feature=1&feature=2&feature=3&feature=4&feature=5&feature=6");
-        _ = try check.page(person, "POST", "/notifications/kinds", "kind=1&kind=2&kind=3&kind=4&kind=5&discord=1&discord=2&discord=3&discord=4");
-    }
     try check.waitFor("the projects read and only noted", projectsNoted);
+    var commands: [64]u8 = undefined;
     try check.control(try std.fmt.bufPrint(&commands, "project {d} 60\n", .{live.corp_one}));
-    try check.waitFor("a project half done told once to each", projectHalfTold);
+    const told = [_][]const u8{"*: " ++ project_half};
+    try expectTold(check, &told, &told, .next_step_checks);
 }
 
 /// Every projects watch noted the list, its project's end was read, and nothing was told.
@@ -999,29 +994,16 @@ fn projectsNoted(check: *Check) !bool {
 
 const project_half = "Corporation project half done: " ++ live.project_name ++ ", 60 of 100";
 
-fn projectHalfTold(check: *Check) !bool {
-    assert(check.two.session_len > 0);
-    // The words hold nothing the page escapes.
-    inline for (.{ &check.one, &check.two }) |person| {
-        if (std.mem.find(u8, (try check.page(person, "GET", "/notifications", "")).body, project_half) == null) return false;
-    }
-    // One alert a person, however many of their characters watch.
-    const out = try check.sql("SELECT count(*) || ' ' || count(DISTINCT user_id) FROM alerts WHERE kind = 5");
-    if (!std.mem.startsWith(u8, out, "2 2")) return error.ProjectToldTwice;
-    return true;
-}
-
+/// Industry jobs were ticked in step one with everything else, and the one job read there,
+/// running; nothing was told of it. Now its end has passed: its person is told once.
 fn stepIndustry(check: *Check) !void {
     assert(check.one.session_len > 0);
-    var commands: [64]u8 = undefined;
-    try check.control(try std.fmt.bufPrint(&commands, "job {d} {d}\n", .{ live.pilot_one, nowSeconds() + 3600 }));
-    inline for (.{ &check.one, &check.two }) |person| {
-        _ = try check.page(person, "POST", "/characters/features", "feature=1&feature=2&feature=3&feature=4&feature=5&feature=6&feature=7");
-        _ = try check.page(person, "POST", "/notifications/kinds", "kind=1&kind=2&kind=3&kind=4&kind=5&kind=6&discord=1&discord=2&discord=3&discord=4&discord=6");
-    }
     try check.waitFor("the industry jobs read and only noted", jobsNoted);
+    var commands: [64]u8 = undefined;
     try check.control(try std.fmt.bufPrint(&commands, "job {d} {d}\n", .{ live.pilot_one, nowSeconds() - 60 }));
-    try check.waitFor("a job done told once", jobDoneTold);
+    const told = [_][]const u8{"*: " ++ job_done};
+    try expectTold(check, &told, &.{}, .settle);
+    try check.waitFor("My characters says the job is done", jobDoneShown);
 }
 
 /// Every industry jobs watch judged a read, the one job is kept, and nothing was told.
@@ -1036,16 +1018,9 @@ fn jobsNoted(check: *Check) !bool {
 /// No static data is loaded here, so the product is named by its type's ID.
 const job_done = std.fmt.comptimePrint("1 industry job is done: Type 587, {d} runs", .{live.job_runs});
 
-fn jobDoneTold(check: *Check) !bool {
+fn jobDoneShown(check: *Check) !bool {
     assert(check.one.session_len > 0);
-    // The words hold nothing the page or Discord escapes.
-    if (std.mem.find(u8, (try check.page(&check.one, "GET", "/notifications", "")).body, job_done) == null) return false;
-    if (std.mem.find(u8, (try check.standIn("GET", "/_control/discord", "")).body, job_done) == null) return false;
-    if (std.mem.find(u8, (try check.page(&check.one, "GET", "/my-characters", "")).body, "1 done") == null) return false;
-    // Told once, to the job's own person alone.
-    const out = try check.sql("SELECT count(*) || ' ' || count(DISTINCT user_id) FROM alerts WHERE kind = 6");
-    if (!std.mem.startsWith(u8, out, "1 1")) return error.JobToldTwice;
-    return true;
+    return std.mem.find(u8, (try check.page(&check.one, "GET", "/my-characters", "")).body, "1 done") != null;
 }
 
 const too_many_notice = "run to more pages at EVE than this site reads at once (5 for contracts";
