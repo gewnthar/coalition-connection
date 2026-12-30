@@ -291,7 +291,7 @@ Log in again and `/admin/` opens. A first admin holds every admin permission.
 - **root**: `ausearch -m AVC -ts today` finds no denial, and `getenforce` still prints
   Enforcing.
 - `systemctl --user start coalition-connection-backup.service` leaves a dump in
-  `~/backups`.
+  `~/backups`, and after the first night `ls -l ~/backups` shows one from that night.
 
 ## 11. When a step fails
 
@@ -304,6 +304,7 @@ Log in again and `/admin/` opens. A first admin holds every admin permission.
 | Cloudflare's error 521 or 522 | The forward or the ipset: **root** `firewall-cmd --zone=public --list-rich-rules` and `firewall-cmd --ipset=cloudflare-ipv4 --get-entries`. |
 | Cloudflare's error 525 or 526 | The origin certificate (Full (strict) needs Cloudflare's origin certificate for this name) or the origin-pull CA in `nginx/cloudflare/`; `journalctl --user -u nginx.service`. |
 | The login fails at EVE | The callback URL or the scopes in the EVE application differ from `config.zon` and the list in step 1. |
+| No new dump in `~/backups` | `systemctl --user status coalition-connection-backup.service` and `journalctl --user -u coalition-connection-backup.service`: backup.sh names what failed and keeps nothing half written. |
 | `systemctl --user` can't connect | The login doesn't reach the user's systemd: use `machinectl shell coalition@` (step 2). |
 
 ## 12. Email (optional)
@@ -344,7 +345,7 @@ hand with another directory or count.
 else. One way, from another machine you trust, run daily:
 
 ```sh
-rsync -a coalition@auth-server:backups/ /srv/coalition-backups/
+rsync -a --exclude '.partial-*' coalition@auth-server:backups/ /srv/coalition-backups/
 ```
 
 Encrypted off-site backups are planned for later. The dumps hold everything the site keeps,

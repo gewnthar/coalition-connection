@@ -6,8 +6,8 @@
 # ~/.local/libexec/coalition-connection/backup.sh (docs/install.md).
 #
 # The dump is pg_dump's custom format, made inside the Postgres container as the superuser,
-# whose password the container reads from its own secret: it is never on a command line, in
-# the environment of a process here or in a log. It is written to a new file only its owner
+# whose password the container reads from its own secret: it is never on the host, on a
+# command line or in a log. It is written to a new file only its owner
 # can read, flushed to disk, and read back whole twice (pg_restore --list, then every row
 # to nowhere) before it gets its final name, coalition-<UTC time>.dump: a dump cut short
 # never gets that name. Only regular files of the service user's with exactly that form
@@ -44,17 +44,22 @@ case $directory in
     *) say "the directory must be an absolute path, not '$directory'"; exit 2 ;;
 esac
 [ "$(id -u)" -ne 0 ] || fail "run this as the service user, not root"
-# Whether $1 belongs to this user (test -O isn't POSIX).
+# Whether $1 belongs to this user. GNU coreutils (stat, head -c, mktemp, sync) is assumed,
+# as on AlmaLinux.
 owned() { [ "$(stat -c %u -- "$1")" = "$(id -u)" ]; }
 # Whether $1 is one of this script's dumps: a regular file, not a link, of this user's.
 ours() { [ -f "$1" ] && [ ! -L "$1" ] && owned "$1"; }
 
-# The directory: the user's own, not a link, and open to no one else.
+# The directory: the user's own, not a link, and open to no one else. Only a directory this
+# run made gets its mode set; any other must be 0700 already.
 [ -L "$directory" ] && fail "$directory is a link"
-mkdir -p "$directory"
+if [ ! -e "$directory" ]; then
+    mkdir -p -- "$(dirname -- "$directory")" || fail "$directory's parent couldn't be made"
+    mkdir -m 0700 -- "$directory" || fail "$directory couldn't be made"
+fi
 [ -d "$directory" ] && [ ! -L "$directory" ] || fail "$directory isn't a directory"
 owned "$directory" || fail "$directory isn't owned by $(id -un)"
-chmod 0700 "$directory"
+[ "$(stat -c %a -- "$directory")" = 700 ] || fail "$directory is open to others: make it 0700 first"
 
 # A new file of this run's own: mktemp makes it, readable by its owner alone, and removes
 # nothing it didn't make. Only this exact path is removed on a failure.

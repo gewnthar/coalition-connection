@@ -67,6 +67,22 @@ SQL
 [ "$relations" = 0 ] ||
     fail "the database holds $relations relations already: restore.sh restores into an empty database only; nothing was restored"
 
+# The passwords the roles would be made with: letters and digits, 32 to 256 of them, as
+# app-role.sh requires.
+podman exec -i "$container" sh -s <<'CHECK' ||
+for password_file in /run/secrets/postgres-owner-password /run/secrets/postgres-app-password; do
+    password_check=$(cat "$password_file") || exit 1
+    case $password_check in
+        '' | *[!A-Za-z0-9]*) echo "restore.sh: $password_file must hold letters and digits only" >&2; exit 1 ;;
+    esac
+    if [ "${#password_check}" -lt 32 ] || [ "${#password_check}" -gt 256 ]; then
+        echo "restore.sh: $password_file must hold 32 to 256 characters" >&2
+        exit 1
+    fi
+done
+CHECK
+    fail "a role's password secret is malformed; nothing was restored"
+
 # The roles the units sign in as. app-role.sh made them on a fresh volume; a volume made any
 # other way gets them here, with the passwords their secrets hold.
 in_postgres 'psql -q -w -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U coalition -d coalition --set=owner_password_file=/run/secrets/postgres-owner-password --set=app_password_file=/run/secrets/postgres-app-password' <<'SQL' ||
@@ -103,4 +119,4 @@ in_postgres 'pg_restore -w --exit-on-error --single-transaction -h 127.0.0.1 -U 
 say "bringing the schema up to the image's version"
 systemctl --user start coalition-connection-migrate.service ||
     fail "the migrate unit failed after the restore: journalctl --user -u coalition-connection-migrate.service says why"
-say "restored; put the token key's secret in place, then start coalition-connection.service and nginx.service"
+say "restored; start coalition-connection.service and nginx.service. The app needs the old token key in its secret, or every pilot must grant access again"

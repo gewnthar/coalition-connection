@@ -60,7 +60,6 @@ pub fn check(guide: []const u8) Error!void {
         try checkRow(line, &scopes.all[index]);
     }
     if (index < scopes.all.len) return error.RowMissing;
-    assert(index == scopes.all.len);
 }
 
 /// One row: "| `<scope>` | <features> |", for `scope`.

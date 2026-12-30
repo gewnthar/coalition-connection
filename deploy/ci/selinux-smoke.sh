@@ -256,14 +256,52 @@ FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename
 SQL
 }
 
-# Fails if the service user's journal since the test began holds any of the passwords.
-check_no_password_logged() {
+# $@ files in $work, each holding a secret. Succeeds, naming it, if the service user's
+# journal holds any of them.
+password_logged() {
     journalctl -q --no-pager _UID="$uid" > "$work/user-journal" 2>&1 || true
-    for secret in postgres-password postgres-owner-password postgres-app-password; do
+    for secret in "$@"; do
         if grep -qF "$(cat "$work/$secret")" "$work/user-journal"; then
-            fail "the service user's journal holds the $secret"
+            echo "$secret"
+            return 0
         fi
     done
+    return 1
+}
+
+# Fails if the service user's journal holds a database password, after proving the check
+# finds a stand-in the user logs.
+check_no_password_logged() {
+    openssl rand -hex 32 > "$work/stand-in-secret"
+    as_user logger -t selinux-smoke "stand-in $(cat "$work/stand-in-secret")"
+    polls=0
+    until password_logged stand-in-secret > /dev/null; do
+        polls=$((polls + 1))
+        [ "$polls" -lt 20 ] || fail "the journal check didn't find the stand-in the user logged"
+        sleep 0.5
+    done
+    if found=$(password_logged postgres-password postgres-owner-password postgres-app-password); then
+        fail "the service user's journal holds the $found"
+    fi
+}
+
+# Backs up by hand with a keep of 2, beside a link, another user's file and a partial file
+# whose names fit: only the oldest of the user's own dumps may go.
+check_backup_pruning() {
+    backups="$home/backups"
+    ln -s "$work/cut.dump" "$backups/coalition-20000101T000000Z.dump"
+    echo other > "$backups/coalition-20000101T000001Z.dump"
+    as_user sh -c "echo partial > '$backups/.partial-smoke'"
+    for run in 1 2; do
+        sleep 1.1
+        as_user "$home/.local/libexec/coalition-connection/backup.sh" "$backups" 2 > /dev/null ||
+            fail "backup.sh failed on run $run"
+    done
+    [ ! -e "$dump" ] || fail "backup.sh kept the oldest dump beyond its keep: $dump"
+    [ -L "$backups/coalition-20000101T000000Z.dump" ] && [ -f "$backups/coalition-20000101T000001Z.dump" ] &&
+        [ -f "$backups/.partial-smoke" ] || fail "backup.sh removed a file it didn't make: $(ls -la "$backups")"
+    [ "$(find "$backups" -maxdepth 1 -type f -user "$user" -name 'coalition-*.dump' | wc -l)" -eq 2 ] ||
+        fail "backup.sh didn't keep exactly 2 of its dumps: $(ls -la "$backups")"
 }
 
 # Backs up the seeded database with the nightly unit, refuses a cut-off dump and a restore
@@ -278,11 +316,14 @@ check_backup_restore() {
         "$files/backup/coalition-connection-backup.timer" "$home/.config/systemd/user/"
     restorecon -R "$home"
     as_user systemctl --user daemon-reload
-    as_user systemctl --user enable -q --now coalition-connection-backup.timer ||
-        fail "the backup timer didn't start"
+    # Enabled, not started here: a run by the timer would add a dump while the test counts.
+    as_user systemctl --user enable -q coalition-connection-backup.timer ||
+        fail "the backup timer couldn't be enabled"
+    [ "$(as_user systemctl --user is-enabled coalition-connection-backup.timer)" = enabled ] ||
+        fail "the backup timer isn't enabled"
 
     # Rows the app's role may add, under the rights it has.
-    app_role_query coalition 'insert into audit_log (actor_user_id, action, detail) select g, md5(g::text), md5(g::text) from generate_series(1, 500) g' > /dev/null ||
+    app_role_query coalition 'insert into audit_log (actor_user_id, action, detail) select g, chr(115) || md5(g::text), md5(g::text) from generate_series(1, 500) g' > /dev/null ||
         fail "the app's role couldn't add the seed rows"
     as_user systemctl --user stop nginx.service coalition-connection.service coalition-connection-migrate.service
     before=$(fingerprint) || fail "the rows before the backup couldn't be read"
@@ -323,6 +364,7 @@ check_backup_restore() {
         sleep 1
     done
     check_app_role
+    check_backup_pruning
     check_no_password_logged
 }
 
