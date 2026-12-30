@@ -530,9 +530,11 @@ const Check = struct {
         // (src/esi/character_parts.zig): the last reads move back, the skill queue's no
         // further than its judge's hour of freshness allows, and last time in game's past its
         // 20 hours. Routes by number (src/esi/route.zig): 2 the skill queue, 8 online. Not
-        // every round, so the reads stay within ESI's rate limits, as a pilot's would.
+        // every round, so the reads stay within ESI's rate limits, as a pilot's would. Industry
+        // jobs (21) keep their read times: a job counts as done only at a read made after its
+        // end (src/alerts/industry_watch.zig), and their gap is ESI's five minutes anyway.
         _ = try check.sql("UPDATE esi_reads SET read_at = now() - CASE route WHEN 2 THEN interval '301 seconds' WHEN 8 THEN interval '21 hours' " ++
-            "ELSE interval '61 minutes' END WHERE read_at > now() - CASE route WHEN 2 THEN interval '301 seconds' " ++
+            "ELSE interval '61 minutes' END WHERE route <> 21 AND read_at > now() - CASE route WHEN 2 THEN interval '301 seconds' " ++
             "WHEN 8 THEN interval '21 hours' ELSE interval '61 minutes' END;" ++
             "UPDATE characters SET affiliation_due_at = now() - interval '1 second' WHERE affiliation_due_at > now();");
     }
@@ -1001,6 +1003,9 @@ fn stepIndustry(check: *Check) !void {
     try check.waitFor("the industry jobs read and only noted", jobsNoted);
     var commands: [64]u8 = undefined;
     try check.control(try std.fmt.bufPrint(&commands, "job {d} {d}\n", .{ live.pilot_one, nowSeconds() - 60 }));
+    // The jobs may be read again at once: moved back, the last read stays one made before
+    // the job's end, which tells nothing.
+    _ = try check.sql("UPDATE esi_reads SET read_at = read_at - interval '301 seconds' WHERE route = 21");
     const told = [_][]const u8{"*: " ++ job_done};
     try expectTold(check, &told, &.{}, .settle);
     try check.waitFor("My characters says the job is done", jobDoneShown);
