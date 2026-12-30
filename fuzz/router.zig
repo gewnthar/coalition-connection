@@ -7,8 +7,8 @@
 //! head goes through the parser, the router and the writer, and the written bytes must
 //! equal a model's, which knows the answer from what the generator wrote, never from the
 //! target's bytes: GET / is the page, HEAD / its head alone, any other method on / is 405
-//! naming GET and HEAD, and every other path is 404, whatever the method, version, query
-//! or fields. Each response is written into a buffer of exactly its length, which must
+//! naming GET and HEAD, and every other path is 404 with its page, whatever the method,
+//! version, query or fields. Each response is written into a buffer of exactly its length, which must
 //! fit, and one byte shorter, which must be refused.
 //!
 //! The run fails with `error.LimitMissed` unless it reached GET and HEAD of the page, each
@@ -24,6 +24,7 @@ const http_request = cc.live.http_request;
 const http_response = cc.live.http_response;
 const router = cc.live.router;
 const Method = http_request.Method;
+const not_found = cc.html.layout.not_found;
 
 pub const Error = error{ Mismatch, LimitMissed };
 
@@ -193,20 +194,39 @@ fn writeRequest(random: std.Random, text: *Text) Drawn {
     return drawn;
 }
 
-/// The bytes the response must be, built from what was drawn.
+/// The head of an answer with a page of `body_len` bytes, which HEAD names and omits.
+fn appendPageHead(out: *Text, status: []const u8, body_len: usize) void {
+    assert(status.len > 0);
+    assert(body_len > 0);
+    out.append("HTTP/1.1 ");
+    out.append(status);
+    out.append("\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ");
+    var digits: [10]u8 = undefined;
+    const written = std.fmt.printInt(&digits, body_len, 10, .lower, .{});
+    out.append(digits[0..written]);
+    out.append("\r\n\r\n");
+}
+
+/// The body the response must carry: the page or the not-found page, none for HEAD or a 405.
+fn expectedBody(drawn: *const Drawn) []const u8 {
+    assert(drawn.method_index < methods.len);
+    const method = methods[drawn.method_index];
+    if (method == .head) return "";
+    const result = if (!drawn.root) not_found else if (method == .get) router.page else "";
+    assert(result.len <= response_max);
+    return result;
+}
+
+/// The bytes the response's head must be, built from what was drawn.
 fn expected(drawn: *const Drawn, out: *Text) void {
     const method = methods[drawn.method_index];
     if (!drawn.root) {
-        out.append("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        appendPageHead(out, "404 Not Found", not_found.len);
         return;
     }
     switch (method) {
         .get, .head => {
-            out.append("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ");
-            var digits: [10]u8 = undefined;
-            const written = std.fmt.printInt(&digits, router.page.len, 10, .lower, .{});
-            out.append(digits[0..written]);
-            out.append("\r\n\r\n");
+            appendPageHead(out, "200 OK", router.page.len);
         },
         .post, .put, .delete, .options, .patch => {
             out.append("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Length: 0\r\n\r\n");
@@ -252,7 +272,7 @@ fn step(random: std.Random, counts: *Counts) Error!void {
 
     var model: Text = .{};
     expected(&drawn, &model);
-    const want_body: []const u8 = if (drawn.root and methods[drawn.method_index] == .get) router.page else "";
+    const want_body: []const u8 = expectedBody(&drawn);
     const want_len: u32 = model.len + @as(u32, @intCast(want_body.len));
     assert(want_len <= response_max);
 

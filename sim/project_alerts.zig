@@ -486,7 +486,9 @@ fn tell(w: *World, character: u32, k: *const Kept, event: u8) Error!void {
 
 fn step(w: *World) Error!void {
     for (&w.corps) |*c| moveCorp(w, c);
-    if (w.random.uintLessThan(u16, 700) == 0) {
+    // A seed that has moved nobody by half way moves someone then, so every run covers it.
+    const move_due = w.counts.moves == 0 and w.tick == ticks_total / 2;
+    if (w.random.uintLessThan(u16, 700) == 0 or move_due) {
         const mover = &w.characters[2];
         mover.corp = if (mover.corp == corps[0]) corps[1] else corps[0];
         w.counts.moves += 1;
