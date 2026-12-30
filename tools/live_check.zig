@@ -633,6 +633,9 @@ fn percent(text: []const u8, out: []u8) ![]const u8 {
 const routes_unasked = [_][]const u8{
     "esi.evetech.net/characters/{}/wallet/journal",
     "esi.evetech.net/characters/{}/assets/names",
+    // Corporation projects are ticked only in their own step, which checks they were read.
+    "esi.evetech.net/corporations/{}/projects",
+    "esi.evetech.net/corporations/{}/projects/{}",
 };
 
 /// Every list read: each route of the stand-in's (but its own and those above) answered a
