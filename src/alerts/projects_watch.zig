@@ -148,6 +148,10 @@ fn claimSql() []const u8 {
             "WHERE w.character_id = s.character_id AND w.kind = {[kind]d} RETURNING 1), " ++
             "noted AS (INSERT INTO project_watch_lists (character_id, kind, corporation_id) SELECT character_id, {[kind]d}, owner FROM seen WHERE fresh " ++
             "ON CONFLICT (character_id, kind) DO UPDATE SET corporation_id = EXCLUDED.corporation_id), " ++
+            // A watch whose character is in another corporation now, whose list wasn't read
+            // whole, forgets the one it noted: back there, its first look only notes again.
+            "unnoted AS (DELETE FROM project_watch_lists pw USING seen s WHERE NOT s.fresh AND pw.character_id = s.character_id " ++
+            "AND pw.kind = {[kind]d} AND pw.corporation_id IS DISTINCT FROM s.owner), " ++
             "kept AS (INSERT INTO project_alert_states (character_id, kind, project_number, told) SELECT character_id, {[kind]d}, number, told | mask FROM ev " ++
             "WHERE mask & ~told <> 0 ON CONFLICT (character_id, kind, project_number) DO UPDATE SET told = EXCLUDED.told), " ++
             "told AS (INSERT INTO alerts (user_id, character_id, kind, event, about_at, about_id, mailing, posting) SELECT e.user_id, e.character_id, {[kind]d}, " ++
@@ -210,6 +214,7 @@ test "project alerts: each event's test, quiet reads only note, and a person is 
     try testing.expect(std.mem.find(u8, text, "SELECT DISTINCT ON (corporation_id) character_id, user_id FROM claimed") != null);
     try testing.expect(std.mem.find(u8, text, "WHERE w2.kind = 5 AND w2.step = 0 AND c2.corporation_id IN") != null);
     try testing.expect(std.mem.find(u8, text, "aged AS (DELETE FROM projects WHERE number IN") != null);
+    try testing.expect(std.mem.find(u8, text, "WHERE NOT s.fresh AND pw.character_id = s.character_id AND pw.kind = 5") != null);
 }
 
 test "project alerts: migration 31 knows every kind and every event" {
@@ -218,4 +223,5 @@ test "project alerts: migration 31 knows every kind and every event" {
     const words = kinds.wordsSql("a");
     try testing.expect(std.mem.find(u8, words, "WHEN a.kind = 5 THEN") != null);
     try testing.expect(std.mem.find(u8, words, "'a project no longer kept'") != null);
+    try testing.expect(std.mem.find(u8, words, "WHERE p.number = a.about_id AND p.corporation_id = (SELECT oc.corporation_id") != null);
 }

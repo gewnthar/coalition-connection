@@ -879,7 +879,8 @@ pub const projects_progress_max: u64 = 1_000_000_000_000_000;
 /// 600 requests in 15 minutes, and the rest wait for the next rounds.
 pub const projects_details_max: u32 = 20;
 
-/// Days a project is kept after it ended, or after it was last seen. Reason: as contracts.
+/// Days a project is kept after it ended; an active one stays while its list does, as ESI
+/// lists it again only when it changes. Reason: as contracts.
 pub const projects_kept_days: u32 = 40;
 
 /// Rows one inventory page shows (src/live/inventory_page.zig). Reason: 500 rows of names

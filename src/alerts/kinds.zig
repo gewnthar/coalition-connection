@@ -356,7 +356,8 @@ fn contractWordsSql(comptime a: []const u8) []const u8 {
 /// The WHEN of `wordsSql` for a project's alert, from the project as last read: its name
 /// and, by event, what is to do and what it pays, how far it is, or "closed" or "expired"
 /// and how far it got. The name is cut to what the line leaves, so the numbers always
-/// show; "a project no longer kept" once it is gone.
+/// show; "a project no longer kept" once it is gone, or the character left its
+/// corporation.
 fn projectWordsSql(comptime a: []const u8) []const u8 {
     return comptime words: {
         assert(a.len > 0);
@@ -369,7 +370,8 @@ fn projectWordsSql(comptime a: []const u8) []const u8 {
             "CASE WHEN p.reward_cents > 0 THEN ', ' || to_char(p.reward_cents / 100, {[number]s}) || ' ISK' ELSE '' END " ++
             "WHEN {[half]d} THEN ', ' || d.done WHEN {[ending]d} THEN ', ' || d.done ELSE '' END AS tail) t, " ++
             "LATERAL (SELECT t.head, t.tail, greatest(0, {[bytes]d} - octet_length(t.head) - octet_length(t.tail)) AS room) q " ++
-            "WHERE p.number = {[a]s}.about_id), 'a project no longer kept'), {[chars]d})", .{
+            "WHERE p.number = {[a]s}.about_id AND p.corporation_id = (SELECT oc.corporation_id FROM characters oc " ++
+            "WHERE oc.character_id = {[a]s}.character_id)), 'a project no longer kept'), {[chars]d})", .{
             .a = a,
             .kind = projects_corp,
             .number = number,

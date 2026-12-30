@@ -240,12 +240,13 @@ pub const Restart = query.Statement(
 
 /// Which of read $4's active projects of corporation $3 want their details read: never
 /// read, or ending within a day and a round and read before then. Rows (number, ID),
-/// those never read first, then one (number 0, NULL) that says the list was found.
+/// those ending soon first, so a corporation's many new projects never hold back the
+/// read just before an ending is told, then one (number 0, NULL) that says the list was found.
 pub const DueDetails = query.Statement(
     guard ++ current ++ std.fmt.comptimePrint("due AS (SELECT p.number, p.project_id::text AS id FROM projects p, cur " ++
         "WHERE p.corporation_id = cur.corporation_id AND p.state = {[active]d} AND (p.detail_at IS NULL OR (p.ends_at > now() " ++
         "AND p.ends_at <= now() + interval '{[soon]d} seconds' AND p.detail_at < p.ends_at - interval '{[soon]d} seconds')) " ++
-        "ORDER BY p.detail_at NULLS FIRST, p.number LIMIT {[max]d}) SELECT number, id FROM due UNION ALL SELECT 0, NULL FROM cur", .{
+        "ORDER BY p.detail_at IS NULL, p.detail_at, p.number LIMIT {[max]d}) SELECT number, id FROM due UNION ALL SELECT 0, NULL FROM cur", .{
         .active = active,
         .soon = ending_s + round_s,
         .max = details_max,

@@ -229,7 +229,6 @@ pub const Walk = struct {
         };
         @memcpy(walk.begun.after.bytes[0..after.len], after);
         walk.begun.after.len = @intCast(after.len);
-        if (walk.pages >= pages_max) return walk.stop(.too_many);
         walk.step = .page_ask;
     }
 
@@ -287,7 +286,9 @@ pub const Walk = struct {
         walk.rows_count = projects.parsePage(got.body, &walk.rows, &walk.after) catch |err| {
             return walk.stop(if (err == error.RowsTooMany) .too_many else .failed);
         };
-        // An empty page ends the list: on to the details.
+        // An empty page ends the list: on to the details. A page past the bound is never
+        // stored: the next read goes on from the last one stored.
+        if (walk.rows_count > 0 and walk.pages >= pages_max) return walk.stop(.too_many);
         walk.step = if (walk.rows_count == 0) .due else .page_store;
     }
 
@@ -396,6 +397,20 @@ test "projects walk: a refused kept cursor starts again once; too many pages sto
         _ = try expectStore(walk, .page);
         walk.onStored(1);
     }
+    // The page after the bound, empty, ends the list; one with a project stops the read.
+    _ = walk.next().ask;
+    respond(walk, 200, "{\"projects\":[]}");
+    _ = try expectStore(walk, .due);
+    try begin(walk, "0");
+    page = 0;
+    while (page < pages_max) : (page += 1) {
+        _ = walk.next().ask;
+        respond(walk, 200, "{\"projects\":[" ++ project(uuid_a, "Active") ++ "],\"cursor\":{\"after\":\"c\"}}");
+        _ = try expectStore(walk, .page);
+        walk.onStored(1);
+    }
+    _ = walk.next().ask;
+    respond(walk, 200, "{\"projects\":[" ++ project(uuid_a, "Active") ++ "],\"cursor\":{\"after\":\"c\"}}");
     try testing.expectEqual(store.Failure.too_many, (try expectStore(walk, .stop)).stop.failure);
 }
 

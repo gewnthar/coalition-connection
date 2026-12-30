@@ -554,8 +554,9 @@ const privacy_page = html.markup(
     \\corporation are read in the background about every 15 minutes (a day on after EVE refuses them), once for the
     \\corporation with the token of one of its members who turned the kind on, and another's when that one is
     \\refused. For each project: its ID, name, state, progress, reward and what is left of it, when it last
-    \\changed, when it ends and when that was last read, when it ended, and when it was last seen, until 40 days
-    \\after it ended. Who made a project, its description and who gave to it are not read. For each corporation's
+    \\changed, when it ends and when that was last read, when it ended, and when it was last seen: an ended one
+    \\until 40 days after it ended, an active one as long as its list is kept. Who made a project, its description
+    \\and who gave to it are not kept. For each corporation's
     \\list: where EVE's list was last read up to, when it was last read whole, why the last read was given up if it
     \\was (more than 10 pages, or a page that failed), and, as above, when it was last read, when EVE says it may be
     \\read again, and when EVE last refused it. For each character watched: which projects it was told about and
@@ -867,8 +868,8 @@ test "contact page: the privacy page is whole and fits a response" {
     try testing.expect(std.mem.find(u8, page, "until 40 days after that") != null);
     // Projects (src/esi/projects_store.zig, src/alerts/projects_watch.zig): the scope, what is kept, how long.
     try testing.expect(std.mem.find(u8, page, "esi-corporations.read_projects.v1 (which this site only reads with)") != null);
-    try testing.expect(std.mem.find(u8, page, "until 40 days\nafter it ended") != null);
-    try testing.expect(std.mem.find(u8, page, "Who made a project, its description and who gave to it are not read.") != null);
+    try testing.expect(std.mem.find(u8, page, "an ended one\nuntil 40 days after it ended, an active one as long as its list is kept") != null);
+    try testing.expect(std.mem.find(u8, page, "Who made a project, its description\nand who gave to it are not kept.") != null);
     try testing.expect(std.mem.find(u8, page, "a corporation's go once nobody is left who may see them") != null);
     // Alerts (src/alerts/watch.zig): the choice, the background reads, and how long alerts stay.
     try testing.expect(std.mem.find(u8, page, "its skill queue is also read in the background about once a day") != null);
