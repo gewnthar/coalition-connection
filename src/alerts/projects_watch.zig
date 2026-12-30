@@ -51,7 +51,7 @@ const Event = kinds.Event;
 
 comptime {
     assert(kinds.all[kind - 1].part == .corp_projects);
-    assert(kinds.all.len == kind);
+    assert(migration31_kinds.len == kind);
     assert(constants.alerts_judge_wait_s < constants.contracts_read_gap_s);
     // Every event's bit fits the int4 a state keeps.
     assert(@backingInt(Event.project_ending) < 31);
@@ -85,9 +85,13 @@ pub const schema_sql = std.fmt.comptimePrint(
 , .{
     .events = @backingInt(Event.project_ending),
     .kind = kind,
-    .sync = watch.syncSql(&kinds.all),
-    .person = watch.personSql(&kinds.all),
+    .sync = watch.syncSql(migration31_kinds),
+    .person = watch.personSql(migration31_kinds),
 });
+
+/// The kinds there were when migration 31 ran: its text never changes, and migration 32
+/// replaces its functions with ones that know every kind (src/alerts/industry_watch.zig).
+const migration31_kinds = kinds.all[0..5];
 
 /// The SQL of one event's test for project `p`.
 fn eventSql(comptime event: Event) []const u8 {

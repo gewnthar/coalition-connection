@@ -19,8 +19,11 @@
 //!   4. a corporation with more than 5 pages, which the notifications page says;
 //!   5. Corporation projects, ticked in step one: the first read only noted, and a
 //!      project half done is told once to each;
-//!   6. a character leaves its corporation;
-//!   7. the ticks go one by one, and the tables that held what was read are empty.
+//!   6. Industry jobs, ticked in step one: the first read only noted, and a job done is
+//!      told once, on the notifications page and in the Discord post alike, and My
+//!      characters says it is done;
+//!   7. a character leaves its corporation;
+//!   8. the ticks go one by one, and the tables that held what was read are empty.
 //! At the end the stand-in must have refused nothing it didn't mean to; tools/live_check.sh
 //! then checks the server is alive and stops with exit 0, its log holds only the warnings
 //! tools/live_check_warnings.txt lists, and Postgres logged no error.
@@ -53,8 +56,9 @@ const steps = [_]Step{
     .{ .name = "three: a second character joins as a contract arrives", .run = stepSecondCharacter },
     .{ .name = "four: a corporation with more than 5 pages", .run = stepManyPages },
     .{ .name = "five: a corporation project half done, told once to each", .run = stepProjects },
-    .{ .name = "six: a character leaves its corporation", .run = stepLeaves },
-    .{ .name = "seven: the ticks go one by one", .run = stepUnticks },
+    .{ .name = "six: an industry job done, told once", .run = stepIndustry },
+    .{ .name = "seven: a character leaves its corporation", .run = stepLeaves },
+    .{ .name = "eight: the ticks go one by one", .run = stepUnticks },
 };
 
 pub fn main(init: std.process.Init.Minimal) u8 {
@@ -304,7 +308,7 @@ const Check = struct {
 
     fn runAll(check: *Check) u8 {
         assert(check.started > 0);
-        assert(steps.len == 7);
+        assert(steps.len == 8);
         check.waitReady() catch |err| {
             std.debug.print("live-check: the server never served: {t}\n", .{err});
             return 1;
@@ -526,9 +530,11 @@ const Check = struct {
         // (src/esi/character_parts.zig): the last reads move back, the skill queue's no
         // further than its judge's hour of freshness allows, and last time in game's past its
         // 20 hours. Routes by number (src/esi/route.zig): 2 the skill queue, 8 online. Not
-        // every round, so the reads stay within ESI's rate limits, as a pilot's would.
+        // every round, so the reads stay within ESI's rate limits, as a pilot's would. Industry
+        // jobs (21) keep their read times: a job counts as done only at a read made after its
+        // end (src/alerts/industry_watch.zig), and their gap is ESI's five minutes anyway.
         _ = try check.sql("UPDATE esi_reads SET read_at = now() - CASE route WHEN 2 THEN interval '301 seconds' WHEN 8 THEN interval '21 hours' " ++
-            "ELSE interval '61 minutes' END WHERE read_at > now() - CASE route WHEN 2 THEN interval '301 seconds' " ++
+            "ELSE interval '61 minutes' END WHERE route <> 21 AND read_at > now() - CASE route WHEN 2 THEN interval '301 seconds' " ++
             "WHEN 8 THEN interval '21 hours' ELSE interval '61 minutes' END;" ++
             "UPDATE characters SET affiliation_due_at = now() - interval '1 second' WHERE affiliation_due_at > now();");
     }
@@ -602,7 +608,7 @@ fn stepEverything(check: *Check) !void {
         \\
     , .{ .one = live.pilot_one, .two = live.pilot_two, .alt = live.pilot_alt, .one_queue = t + 20 * 3600, .one_extractor = t + 3 * 3600, .far = t + 10 * 86_400, .later = t + 2 * 86_400 }));
     var project: [64]u8 = undefined;
-    try check.control(try std.fmt.bufPrint(&project, "project {d} 10\n", .{live.corp_one}));
+    try check.control(try std.fmt.bufPrint(&project, "project {d} 10\njob {d} {d}\n", .{ live.corp_one, live.pilot_one, t + 3600 }));
     try check.login(&check.one, live.pilot_one);
     try check.login(&check.two, live.pilot_two);
     inline for (.{ &check.one, &check.two }) |person| try tickEverything(check, person);
@@ -612,8 +618,8 @@ fn stepEverything(check: *Check) !void {
 
 fn tickEverything(check: *Check, person: *Person) !void {
     assert(person.session_len > 0);
-    _ = try check.page(person, "POST", "/characters/features", "feature=1&feature=2&feature=3&feature=4&feature=5&feature=6");
-    _ = try check.page(person, "POST", "/notifications/kinds", "kind=1&kind=2&kind=3&kind=4&kind=5&discord=1&discord=2&discord=3&discord=4&discord=5");
+    _ = try check.page(person, "POST", "/characters/features", "feature=1&feature=2&feature=3&feature=4&feature=5&feature=6&feature=7");
+    _ = try check.page(person, "POST", "/notifications/kinds", "kind=1&kind=2&kind=3&kind=4&kind=5&kind=6&discord=1&discord=2&discord=3&discord=4&discord=5&discord=6");
     var body: [256]u8 = undefined;
     var escaped: [256]u8 = undefined;
     const hook = try percent(person.webhook, &escaped);
@@ -976,7 +982,7 @@ fn stepProjects(check: *Check) !void {
     var commands: [64]u8 = undefined;
     try check.control(try std.fmt.bufPrint(&commands, "project {d} 60\n", .{live.corp_one}));
     const told = [_][]const u8{"*: " ++ project_half};
-    try expectTold(check, &told, &told, .settle);
+    try expectTold(check, &told, &told, .next_step_checks);
 }
 
 /// Every projects watch noted the list, its project's end was read, and nothing was told.
@@ -989,6 +995,38 @@ fn projectsNoted(check: *Check) !bool {
 }
 
 const project_half = "Corporation project half done: " ++ live.project_name ++ ", 60 of 100";
+
+/// Industry jobs were ticked in step one with everything else, and the one job read there,
+/// running; nothing was told of it. Now its end has passed: its person is told once.
+fn stepIndustry(check: *Check) !void {
+    assert(check.one.session_len > 0);
+    try check.waitFor("the industry jobs read and only noted", jobsNoted);
+    var commands: [64]u8 = undefined;
+    try check.control(try std.fmt.bufPrint(&commands, "job {d} {d}\n", .{ live.pilot_one, nowSeconds() - 60 }));
+    // The jobs may be read again at once: moved back, the last read stays one made before
+    // the job's end, which tells nothing.
+    _ = try check.sql("UPDATE esi_reads SET read_at = read_at - interval '301 seconds' WHERE route = 21");
+    const told = [_][]const u8{"*: " ++ job_done};
+    try expectTold(check, &told, &.{}, .settle);
+    try check.waitFor("My characters says the job is done", jobDoneShown);
+}
+
+/// Every industry jobs watch judged a read, the one job is kept, and nothing was told.
+fn jobsNoted(check: *Check) !bool {
+    assert(check.started > 0);
+    const out = try check.sql("SELECT (SELECT count(*) FROM industry_alert_marks) = (SELECT count(*) FROM alert_watches WHERE kind = 6) " ++
+        "AND (SELECT count(*) FROM alert_watches WHERE kind = 6) > 0 AND (SELECT count(*) FROM character_industry_jobs) = 1 " ++
+        "AND NOT EXISTS (SELECT 1 FROM alerts WHERE kind = 6)");
+    return std.mem.startsWith(u8, out, "t");
+}
+
+/// No static data is loaded here, so the product is named by its type's ID.
+const job_done = std.fmt.comptimePrint("1 industry job is done: Type 587, {d} runs", .{live.job_runs});
+
+fn jobDoneShown(check: *Check) !bool {
+    assert(check.one.session_len > 0);
+    return std.mem.find(u8, (try check.page(&check.one, "GET", "/my-characters", "")).body, "1 done") != null;
+}
 
 const too_many_notice = "run to more pages at EVE than this site reads at once (5 for contracts";
 
@@ -1026,13 +1064,14 @@ fn movedSeen(check: *Check) !bool {
 
 /// The tables that hold what was read of the characters, and the alerts' state.
 const read_tables = [_][]const u8{
-    "character_skills",     "character_queue",       "character_state",     "character_online",
-    "character_inventory",  "character_items",       "character_item_rows", "character_item_names",
-    "character_structures", "character_blueprints",  "character_planets",   "planet_colonies",
-    "planet_pins",          "planet_contents",       "contracts",           "contract_lists",
-    "contract_watch_lists", "contract_alert_states", "planet_alert_states", "alert_watches",
-    "alerts",               "projects",              "project_lists",       "project_watch_lists",
-    "project_alert_states",
+    "character_skills",     "character_queue",         "character_state",     "character_online",
+    "character_inventory",  "character_items",         "character_item_rows", "character_item_names",
+    "character_structures", "character_blueprints",    "character_planets",   "planet_colonies",
+    "planet_pins",          "planet_contents",         "contracts",           "contract_lists",
+    "contract_watch_lists", "contract_alert_states",   "planet_alert_states", "alert_watches",
+    "alerts",               "projects",                "project_lists",       "project_watch_lists",
+    "project_alert_states", "character_industry_jobs", "industry_alert_jobs", "industry_alert_marks",
+    "industry_alert_words",
 };
 
 fn stepUnticks(check: *Check) !void {

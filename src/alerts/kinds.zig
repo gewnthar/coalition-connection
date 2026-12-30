@@ -23,6 +23,7 @@ const parts = @import("../esi/character_parts.zig");
 const planets = @import("../esi/planets.zig");
 const contracts = @import("../esi/contracts.zig");
 const projects = @import("../esi/projects.zig");
+const industry_jobs = @import("../esi/industry_jobs.zig");
 
 /// A set of kinds: bit `n` is the kind numbered `n`. Bit 0 is never used.
 pub const Set = u64;
@@ -83,6 +84,14 @@ pub const all = [_]Kind{
         .scope = parts.Part.corp_projects.scope(),
         .part = .corp_projects,
     },
+    .{
+        .id = 6,
+        .name = "Industry jobs",
+        .tells = "When a character's industry jobs are done, one alert for those that end together, and at most one every 30 minutes.",
+        .feature = parts.Part.industry_jobs.feature(),
+        .scope = parts.Part.industry_jobs.scope(),
+        .part = .industry_jobs,
+    },
 };
 
 /// Kind 1's number, which the judging statement knows.
@@ -95,6 +104,8 @@ pub const contracts_own: u6 = 3;
 pub const contracts_corp: u6 = 4;
 /// Kind 5, a character's corporation's projects (src/alerts/projects_watch.zig).
 pub const projects_corp: u6 = 5;
+/// Kind 6, a character's industry jobs (src/alerts/industry_watch.zig).
+pub const industry_jobs_done: u6 = 6;
 
 /// What happened, as stored in an alert's event: a queue or extractor ending soon or
 /// stopped (kinds 1 and 2), or what became of a contract (kinds 3 and 4).
@@ -121,12 +132,15 @@ pub const Event = enum(u8) {
     project_closed = 13,
     /// An active project ends within a day.
     project_ending = 14,
+    /// One or more industry jobs are done.
+    jobs_done = 15,
 };
 
 /// Whether an alert of `kind` may say `event`, a number read back from storage.
 pub fn eventFits(kind: u6, event: i64) bool {
     assert(kind >= 1 and kind <= all.len);
-    assert(@backingInt(Event.project_ending) < 16);
+    assert(@backingInt(Event.jobs_done) < 16);
+    if (kind == industry_jobs_done) return event == @backingInt(Event.jobs_done);
     if (isContracts(kind)) return event >= @backingInt(Event.new) and event <= @backingInt(Event.courier_due);
     if (kind == projects_corp) return event >= @backingInt(Event.project_new) and event <= @backingInt(Event.project_ending);
     return event == @backingInt(Event.ending) or event == @backingInt(Event.stopped);
@@ -143,7 +157,7 @@ pub fn isContracts(kind: u6) bool {
 pub fn hasWords(kind: u6) bool {
     assert(kind >= 1);
     assert(kind <= all.len);
-    return kind == planet_extractors or isContracts(kind) or kind == projects_corp;
+    return kind == planet_extractors or isContracts(kind) or kind == projects_corp or kind == industry_jobs_done;
 }
 
 /// What a contract alert says before the contract's words, by event; an expiring or due
@@ -208,7 +222,10 @@ pub fn writeWords(writer: *std.Io.Writer, kind: u6, event: Event, about: ?[]cons
     assert((planet.len > 0) == hasWords(kind));
     const start = writer.end;
     const stopped = event == .stopped;
-    if (kind == projects_corp) {
+    if (kind == industry_jobs_done) {
+        // The words from storage say it all: how many, which, and how many more.
+        writer.writeAll(planet) catch unreachable;
+    } else if (kind == projects_corp) {
         writer.writeAll(projectPrefix(event)) catch unreachable;
         if (event == .project_ending) writer.print("{s}" ++ contract_at_end, .{about orelse queue_ending_unknown}) catch unreachable;
         writer.writeAll(planet) catch unreachable;
@@ -298,7 +315,7 @@ pub fn wordsSql(comptime a: []const u8) []const u8 {
         const result = std.fmt.comptimePrint("CASE WHEN {[a]s}.kind = {[kind]d} THEN coalesce((SELECT coalesce(left(sy.name, {[chars]d}), 'System ' || pc.system_id) || ', ' || " ++
             "{[types]s} END || ' planet' FROM character_planets cp JOIN planet_colonies pc ON pc.character_id = cp.character_id " ++
             "AND pc.read = cp.shown AND pc.planet_id = {[a]s}.about_id LEFT JOIN sde_systems sy ON sy.id = pc.system_id " ++
-            "WHERE cp.character_id = {[a]s}.character_id), 'Planet ' || {[a]s}.about_id) " ++ contractWordsSql(a) ++ " " ++ projectWordsSql(a) ++ " END", .{ .a = a, .kind = planet_extractors, .types = types, .chars = planet_system_chars_max });
+            "WHERE cp.character_id = {[a]s}.character_id), 'Planet ' || {[a]s}.about_id) " ++ contractWordsSql(a) ++ " " ++ projectWordsSql(a) ++ " " ++ jobsWordsSql(a) ++ " END", .{ .a = a, .kind = planet_extractors, .types = types, .chars = planet_system_chars_max });
         assert(result.len > a.len);
         break :words result;
     };
@@ -388,6 +405,42 @@ fn projectWordsSql(comptime a: []const u8) []const u8 {
     };
 }
 
+/// The WHEN of `wordsSql` for an industry jobs alert, from what the alert kept
+/// (`industry_alert_words`, as the jobs go once delivered): how many are done, the first
+/// one's product (or blueprint, with none) by its name in the static data, its activity
+/// but for manufacturing and one EVE hasn't named, its runs, and how many more. The name is
+/// cut to what the line leaves, so the numbers always show.
+fn jobsWordsSql(comptime a: []const u8) []const u8 {
+    return comptime words: {
+        assert(a.len > 0);
+        var activities: []const u8 = "CASE w.activity";
+        for (0..12) |number| {
+            const label = industry_jobs.activityLabel(@intCast(number));
+            if (number == 1 or std.mem.eql(u8, label, "job")) continue;
+            activities = activities ++ std.fmt.comptimePrint(" WHEN {d} THEN ', {s}'", .{ number, label });
+        }
+        activities = activities ++ " ELSE '' END";
+        const number = "'FM999,999,999,990'";
+        const result = std.fmt.comptimePrint("WHEN {[a]s}.kind = {[kind]d} THEN left(coalesce((SELECT q.head || " ++
+            "CASE WHEN octet_length(left(n.name, q.room)) <= q.room THEN left(n.name, q.room) ELSE left(n.name, q.room / 4) END || q.tail " ++
+            "FROM industry_alert_words w LEFT JOIN sde_types st ON st.id = w.type_id, LATERAL (SELECT coalesce(st.name, 'Type ' || w.type_id) AS name) n, " ++
+            "LATERAL (SELECT w.jobs || CASE WHEN w.jobs = 1 THEN ' industry job is done: ' ELSE ' industry jobs are done: ' END AS head, " ++
+            "{[activities]s} || ', ' || to_char(w.runs, {[number]s}) || CASE WHEN w.runs = 1 THEN ' run' ELSE ' runs' END || " ++
+            "CASE WHEN w.jobs > 1 THEN ', and ' || (w.jobs - 1) || ' more' ELSE '' END AS tail) h, " ++
+            "LATERAL (SELECT h.head, h.tail, greatest(0, {[bytes]d} - octet_length(h.head) - octet_length(h.tail)) AS room) q " ++
+            "WHERE w.alert_id = {[a]s}.id), 'Industry jobs are done'), {[chars]d})", .{
+            .a = a,
+            .kind = industry_jobs_done,
+            .activities = activities,
+            .number = number,
+            .bytes = about_words_size_max,
+            .chars = contract_words_chars_max,
+        });
+        assert(result.len > a.len);
+        break :words result;
+    };
+}
+
 /// Every kind's bit.
 pub const known: Set = set: {
     var bits: Set = 0;
@@ -466,9 +519,9 @@ test "kinds: the table maps numbers to features and parts, and unknown numbers a
     try testing.expectError(error.KindUnknown, setOf(1));
     try testing.expectEqual(@as(Set, 6), try setOf(6));
     try testing.expectEqual(@as(Set, 30), try setOf(30));
-    try testing.expectEqual(@as(Set, 62), try setOf(62));
-    try testing.expectError(error.KindUnknown, setOf(64));
-    try testing.expectEqualStrings("CASE kind WHEN 1 THEN 'Skill queues' WHEN 2 THEN 'Planet extractors' WHEN 3 THEN 'Contracts' WHEN 4 THEN 'Corporation contracts' WHEN 5 THEN 'Corporation projects' ELSE 'kind ' || kind END", nameCase("kind"));
+    try testing.expectEqual(@as(Set, 126), try setOf(126));
+    try testing.expectError(error.KindUnknown, setOf(128));
+    try testing.expectEqualStrings("CASE kind WHEN 1 THEN 'Skill queues' WHEN 2 THEN 'Planet extractors' WHEN 3 THEN 'Contracts' WHEN 4 THEN 'Corporation contracts' WHEN 5 THEN 'Corporation projects' WHEN 6 THEN 'Industry jobs' ELSE 'kind ' || kind END", nameCase("kind"));
     const extractors = try byId(2);
     try testing.expectEqual(parts.Part.planets, extractors.part);
     try testing.expectEqual(@as(u6, 4), extractors.feature);
@@ -492,4 +545,19 @@ test "kinds: a project alert says its event, an ending one its time, and only ev
     try testing.expect(eventFits(projects_corp, 10) and eventFits(projects_corp, 14));
     try testing.expect(!eventFits(projects_corp, 9) and !eventFits(projects_corp, 15) and !eventFits(projects_corp, 1));
     try testing.expect(!eventFits(contracts_corp, 10) and hasWords(projects_corp) and !isContracts(projects_corp));
+}
+
+test "kinds: an industry jobs alert says its words from storage, and only event 15 fits" {
+    var buffer: [words_size_max]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    writeWords(&writer, industry_jobs_done, .jobs_done, "2026-12-30 10:00", "3 industry jobs are done: Rifter, 10 runs, and 2 more");
+    try testing.expectEqualStrings("3 industry jobs are done: Rifter, 10 runs, and 2 more", writer.buffered());
+    try testing.expect(eventFits(industry_jobs_done, 15) and !eventFits(industry_jobs_done, 14) and !eventFits(industry_jobs_done, 1));
+    try testing.expect(!eventFits(projects_corp, 15) and hasWords(industry_jobs_done) and !isContracts(industry_jobs_done));
+    const words = wordsSql("a");
+    try testing.expect(std.mem.find(u8, words, "WHEN a.kind = 6 THEN") != null);
+    try testing.expect(std.mem.find(u8, words, "WHERE w.alert_id = a.id") != null);
+    // Manufacturing and an activity EVE hasn't named say none; the others say theirs.
+    try testing.expect(std.mem.find(u8, words, "CASE w.activity WHEN 3 THEN ', time research' WHEN 4 THEN ', material research' WHEN 5 THEN ', copying' " ++
+        "WHEN 8 THEN ', invention' WHEN 9 THEN ', reaction' WHEN 11 THEN ', reaction' ELSE '' END") != null);
 }

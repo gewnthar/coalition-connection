@@ -60,6 +60,7 @@ const walk_mod = @import("inventory_walk.zig");
 const colonies_mod = @import("planets_walk.zig");
 const contracts_mod = @import("contracts_walk.zig");
 const projects_mod = @import("projects_walk.zig");
+const industry_jobs = @import("industry_jobs.zig");
 
 pub const running_max = constants.character_reads_running_max;
 pub const waiting_max = constants.character_reads_waiting_max;
@@ -117,9 +118,9 @@ pub fn isRefreshTag(tag: u64) bool {
 }
 
 /// Whether a sweep reads `part`: last time in game (src/esi/online.zig), or an alert's
-/// skill queue or colonies (src/alerts/watch.zig).
+/// skill queue, colonies or industry jobs (src/alerts/watch.zig).
 pub fn isSweepPart(part: Part) bool {
-    const result = part == .online or part == .skillqueue or part == .planets or isSweepOnly(part);
+    const result = part == .online or part == .skillqueue or part == .planets or part == .industry_jobs or isSweepOnly(part);
     assert(!result or part.gap() > 0);
     return result;
 }
@@ -134,7 +135,7 @@ pub fn isSweepOnly(part: Part) bool {
 }
 
 /// The sweeps' parts, in the order the turn goes round.
-const sweep_parts = [_]Part{ .online, .skillqueue, .planets, .contracts, .corp_contracts, .corp_projects };
+const sweep_parts = [_]Part{ .online, .skillqueue, .planets, .industry_jobs, .contracts, .corp_contracts, .corp_projects };
 
 /// How the sweeps share the `sweep_max` jobs. A claim that is out holds the room it asked
 /// for until it ends, so another sweep never claims the same slots. A sweep that asked for
@@ -233,6 +234,7 @@ pub const Job = union(enum) {
     ship: struct { meta: Meta, ship: *const parts.Ship },
     wallet: struct { meta: Meta, cents: i64 },
     online: struct { meta: Meta, seen: ?i64 },
+    jobs: struct { meta: Meta, list: []const industry_jobs.Job },
     unchanged: struct { character_id: u32, part: Part, expires: i64 },
     refused: struct { character_id: u32, user_id: u64, part: Part },
     /// A step of an inventory read (src/esi/inventory_walk.zig).
@@ -295,6 +297,7 @@ const Data = union {
     skills: [parts.skills_max]parts.Skill,
     queue: [parts.queue_max]parts.QueueEntry,
     ship: parts.Ship,
+    jobs: [industry_jobs.jobs_max]industry_jobs.Job,
 };
 
 const Slot = struct {
@@ -874,6 +877,13 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 },
                 .wallet => return .{ .wallet = .{ .meta = meta, .cents = try parts.parseWallet(body) } },
                 .online => return .{ .online = .{ .meta = meta, .seen = (try parts.parseOnline(body)).seenAt(wall) } },
+                .industry_jobs => {
+                    slot.data = .{ .jobs = undefined };
+                    // Any refusal is the answer's syntax to the caller, which keeps what was
+                    // stored either way.
+                    const count = industry_jobs.parseJobs(body, &slot.data.jobs) catch return error.AnswerSyntax;
+                    return .{ .jobs = .{ .meta = meta, .list = slot.data.jobs[0..count] } };
+                },
                 // Read by their walks, never as one answer.
                 .inventory, .planets, .contracts, .corp_contracts, .corp_projects => unreachable,
             }

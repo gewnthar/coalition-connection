@@ -473,7 +473,10 @@ const privacy_page = html.markup(
     \\character's planet colonies: what is on them, what is stored, and when its extractors stop (the scope
     \\esi-planets.manage_planets.v1, which this site only reads with), only while you have it ticked and the
     \\character's token holds it, and no sooner than an hour after the last read; it starts as My characters' reads
-    \\do, and when you open the planets page.</li>
+    \\do, and when you open the planets page. Industry jobs reads each character's industry jobs that run or wait
+    \\to be delivered (the scope esi-industry.read_character_jobs.v1), only while you have it ticked and the
+    \\character's token holds it, and no sooner than five minutes after the last read; it starts as My characters'
+    \\reads do.</li>
     \\<li>For each character read for My characters: its total and unallocated skill points; each skill with its
     \\trained and active level and skill points; its skill queue, each entry's skill, level and start and finish
     \\times; the solar system it is in, and the station or structure if it is docked; its ship's type and name; and
@@ -506,6 +509,11 @@ const privacy_page = html.markup(
     \\was last read, when EVE says it may be read again, and when EVE last refused it. A new read replaces the shown
     \\one only once it is whole; what a read that didn't finish stored is deleted when the next one starts. These go
     \\with the character, its token or your tick of Planets.</li>
+    \\<li>For each character read for Industry jobs: up to 64 of its jobs, each with its ID, activity, blueprint
+    \\type, product type, runs, start, end and status. Where the blueprint is, the facility, who installed it, its
+    \\cost and the rest of what EVE gives are not kept. With them: when they were last read, when EVE says they may
+    \\be read again, EVE's version tag, and when EVE last refused them. A read replaces the jobs kept; a job EVE no
+    \\longer lists goes. These go with the character, its token or your tick of Industry jobs.</li>
     \\<li>For each character read for Inventory, the player structures its items are in: once a read is shown, up
     \\to 20 of them are asked about, one at a time, with that character's token. EVE gives a structure's name and
     \\solar system only to a character that may dock there, and refuses the rest. For each structure asked about
@@ -562,7 +570,14 @@ const privacy_page = html.markup(
     \\read again, and when EVE last refused it. For each character watched: which projects it was told about and
     \\which corporation it last looked at. A corporation's projects go once nobody is left who may see them: a
     \\character of the corporation now, whose token holds that scope, of someone with Corporation projects ticked.
-    \\An alert about a project keeps this site's number for the project too, and goes as the others do.</li>
+    \\An alert about a project keeps this site's number for the project too, and goes as the others do.
+    \\With Industry jobs on, for each character whose token holds esi-industry.read_character_jobs.v1 while you
+    \\have Industry jobs ticked, its jobs are also read in the background, as the jobs above are kept, twice an
+    \\hour at least and when a job is due to end (a day on after EVE refuses them). For each character watched:
+    \\which jobs it was told about or found done when first watched, until EVE no longer lists them, that it was
+    \\looked at once, and when it was last told. An alert about jobs
+    \\keeps how many were done and the first one's product (or blueprint) type, activity and runs, and goes as the
+    \\others do.</li>
     \\<li>When you last logged in here, noted at each login.</li>
     \\<li>The names EVE gives the skills, ship types, solar systems and stations those reads store, and the
     \\corporations and alliances of linked characters, looked up at EVE's public list of names with no token, and
@@ -871,6 +886,10 @@ test "contact page: the privacy page is whole and fits a response" {
     try testing.expect(std.mem.find(u8, page, "an ended one\nuntil 40 days after it ended, an active one as long as its list is kept") != null);
     try testing.expect(std.mem.find(u8, page, "Who made a project, its description\nand who gave to it are not kept.") != null);
     try testing.expect(std.mem.find(u8, page, "a corporation's go once nobody is left who may see them") != null);
+    // Industry jobs (src/esi/industry_jobs_store.zig, src/alerts/industry_watch.zig): the scope, what is kept, how long.
+    try testing.expect(std.mem.find(u8, page, "Industry jobs reads each character's industry jobs") != null);
+    try testing.expect(std.mem.find(u8, page, "up to 64 of its jobs, each with its ID, activity, blueprint\ntype, product type, runs, start, end and status") != null);
+    try testing.expect(std.mem.find(u8, page, "which jobs it was told about or found done when first watched, until EVE no longer lists them, that it was\nlooked at once, and when it was last told") != null);
     // Alerts (src/alerts/watch.zig): the choice, the background reads, and how long alerts stay.
     try testing.expect(std.mem.find(u8, page, "its skill queue is also read in the background about once a day") != null);
     try testing.expect(std.mem.find(u8, page, "deleted\nafter 30 days") != null);
