@@ -182,8 +182,21 @@ pub fn idOf(text: []const u8) error{IdInvalid}!u64 {
 pub const View = struct {
     group: u64 = 0,
     page: u32 = 0,
+    /// The person of a person's page, or the one the people list's page starts after
+    /// (or ends before); 0 for the others and the list's first page.
     user: u64 = 0,
     search: user_reads.Search = .{},
+    /// The people list's cursor's main and side, beside its person in `user`.
+    cursor_main: user_reads.MainName = .{},
+    cursor_before: bool = false,
+
+    /// Where the people list's page starts.
+    pub fn cursor(view: *const View) user_reads.Cursor {
+        const result: user_reads.Cursor = .{ .id = view.user, .main = view.cursor_main, .before = view.cursor_before };
+        assert(result.id <= std.math.maxInt(i64));
+        assert(view.page == 0 and view.group == 0);
+        return result;
+    }
 };
 
 pub const ViewError = error{
@@ -199,7 +212,9 @@ pub fn parseView(kind: ViewKind, query: []const u8) ViewError!View {
     switch (kind) {
         .users => {
             const asked = try user_reads.parseUsersQuery(query);
-            view.page = asked.page;
+            view.user = asked.cursor.id;
+            view.cursor_main = asked.cursor.main;
+            view.cursor_before = asked.cursor.before;
             view.search = asked.search;
             return view;
         },

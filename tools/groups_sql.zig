@@ -1,5 +1,5 @@
 //! Prints, on stderr, the SQL that tools/groups_race.sh, tools/inventory_check.sh,
-//! tools/alerts_check.sh, tools/hooks_check.sh and tools/industry_check.sh run
+//! tools/alerts_check.sh, tools/hooks_check.sh, tools/industry_check.sh, tools/people_check.sh and the others run
 //! against a real Postgres: every migration in order, as the server applies them, then the
 //! group statements an ask races (ask, join, add, approve), each as a prepared statement
 //! named after its action, and the inventory and alerts statements the checks run.
@@ -63,6 +63,7 @@ const checked = .{
     .{ "dens_switch", app.esi.dens_store.Switch },
     .{ "dens_stop", app.esi.dens_store.Stop },
     .{ "my_characters_list", app.users.my_characters.List },
+    .{ "people_list", app.admin.user_reads.ListUsers },
     .{ "planets_who", app.users.planets.WhoList },
     .{ "planets_lines", app.users.planets.Lines },
     .{ "dens_who", app.users.dens.WhoList },

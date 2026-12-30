@@ -138,11 +138,15 @@ pub const StoreJobs = query.Statement(
 
 /// The columns My characters reads for a character `c` at $now: jobs running, jobs done
 /// and waiting to be delivered, and the next end of a running one (Unix seconds, null for
-/// none). A paused job is neither.
-pub const card_columns = std.fmt.comptimePrint("(SELECT count(*) FILTER (WHERE j.status = {[active]d} AND j.ends_at > now()) FROM character_industry_jobs j " ++
-    "WHERE j.character_id = c.character_id), (SELECT count(*) FILTER (WHERE j.status IN ({[active]d}, {[ready]d}) AND j.ends_at <= now()) " ++
-    "FROM character_industry_jobs j WHERE j.character_id = c.character_id), (SELECT extract(epoch FROM min(j.ends_at))::int8 " ++
-    "FROM character_industry_jobs j WHERE j.character_id = c.character_id AND j.status = {[active]d} AND j.ends_at > now())", .{
+/// none). A paused job is neither. They come from `card_lateral`, joined after `c`.
+pub const card_columns = "ij.running, ij.done, ij.next";
+
+/// The one read of a character's jobs that `card_columns` names: a lateral join, so the
+/// jobs are looked up once a character rather than once a column.
+pub const card_lateral = std.fmt.comptimePrint(" LEFT JOIN LATERAL (SELECT count(*) FILTER (WHERE j.status = {[active]d} AND j.ends_at > now()) AS running, " ++
+    "count(*) FILTER (WHERE j.status IN ({[active]d}, {[ready]d}) AND j.ends_at <= now()) AS done, " ++
+    "extract(epoch FROM min(j.ends_at) FILTER (WHERE j.status = {[active]d} AND j.ends_at > now()))::int8 AS next " ++
+    "FROM character_industry_jobs j WHERE j.character_id = c.character_id) ij ON true", .{
     .active = status_active,
     .ready = status_ready,
 });
@@ -209,7 +213,7 @@ test "industry jobs store: one read in one statement, guarded, and migration 32 
     try testing.expect(std.mem.find(u8, schema_sql, "route IN (8, 9, 15, 17, 18, 19, 21)") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "IF OLD.feature = 7 THEN") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "DELETE FROM esi_reads WHERE route = 21 AND subject = ANY (ids)") != null);
-    try testing.expect(std.mem.find(u8, card_columns, "j.status IN (0, 4) AND j.ends_at <= now()") != null);
+    try testing.expect(std.mem.find(u8, card_lateral, "j.status IN (0, 4) AND j.ends_at <= now()") != null);
 }
 
 test "industry jobs store: the lists hold each job, a missing product as an empty field" {

@@ -327,7 +327,7 @@ test "login: the users pages refuse anyone without the users permission, and wri
     try testing.expectEqual(login_type.Route.admin, f.login.match("/admin/users?name=a").?);
     try testing.expectEqual(login_type.Route.admin, f.login.match("/admin/user?id=1").?);
     // Refused for the permission before the query: one it couldn't read is 403 too.
-    for ([_][]const u8{ groupGet("/admin/users"), groupGet("/admin/user?id=1"), groupGet("/admin/user"), groupGet("/admin/users?page=x") }) |text| {
+    for ([_][]const u8{ groupGet("/admin/users"), groupGet("/admin/user?id=1"), groupGet("/admin/user"), groupGet("/admin/users?after=x") }) |text| {
         try testing.expectEqual(http_response.Status.forbidden, try f.ask(0, text));
     }
     try testing.expectEqual(@as(u32, 0), f.world.users.audits);
@@ -355,7 +355,8 @@ test "login: the people list finds each person once by the start of any characte
     const dee_row = "name=\"id\" value=\"2\">Dee Eff</button></form></td><td>2</td></tr>\n";
     try testing.expect(std.mem.find(u8, page, abe_row ++ "<tr><td><form method=\"get\" action=\"/admin/user\"><button type=\"submit\" " ++
         ann_row ++ "<tr><td><form method=\"get\" action=\"/admin/user\"><button type=\"submit\" " ++ dee_row ++ "</table>\n") != null);
-    try testing.expect(std.mem.find(u8, page, "Showing 1 to 3 of 3.") != null);
+    try testing.expect(std.mem.find(u8, page, "3 in all.") != null);
+    try testing.expect(std.mem.find(u8, page, "Previous") == null and std.mem.find(u8, page, "Next") == null);
     // The list writes no entry: only a person's page does.
     try testing.expectEqual(@as(u32, 0), f.world.users.audits);
     // "BOB" starts Bob Cee (Ann's) and bobby Two (Dee's): two people, each once.
@@ -363,16 +364,28 @@ test "login: the people list finds each person once by the start of any characte
     page = body(&f);
     try testing.expect(std.mem.find(u8, page, ann_row) != null and std.mem.find(u8, page, dee_row) != null);
     try testing.expect(std.mem.find(u8, page, "Abe Gee") == null);
-    try testing.expect(std.mem.find(u8, page, "Showing 1 to 2 of 2.") != null);
+    try testing.expect(std.mem.find(u8, page, "2 found.") != null);
     try testing.expect(std.mem.find(u8, page, "<input name=\"name\" value=\"BOB\">") != null);
     // Nothing typed acts as a pattern.
     for ([_][]const u8{ groupGet("/admin/users?name=%25"), groupGet("/admin/users?name=_ob"), groupGet("/admin/users?name=ob") }) |text| {
         try testing.expectEqual(http_response.Status.ok, try f.ask(0, text));
         try testing.expect(std.mem.find(u8, body(&f), "No one has a character whose name starts with that.") != null);
     }
-    // A page past the people found is not found; a query it can't take is the request's fault.
-    try testing.expectEqual(http_response.Status.not_found, try f.ask(0, groupGet("/admin/users?page=1")));
-    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, groupGet("/admin/users?page=512")));
+    // The page after a person starts after them, by their main's name then ID; the page
+    // before them ends before them. A page with no one past its person is not found; a
+    // query it can't take is the request's fault.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/users?after=3&main=Abe+Gee")));
+    page = body(&f);
+    try testing.expect(std.mem.find(u8, page, "Abe Gee") == null and std.mem.find(u8, page, ann_row ++ "<tr>") != null);
+    try testing.expect(std.mem.find(u8, page, "<button type=\"submit\" name=\"before\" value=\"1\">Previous</button>") != null);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, groupGet("/admin/users?before=2&main=Dee+Eff")));
+    page = body(&f);
+    try testing.expect(std.mem.find(u8, page, abe_row) != null and std.mem.find(u8, page, ann_row) != null);
+    try testing.expect(std.mem.find(u8, page, "Dee Eff") == null);
+    try testing.expectEqual(http_response.Status.not_found, try f.ask(0, groupGet("/admin/users?after=2&main=Dee+Eff")));
+    try testing.expectEqual(http_response.Status.not_found, try f.ask(0, groupGet("/admin/users?before=3&main=Abe+Gee")));
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, groupGet("/admin/users?after=1&before=2")));
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, groupGet("/admin/users?main=Abe+Gee")));
     try testing.expectEqual(http_response.Status.bad_request, try f.ask(0, groupGet("/admin/users?name=%0A")));
     try testing.expectEqual(@as(u32, 0), f.world.users.audits);
     try testing.expect(viewsFree(&f) and listsFree(&f));

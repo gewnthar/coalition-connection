@@ -27,6 +27,8 @@ pub const group_places_per_user_max: u32 = 256;
 pub const groups_page_rows_max: u32 = 64;
 /// A copy of the users admin list's rows a page (src/admin/user_reads.zig checks it).
 pub const admin_rows_max: u32 = 64;
+/// A copy of the most people the users admin list counts without a search.
+pub const admin_counted_max: u32 = 1_000;
 pub const groups_full_sqlstate = "UG001";
 pub const group_places_full_sqlstate = "UG002";
 
@@ -258,16 +260,22 @@ pub fn groupReadOf(text: []const u8) ?GroupRead {
     return null;
 }
 
-/// Whether `user` holds a character whose name starts with `search`, ASCII case ignored, as
-/// `starts_with(lower(name), lower(search))` answers for the names EVE allows; an empty
-/// search matches everyone.
-fn userMatches(users: *const Users, user: i64, search: []const u8) bool {
+/// Whether `user` holds a character whose lowered name starts with `search` and falls in
+/// [`search`, `upper`) byte for byte, as the people list's range and `starts_with` answer
+/// for the names EVE allows (ASCII, lowered byte by byte); an empty search matches
+/// everyone. A search sent unlowered, or a wrong upper end, finds what Postgres would.
+fn userMatches(users: *const Users, user: i64, search: []const u8, upper: []const u8) bool {
     assert(user > 0);
-    assert(search.len <= bound_size_max);
+    assert(search.len <= bound_size_max and upper.len <= bound_size_max);
     if (search.len == 0) return true;
     for (&users.characters) |*row| {
         if (row.id == 0 or row.user != user) continue;
-        if (std.ascii.startsWithIgnoreCase(row.nameSlice(), search)) return true;
+        var lowered: [bound_size_max]u8 = undefined;
+        const name = row.nameSlice();
+        for (name, 0..) |byte, at| lowered[at] = std.ascii.toLower(byte);
+        const low = lowered[0..name.len];
+        if (std.mem.order(u8, low, search) == .lt or std.mem.order(u8, low, upper) != .lt) continue;
+        if (std.ascii.startsWithIgnoreCase(name, search)) return true;
     }
     return false;
 }
@@ -762,37 +770,58 @@ pub fn readRequests(self: anytype, groups: *Groups, users: *Users, out: *Output)
 
 /// The people list: users with a character whose name starts with the bound search,
 /// ASCII case ignored (everyone for an empty one), by main's name byte for byte with
-/// no main last, then by ID, from the bound offset, each with their characters and the
-/// count of all found.
+/// no main last, then by ID; the page after the bound person (their main's name, NULL
+/// for none, and ID; an empty name and ID 0 for the first page), or before them when the
+/// fifth value says so, one row past it; each with their characters and the count of all
+/// found (without a search, at most one past the cap).
 pub fn readUsers(self: anytype, users: *Users, out: *Output) Error!void {
     assert(self.group_read == .users);
     const search = try self.boundText(0);
-    const offset = try boundOffset(self, 1);
+    const upper = try self.boundText(1);
+    const cursor: UserKey = .{ .name = if (self.bound_len[2] == null) null else try self.boundText(2), .id = try boundOffset(self, 3) };
+    const backward = try boundBool(self, 4);
     assert(search.len <= bound_size_max);
     var picked: [Users.users_max]*const Users.User = undefined;
     var count: u32 = 0;
-    for (&users.users) |*row| if (row.id != 0 and userMatches(users, row.id, search)) {
+    for (&users.users) |*row| if (row.id != 0 and userMatches(users, row.id, search, upper)) {
         picked[count] = row;
         count += 1;
     };
     sortBy(*const Users.User, picked[0..count], @as(*const Users, users), struct {
         fn before(store: *const Users, a: *const Users.User, b: *const Users.User) bool {
-            const a_name = mainNameOf(store, a.id);
-            const b_name = mainNameOf(store, b.id);
-            if (a_name == null or b_name == null) return a_name != null or (b_name == null and a.id < b.id);
-            const order = std.mem.order(u8, a_name.?, b_name.?);
-            return order == .lt or (order == .eq and a.id < b.id);
+            return keyBefore(.{ .name = mainNameOf(store, a.id), .id = @intCast(a.id) }, .{ .name = mainNameOf(store, b.id), .id = @intCast(b.id) });
         }
     }.before);
-    for (picked[@min(offset, count)..@min(count, offset +| admin_rows_max)]) |row| {
+    // The first row after the cursor, and the page's rows on its side of it.
+    var split: u32 = 0;
+    while (split < count and !keyBefore(cursor, .{ .name = mainNameOf(users, picked[split].id), .id = @intCast(picked[split].id) })) split += 1;
+    if (backward) {
+        while (split > 0 and !keyBefore(.{ .name = mainNameOf(users, picked[split - 1].id), .id = @intCast(picked[split - 1].id) }, cursor)) split -= 1;
+    }
+    const take = admin_rows_max + 1;
+    const rows = if (backward) picked[split -| take..split] else picked[split..@min(count, split + take)];
+    const total = if (search.len == 0) @min(count, admin_counted_max + 1) else count;
+    for (rows) |row| {
         try out.begin('D');
         try out.int(i16, 4);
         try fieldInt8(out, row.id);
         try fieldText(out, mainNameOf(users, row.id));
         try fieldInt8(out, users.countOf(row.id));
-        try fieldInt8(out, count);
+        try fieldInt8(out, total);
         out.finish();
     }
+}
+
+/// Where a person stands in the people list: their main's name (null for none, which
+/// sorts last) and ID.
+const UserKey = struct { name: ?[]const u8, id: u64 };
+
+fn keyBefore(a: UserKey, b: UserKey) bool {
+    assert(a.name == null or a.name.?.len <= bound_size_max);
+    assert(b.name == null or b.name.?.len <= bound_size_max);
+    if (a.name == null or b.name == null) return a.name != null or (b.name == null and a.id < b.id);
+    const order = std.mem.order(u8, a.name.?, b.name.?);
+    return order == .lt or (order == .eq and a.id < b.id);
 }
 
 /// One person: their own row with the leave, every character (the main first, then by
