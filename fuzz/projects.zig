@@ -89,7 +89,7 @@ fn drawProject(random: std.Random, state: *State, index: u32) void {
         .name_len = 0,
     };
     _ = std.fmt.bufPrint(&row.id, "{x:0>8}-{x:0>4}-{x:0>4}-{x:0>4}-{x:0>12}", .{
-        random.int(u32), random.int(u16), random.int(u16), random.int(u16), @as(u64, index) << 40 | random.int(u32),
+        random.int(u32), random.int(u16), random.int(u16), random.int(u16), (@as(u64, index) << 40) | random.int(u32),
     }) catch unreachable;
     state.upper[index] = random.boolean();
     if (index >= rows_drawn_max) return;
