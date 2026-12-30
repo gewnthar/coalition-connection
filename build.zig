@@ -35,6 +35,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // Test only: the install guide, whose list of scopes src/users/install_scopes.zig
+    // checks against the code.
+    root.addAnonymousImport("install_guide", .{ .root_source_file = b.path("docs/install.md") });
+
     // Test only: the server differential test runs this seed beside its fixed ones.
     const test_options = b.addOptions();
     test_options.addOption(u64, "differential_seed", seed);

@@ -88,6 +88,8 @@ replays it.
 
 ## Documentation
 
+- [docs/install.md](docs/install.md): installing the site on a server, backups, and getting
+  the data back.
 - [docs/architecture.md](docs/architecture.md): the components, the rules every one of them
   follows, and how each is tested.
 - [docs/roadmap.md](docs/roadmap.md): the release plan and the work each release needs.

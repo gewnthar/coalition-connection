@@ -3,6 +3,8 @@
 Coalition Connection runs as rootless Podman Quadlet units in one pod, on AlmaLinux 10 with
 SELinux enforcing, behind Cloudflare ([docs/architecture.md](../docs/architecture.md#deployment)).
 This folder holds the units as they are written. The units need Podman 5.1 or later.
+[docs/install.md](../docs/install.md) is the install guide, step by step; this page says why
+each unit is the way it is.
 
 | File | What it is | Installed at | systemd unit |
 | --- | --- | --- | --- |
@@ -23,6 +25,9 @@ This folder holds the units as they are written. The units need Podman 5.1 or la
 | `coalition-connection-ranges@.timer` | Starts the refresh once a day | `/etc/systemd/system/` | `coalition-connection-ranges@<user>.timer` |
 | `ranges-install.sh` | The refresh's root step: installs the checked files and reloads | `/usr/local/libexec/coalition-connection/ranges-install` | - |
 | `mail/mail.conf` | A drop-in for the server's unit that mounts the mail service's API key, only with email on ([Email](#email)) | `~/.config/containers/systemd/coalition-connection.container.d/` | - |
+| `backup.sh` | The nightly database backup: a dump only its owner can read, read back whole before it is kept, the newest 14 kept ([docs/install.md](../docs/install.md#backups)) | `~/.local/libexec/coalition-connection/` | - |
+| `coalition-connection-backup.service`, `coalition-connection-backup.timer` | Run `backup.sh` as the service user once a night | `~/.config/systemd/user/` | `coalition-connection-backup.timer` |
+| `restore.sh` | Restores a dump into an empty database, then runs the migrate unit ([docs/install.md](../docs/install.md#getting-the-data-back)) | - (run from this folder) | - |
 | `check-host.sh` | Checks the host is ready before the units go in; changes nothing | - (run from this folder) | - |
 | `ci/` | Fixtures for CI only: never installed | - | - |
 
@@ -222,9 +227,10 @@ registered on EVE's developer site: `https://<your site>/sso/callback`, and Post
 port on the pod's loopback, 5432 unless Postgres runs elsewhere. The app reads the client
 secret and the Valkey and Postgres passwords from the files the unit mounts at startup,
 and stops there, naming the file, when one is missing, readable by others or malformed.
-Before it serves, it brings the database's schema up to its own version as the app's
-role, and stops, naming why, when the schema is newer than the binary's, a step is
-refused, or Postgres can't be reached within a minute. The image
+Before it serves, it checks the database's schema, which the migrate unit brought up
+([Postgres and Valkey](#postgres-and-valkey)): it waits up to a minute for exactly its own
+version, and stops, naming why, when the schema is newer than the binary's, still older
+after that minute, or Postgres can't be reached. The image
 holds no CA bundle, and SELinux refuses containers the host's own, so each start of the
 unit copies the host's (`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, kept by the
 `ca-certificates` package) into the config's directory, where the app reads it to check
