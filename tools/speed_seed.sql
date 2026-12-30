@@ -364,3 +364,36 @@ INSERT INTO alerts (user_id, character_id, kind, event, about_at, about_id, made
 SELECT c.user_id, ct.owner_id, 3, 3 + ct.contract_id % 7, NULL, ct.contract_id, now() - interval '2 hours'
 FROM contracts ct JOIN characters c ON c.character_id = ct.owner_id
 JOIN alert_watches w ON w.character_id = ct.owner_id AND w.kind = 3 WHERE NOT ct.corporation AND ct.contract_id % 10 = 0;
+
+-- Corporation projects for the same 300 corporations, and lists of 2,700 more read by
+-- characters not seeded here: 300 projects each of the 300, a third active
+-- with an end soon or far, the rest ended up to 60 days ago, with the alert kind watched
+-- (its watches come by the triggers), spread over the sweep's round at both steps, what
+-- each watch was told and which corporation it noted, and an alert for a tenth of them.
+INSERT INTO user_features (user_id, feature)
+SELECT DISTINCT user_id, 6 FROM characters WHERE character_id BETWEEN 90001001 AND 90004000;
+UPDATE esi_tokens SET scopes = scopes | 4096 WHERE character_id BETWEEN 90001001 AND 90004000;
+INSERT INTO project_lists (corporation_id, latest, after, quiet, shown, shown_at, shown_quiet)
+SELECT 98000000 + k, 1, 'seed' || k, false, 1, now() - (k % 15) * interval '1 minute', false FROM generate_series(0, 2999) AS k;
+INSERT INTO projects (corporation_id, project_id, name, state, current, desired, reward_cents, remaining_cents, changed_at,
+    ends_at, detail_at, ended_at, seen_at)
+SELECT 98000000 + m, md5(m || '-' || k)::uuid, 'Project ' || k, CASE WHEN k % 3 = 0 THEN 1 ELSE 2 + k % 3 END, k * 10, 3000,
+    k * 100000, k * 50000, now() - (k % 60) * interval '1 day',
+    CASE WHEN k % 3 = 0 THEN now() + (k % 48) * interval '1 hour' END, CASE WHEN k % 6 = 0 THEN now() - interval '1 day' END,
+    CASE WHEN k % 3 <> 0 THEN now() - (k % 60) * interval '1 day' END, now() - (k % 60) * interval '1 day'
+FROM generate_series(0, 299) AS m, generate_series(1, 300) AS k;
+INSERT INTO esi_reads (route, subject, page, expires_at, read_at)
+SELECT 19, 90000000 + c, 0, now() + (c % 300) * interval '1 second', now() FROM generate_series(1001, 4000) AS c;
+INSERT INTO alert_choices (user_id, kind)
+SELECT DISTINCT user_id, 5 FROM characters WHERE character_id BETWEEN 90001001 AND 90004000;
+UPDATE alert_watches SET due_at = now() + (character_id % 900) * interval '1 second', step = character_id % 2, state = 0
+WHERE kind = 5;
+INSERT INTO project_watch_lists (character_id, kind, corporation_id)
+SELECT w.character_id, w.kind, c.corporation_id FROM alert_watches w JOIN characters c ON c.character_id = w.character_id WHERE w.kind = 5;
+INSERT INTO project_alert_states (character_id, kind, project_number, told)
+SELECT w.character_id, w.kind, p.number, 1024 FROM alert_watches w JOIN characters c ON c.character_id = w.character_id
+JOIN projects p ON p.corporation_id = c.corporation_id WHERE w.kind = 5 AND p.number % 4 = 0;
+INSERT INTO alerts (user_id, character_id, kind, event, about_at, about_id, made_at)
+SELECT c.user_id, w.character_id, 5, 10 + p.number % 5, CASE WHEN p.number % 5 = 4 THEN p.ends_at END, p.number, now() - interval '2 hours'
+FROM alert_watches w JOIN characters c ON c.character_id = w.character_id JOIN projects p ON p.corporation_id = c.corporation_id
+WHERE w.kind = 5 AND p.number % 100 = 0;
