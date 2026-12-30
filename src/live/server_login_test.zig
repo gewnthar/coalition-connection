@@ -42,7 +42,7 @@ const Run = struct {
     server: Server,
 
     fn setUp(run: *Run) !void {
-        run.startup = .init(testing.allocator, 34 * 1024 * 1024);
+        run.startup = .init(testing.allocator, 32 * 1024 * 1024);
         run.gpa = run.startup.allocator();
         run.table = try connections.Table.initReserved(run.gpa, clients + slots + pg_slots, slots + pg_slots);
         run.world = .init(&run.table, 11);
@@ -149,6 +149,7 @@ test "server with login: a client logs in through the loop, and a stop ends the 
         "<p><a href=\"/inventory\">Inventory: everything your characters own, and where</a></p>\n" ++
         "<p><a href=\"/build\">Build: can I build it, and what does it take</a></p>\n" ++
         "<p><a href=\"/planets\">Planets: your colonies, and the planners</a></p>\n" ++
+        "<p><a href=\"/dens\">Mercenary dens: your dens and the operations they offer</a></p>\n" ++
         "<p><a href=\"/notifications\">Notifications</a></p>\n" ++
         "<p><a href=\"/account\">Your account: timezone and when you play</a></p>\n<p><a href=\"/groups\">Your groups</a></p>\n</body>\n</html>\n"));
     // Other paths still get the router's answer, beside the login's routes.

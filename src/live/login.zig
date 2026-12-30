@@ -755,13 +755,11 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         /// caller's and outlive this.
         pub fn init(startup: *StartupAllocator, io_type: *IO, driver: *Driver, outgoing: *Outgoing, cache: *keys.Cache, capacity: u32, settings: Settings) error{OutOfMemory}!Self {
             assert(startup.allocationAllowed());
-            assert(capacity > 0 and capacity <= constants.connection_table_size_max);
-            assert(settings.timeout_ns > 0 and settings.callback_path.len > 1);
+            assert(capacity > 0 and capacity <= constants.connection_table_size_max and settings.timeout_ns > 0 and settings.callback_path.len > 1);
             const gpa = startup.allocator();
             const waits = try allocDefault(gpa, Wait, capacity);
             errdefer gpa.free(waits);
-            // Zeroed, so a buffer never used holds nothing either.
-            const exchanges = try allocDefault(gpa, Exchange, exchanges_max);
+            const exchanges = try allocDefault(gpa, Exchange, exchanges_max); // Zeroed: a buffer never used holds nothing.
             errdefer gpa.free(exchanges);
             const links = try allocDefault(gpa, Held, links_max);
             errdefer gpa.free(links);
@@ -795,7 +793,6 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             errdefer gpa.free(characters_buffer);
             const sent = try allocDefault(gpa, Sent, driver_type.commands_max);
             errdefer gpa.free(sent);
-            const answered = try gpa.alloc(u16, capacity);
             var result: Self = .{
                 .io = io_type,
                 .driver = driver,
@@ -820,7 +817,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .setups = setups,
                 .characters_buffer = characters_buffer,
                 .sent = sent,
-                .answered = answered,
+                .answered = try gpa.alloc(u16, capacity),
             };
             result.basic_len = token_endpoint.writeBasic(&result.basic, settings.sso.client_id, settings.client_secret);
             checkRedirect(&result.settings, &result.url_buffer);
@@ -1268,6 +1265,38 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(self.answered_count == 0); // The server took last tick's.
             assert(self.active <= self.waits.len);
             // Jobs ended since the last tick free their slots before any step takes one.
+            self.takeEnded(now);
+            // Strings in the driver's results stay valid until its next tick.
+            var taken: u32 = 0;
+            while (self.driver.nextDone()) |done| : (taken += 1) {
+                assert(taken < driver_type.commands_max);
+                self.onCommand(done, now);
+            }
+            self.outgoing.tick(now);
+            taken = 0;
+            while (self.outgoing.nextDone()) |done| : (taken += 1) {
+                assert(taken < outgoing_type.requests_max);
+                if (character_reads.isRefreshTag(done.tag)) {
+                    assert(self.refreshes_done_count < self.refreshes_done.len);
+                    self.refreshes_done[self.refreshes_done_count] = done;
+                    self.refreshes_done_count += 1;
+                } else if ((done.tag & esi_queue.tag_marker) == 0) {
+                    login_callback.onExchange(self, done, now);
+                } else {
+                    // Only the ESI queue submits under a marked tag.
+                    self.esi.?.onDone(done.tag, done.result, now);
+                }
+            }
+            if (self.esi) |esi| esi.tick(now);
+            self.expire(now);
+            self.driver.tick(now);
+            assert(self.answered_count <= self.active);
+        }
+
+        /// Hands each job that ended since the last tick to its wait, freeing its slot.
+        fn takeEnded(self: *Self, now: u64) void {
+            assert(self.answered_count == 0);
+            assert(self.active <= self.waits.len);
             for (self.links, 0..) |*held, slot| {
                 if (held.ended != null) login_callback.onLinked(self, slot, now);
             }
@@ -1310,31 +1339,6 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.setups, 0..) |*held, slot| {
                 if (held.ended != null) login_setup.onSetup(self, slot, now);
             }
-            // Strings in the driver's results stay valid until its next tick.
-            var taken: u32 = 0;
-            while (self.driver.nextDone()) |done| : (taken += 1) {
-                assert(taken < driver_type.commands_max);
-                self.onCommand(done, now);
-            }
-            self.outgoing.tick(now);
-            taken = 0;
-            while (self.outgoing.nextDone()) |done| : (taken += 1) {
-                assert(taken < outgoing_type.requests_max);
-                if (character_reads.isRefreshTag(done.tag)) {
-                    assert(self.refreshes_done_count < self.refreshes_done.len);
-                    self.refreshes_done[self.refreshes_done_count] = done;
-                    self.refreshes_done_count += 1;
-                } else if ((done.tag & esi_queue.tag_marker) == 0) {
-                    login_callback.onExchange(self, done, now);
-                } else {
-                    // Only the ESI queue submits under a marked tag.
-                    self.esi.?.onDone(done.tag, done.result, now);
-                }
-            }
-            if (self.esi) |esi| esi.tick(now);
-            self.expire(now);
-            self.driver.tick(now);
-            assert(self.answered_count <= self.active);
         }
 
         /// Takes a character read's refresh result, oldest first, or null when none waits.
@@ -1736,10 +1740,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.listing == null or wait.answer == .characters_page);
             assert(wait.view == null or wait.answer == .admin_page);
             assert(wait.grouping == null or wait.answer == .groups_page);
-            assert(wait.mine == null or wait.answer == .mine_page);
-            assert(wait.inventory == null or wait.answer == .inventory_page);
-            assert(wait.colonies == null or wait.answer == .colonies_page);
-            assert(wait.dens == null or wait.answer == .dens_page);
+            assert((wait.mine == null or wait.answer == .mine_page) and (wait.inventory == null or wait.answer == .inventory_page));
+            assert((wait.colonies == null or wait.answer == .colonies_page) and (wait.dens == null or wait.answer == .dens_page));
             assert(wait.build == null or wait.answer == .build_page);
             assert(wait.note == null or wait.answer == .notes_page);
             assert(wait.contact_slot == null or wait.answer == .account_page);

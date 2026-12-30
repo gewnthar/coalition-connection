@@ -428,3 +428,41 @@ WITH made AS (INSERT INTO alerts (user_id, character_id, kind, event, about_at, 
     RETURNING id, character_id)
 INSERT INTO industry_alert_words (alert_id, jobs, type_id, activity, runs)
 SELECT id, 1 + character_id % 64, 587, 1 + character_id % 11, 10 FROM made;
+
+-- Mercenary dens for the same 3,000 characters: the most one read keeps, 16 dens and 32
+-- operations each, some reinforced, some disabled, some operations ended, a whole read and a
+-- stopped one, with the alert kind watched (its watches come by the triggers), spread over
+-- the sweep's round at both steps, the dens and operations each watch knows, and an alert
+-- for a tenth of them.
+INSERT INTO user_features (user_id, feature)
+SELECT DISTINCT user_id, 8 FROM characters WHERE character_id BETWEEN 90001001 AND 90004000;
+UPDATE esi_tokens SET scopes = scopes | 49152 WHERE character_id BETWEEN 90001001 AND 90004000;
+INSERT INTO character_dens (character_id, den_id, planet_id, detail_at, type_id, state, skyhook_id, skyhook_corporation_id,
+    skyhook_planet_id, infomorphs, anarchy, anarchy_level, development, development_level, reinforced_until)
+SELECT 90000000 + c, 1046336000000 + c * 100 + d, 40000000 + d, now() - (d * 300) * interval '1 second', 587, CASE WHEN d % 5 = 0 THEN 3 ELSE 1 END,
+    1046335000000 + c * 100 + d, 98000001, 40000000 + d, d * 10, d, d % 6, d * 2, d % 6, CASE WHEN d % 4 = 0 THEN now() + d * interval '1 hour' END
+FROM generate_series(1001, 4000) AS c, generate_series(1, 16) AS d;
+INSERT INTO character_den_operations (character_id, operation_id, den_id, detail_at, dungeon_type_id, expires_at, state)
+SELECT 90000000 + c, ('00000000-0000-0000-' || lpad(c::text, 4, '0') || '-' || lpad(o::text, 12, '0'))::uuid, 1046336000000 + c * 100 + 1 + o % 16,
+    now() - (o * 60) * interval '1 second', 1 + o, now() + o * interval '1 hour', 1 + o % 5
+FROM generate_series(1001, 4000) AS c, generate_series(1, 32) AS o;
+INSERT INTO character_den_reads (character_id, listed_at, read_at, failure, failed_at)
+SELECT 90000000 + c, now() - (c % 3600) * interval '1 second', now() - (c % 900) * interval '1 second',
+    CASE WHEN c % 10 = 0 THEN 2 END, CASE WHEN c % 10 = 0 THEN now() END
+FROM generate_series(1001, 4000) AS c;
+INSERT INTO esi_reads (route, subject, page, expires_at, read_at)
+SELECT 24, 90000000 + c, 0, now() + (c % 300) * interval '1 second', now() - (c % 900) * interval '1 second' FROM generate_series(1001, 4000) AS c;
+INSERT INTO alert_choices (user_id, kind)
+SELECT DISTINCT user_id, 7 FROM characters WHERE character_id BETWEEN 90001001 AND 90004000;
+UPDATE alert_watches SET due_at = now() + (character_id % 900) * interval '1 second', step = character_id % 2, state = 0
+WHERE kind = 7;
+INSERT INTO den_alert_marks (character_id, kind) SELECT character_id, kind FROM alert_watches WHERE kind = 7;
+INSERT INTO den_alert_dens (character_id, kind, den_id, planet_id, reinforced_until, disabled)
+SELECT w.character_id, w.kind, x.den_id, x.planet_id, x.reinforced_until, x.state = 3 FROM alert_watches w
+JOIN character_dens x ON x.character_id = w.character_id WHERE w.kind = 7;
+INSERT INTO den_alert_operations (character_id, kind, operation_id)
+SELECT w.character_id, w.kind, o.operation_id FROM alert_watches w JOIN character_den_operations o ON o.character_id = w.character_id
+WHERE w.kind = 7 AND o.state = 1;
+INSERT INTO alerts (user_id, character_id, kind, event, about_at, about_id, made_at)
+SELECT c.user_id, w.character_id, 7, 16 + w.character_id % 4, now() + interval '1 day', 40000001, now() - interval '2 hours'
+FROM alert_watches w JOIN characters c ON c.character_id = w.character_id WHERE w.kind = 7 AND w.character_id % 10 = 0;

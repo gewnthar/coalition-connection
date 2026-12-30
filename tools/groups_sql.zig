@@ -65,6 +65,8 @@ const checked = .{
     .{ "my_characters_list", app.users.my_characters.List },
     .{ "planets_who", app.users.planets.WhoList },
     .{ "planets_lines", app.users.planets.Lines },
+    .{ "dens_who", app.users.dens.WhoList },
+    .{ "dens_lines", app.users.dens.Lines },
     .{ "alerts_choose", watch.SetChoices },
     .{ "alerts_seen", watch.MarkSeen },
     .{ "notes_read", app.users.notifications.Read },

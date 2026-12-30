@@ -142,16 +142,18 @@ const terminal = std.fmt.comptimePrint("{d}, {d}, {d}", .{
 pub const Lines = query.Statement(
     std.fmt.comptimePrint("SELECT l.kind::int2, l.character_id, l.den_id, l.planet_id, extract(epoch FROM l.detail_at)::int8, l.type_id, t.name, " ++
         "l.state, l.infomorphs, l.anarchy, l.anarchy_level, l.development, l.development_level, extract(epoch FROM l.reinforced_until)::int8, " ++
-        "l.dungeon_type_id, extract(epoch FROM l.expires_at)::int8, l.operation_state FROM characters c CROSS JOIN LATERAL (" ++
+        "l.dungeon_type_id, extract(epoch FROM l.expires_at)::int8, l.operation_state FROM (SELECT character_id, name FROM characters " ++
+        "WHERE user_id = $1 ORDER BY name COLLATE \"C\", character_id LIMIT {[who]d}) c CROSS JOIN LATERAL (" ++
         "SELECT 1 AS kind, x.character_id, x.den_id, x.planet_id, x.detail_at, x.type_id, x.state, x.infomorphs, x.anarchy, x.anarchy_level, " ++
         "x.development, x.development_level, x.reinforced_until, NULL::int8 AS dungeon_type_id, NULL::timestamptz AS expires_at, " ++
         "NULL::int2 AS operation_state, 0 AS orphan FROM character_dens x WHERE x.character_id = c.character_id " ++
         "UNION ALL SELECT 2, o.character_id, o.den_id, coalesce(x.planet_id, 0), NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, " ++
         "o.dungeon_type_id, o.expires_at, o.state, CASE WHEN x.den_id IS NULL THEN 1 ELSE 0 END FROM character_den_operations o " ++
         "LEFT JOIN character_dens x ON x.character_id = o.character_id AND x.den_id = o.den_id WHERE o.character_id = c.character_id " ++
-        "AND (o.state IS NULL OR o.state NOT IN ({[terminal]s}))) l LEFT JOIN sde_types t ON t.id = l.type_id WHERE c.user_id = $1 " ++
+        "AND (o.state IS NULL OR o.state NOT IN ({[terminal]s}))) l LEFT JOIN sde_types t ON t.id = l.type_id " ++
         "ORDER BY c.name COLLATE \"C\", c.character_id, l.orphan, l.den_id, l.kind, l.expires_at NULLS LAST, l.dungeon_type_id LIMIT {[limit]d}", .{
         .terminal = terminal,
+        .who = who_max + 1,
         .limit = lines_max + 1,
     }),
     &.{.int8},
@@ -342,6 +344,7 @@ fn enumOf(comptime E: type, field: ?[]const u8, first: i16) Error!E {
     if (number < first or number >= first + count) return error.ValueInvalid;
     const result: E = @fromBackingInt(@intCast(number));
     assert(@backingInt(result) == number);
+    assert(first == 0 or first == 1);
     return result;
 }
 
@@ -405,7 +408,7 @@ test "dens: the statements filter on the person and read each den and operation 
     try testing.expect(std.mem.find(u8, WhoList.text, "WHERE c.user_id = $1 ORDER BY c.name COLLATE \"C\"") != null);
     try testing.expect(std.mem.find(u8, WhoList.text, "f.feature = 8") != null);
     try testing.expect(std.mem.find(u8, WhoList.text, "r.route = 24") != null);
-    try testing.expect(std.mem.find(u8, Lines.text, "WHERE c.user_id = $1") != null);
+    try testing.expect(std.mem.find(u8, Lines.text, "FROM characters WHERE user_id = $1 ORDER BY name COLLATE \"C\", character_id LIMIT 257) c") != null);
     try testing.expect(std.mem.find(u8, Lines.text, "WHERE x.character_id = c.character_id") != null);
     try testing.expect(std.mem.find(u8, Lines.text, "WHERE o.character_id = c.character_id AND (o.state IS NULL OR o.state NOT IN (3, 4, 5))") != null);
     try testing.expect(std.mem.find(u8, Lines.text, "LIMIT 1001") != null);

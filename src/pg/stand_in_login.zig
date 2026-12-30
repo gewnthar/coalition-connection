@@ -153,11 +153,7 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .name_main => try nameMain(self, store, out),
         .list_characters => try listCharacters(self, store, out),
         .my_characters => try listMine(self, store, out),
-        .inventory_who, .planets_who, .dens_who => try listInventoryWho(self, store, out, switch (kind) {
-            .planets_who => planets_feature_id,
-            .dens_who => dens_feature_id,
-            else => inventory_feature_id,
-        }),
+        .inventory_who, .planets_who, .dens_who => try listInventoryWho(self, store, out, whoFeature(kind)),
         // The stand-in keeps nothing read: no skills or queue, inventory rows or colonies.
         .my_detail, .inventory_rows, .planets_lines, .dens_lines => null,
         .notes_read => try readNotes(self, store, out),
@@ -562,6 +558,19 @@ fn describe(comptime types: []const u8) []const u8 {
         bytes = bytes ++ field[0..20] ++ "";
     }
     return bytes;
+}
+
+/// The feature whose tick a page's list of characters shows: the inventory's, the planets'
+/// or the dens'.
+fn whoFeature(kind: anytype) u6 {
+    const result: u6 = switch (kind) {
+        .planets_who => planets_feature_id,
+        .dens_who => dens_feature_id,
+        else => inventory_feature_id,
+    };
+    assert(result == inventory_feature_id or kind != .inventory_who);
+    assert(result != inventory_feature_id or kind == .inventory_who);
+    return result;
 }
 
 /// The inventory or planets page's characters: person $1's, each with its name, token's
