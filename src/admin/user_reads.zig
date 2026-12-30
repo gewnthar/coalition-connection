@@ -97,8 +97,10 @@ fn listUsersText() []const u8 {
     const mains = "(SELECT u.id, m.name AS main FROM characters m JOIN users u ON u.main_character_id = m.character_id WHERE $1 = '' AND ";
     const found = "(SELECT u.id, m.name AS main FROM admin_users f JOIN users u ON u.id = f.user_id LEFT JOIN characters m " ++
         "ON m.user_id = u.id AND m.character_id = u.main_character_id WHERE ";
-    const text = "WITH admin_users AS (SELECT DISTINCT s.user_id FROM characters s WHERE $1 <> '' " ++
-        "AND lower(s.name) COLLATE \"C\" >= $1 AND lower(s.name) COLLATE \"C\" < $2 AND starts_with(lower(s.name), lower($1))), " ++
+    // The characters found are read on their own (OFFSET 0 keeps them apart), so the
+    // planner can't walk every character in person order to make them distinct.
+    const text = "WITH admin_users AS (SELECT DISTINCT f.user_id FROM (SELECT s.user_id FROM characters s WHERE $1 <> '' " ++
+        "AND lower(s.name) COLLATE \"C\" >= $1 AND lower(s.name) COLLATE \"C\" < $2 AND starts_with(lower(s.name), lower($1)) OFFSET 0) f), " ++
         "admin_page AS (" ++
         mains ++ "NOT $5 AND $3 IS NOT NULL AND (m.name COLLATE \"C\", m.user_id) > ($3 COLLATE \"C\", $4) " ++
         "ORDER BY m.name COLLATE \"C\", m.user_id" ++ take ++
@@ -220,8 +222,9 @@ pub const Cursor = struct {
 
 pub const QueryError = error{
     /// A field named twice or with a bad escape; a search too long or holding a byte no
-    /// character's name holds; a page that isn't plain decimal or is past the last; a
-    /// person's page with no ID or one that isn't plain decimal above zero within int8.
+    /// character's name holds; both `after` and `before`, either holding no ID, or a
+    /// `main` without them or that isn't a name EVE could give; a person's page with no ID
+    /// or one that isn't plain decimal above zero within int8.
     QueryInvalid,
 };
 
@@ -251,7 +254,7 @@ pub const UsersQuery = struct {
     pub fn of(search: Search, cursor: Cursor) UsersQuery {
         const result: UsersQuery = .{ .search = search, .cursor = cursor, .range = .of(&search) };
         assert(result.range.len == result.search.len);
-        assert(result.cursor.first() or result.cursor.id > 0);
+        assert(!result.cursor.before or result.cursor.id > 0);
         return result;
     }
 };
@@ -284,8 +287,8 @@ fn parseMain(encoded: []const u8) QueryError!MainName {
     if (encoded.len > buffer.len) return error.QueryInvalid;
     const decoded = form.decode(encoded, &buffer) catch return error.QueryInvalid;
     const main = MainName.read(decoded) catch return error.QueryInvalid;
-    assert(main.len > 0);
-    assert(main.len == decoded.len);
+    assert(main.len <= encoded.len);
+    assert(main.len * 3 >= encoded.len);
     return main;
 }
 
@@ -320,7 +323,7 @@ const UsersSpec = struct {
     pub const take: u32 = take_max;
 
     pub fn check(input: *const Input) void {
-        assert(input.cursor.first() or input.cursor.id > 0);
+        assert(!input.cursor.before or input.cursor.id > 0);
         assert(input.range.len == input.search.len);
     }
 
@@ -572,7 +575,8 @@ test "user reads: the statements name their CTEs and compare with starts_with" {
     try testing.expect(std.mem.find(u8, ListUsers.text, "lower(s.name) COLLATE \"C\" >= $1 AND lower(s.name) COLLATE \"C\" < $2") != null);
     try testing.expect(std.mem.find(u8, people_index_sql, "((lower(name) COLLATE \"C\"))") != null);
     // No page is read by an offset, and no one is counted past the cap without a search.
-    try testing.expect(std.mem.find(u8, ListUsers.text, "OFFSET") == null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, ListUsers.text, "OFFSET"));
+    try testing.expect(std.mem.find(u8, ListUsers.text, "OFFSET 0) f)") != null);
     try testing.expect(std.mem.find(u8, ListUsers.text, "OVER ()") == null);
     try testing.expect(std.mem.find(u8, ListUsers.text, "FROM users LIMIT 1001") != null);
     try testing.expect(std.mem.find(u8, ListUsers.text, "LIKE") == null);

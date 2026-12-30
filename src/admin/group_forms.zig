@@ -193,7 +193,7 @@ pub const View = struct {
     /// Where the people list's page starts.
     pub fn cursor(view: *const View) user_reads.Cursor {
         const result: user_reads.Cursor = .{ .id = view.user, .main = view.cursor_main, .before = view.cursor_before };
-        assert(result.first() or result.id > 0);
+        assert(result.id <= std.math.maxInt(i64));
         assert(view.page == 0 and view.group == 0);
         return result;
     }

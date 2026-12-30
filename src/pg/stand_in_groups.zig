@@ -260,16 +260,22 @@ pub fn groupReadOf(text: []const u8) ?GroupRead {
     return null;
 }
 
-/// Whether `user` holds a character whose name starts with `search`, ASCII case ignored, as
-/// `starts_with(lower(name), lower(search))` answers for the names EVE allows; an empty
-/// search matches everyone.
-fn userMatches(users: *const Users, user: i64, search: []const u8) bool {
+/// Whether `user` holds a character whose lowered name starts with `search` and falls in
+/// [`search`, `upper`) byte for byte, as the people list's range and `starts_with` answer
+/// for the names EVE allows (ASCII, lowered byte by byte); an empty search matches
+/// everyone. A search sent unlowered, or a wrong upper end, finds what Postgres would.
+fn userMatches(users: *const Users, user: i64, search: []const u8, upper: []const u8) bool {
     assert(user > 0);
-    assert(search.len <= bound_size_max);
+    assert(search.len <= bound_size_max and upper.len <= bound_size_max);
     if (search.len == 0) return true;
     for (&users.characters) |*row| {
         if (row.id == 0 or row.user != user) continue;
-        if (std.ascii.startsWithIgnoreCase(row.nameSlice(), search)) return true;
+        var lowered: [bound_size_max]u8 = undefined;
+        const name = row.nameSlice();
+        for (name, 0..) |byte, at| lowered[at] = std.ascii.toLower(byte);
+        const low = lowered[0..name.len];
+        if (std.mem.order(u8, low, search) == .lt or std.mem.order(u8, low, upper) != .lt) continue;
+        if (std.ascii.startsWithIgnoreCase(name, search)) return true;
     }
     return false;
 }
@@ -771,13 +777,13 @@ pub fn readRequests(self: anytype, groups: *Groups, users: *Users, out: *Output)
 pub fn readUsers(self: anytype, users: *Users, out: *Output) Error!void {
     assert(self.group_read == .users);
     const search = try self.boundText(0);
-    _ = try self.boundText(1);
+    const upper = try self.boundText(1);
     const cursor: UserKey = .{ .name = if (self.bound_len[2] == null) null else try self.boundText(2), .id = try boundOffset(self, 3) };
     const backward = try boundBool(self, 4);
     assert(search.len <= bound_size_max);
     var picked: [Users.users_max]*const Users.User = undefined;
     var count: u32 = 0;
-    for (&users.users) |*row| if (row.id != 0 and userMatches(users, row.id, search)) {
+    for (&users.users) |*row| if (row.id != 0 and userMatches(users, row.id, search, upper)) {
         picked[count] = row;
         count += 1;
     };

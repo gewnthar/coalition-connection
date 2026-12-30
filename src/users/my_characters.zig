@@ -187,7 +187,7 @@ fn readsLateral() []const u8 {
 }
 
 /// Person $1's characters, or only character $2 when it is not 0, ordered by label (none
-/// last) and name. The planner sees seven relations; names are scalar lookups.
+/// last) and name. The planner sees nine relations; names are scalar lookups.
 pub const List = query.Statement(
     blk: {
         @setEvalBranchQuota(20_000);
@@ -199,20 +199,21 @@ pub const List = query.Statement(
             "s.system_id, " ++ nameOf("sde_systems", "s.system_id") ++ ", s.station_id, coalesce(" ++ nameOf("eve_names", "s.station_id") ++
             ", nsk.name), coalesce(s.structure_id IS NOT NULL, false), " ++
             "s.ship_type_id, " ++ nameOf("sde_types", "s.ship_type_id") ++ ", s.ship_name, s.wallet_cents, tok.scopes, " ++
-            std.fmt.comptimePrint("EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = c.user_id AND f.feature = {d}), ", .{store.feature_id}) ++
-            "u.timezone";
+            "uf.reads, u.timezone";
         const joins: []const u8 = " FROM characters c JOIN users u ON u.id = c.user_id " ++
+            // The person's two ticks, read once for the person rather than twice a row.
+            std.fmt.comptimePrint("CROSS JOIN LATERAL (SELECT bool_or(f.feature = {[reads]d}) IS TRUE AS reads, " ++
+                "bool_or(f.feature = {[jobs]d}) IS TRUE AS jobs FROM user_features f WHERE f.user_id = u.id " ++
+                "AND f.feature IN ({[reads]d}, {[jobs]d})) uf ", .{ .reads = store.feature_id, .jobs = industry_store.feature_id }) ++
             "LEFT JOIN character_state s ON s.character_id = c.character_id " ++
             "LEFT JOIN LATERAL (SELECT q.skill_id, q.level, q.finishes_at FROM character_queue q " ++
             "WHERE q.character_id = c.character_id AND (q.finishes_at IS NULL OR q.finishes_at > now()) " ++
             "ORDER BY q.position LIMIT 1) t ON true " ++
             "LEFT JOIN esi_tokens tok ON tok.character_id = c.character_id " ++
             "LEFT JOIN " ++ structures_store.personName("c.user_id", "s.structure_id", "s.structure_id IS NOT NULL") ++ " nsk ON true" ++
-            readsLateral();
+            readsLateral() ++ industry_store.card_lateral;
         for (parts.mine) |part| columns = columns ++ partColumns(part);
-        columns = columns ++ ", " ++ industry_store.card_columns ++
-            std.fmt.comptimePrint(", EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = c.user_id AND f.feature = {d})", .{industry_store.feature_id}) ++
-            partColumns(.industry_jobs);
+        columns = columns ++ ", " ++ industry_store.card_columns ++ ", uf.jobs" ++ partColumns(.industry_jobs);
         break :blk columns ++ joins ++ std.fmt.comptimePrint(" WHERE c.user_id = $1 AND ($2 = 0 OR c.character_id = $2) " ++
             "ORDER BY c.label NULLS LAST, c.name, c.character_id LIMIT {d}", .{rows_max + 1});
     },

@@ -42,12 +42,13 @@ FROM admin_users a ORDER BY a.main COLLATE "C" NULLS LAST, a.id
 CREATE FUNCTION upper_of(text) RETURNS text LANGUAGE sql AS \$body\$
 SELECT CASE WHEN \$1 = '' THEN '' ELSE left(lower(\$1), -1) || chr(ascii(right(lower(\$1), 1)) + 1) END
 \$body\$;
--- Every person the old statement lists for a search, in its order.
-CREATE FUNCTION walk_old(search text) RETURNS int8[] LANGUAGE plpgsql AS \$body\$
-DECLARE seen int8[] := '{}'; page int8[]; offset_at int8 := 0;
+-- Every row the old statement lists for a search, in its order: ID, main and characters.
+CREATE FUNCTION walk_old(search text) RETURNS text[] LANGUAGE plpgsql AS \$body\$
+DECLARE seen text[] := '{}'; page text[]; offset_at int8 := 0;
 BEGIN
     FOR step IN 1..1000 LOOP
-        SELECT coalesce(array_agg(o.id ORDER BY o.main COLLATE "C" NULLS LAST, o.id), '{}') INTO page FROM people_old(search, offset_at) o;
+        SELECT coalesce(array_agg(format('%s|%s|%s', o.id, o.main, o.characters) ORDER BY o.main COLLATE "C" NULLS LAST, o.id), '{}')
+        INTO page FROM people_old(search, offset_at) o;
         seen := seen || page;
         IF cardinality(page) < 64 THEN RETURN seen; END IF;
         offset_at := offset_at + 64;
@@ -57,20 +58,21 @@ END \$body\$;
 -- Every person the new statement lists, page after page from a cursor: forward, or back
 -- (its pages put back in order). A page holds at most 64, and one row more only when more
 -- are there.
-CREATE FUNCTION walk_from(search text, back bool, start_main text, start_id int8) RETURNS int8[] LANGUAGE plpgsql AS \$body\$
-DECLARE seen int8[] := '{}'; page int8[]; mains text[]; rows int8; cursor_main text := start_main; cursor_id int8 := start_id; total_seen int8;
+CREATE FUNCTION walk_from(search text, back bool, start_main text, start_id int8) RETURNS text[] LANGUAGE plpgsql AS \$body\$
+DECLARE seen text[] := '{}'; page text[]; ids int8[]; mains text[]; rows int8; cursor_main text := start_main; cursor_id int8 := start_id; total_seen int8;
 BEGIN
     FOR step IN 1..1000 LOOP
-        SELECT coalesce(array_agg(n.id ORDER BY n.main COLLATE "C" NULLS LAST, n.id), '{}'),
+        SELECT coalesce(array_agg(format('%s|%s|%s', n.id, n.main, n.characters) ORDER BY n.main COLLATE "C" NULLS LAST, n.id), '{}'),
+            coalesce(array_agg(n.id ORDER BY n.main COLLATE "C" NULLS LAST, n.id), '{}'),
             coalesce(array_agg(n.main ORDER BY n.main COLLATE "C" NULLS LAST, n.id), '{}'), count(*), max(n.total)
-        INTO page, mains, rows, total_seen FROM people_new(lower(search), upper_of(search), cursor_main, cursor_id, back) n;
+        INTO page, ids, mains, rows, total_seen FROM people_new(lower(search), upper_of(search), cursor_main, cursor_id, back) n;
         IF rows > 65 THEN RAISE EXCEPTION 'a page of % rows', rows; END IF;
         IF search = '' AND total_seen > 1001 THEN RAISE EXCEPTION 'counted % past the cap', total_seen; END IF;
         IF back THEN
             IF rows = 65 THEN
                 seen := page[2:65] || seen;
                 cursor_main := mains[2];
-                cursor_id := page[2];
+                cursor_id := ids[2];
             ELSE
                 RETURN page || seen;
             END IF;
@@ -78,7 +80,7 @@ BEGIN
             IF rows = 65 THEN
                 seen := seen || page[1:64];
                 cursor_main := mains[64];
-                cursor_id := page[64];
+                cursor_id := ids[64];
             ELSE
                 RETURN seen || page;
             END IF;
@@ -87,7 +89,7 @@ BEGIN
     RAISE EXCEPTION 'the new walk did not end';
 END \$body\$;
 -- From the first page forward, or from past the end (no main, the largest ID) back.
-CREATE FUNCTION walk_new(search text, back bool) RETURNS int8[] LANGUAGE sql AS \$body\$
+CREATE FUNCTION walk_new(search text, back bool) RETURNS text[] LANGUAGE sql AS \$body\$
 SELECT CASE WHEN back THEN walk_from(search, true, NULL, 9223372036854775807) ELSE walk_from(search, false, '', 0) END
 \$body\$;
 SQL
@@ -107,7 +109,7 @@ UPDATE users u SET main_character_id = (SELECT min(c.character_id) FROM characte
 
 SELECT '-- everyone, forward and back, each once in the old order';
 DO $$
-DECLARE old int8[] := walk_old(''); forward int8[] := walk_new('', false); back int8[] := walk_new('', true);
+DECLARE old text[] := walk_old(''); forward text[] := walk_new('', false); back text[] := walk_new('', true);
 BEGIN
     IF cardinality(old) <> 600 THEN RAISE EXCEPTION 'the old walk saw % people', cardinality(old); END IF;
     IF forward IS DISTINCT FROM old THEN RAISE EXCEPTION 'the forward walk differs from the old order'; END IF;
@@ -117,7 +119,7 @@ SELECT 'ok';
 
 SELECT '-- 200 random searches find the same people in the same order as before';
 DO $$
-DECLARE search text; old int8[]; forward int8[];
+DECLARE search text; old text[]; forward text[]; old_total int8; new_total int8;
 BEGIN
     FOR step IN 1..200 LOOP
         search := left((ARRAY['ab', 'AB', 'a', 'Ab ', 'b', 'B B', 'c', 'o''', '1', 'ab c', 'x', '~', 'Ab-'])[1 + floor(random() * 13)::int4]
@@ -127,6 +129,12 @@ BEGIN
         forward := walk_new(search, false);
         IF forward IS DISTINCT FROM old THEN RAISE EXCEPTION 'search "%" differs: % against %', search, cardinality(forward), cardinality(old); END IF;
         IF walk_new(search, true) IS DISTINCT FROM old THEN RAISE EXCEPTION 'search "%" back differs', search; END IF;
+        -- The count: the same with a search, capped past 1,000 without one.
+        SELECT coalesce(max(o.total), 0) INTO old_total FROM people_old(search, 0) o;
+        SELECT coalesce(max(n.total), 0) INTO new_total FROM people_new(lower(search), upper_of(search), '', 0, false) n;
+        IF new_total <> (CASE WHEN search = '' THEN least(old_total, 1001) ELSE old_total END) THEN
+            RAISE EXCEPTION 'search "%" counts % against %', search, new_total, old_total;
+        END IF;
     END LOOP;
 END $$;
 SELECT 'ok';
@@ -142,7 +150,7 @@ BEGIN
         INSERT INTO characters (character_id, user_id, owner_hash, name)
         VALUES (91000000 + added, added, 'owner', CASE WHEN step = 1 THEN 'A' ELSE 'Zz' END);
         UPDATE users SET main_character_id = 91000000 + added WHERE id = added;
-        rest := walk_from('', false, mains[64], first_page[64]);
+        rest := (SELECT array_agg(split_part(r, '|', 1)::int8) FROM unnest(walk_from('', false, mains[64], first_page[64])) r);
         seen := first_page[1:64] || rest;
         IF (SELECT count(*) FROM unnest(seen) s GROUP BY s ORDER BY 1 DESC LIMIT 1) > 1 THEN RAISE EXCEPTION 'someone seen twice'; END IF;
         IF step = 1 AND added = ANY (seen) THEN RAISE EXCEPTION 'a person added before the cursor shows after it'; END IF;
