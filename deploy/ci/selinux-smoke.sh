@@ -26,9 +26,15 @@
 #   5. runs the Cloudflare ranges refresh as its timer would, six times, through
 #      deploy/ci/ranges-smoke.sh: installed, unchanged, and refused twice with every old
 #      file kept;
-#   6. fails on any SELinux denial in the audit log since the test began, the refresh's
-#      and the databases' included;
-#   7. proves the denial check can fail: a container reads a file in the user's home
+#   6. backs up the seeded database with the nightly backup unit (deploy/backup.sh), which
+#      must leave one dump only its owner can read; deploy/restore.sh must refuse half of
+#      that dump, and the whole one over the existing data; then the data volume is
+#      dropped, the dump restored into a fresh one and the app started on it: every table's
+#      rows must be the same, the app's role must keep only its rights (the audit log
+#      append-only), the page must answer, and no password may be in the user's journal;
+#   7. fails on any SELinux denial in the audit log since the test began, the refresh's,
+#      the backup's and the databases' included;
+#   8. proves the denial check can fail: a container reads a file in the user's home
 #      without a :Z label, which SELinux must refuse, and the check must then report it.
 #
 # Before the units start it runs deploy/check-host.sh several times: for a user made short of
@@ -41,7 +47,8 @@
 # $1 is a directory holding: check-host.sh (from deploy/), ranges-smoke.sh (from deploy/ci/),
 # app-image.tar (the app's image, `docker save`d), units/ (the Quadlet units from deploy/,
 # the pod's among them), valkey/ (valkey.conf, start.sh and health.sh from deploy/valkey/),
-# postgres/ (app-role.sh from deploy/postgres/),
+# postgres/ (app-role.sh from deploy/postgres/), backup/ (backup.sh, restore.sh and the
+# backup's two units from deploy/),
 # nginx/ (nginx.conf, site-hosts.map, real-ip.conf and ranges.geo
 # from deploy/ and deploy/ci/), firewalld/ (cloudflare-ipv4.xml and cloudflare-ipv6.xml
 # from deploy/ci/), ranges/ (what ranges-smoke.sh says) and schema-version (what
@@ -233,6 +240,92 @@ if ! installed=$(dnf -y install podman passt firewalld grubby openssl audit ipro
     printf '%s\n' "$installed" | tail -n 40
     fail "dnf couldn't install podman and its tools"
 fi
+# $1 the SQL, read on standard input. Runs it as the superuser on 127.0.0.1 inside the pod,
+# with the password from its secret, and prints psql's unaligned rows.
+superuser_psql() {
+    as_user podman exec -i coalition-connection-postgres sh -c \
+        "export PGPASSWORD=\$(cat /run/secrets/postgres-password); exec psql -w -X -qtA -v ON_ERROR_STOP=1 -h 127.0.0.1 -U coalition -d coalition"
+}
+
+# One line per table of the schema: its name, its row count and a hash of its rows in order.
+fingerprint() {
+    superuser_psql <<'SQL'
+SELECT format('SELECT %L, count(*), md5(coalesce(string_agg(t::text, %L ORDER BY t::text), %L)) FROM %I t', tablename, '|', '', tablename)
+FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename
+\gexec
+SQL
+}
+
+# Fails if the service user's journal since the test began holds any of the passwords.
+check_no_password_logged() {
+    journalctl -q --no-pager _UID="$uid" > "$work/user-journal" 2>&1 || true
+    for secret in postgres-password postgres-owner-password postgres-app-password; do
+        if grep -qF "$(cat "$work/$secret")" "$work/user-journal"; then
+            fail "the service user's journal holds the $secret"
+        fi
+    done
+}
+
+# Backs up the seeded database with the nightly unit, refuses a cut-off dump and a restore
+# over existing data, then drops the data volume, restores into the fresh one and starts the
+# app on it: every row must come back, and the app's role keeps only the rights it had.
+check_backup_restore() {
+    as_user mkdir -p "$home/.local/libexec/coalition-connection" "$home/.config/systemd/user"
+    install -o "$user" -g "$user" -m 0755 "$files/backup/backup.sh" \
+        "$home/.local/libexec/coalition-connection/backup.sh"
+    install -o "$user" -g "$user" -m 0755 "$files/backup/restore.sh" "$work/restore.sh"
+    install -o "$user" -g "$user" -m 0644 "$files/backup/coalition-connection-backup.service" \
+        "$files/backup/coalition-connection-backup.timer" "$home/.config/systemd/user/"
+    restorecon -R "$home"
+    as_user systemctl --user daemon-reload
+    as_user systemctl --user enable -q --now coalition-connection-backup.timer ||
+        fail "the backup timer didn't start"
+
+    # Rows the app's role may add, under the rights it has.
+    app_role_query coalition 'insert into audit_log (actor_user_id, action, detail) select g, md5(g::text), md5(g::text) from generate_series(1, 500) g' > /dev/null ||
+        fail "the app's role couldn't add the seed rows"
+    as_user systemctl --user stop nginx.service coalition-connection.service coalition-connection-migrate.service
+    before=$(fingerprint) || fail "the rows before the backup couldn't be read"
+    echo "$before" | grep -Eq '^audit_log\|5[0-9][0-9]\|' || fail "the seed rows aren't in audit_log: $before"
+
+    as_user systemctl --user start coalition-connection-backup.service || fail "the backup unit failed"
+    set -- "$home"/backups/coalition-*.dump
+    [ "$#" -eq 1 ] && [ -f "$1" ] || fail "the backup unit didn't leave exactly one dump: $*"
+    dump=$1
+    [ "$(stat -c '%a %U' "$dump") $(stat -c '%a' "$home/backups")" = "600 $user 700" ] ||
+        fail "the dump or its directory is open to others: $(ls -ld "$dump" "$home/backups")"
+
+    size=$(stat -c %s "$dump")
+    head -c $((size / 2)) "$dump" > "$work/cut.dump"
+    chown "$user:$user" "$work/cut.dump"
+    reply=$(as_user sh "$work/restore.sh" "$work/cut.dump" 2>&1) && fail "restore.sh restored a cut-off dump"
+    echo "$reply" | grep -q "can't be read to its end" || fail "restore.sh refused the cut-off dump, but not as cut off: $reply"
+    reply=$(as_user sh "$work/restore.sh" "$dump" 2>&1) && fail "restore.sh restored over existing data"
+    echo "$reply" | grep -q 'restores into an empty database only' ||
+        fail "restore.sh refused to restore over existing data, but not for that: $reply"
+    [ "$(fingerprint)" = "$before" ] || fail "a refused restore changed the rows"
+
+    say "dropping the data volume and restoring"
+    as_user systemctl --user stop postgres.service
+    as_user podman volume rm -f coalition-connection-postgres > /dev/null || fail "the data volume couldn't be removed"
+    as_user systemctl --user restart coalition-connection-postgres-volume.service
+    as_user systemctl --user start postgres.service || fail "Postgres didn't start on a fresh volume"
+    reply=$(as_user sh "$work/restore.sh" "$dump" 2>&1) || fail "restore.sh failed: $reply"
+    echo "$reply"
+    after=$(fingerprint) || fail "the rows after the restore couldn't be read"
+    [ "$after" = "$before" ] || fail "the restored rows differ: before $before after $after"
+
+    as_user systemctl --user start coalition-connection.service nginx.service || fail "the app didn't start on the restored data"
+    polls=0
+    until page=$(request "$inside" "$web_port" 2> /dev/null) && case "$page" in *'<title>Coalition Connection</title>'*) true ;; *) false ;; esac; do
+        polls=$((polls + 1))
+        [ "$polls" -lt 60 ] || fail "the restored app didn't answer with its page: $page"
+        sleep 1
+    done
+    check_app_role
+    check_no_password_logged
+}
+
 # dnf takes the newest from AlmaLinux's live repositories, so a failure can come from a package
 # alone: name the ones that start the containers.
 say "$(rpm -q podman crun conmon passt container-selinux | tr '\n' ' ')"
@@ -555,6 +648,9 @@ check_app_role
 say "the Cloudflare ranges refresh"
 sh "$files/ranges-smoke.sh" "$files" "$user" "$work" "$host" "$gateway" "$inside" ||
     fail "the ranges refresh's checks failed"
+
+say "backups and a restore"
+check_backup_restore
 
 say "checking the labels and the audit log"
 [ "$(getenforce)" = Enforcing ] || fail "SELinux left enforcing mode during the test"
