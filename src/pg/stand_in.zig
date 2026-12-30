@@ -306,7 +306,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "WITH people AS (SELECT u.id, m.name AS main, n.name AS corporation, u.last_login_at", .kind = .list_inactive },
         .{ .start = "WITH asked AS (SELECT $4::int8 AS who), people AS (SELECT u.id", .kind = .checkin_candidates },
         .{ .start = "WITH admitted AS (SELECT checkin_admit($9, $1) AS who), mail_queued AS (INSERT INTO mail_queue", .kind = .checkin_queue },
-        .{ .start = "SELECT u.timezone, u.availability, c.name FROM users u JOIN characters c ON c.user_id = u.id AND c.character_id = u.main_character_id ORDER BY u.timezone NULLS LAST, u.id", .kind = .list_availability },
+        .{ .start = "SELECT u.timezone, u.availability, c.name, extract(epoch FROM u.leave_start)::int8, extract(epoch FROM u.leave_end)::int8 FROM users u JOIN characters c ON c.user_id = u.id AND c.character_id = u.main_character_id ORDER BY u.timezone NULLS LAST, u.id", .kind = .list_availability },
         .{ .start = "SELECT confirmed_version, confirmed_key_id, confirmed_nonce, confirmed_tag, confirmed_ciphertext, pending_version", .kind = .read_contact },
         .{ .start = "WITH contact_admitted AS (SELECT contact_admit($1) AS who), mail_queued AS (INSERT INTO mail_queue", .kind = .set_contact },
         .{ .start = "SELECT pending_token_hash, pending_nonce, pending_ends_at > now() FROM contact_addresses", .kind = .read_pending },

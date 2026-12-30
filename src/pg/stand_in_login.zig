@@ -135,7 +135,7 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .list_leaves => "\x00\x06name" ++ column ++ text ++ "count" ++ column ++ int8 ++ "leave_start" ++ column ++ int8 ++
             "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text ++ "total" ++ column ++ int8,
         .list_inactive => comptime describe(inactive_types),
-        .list_availability => "\x00\x03timezone" ++ column ++ text ++ "availability" ++ column ++ text ++ "name" ++ column ++ text,
+        .list_availability => "\x00\x05timezone" ++ column ++ text ++ "availability" ++ column ++ text ++ "name" ++ column ++ text ++ "leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8,
         .my_characters => comptime describe(my_list_types),
         .my_detail => comptime describe(my_detail_types),
         .inventory_who, .planets_who, .dens_who => comptime describe(inventory_who_types),

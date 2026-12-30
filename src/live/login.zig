@@ -1631,38 +1631,52 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     count += 2;
                     break :out .see_other;
                 },
-                .see_account => account: {
-                    self.headers[count] = .{ .name = "Location", .value = account_path };
-                    count += 1;
-                    break :account .see_other;
-                },
+                .see_account => self.seePath(&count, account_path),
                 .see_login => self.seeOther(wait, &count, login_path),
                 .see_admin => admin_back: {
                     self.headers[count] = .{ .name = "Location", .value = wait.location.write(&self.location_buffer) };
                     count += 1;
                     break :admin_back .see_other;
                 },
-                .see_groups => groups: {
-                    self.headers[count] = .{ .name = "Location", .value = groups_path };
-                    count += 1;
-                    break :groups .see_other;
-                },
-                .see_characters => characters: {
-                    self.headers[count] = .{ .name = "Location", .value = characters_path };
-                    count += 1;
-                    break :characters .see_other;
-                },
+                .see_groups => self.seePath(&count, groups_path),
+                .see_characters => self.seePath(&count, characters_path),
                 .see_home => self.seeOther(wait, &count, home_path),
-                .see_notifications => notifications: {
-                    self.headers[count] = .{ .name = "Location", .value = login_notifications.path };
-                    count += 1;
-                    break :notifications .see_other;
-                },
+                .see_notifications => self.seePath(&count, login_notifications.path),
                 .see_notifications_refused => self.seeOther(wait, &count, login_notifications.refused_path),
             };
             assert(count <= self.headers.len);
-            assert((status == .ok) == (body.len > 0));
+            if (@backingInt(status) >= 400) {
+                body = errorBody(status);
+                self.headers[count] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
+                count += 1;
+            }
+            assert(count <= self.headers.len);
+            assert((status == .ok or @backingInt(status) >= 400) == (body.len > 0));
             return .{ .status = status, .headers = self.headers[0..count], .body = body, .omit_body = wait.head };
+        }
+
+        /// A 303 to `location`, one of the site's own paths.
+        fn seePath(self: *Self, count: *u32, location: []const u8) http_response.Status {
+            assert(location.len > 1 and location[0] == '/');
+            assert(count.* < self.headers.len);
+            self.headers[count.*] = .{ .name = "Location", .value = location };
+            count.* += 1;
+            return .see_other;
+        }
+
+        /// The page an error is answered with (src/html/layout.zig).
+        fn errorBody(status: http_response.Status) []const u8 {
+            const body = switch (status) {
+                .bad_request => html.layout.bad_request,
+                .forbidden => html.layout.forbidden,
+                .not_found => html.layout.not_found,
+                .method_not_allowed => html.layout.not_allowed,
+                .service_unavailable => html.layout.unavailable,
+                else => unreachable, // No wait is answered with another error.
+            };
+            assert(@backingInt(status) >= 400);
+            assert(body.len > 0);
+            return body;
         }
 
         /// The body of a 200 answer: the page the wait's answer names, with its headers.

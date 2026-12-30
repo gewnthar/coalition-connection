@@ -3,6 +3,7 @@
 const std = @import("std");
 const testing = std.testing;
 const http_response = @import("http_response.zig");
+const html = @import("../html/root.zig");
 const login_type = @import("login.zig");
 const vectors = @import("../sso/jwt_vectors.zig");
 const session = @import("../sessions/session.zig");
@@ -75,7 +76,7 @@ test "login: a member who is no first admin gets 403, and the home page doesn't 
     // Named, but none of them is this user's.
     f.login.settings.first_admins = try admin.FirstAdmins.parse("90000002");
     try testing.expectEqual(http_response.Status.forbidden, try f.ask(1, admin_get));
-    try testing.expectEqual(@as(usize, 0), body(&f).len);
+    try testing.expectEqualStrings(html.layout.forbidden, body(&f));
     try testing.expectEqual(http_response.Status.ok, try f.ask(1, home_get));
     try testing.expect(std.mem.find(u8, body(&f), admin_link) == null);
     try testing.expect(std.mem.find(u8, body(&f), account_line) != null);
@@ -237,7 +238,7 @@ test "login: each admin page refuses anyone without its permission, and writes n
     f.login.settings.first_admins = try admin.FirstAdmins.parse("90000002");
     try testing.expectEqual(http_response.Status.forbidden, try f.ask(1, leave_get));
     try testing.expectEqual(http_response.Status.forbidden, try f.ask(1, availabilityGet("?cell=3")));
-    try testing.expectEqual(@as(usize, 0), body(&f).len);
+    try testing.expectEqualStrings(html.layout.forbidden, body(&f));
     // With no session, the browser goes to log in.
     try testing.expectEqual(http_response.Status.see_other, try f.ask(2, "GET /admin/leave HTTP/1.1\r\nHost: a\r\n\r\n"));
     try testing.expectEqualStrings(login_type.login_path, f.field("Location: ").?);

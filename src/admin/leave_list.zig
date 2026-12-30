@@ -217,9 +217,13 @@ const page_start = html.markup(std.fmt.comptimePrint(
     \\<head>
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\
+++ html.layout.style_link ++
     \\<title>Do-not-kick list - Coalition Connection</title>
     \\</head>
     \\<body>
+    \\
+++ html.layout.admin_nav ++
     \\<h1>Do-not-kick list</h1>
     \\<p>Members on leave now or starting within {d} days, soonest back first. Times are EVE time (UTC).</p>
     \\

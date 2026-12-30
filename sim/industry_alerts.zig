@@ -562,7 +562,10 @@ fn endSoon(w: *World) void {
     w.chose = @splat(true);
     w.ticked = @splat(true);
     for (&w.characters) |*c| {
-        // Every pilot grants again, which clears EVE's refusals.
+        // Every pilot grants again, which clears EVE's refusals and wakes the watch.
+        if (c.refused) if (c.watch) |*held| {
+            if (!held.judge) held.due_at = @min(held.due_at, w.wall());
+        };
         c.refused = false;
         for (&c.real) |*job| {
             if (job.status == .paused) job.status = .active;

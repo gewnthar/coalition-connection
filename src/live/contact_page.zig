@@ -264,6 +264,8 @@ const page_head = html.markup(
     \\<head>
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\
+++ html.layout.style_link ++
     \\<meta name="referrer" content="strict-origin">
     \\
 );
@@ -445,6 +447,8 @@ const privacy_page = html.markup(
     \\<head>
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\
+++ html.layout.style_link ++
     \\<title>Privacy - Coalition Connection</title>
     \\</head>
     \\<body>
@@ -469,7 +473,8 @@ const privacy_page = html.markup(
     \\each blueprint's runs and efficiencies, and the names of the player structures its items are in (the scopes
     \\esi-assets.read_assets.v1, esi-characters.read_blueprints.v1 and esi-universe.read_structures.v1), only while
     \\you have it ticked and the character's token holds all three, and
-    \\no sooner than an hour after the last read; it starts as My characters' reads do. Planets reads each
+    \\no sooner than an hour after the last read, or ten minutes after one EVE didn't answer; it starts as
+    \\My characters' reads do. Planets reads each
     \\character's planet colonies: what is on them, what is stored, and when its extractors stop (the scope
     \\esi-planets.manage_planets.v1, which this site only reads with), only while you have it ticked and the
     \\character's token holds it, and no sooner than an hour after the last read; it starts as My characters' reads

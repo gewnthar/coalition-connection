@@ -44,11 +44,14 @@ const page_head = html.markup(
     \\<head>
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\
+++ html.layout.style_link ++
     \\<title>Planets - Coalition Connection</title>
     \\</head>
     \\<body>
+    \\
+++ html.layout.nav ++
     \\<h1>Planets</h1>
-    \\<p><a href="/">Home</a> | <a href="/build">Build</a> | <a href="/inventory">Inventory</a> | <a href="/my-characters">My characters</a></p>
     \\<form method="get" action="/planets/plan">
     \\<h2>What a chain takes</h2>
     \\<p><label>Find a thing made on planets <input type="search" name="q" maxlength="64"
@@ -70,9 +73,14 @@ const too_long = html.markup(
     \\<html lang="en">
     \\<head>
     \\<meta charset="utf-8">
+    \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\
+++ html.layout.style_link ++
     \\<title>Planets - Coalition Connection</title>
     \\</head>
     \\<body>
+    \\
+++ html.layout.nav ++
     \\<h1>Planets</h1>
     \\<p>This page has more to show than it can hold.</p>
     \\</body>

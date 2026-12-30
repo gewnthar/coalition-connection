@@ -807,6 +807,11 @@ pub const structure_refusal_kept_s: u32 = 7 * 86_400;
 /// assets and blueprints for an hour.
 pub const inventory_read_gap_s: u32 = 3_600;
 
+/// Seconds before an inventory read that EVE didn't answer is tried again, when the pilot
+/// opens a page that wants it. Reason: outages pass in minutes, and a pilot whose first
+/// read failed would otherwise see nothing for an hour.
+pub const inventory_retry_s: u32 = 600;
+
 /// Colonies one planets read keeps for a character. Reason: EVE allows six; room for a
 /// change, and more is a named error the planets page tells.
 pub const planets_colonies_max: u8 = 8;

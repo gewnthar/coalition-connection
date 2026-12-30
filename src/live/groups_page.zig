@@ -199,9 +199,13 @@ const page_start = html.markup(
     \\<head>
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\
+++ html.layout.style_link ++
     \\<title>Your groups - Coalition Connection</title>
     \\</head>
     \\<body>
+    \\
+++ html.layout.nav ++
     \\<h1>Your groups</h1>
     \\
 );
@@ -409,9 +413,13 @@ const notice_start = html.markup(
     \\<head>
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\
+++ html.layout.style_link ++
     \\<title>Nothing changed - Coalition Connection</title>
     \\</head>
     \\<body>
+    \\
+++ html.layout.nav ++
     \\<h1>Nothing changed</h1>
     \\<p>
 );

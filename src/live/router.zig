@@ -1,8 +1,9 @@
 //! Router (roadmap slice core 6, with the response writer).
 //!
-//! Job: choose the response for each request the parser accepted. Release 0.1 serves one
-//! fixed page at "/" for GET and HEAD. Any other path is 404 Not Found, whatever the method,
-//! and any other method on "/" is 405 Method Not Allowed with an Allow field naming GET and
+//! Job: choose the response for each request the parser accepted and no other part took
+//! (src/live/login.zig comes first). It serves one fixed page at "/" and the stylesheet
+//! (src/html/layout.zig) for GET and HEAD. Any other path is 404 Not Found, whatever the method,
+//! and any other method on those two is 405 Method Not Allowed with an Allow field naming GET and
 //! HEAD (RFC 9110, section 15.5.6).
 //!
 //! Inputs: a `Request` from the parser. The parser has already refused every path nginx
@@ -24,6 +25,7 @@ const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const http_request = @import("http_request.zig");
 const http_response = @import("http_response.zig");
+const layout = @import("../html/layout.zig");
 
 const Request = http_request.Request;
 const Response = http_response.Response;
@@ -50,7 +52,14 @@ const page_headers = [_]Header{
     .{ .name = "Content-Type", .value = "text/html; charset=utf-8" },
 };
 
-/// The methods "/" answers, as the Allow field of a 405 names them.
+/// The stylesheet's fields: a changed one has another address (layout.style_link), so a
+/// browser may keep it for a day.
+const style_headers = [_]Header{
+    .{ .name = "Content-Type", .value = "text/css; charset=utf-8" },
+    .{ .name = "Cache-Control", .value = "public, max-age=86400" },
+};
+
+/// The methods "/" and the stylesheet answer, as the Allow field of a 405 names them.
 const allow_headers = [_]Header{
     .{ .name = "Allow", .value = "GET, HEAD" },
 };
@@ -66,6 +75,8 @@ comptime {
     // may add for a closing connection.
     assert(page_head.len + "Connection: close\r\n".len + page.len <= constants.http_response_size_max);
     assert(page_headers.len <= constants.http_response_headers_max);
+    assert(style_headers.len <= constants.http_response_headers_max);
+    assert(http_response.head_room + layout.style.len <= constants.http_response_size_max);
     assert(allow_headers.len <= constants.http_response_headers_max);
 }
 
@@ -75,18 +86,23 @@ pub fn route(request: *const Request) Response {
     assert(target.len > 0);
     assert(target[0] == '/' or (target.len == 1 and target[0] == '*'));
     const head = request.method == .head;
-    const result: Response = if (!std.mem.eql(u8, path(target), "/"))
-        .{ .status = .not_found, .omit_body = head }
+    const at = path(target);
+    const styled = std.mem.eql(u8, at, layout.style_path);
+    const result: Response = if (!styled and !std.mem.eql(u8, at, "/"))
+        .{ .status = .not_found, .headers = &page_headers, .body = layout.not_found, .omit_body = head }
     else switch (request.method) {
-        .get, .head => .{ .status = .ok, .headers = &page_headers, .body = page, .omit_body = head },
+        .get, .head => if (styled)
+            .{ .status = .ok, .headers = &style_headers, .body = layout.style, .omit_body = head }
+        else
+            .{ .status = .ok, .headers = &page_headers, .body = page, .omit_body = head },
         .post, .put, .delete, .options, .patch => .{
             .status = .method_not_allowed,
             .headers = &allow_headers,
             .omit_body = head,
         },
     };
-    // Only GET and HEAD get the page, and only a 405 names the allowed methods.
-    assert((result.status == .ok) == (result.body.len > 0));
+    // Every answer but a 405 has a body, and only a 405 names the allowed methods.
+    assert((result.status == .method_not_allowed) == (result.body.len == 0));
     assert(result.status != .ok or request.method == .get or request.method == .head);
     assert((result.status == .method_not_allowed) == (result.headers.ptr == &allow_headers));
     return result;
@@ -148,7 +164,8 @@ test "router: the query is ignored, and HTTP/1.0 gets the same page" {
 }
 
 test "router: any other path is 404, whatever the method" {
-    const not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+    const head = "HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\n" ++
+        std.fmt.comptimePrint("Content-Length: {d}\r\n\r\n", .{layout.not_found.len});
     const texts = [_][]const u8{
         "GET /x HTTP/1.1\r\nHost: a\r\n\r\n",
         "GET /x?a HTTP/1.1\r\nHost: a\r\n\r\n",
@@ -160,9 +177,24 @@ test "router: any other path is 404, whatever the method" {
         "OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n",
     };
     for (texts) |text| {
-        var buffer: [256]u8 = undefined;
-        try testing.expectEqualStrings(not_found, try respond(text, &buffer));
+        var buffer: [2048]u8 = undefined;
+        const omitted = std.mem.startsWith(u8, text, "HEAD ");
+        try testing.expectEqualStrings(if (omitted) head else head ++ layout.not_found, try respond(text, &buffer));
     }
+}
+
+test "router: the stylesheet is served at the address its link names, to keep for a day" {
+    const head = "HTTP/1.1 200 OK\r\nContent-Type: text/css; charset=utf-8\r\nCache-Control: public, max-age=86400\r\n" ++
+        std.fmt.comptimePrint("Content-Length: {d}\r\n\r\n", .{layout.style.len});
+    const from = std.mem.find(u8, layout.style_link, "href=\"").? + "href=\"".len;
+    const to = std.mem.findScalarPos(u8, layout.style_link, from, '"').?;
+    var request: [128]u8 = undefined;
+    var buffer: [4096]u8 = undefined;
+    const get = try std.fmt.bufPrint(&request, "GET {s} HTTP/1.1\r\nHost: a\r\n\r\n", .{layout.style_link[from..to]});
+    try testing.expectEqualStrings(head ++ layout.style, try respond(get, &buffer));
+    try testing.expectEqualStrings(head, try respond("HEAD /style.css HTTP/1.1\r\nHost: a\r\n\r\n", &buffer));
+    const post = try respond("POST /style.css HTTP/1.1\r\nHost: a\r\n\r\n", &buffer);
+    try testing.expect(std.mem.startsWith(u8, post, "HTTP/1.1 405 "));
 }
 
 test "router: every other method on / is 405 with Allow: GET, HEAD" {

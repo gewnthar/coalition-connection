@@ -38,6 +38,13 @@ require '^[[:space:]]*proxy_buffering[[:space:]]+on;' "response buffering on"
 require '^[[:space:]]*proxy_buffers[[:space:]]+130[[:space:]]+8k;' "room for a whole 1 MiB response"
 require '^[[:space:]]*proxy_max_temp_file_size[[:space:]]+0;' "no temporary files"
 require 'server[[:space:]]+unix:/run/coalition-connection/app\.sock;' "the app's local socket"
+require '^[[:space:]]*limit_req_zone[[:space:]]+\$login_client[[:space:]]+zone=login:' "the login limit's zone, keyed by the client on login paths"
+require '^[[:space:]]*/login[[:space:]]+\$binary_remote_addr;' "the login path in the limit"
+require '^[[:space:]]*/sso/callback[[:space:]]+\$binary_remote_addr;' "the callback path in the limit"
+require '^[[:space:]]*limit_req[[:space:]]+zone=login[[:space:]]' "the login limit"
+require '^[[:space:]]*add_header[[:space:]]+Strict-Transport-Security[[:space:]]+"max-age=31536000"[[:space:]]+always;' "HTTPS only, on every answer"
+require '^[[:space:]]*add_header[[:space:]]+X-Content-Type-Options[[:space:]]+"nosniff"[[:space:]]+always;' "nosniff, on every answer"
+require "^[[:space:]]*add_header[[:space:]]+Content-Security-Policy[[:space:]]+\"default-src 'none'; style-src 'self'; form-action 'self' https://login\.eveonline\.com; frame-ancestors 'none'; base-uri 'none'\"[[:space:]]+always;" "the content security policy, on every answer"
 # allow and deny run after the real-IP module, so they would check the client's address,
 # not Cloudflare's.
 refuse '^[[:space:]]*(allow|deny)[[:space:]]' "allow or deny"

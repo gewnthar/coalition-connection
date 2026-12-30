@@ -136,7 +136,8 @@ cp ~/coalition-connection/docs/config.example.zon ~/.config/coalition-connection
 ```
 
 Edit `config.zon`: set `eve_client_id` and `eve_callback_url` exactly as the EVE
-application has them. Leave the paths, `proxy_user = 101` and `postgres_port = 5432` as they
+application has them: nginx limits logins by address on `/login` and `/sso/callback`, so keep that
+path. Leave the paths, `proxy_user = 101` and `postgres_port = 5432` as they
 are: they are where the units mount things. [docs/config.example.zon](config.example.zon)
 explains every field. The app refuses a config writable by anyone but its owner.
 
