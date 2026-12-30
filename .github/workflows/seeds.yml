@@ -1,0 +1,44 @@
+name: Seeds
+
+# Once a week, or by hand: the simulation on 20 seeds and the fuzzer on 5, one after another
+# from a fresh first seed, which each prints so a failing seed replays with -Dseed=<n>. CI
+# runs seed 1 only.
+
+on:
+  schedule:
+    - cron: "43 5 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.17.1
+  ZIG_PUBLIC_KEY: RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
+
+jobs:
+  seeds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: Install minisign
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q minisign
+
+      - name: Install Zig ${{ env.ZIG_VERSION }} (signature and SHA-256 checked)
+        run: bash .github/install-zig.sh
+
+      - name: Simulation, 20 seeds
+        run: |
+          seed="$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')"
+          zig build sim --release=safe -Dseed="$seed" -Dseeds=20
+
+      - name: Fuzz, 5 seeds
+        run: |
+          seed="$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')"
+          zig build fuzz --release=safe -Dseed="$seed" -Dseeds=5

@@ -164,10 +164,11 @@ const pinned = struct {
     /// The scope-grant workload (sim/grants.zig); moved when Inventory added two scopes,
     /// and when Planets added one.
     const grants: Pin = .{ .trace = 0xa100711852de5a51, .counts = 0xc2bfe8ed7039874f };
-    /// The alerts sweep workload (sim/alerts.zig).
-    const alerts: Pin = .{ .trace = 0xbb16e76a2619fb8b, .counts = 0xe8c82d4bb2516dd1 };
+    /// The alerts sweep workload (sim/alerts.zig); moved when a job for a character whose
+    /// read runs waited for it, as the real read jobs keep it.
+    const alerts: Pin = .{ .trace = 0xe047996d33d3446a, .counts = 0x5fc2ee1917bbff8d };
     /// Added with the planet extractor alerts' workload.
-    const planet_alerts: Pin = .{ .trace = 0x68aa61aea682e9a9, .counts = 0x1c02332b61115b0b };
+    const planet_alerts: Pin = .{ .trace = 0xd5052b2defbfdd9e, .counts = 0x7ba5b4100df144b4 };
     const contract_alerts: Pin = .{ .trace = 0x90318aed73ce6fb0, .counts = 0xa1ba64d2fd5ad857 };
     /// The alert email workload (sim/alert_mail.zig).
     const alert_mail: Pin = .{ .trace = 0x5da28bee45ae24d3, .counts = 0xd039c8ffc527fa83 };
@@ -397,9 +398,27 @@ fn checkEnd(run: *const Run) SimError!void {
 }
 
 pub fn main() SimError!void {
-    const seed: u64 = build_options.seed;
+    const first: u64 = build_options.seed;
+    const seeds: u32 = build_options.seeds;
+    comptime assert(seeds >= 1);
     comptime assert(fault_percent <= constants.sim_fault_percent_max);
     comptime assert(2 * drain_ticks < outstanding_window);
+    if (seeds > 1) std.debug.print("sim: {d} seeds from {d}\n", .{ seeds, first });
+    var index: u32 = 0;
+    while (index < seeds) : (index += 1) {
+        const seed = first +% index;
+        runSeed(seed) catch |err| {
+            if (seeds > 1) std.debug.print("sim: seed={d} failed; replay with: zig build sim -Dseed={d}\n", .{ seed, seed });
+            return err;
+        };
+    }
+    assert(index == seeds);
+}
+
+/// Every workload on one seed, in turn; the first to fail stops the run.
+fn runSeed(seed: u64) SimError!void {
+    assert(build_options.seeds >= 1);
+    assert(seed -% build_options.seed < build_options.seeds);
     // Each workload runs and prints in turn; the first to fail stops the run.
     try runSends(seed);
     try runConnections(seed);

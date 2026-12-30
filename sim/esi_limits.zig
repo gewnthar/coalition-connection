@@ -140,6 +140,9 @@ const World = struct {
     closed_until: [groups][characters + 1]u64 = @splat(@splat(0)),
     stop_until: u64 = 0,
     route_until: [route_count][characters + 1]u64 = @splat(@splat(0)),
+    /// Routes an answer has named the group of. Until then the client can't know which
+    /// bucket a route's request draws on, so its rule lets one go while that bucket is closed.
+    route_named: [route_count]bool = @splat(false),
     unavailable_until: u32 = 0,
     missing_until: u32 = 0,
     counts: Counts = .{},
@@ -187,7 +190,7 @@ const World = struct {
         if (t >= ticket.deadline or t < w.stop_until) w.fail("a send past its deadline or in an error stop");
         if (t < w.route_until[@backingInt(ticket.route)][ticket.caller]) w.fail("a send while a 520 holds the route");
         if (groupOf(ticket.route)) |group| {
-            if (t < w.closed_until[group][ticket.caller]) w.fail("a send while a 429 closes the bucket");
+            if (w.route_named[@backingInt(ticket.route)] and t < w.closed_until[group][ticket.caller]) w.fail("a send while a 429 closes the bucket");
         }
     }
 };
@@ -362,13 +365,19 @@ fn writeHead(w: *World, text: *std.Io.Writer, pending: Pending, status: u16, gro
     const ledger = &w.ledgers[g][pending.caller];
     if (DEBUG and w.tick > 2700) std.debug.print("DBG g={d} c={d} t={d} r={t} st={d} used={d} missing={}\n", .{ g, pending.caller, w.tick, pending.route, status, ledger.used(t), w.tick < w.missing_until });
     chargeLedger(w, ledger, costOf(status));
+    // The client learns a route's group from this answer's header, when it has one, and
+    // only then can it close that group's bucket on a 429.
+    const header = w.tick >= w.missing_until;
+    if (header) w.route_named[@backingInt(pending.route)] = true;
     if (status == 429) {
         const wait = odd_waits[w.draw(odd_waits.len)];
         if (wait) |value| try text.print("Retry-After: {s}\r\n", .{value});
-        w.closed_until[g][pending.caller] = @max(w.closed_until[g][pending.caller], t + modelWait(wait));
+        if (w.route_named[@backingInt(pending.route)]) {
+            w.closed_until[g][pending.caller] = @max(w.closed_until[g][pending.caller], t + modelWait(wait));
+        }
         w.counts.injected_429 += 1;
     }
-    if (w.tick < w.missing_until) return;
+    if (!header) return;
     const used = ledger.used(t);
     try text.print("X-Ratelimit-Group: {s}\r\nX-Ratelimit-Limit: {s}\r\nX-Ratelimit-Remaining: {d}\r\nX-Ratelimit-Used: {d}\r\n", .{ group_names[g], limit_text, limit_count -| used, used });
 }

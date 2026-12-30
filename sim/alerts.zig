@@ -7,7 +7,8 @@
 //! judged from the stored queue, all in the one statement; due watches at step read moved
 //! to step judge ten minutes on. A model of the read jobs starts each claimed character's
 //! background read, which stores what ESI holds then, or fails (ESI down), or is refused;
-//! a read stores nothing once the character's token or tick is gone. Beside it the real
+//! a read stores nothing once the character's token or tick is gone. A job for a character
+//! whose read runs waits for it, as the real read jobs keep it. Beside it the real
 //! sweep of last times in game runs with a backlog that never ends, sharing the same four
 //! slots through the real `SweepShare`, so the alerts sweep must still get its turns.
 //!
@@ -206,10 +207,12 @@ const Reads = struct {
     world: *World,
     share: reads_mod.SweepShare = .{},
     pending: [sweep_mod.claim_max]?Pending = @splat(null),
+    /// Jobs taken whose character had a read running, in the order taken.
+    waiting: [sweep_mod.claim_max]Pending = undefined,
+    waiting_len: u32 = 0,
 
     pub fn sweepRoom(r: *Reads, part: Part) u32 {
-        var free: u32 = 0;
-        for (r.pending) |slot| free += @intFromBool(slot == null);
+        const free = sweep_mod.claim_max - r.used();
         assert(free <= sweep_mod.claim_max);
         return r.share.room(part, free);
     }
@@ -224,21 +227,59 @@ const Reads = struct {
         r.share.claimed(part, limit);
     }
 
+    /// Takes a sweep's job as the real type does: refused only when every slot runs or
+    /// waits, and else started at once, or kept until its character's running job ends.
     pub fn requestSweep(r: *Reads, part: Part, character_id: u32, user_id: u64, now: u64, wall: i64) error{ Busy, CharacterIdInvalid, UserIdInvalid }!void {
         assert(now > 0 and wall > 0);
         assert(user_id == World.userOf(character_id - id_base));
+        if (r.used() == sweep_mod.claim_max) return error.Busy;
+        r.waiting[r.waiting_len] = .{ .character_id = character_id, .part = part, .ready = 0 };
+        r.waiting_len += 1;
+        r.startWaiting();
+        assert(r.used() <= sweep_mod.claim_max);
+    }
+
+    /// Slots running a read, and jobs waiting for one.
+    fn used(r: *const Reads) u32 {
+        var running: u32 = 0;
+        for (r.pending) |slot| running += @intFromBool(slot != null);
+        assert(r.waiting_len <= sweep_mod.claim_max);
+        return running + r.waiting_len;
+    }
+
+    fn holds(r: *const Reads, character_id: u32) bool {
+        assert(character_id >= id_base);
+        assert(character_id < id_base + characters_max);
         for (r.pending) |slot| {
-            if (slot) |held| if (held.character_id == character_id) return error.Busy;
+            if (slot) |held| if (held.character_id == character_id) return true;
         }
-        for (&r.pending) |*slot| {
-            if (slot.* != null) continue;
+        return false;
+    }
+
+    /// Starts each waiting job whose character has no running one, the oldest first.
+    fn startWaiting(r: *Reads) void {
+        const count = r.waiting_len;
+        assert(count <= sweep_mod.claim_max);
+        // Compacted in place: the write index never passes the read index.
+        r.waiting_len = 0;
+        for (0..count) |read_at| {
+            const next = r.waiting[read_at];
+            assert(r.waiting_len <= read_at);
+            var free: ?usize = null;
+            for (r.pending, 0..) |slot, at| {
+                if (slot == null and free == null) free = at;
+            }
+            if (free == null or r.holds(next.character_id)) {
+                r.waiting[r.waiting_len] = next;
+                r.waiting_len += 1;
+                continue;
+            }
             // In a calm a read ends well inside the ten minutes its judgment waits.
             const ticks_max: u32 = if (r.world.calm) calm_read_ticks_max else read_ticks_max;
-            slot.* = .{ .character_id = character_id, .part = part, .ready = r.world.tick + 1 + r.world.draw(ticks_max) };
-            if (part == .online) r.world.counts.online_started += 1;
-            return;
+            r.pending[free.?] = .{ .character_id = next.character_id, .part = next.part, .ready = r.world.tick + 1 + r.world.draw(ticks_max) };
+            if (next.part == .online) r.world.counts.online_started += 1;
         }
-        return error.Busy;
+        assert(r.waiting_len <= count);
     }
 };
 
@@ -374,6 +415,8 @@ fn finishReads(wl: *Workload) void {
         c.read_at = w.wall();
         w.counts.reads_stored += 1;
     }
+    // A job that waited for its character's running one starts once that one ends.
+    wl.reads.startWaiting();
 }
 
 /// A storm's pilot changes and queue changes.

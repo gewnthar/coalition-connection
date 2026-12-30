@@ -1296,6 +1296,7 @@ fn worldEvents(wl: *Workload) void {
 }
 
 /// A login stores a token: a new row, or one that replaces a row whose scopes it covers.
+/// What was read stays, and so does the structures list a running inventory walk asks from.
 fn grant(w: *World, index: u32) void {
     const c = &w.characters[index];
     const held: u16 = if (w.chance(70)) all_scopes else @intCast(1 + w.draw(all_scopes));
@@ -1303,7 +1304,7 @@ fn grant(w: *World, index: u32) void {
     w.counts.grants += 1;
     if (held != all_scopes) w.counts.partial_grants += 1;
     w.stamps += 1;
-    c.* = .{ .token = true, .scopes = held, .stamp = w.stamps, .rows = c.rows, .data = c.data, .version = c.version, .blueprint_version = c.blueprint_version, .inventory = c.inventory, .colonies = c.colonies, .listed = c.listed, .gone = c.gone };
+    c.* = .{ .token = true, .scopes = held, .stamp = w.stamps, .rows = c.rows, .data = c.data, .version = c.version, .blueprint_version = c.blueprint_version, .inventory = c.inventory, .colonies = c.colonies, .listed = c.listed, .gone = c.gone, .wanted_len = c.wanted_len, .wanted = c.wanted };
     // A new grant clears refused marks, and makes the due row due at once.
     for (&c.rows) |*row| if (row.*) |*r| {
         r.refused = false;
@@ -1490,14 +1491,28 @@ fn runOnce(seed: u64, wl: *Workload) Error!Counts {
     start(wl);
     while (w.tick < ticks_total) try step(wl);
     const c = w.counts;
-    if (c.calms_checked == 0 or c.answered_304 == 0 or c.answered_403 == 0 or c.guard_stopped == 0) return error.InvariantBroken;
-    if (c.refresh_refused == 0 or c.partial_grants == 0 or c.restarts == 0) return error.InvariantBroken;
-    if (c.online_stored == 0 or c.online_unticks == 0 or c.online_checked == 0 or c.claims == 0) return error.InvariantBroken;
-    if (c.claimed_held == 0) return error.InvariantBroken;
-    if (c.inventory_switched == 0 or c.inventory_stopped == 0 or c.inventory_names == 0 or c.inventory_unticks == 0) return error.InvariantBroken;
-    if (c.planets_switched == 0 or c.planets_stopped == 0 or c.planets_gone == 0 or c.planets_unticks == 0) return error.InvariantBroken;
+    // Every outcome is reached on the seed CI runs; another seed may miss a rare one, and
+    // still checks every rule.
+    const reached = [_]struct { []const u8, u64 }{
+        .{ "calms", c.calms_checked },                   .{ "304", c.answered_304 },                    .{ "403", c.answered_403 },
+        .{ "guard stops", c.guard_stopped },             .{ "refused refreshes", c.refresh_refused },   .{ "partial grants", c.partial_grants },
+        .{ "restarts", c.restarts },                     .{ "online stored", c.online_stored },         .{ "online unticks", c.online_unticks },
+        .{ "online checked", c.online_checked },         .{ "claims", c.claims },                       .{ "claims held", c.claimed_held },
+        .{ "inventory switched", c.inventory_switched }, .{ "inventory stopped", c.inventory_stopped }, .{ "inventory names", c.inventory_names },
+        .{ "inventory unticks", c.inventory_unticks },   .{ "planets switched", c.planets_switched },   .{ "planets stopped", c.planets_stopped },
+        .{ "planets gone", c.planets_gone },             .{ "planets unticks", c.planets_unticks },
+    };
+    if (seed == coverage_seed) {
+        for (reached) |outcome| if (outcome[1] == 0) {
+            std.debug.print("sim character_reads: seed {d} never reached {s}\n", .{ seed, outcome[0] });
+            return error.InvariantBroken;
+        };
+    }
     return c;
 }
+
+/// The seed CI runs, on which every outcome must be reached.
+const coverage_seed: u64 = 1;
 
 pub fn run(seed: u64) Error!Counts {
     // The workload holds the queue, its buffers and the jobs: keep it off the stack.

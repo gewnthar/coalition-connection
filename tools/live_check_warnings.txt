@@ -1,0 +1,2 @@
+^warning: static data: /tranquility/latest/ answered 503$
+^warning: static data: the index's status isn't 200; the next look is in an hour$

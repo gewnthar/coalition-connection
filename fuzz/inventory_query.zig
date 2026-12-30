@@ -71,10 +71,13 @@ fn searchValue(random: std.Random, out: *Builder, model: *Model) void {
     assert(out.len + 8 * (search_max + 8) < query_max);
     const target = random.uintAtMost(u32, search_max + 4);
     const plain = random.uintLessThan(u32, 6) == 0;
+    // A plain search's words: 25 letters reach 100 bytes in 4 words or 5; 16 pass 5 words
+    // well before, so a search refused for its words alone comes often.
+    const gap: u32 = if (random.boolean()) 25 else 16;
     const begin = out.len;
     var made: u32 = 0;
     while (made < target) : (made += 1) {
-        const piece = if (plain) (if (made % 25 == 24) "+" else "b") else pieces[random.uintLessThan(usize, pieces.len)];
+        const piece = if (plain) (if (made % gap == gap - 1) "+" else "b") else pieces[random.uintLessThan(usize, pieces.len)];
         out.add(piece);
     }
     const broken = decodeInto(out.bytes[begin..out.len], model);

@@ -213,10 +213,12 @@ const Reads = struct {
     world: *World,
     share: reads_mod.SweepShare = .{},
     pending: [sweep_mod.claim_max]?Pending = @splat(null),
+    /// Jobs taken whose character had a read running, in the order taken.
+    waiting: [sweep_mod.claim_max]Pending = undefined,
+    waiting_len: u32 = 0,
 
     pub fn sweepRoom(r: *Reads, part: Part) u32 {
-        var free: u32 = 0;
-        for (r.pending) |slot| free += @intFromBool(slot == null);
+        const free = sweep_mod.claim_max - r.used();
         assert(free <= sweep_mod.claim_max);
         return r.share.room(part, free);
     }
@@ -231,20 +233,58 @@ const Reads = struct {
         r.share.claimed(part, limit);
     }
 
+    /// Takes a sweep's job as the real type does: refused only when every slot runs or
+    /// waits, and else started at once, or kept until its character's running job ends.
     pub fn requestSweep(r: *Reads, part: Part, character_id: u32, user_id: u64, now: u64, wall: i64) error{ Busy, CharacterIdInvalid, UserIdInvalid }!void {
         assert(now > 0 and wall > 0);
         assert(user_id == World.userOf(character_id - id_base));
+        if (r.used() == sweep_mod.claim_max) return error.Busy;
+        r.waiting[r.waiting_len] = .{ .character_id = character_id, .part = part, .ready = 0 };
+        r.waiting_len += 1;
+        r.startWaiting();
+        assert(r.used() <= sweep_mod.claim_max);
+    }
+
+    /// Slots running a read, and jobs waiting for one.
+    fn used(r: *const Reads) u32 {
+        var running: u32 = 0;
+        for (r.pending) |slot| running += @intFromBool(slot != null);
+        assert(r.waiting_len <= sweep_mod.claim_max);
+        return running + r.waiting_len;
+    }
+
+    fn holds(r: *const Reads, character_id: u32) bool {
+        assert(character_id >= id_base);
+        assert(character_id < id_base + characters_max);
         for (r.pending) |slot| {
-            if (slot) |held| if (held.character_id == character_id) return error.Busy;
+            if (slot) |held| if (held.character_id == character_id) return true;
         }
-        for (&r.pending) |*slot| {
-            if (slot.* != null) continue;
+        return false;
+    }
+
+    /// Starts each waiting job whose character has no running one, the oldest first.
+    fn startWaiting(r: *Reads) void {
+        const count = r.waiting_len;
+        assert(count <= sweep_mod.claim_max);
+        // Compacted in place: the write index never passes the read index.
+        r.waiting_len = 0;
+        for (0..count) |read_at| {
+            const next = r.waiting[read_at];
+            assert(r.waiting_len <= read_at);
+            var free: ?usize = null;
+            for (r.pending, 0..) |slot, at| {
+                if (slot == null and free == null) free = at;
+            }
+            if (free == null or r.holds(next.character_id)) {
+                r.waiting[r.waiting_len] = next;
+                r.waiting_len += 1;
+                continue;
+            }
             const ticks_max: u32 = if (r.world.calm) calm_read_ticks_max else read_ticks_max;
-            slot.* = .{ .character_id = character_id, .part = part, .ready = r.world.tick + 1 + r.world.draw(ticks_max) };
-            if (part == .online) r.world.counts.online_started += 1;
-            return;
+            r.pending[free.?] = .{ .character_id = next.character_id, .part = next.part, .ready = r.world.tick + 1 + r.world.draw(ticks_max) };
+            if (next.part == .online) r.world.counts.online_started += 1;
         }
-        return error.Busy;
+        assert(r.waiting_len <= count);
     }
 };
 
@@ -347,6 +387,9 @@ fn judgeOne(w: *World, c: *Character, index: u32) void {
         if (!c.stored[k].there) {
             held.states[k] = null;
             held.ends[k] = null;
+            // Back, its first judgment is a new start that tells nothing, as a new watch's.
+            c.running_judged[k] = false;
+            c.stopped_told[k] = 0;
             continue;
         }
         judgeColony(w, c, @intCast(k), now);
@@ -404,6 +447,8 @@ fn finishReads(wl: *Workload) void {
         c.read_at = w.wall();
         w.counts.reads_stored += 1;
     }
+    // A job that waited for its character's running one starts once that one ends.
+    wl.reads.startWaiting();
 }
 
 /// An extractor restarted, stopped, set to end soon or later, or removed; or a colony
@@ -479,18 +524,28 @@ fn restart(wl: *Workload) void {
     w.counts.restarts += 1;
 }
 
+/// Names a broken rule, so a failing seed says which.
+fn broke(comptime why: []const u8) Error {
+    comptime assert(why.len > 0);
+    std.debug.print("sim planet_alerts: {s}\n", .{why});
+    return error.InvariantBroken;
+}
+
 /// Every watched colony's state is its extractor's real one, as of now or of `lag_s` ago,
 /// and every stop seen running is told once.
-fn checkCalm(w: *World) Error!void {
-    const lag_s: i64 = 1_800;
-    assert(lag_s > wait_s);
+fn checkCalm(wl: *Workload) Error!void {
+    const w = &wl.world;
+    // A judgment sets the next at least an hour on, so a state can change just after one
+    // and be judged an hour later, then claimed, read and judged again within a wait.
+    const lag_s: i64 = hour_s + 2 * wait_s;
+    comptime assert(lag_s > hour_s + wait_s);
     for (w.characters) |c| {
         const held = c.watch orelse continue;
         for (0..colonies_max) |k| {
-            const state = held.states[k] orelse return error.InvariantBroken;
+            const state = held.states[k] orelse return broke("a watched colony has no state");
             const real = c.real[k];
-            if (state != real.state(w.wall()) and state != real.state(w.wall() - lag_s)) return error.InvariantBroken;
-            if (state == .stopped and c.running_judged[k] and c.stopped_told[k] != 1) return error.InvariantBroken;
+            if (state != real.state(w.wall()) and state != real.state(w.wall() - lag_s)) return broke("a colony's state is not its extractor's");
+            if (state == .stopped and c.running_judged[k] and c.stopped_told[k] != 1) return broke("a stop seen running was not told once");
         }
     }
     w.counts.calms_checked += 1;
@@ -529,7 +584,7 @@ fn runOnce(seed: u64, wl: *Workload) Error!Counts {
             wl.sweep.tick(w.now());
             try checkTick(wl);
         }
-        try checkCalm(w);
+        try checkCalm(wl);
     }
     return w.counts;
 }
@@ -548,10 +603,10 @@ fn checkTick(wl: *const Workload) Error!void {
     const w = &wl.world;
     if (w.broken) return error.InvariantBroken;
     const counts = wl.sweep.counts;
-    if (counts.started + counts.skipped != counts.claimed) return error.InvariantBroken;
+    if (counts.started + counts.skipped != counts.claimed) return broke("a claimed character neither started nor skipped");
     for (w.characters) |c| {
-        if (c.watch == null and c.alerts != 0) return error.InvariantBroken;
-        for (c.stopped_told) |told| if (told > 1) return error.InvariantBroken;
+        if (c.watch == null and c.alerts != 0) return broke("an alert for a character with no watch");
+        for (c.stopped_told) |told| if (told > 1) return broke("a stop told twice");
     }
 }
 
@@ -561,7 +616,7 @@ pub fn run(seed: u64) Error!Counts {
     };
     const counts = try runOnce(seed, &static.workload);
     const again = try runOnce(seed, &static.workload);
-    if (!std.meta.eql(counts, again)) return error.InvariantBroken;
+    if (!std.meta.eql(counts, again)) return broke("two runs of one seed differ");
     assert(counts.trace != fnv_offset);
     return counts;
 }

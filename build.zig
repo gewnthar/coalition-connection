@@ -11,13 +11,23 @@ const assert = std.debug.assert;
 //                             startup-trip harness
 //   zig build fuzz -Dseed=N   seeded fuzz run (fuzz/main.zig)
 //   zig build sim -Dseed=N    seeded deterministic simulation run (sim/main.zig)
+//   -Dseeds=K                 with fuzz or sim: K seeds one after another, from -Dseed on,
+//                             in one build of the runner
 
 const package = @import("build.zig.zon");
+
+/// The most seeds one fuzz or simulation run takes (-Dseeds): a weekly run takes 20.
+const seeds_max: u32 = 1000;
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .safe });
     const seed = b.option(u64, "seed", "Seed for the fuzz and simulation runs, and a further seed for the server differential test") orelse 0x5eed;
+    const seeds = b.option(u32, "seeds", "How many seeds the fuzz and simulation runs take, one after another from -Dseed") orelse 1;
+    if (seeds == 0 or seeds > seeds_max) {
+        std.debug.print("-Dseeds takes 1 to {d}, not {d}\n", .{ seeds_max, seeds });
+        std.process.exit(2);
+    }
 
     const root = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
@@ -40,19 +50,20 @@ pub fn build(b: *std.Build) void {
 
     const server = addServer(b, root, target, optimize, test_step);
     addRanges(b, root, target, optimize, test_step);
-    addRunners(b, root, target, optimize, seed);
+    addRunners(b, root, target, optimize, seed, seeds);
     addStartupTrip(b, target, test_step);
     addRules(b, test_step);
     addSpeedPlans(b, root, target, optimize, test_step);
     addEsiSpec(b, root, target, optimize, test_step);
     addSpeed(b, root, target, optimize, server, test_step);
+    addLiveCheck(b, target, optimize, test_step);
     // The unit tests, the server's tests and its two starts (one per I/O type), one run per
     // refused server command line, the range generator's tests and its three runs, one per
     // trip case and one per bad argument list, the rules check's tests and its run, and the
     // speed plans' tests and their check that the statement list is complete, the ESI spec
-    // check's tests, and the speed test's own tests.
+    // check's tests, the speed test's own tests, and the live check's.
     assert(test_step.dependencies.items.len ==
-        4 + server_refusals.len + 4 + trip.cases.len + trip.bad_arguments.len + 2 + 2 + 1 + 1);
+        4 + server_refusals.len + 4 + trip.cases.len + trip.bad_arguments.len + 2 + 2 + 1 + 1 + 1);
 }
 
 /// A command line the server must refuse, what it must log and the status it must exit with.
@@ -268,7 +279,10 @@ fn addRunners(
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     seed: u64,
+    seeds: u32,
 ) void {
+    assert(seeds >= 1);
+    assert(seeds <= seeds_max);
     const runners = [_]Runner{
         .{ .name = "fuzz", .path = "fuzz/main.zig", .description = "Run the seeded fuzzer" },
         .{ .name = "sim", .path = "sim/main.zig", .description = "Run a seeded simulation" },
@@ -278,6 +292,7 @@ fn addRunners(
     assert(root.root_source_file != null);
     const options = b.addOptions();
     options.addOption(u64, "seed", seed);
+    options.addOption(u32, "seeds", seeds);
     const options_module = options.createModule();
     for (runners) |runner| {
         const module = b.createModule(.{
@@ -369,6 +384,30 @@ fn addSpeed(
     run.has_side_effects = true;
     step.dependOn(&run.step);
     assert(test_step.dependencies.items.len == dependencies_before + 1);
+}
+
+/// The live check's program (tools/live_check.zig): the stand-in for EVE and Discord, and
+/// the check that drives the built server against it. `zig build live-check` puts it in
+/// zig-out/bin for tools/live_check.sh, which runs both; `zig build test` runs its tests.
+/// Never part of the default install.
+fn addLiveCheck(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    test_step: *std.Build.Step,
+) void {
+    const dependencies_before = test_step.dependencies.items.len;
+    const module = b.createModule(.{
+        .root_source_file = b.path("tools/live_check.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
+    const exe = b.addExecutable(.{ .name = "live-check", .root_module = module });
+    const step = b.step("live-check", "Build the live check's program into zig-out/bin (tools/live_check.sh runs it)");
+    step.dependOn(&b.addInstallArtifact(exe, .{}).step);
+    assert(test_step.dependencies.items.len == dependencies_before + 1);
+    assert(step.dependencies.items.len == 1);
 }
 
 /// The speed test's query plans (tools/speed_plans.zig). `zig build speed-sql -- <mode>`
