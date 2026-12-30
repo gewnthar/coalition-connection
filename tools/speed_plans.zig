@@ -280,8 +280,6 @@ pub const lists = Lists{
         .{ .name = "admin.group_reads.ListRequests", .table = "group_requests", .reason = everyone },
         .{ .name = "admin.group_reads.ListRequests", .table = "users", .reason = everyone },
         .{ .name = "admin.group_reads.ListRequests", .table = "characters", .reason = everyone },
-        .{ .name = "admin.user_reads.ListUsers", .table = "users", .reason = everyone },
-        .{ .name = "admin.user_reads.ListUsers", .table = "characters", .reason = everyone },
         .{ .name = "mail.queue.Expire", .table = "mail_queue", .reason = "holds only mail not yet sent, given up after a fixed number of hours, so it doesn't grow with people" },
         .{ .name = "tokens.store.KeysInUse", .table = "esi_tokens", .reason = key_check },
         .{ .name = "tokens.store.KeysInUse", .table = "mail_queue", .reason = key_check },
