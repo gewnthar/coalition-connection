@@ -74,6 +74,8 @@ pub const my_characters = @import("my_characters.zig");
 pub const inventory = @import("inventory.zig");
 /// What the planets page shows: the job that reads a person's colonies.
 pub const planets = @import("planets.zig");
+/// What the mercenary dens page shows: the job that reads a person's dens.
+pub const dens = @import("dens.zig");
 pub const notifications = @import("notifications.zig");
 /// The pilot's leave of absence: its stored form and the job that reads or saves it.
 pub const leave = @import("leave.zig");
@@ -589,6 +591,7 @@ test {
     _ = my_characters;
     _ = inventory;
     _ = planets;
+    _ = dens;
     _ = notifications;
     _ = choose;
     _ = label;
@@ -828,7 +831,7 @@ test "decodeScopes, decodeFeatures: a token's scopes and a user's features read 
     // Features must all be the table's.
     std.mem.writeInt(i64, &field, 0b10, .big);
     try testing.expectEqual(@as(u64, 0b10), try decodeFeatures(&field));
-    std.mem.writeInt(i64, &field, 0b1_0000_0000, .big);
+    std.mem.writeInt(i64, &field, 0b10_0000_0000, .big);
     try testing.expectError(error.FeaturesInvalid, decodeFeatures(&field));
     try testing.expectError(error.FeaturesInvalid, decodeFeatures(null));
     try testing.expectEqual(@as(u64, 0), try decodeScopes(&zero));

@@ -579,7 +579,7 @@ comptime {
 }
 
 fn writeLine(out: *[line_size_max]u8, alert: *const mail.Listed, zone: ?*const tz.Zone) []const u8 {
-    comptime assert(kinds.all.len == 6);
+    comptime assert(kinds.all.len == 7);
     assert(kinds.eventFits(alert.kind, @backingInt(alert.event)));
     var writer: std.Io.Writer = .fixed(out);
     var time: [32]u8 = undefined;

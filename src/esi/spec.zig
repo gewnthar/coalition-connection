@@ -16,6 +16,7 @@ const planets = @import("planets.zig");
 const contracts = @import("contracts.zig");
 const projects = @import("projects.zig");
 const industry_jobs = @import("industry_jobs.zig");
+const dens = @import("dens.zig");
 
 const Route = route.Route;
 
@@ -53,9 +54,15 @@ pub const entries = [_]Entry{
     .{ .route = .corporation_projects, .scope = projects_scope, .fields = &projects.listing_spec_fields },
     .{ .route = .corporation_project, .scope = projects_scope, .fields = &projects.detail_spec_fields },
     .{ .route = .industry_jobs, .scope = "esi-industry.read_character_jobs.v1", .fields = &industry_jobs.spec_fields },
+    .{ .route = .dens, .scope = dens_scope, .fields = &dens.list_spec_fields },
+    .{ .route = .den, .scope = dens_scope, .fields = &dens.detail_spec_fields },
+    .{ .route = .den_operations, .scope = operations_scope, .fields = &dens.operations_spec_fields },
+    .{ .route = .den_operation, .scope = operations_scope, .fields = &dens.operation_spec_fields },
 };
 
 const planets_scope = "esi-planets.manage_planets.v1";
+const dens_scope = "esi-structures.read_character.v1";
+const operations_scope = "esi-activities.read_character.v1";
 const projects_scope = "esi-corporations.read_projects.v1";
 
 /// Routes the app means to read next: their whole spec text is printed. A path ending in
@@ -91,12 +98,14 @@ pub fn pathOf(entry: *const Entry, buffer: *[128]u8) []const u8 {
         .none => "",
         .character => "{character_id}",
         .structure => "{structure_id}",
-        .colony => "{character_id}",
+        .colony, .den, .operation => "{character_id}",
         .corporation, .project => "{corporation_id}",
     };
     const planet: []const u8 = switch (info.subject) {
         .colony => "{planet_id}",
         .project => "{project_id}",
+        .den => "{mercenary_den_id}",
+        .operation => "{operation_id}",
         else => "",
     };
     const path = std.fmt.bufPrint(buffer, "{s}{s}{s}{s}", .{ info.before, id, info.after, planet }) catch unreachable;
@@ -127,6 +136,10 @@ test "spec: each route's path is the spec's, its IDs named" {
     try testing.expectEqualStrings("/corporations/{corporation_id}/projects", pathOf(&entries[@backingInt(Route.corporation_projects)], &buffer));
     try testing.expectEqualStrings("/corporations/{corporation_id}/projects/{project_id}", pathOf(&entries[@backingInt(Route.corporation_project)], &buffer));
     try testing.expectEqualStrings("/characters/{character_id}/industry/jobs", pathOf(&entries[@backingInt(Route.industry_jobs)], &buffer));
+    try testing.expectEqualStrings("/characters/{character_id}/structures/mercenary-dens", pathOf(&entries[@backingInt(Route.dens)], &buffer));
+    try testing.expectEqualStrings("/characters/{character_id}/structures/mercenary-dens/{mercenary_den_id}", pathOf(&entries[@backingInt(Route.den)], &buffer));
+    try testing.expectEqualStrings("/characters/{character_id}/mercenary-tactical-operations", pathOf(&entries[@backingInt(Route.den_operations)], &buffer));
+    try testing.expectEqualStrings("/characters/{character_id}/mercenary-tactical-operations/{operation_id}", pathOf(&entries[@backingInt(Route.den_operation)], &buffer));
     try testing.expectEqualStrings("post", methodOf(&entries[@backingInt(Route.names)]));
     try testing.expectEqualStrings("get", methodOf(&entries[@backingInt(Route.wallet)]));
 }

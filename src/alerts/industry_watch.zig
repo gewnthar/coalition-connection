@@ -58,7 +58,7 @@ pub const read_gap_max_s: u32 = constants.industry_read_gap_max_s;
 
 comptime {
     assert(kinds.all[kind - 1].part == .industry_jobs);
-    assert(kinds.all.len == kind);
+    assert(migration32_kinds.len == kind);
     assert(cache_s < gap_s and gap_s <= read_gap_max_s and read_gap_max_s < day_s);
     assert(constants.alerts_judge_wait_s < read_gap_max_s);
     assert(@backingInt(Event.jobs_done) == 15);
@@ -98,9 +98,13 @@ pub const schema_sql = std.fmt.comptimePrint(
     .events = @backingInt(Event.jobs_done),
     .jobs = industry_jobs.jobs_max,
     .kind = kind,
-    .sync = watch.syncSql(&kinds.all),
-    .person = watch.personSql(&kinds.all),
+    .sync = watch.syncSql(migration32_kinds),
+    .person = watch.personSql(migration32_kinds),
 });
+
+/// The kinds there were when migration 32 ran: its text never changes, and migration 33
+/// replaces its functions with ones that know every kind (src/alerts/dens_watch.zig).
+const migration32_kinds = kinds.all[0..6];
 
 /// Each due watch: whether its jobs were read since it was claimed (its due time less the
 /// wait, less ESI's cache), whether EVE refused them since the last grant, whether it has

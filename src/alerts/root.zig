@@ -18,6 +18,7 @@ pub const planets_watch = @import("planets_watch.zig");
 pub const contracts_watch = @import("contracts_watch.zig");
 pub const projects_watch = @import("projects_watch.zig");
 pub const industry_watch = @import("industry_watch.zig");
+pub const dens_watch = @import("dens_watch.zig");
 pub const mail = @import("mail.zig");
 pub const mail_sweep = @import("mail_sweep.zig");
 pub const hook = @import("hook.zig");
@@ -35,6 +36,7 @@ test {
     _ = contracts_watch;
     _ = projects_watch;
     _ = industry_watch;
+    _ = dens_watch;
     _ = mail;
     _ = mail_sweep;
     _ = hook;

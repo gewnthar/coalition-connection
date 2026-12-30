@@ -40,6 +40,8 @@ pub const Character = struct {
     queue_end: u64 = 0,
     /// When its one industry job ends; 0 for none.
     job_end: u64 = 0,
+    /// When the reinforcement of its one mercenary den ends; 0 when it isn't reinforced.
+    den_reinforced: u64 = 0,
     /// When its extractor stops.
     extractor_end: u64 = 0,
     /// When its colony last changed, as EVE's list says: the app reads a colony's layout
@@ -387,6 +389,78 @@ pub fn industryJobs(world: *World, request: *const Request, answer: *Answer) voi
         .job = job_id,
         .runs = job_runs,
         .start = isoDate(world.started - 3600, &start),
+    }) catch unreachable;
+}
+
+/// Each character's one mercenary den, on one planet, and the one operation it offers.
+pub const den_planet: u32 = 40009081;
+pub const den_dungeon: u32 = 85231;
+const den_id_base: u64 = 1_000_000_000_000;
+
+fn denId(c: *const Character) u64 {
+    assert(c.id > 0);
+    return den_id_base + c.id;
+}
+
+/// The operation's UUID: its last twelve digits are the character's ID.
+fn operationId(c: *const Character, out: *[36]u8) []const u8 {
+    assert(c.id > 0);
+    return std.fmt.bufPrint(out, "0f1e2d3c-4b5a-4978-8796-{d:0>12}", .{c.id}) catch unreachable;
+}
+
+/// GET /characters/{id}/structures/mercenary-dens, as the spec says: an object of the list.
+pub fn mercenaryDens(world: *World, request: *const Request, answer: *Answer) void {
+    const c = own(world, request, answer) orelse return;
+    assert(answer.status == 200);
+    answer.cache_s = 3600;
+    answer.group = "char-structure";
+    answer.body.print("{{\"mercenary_dens\":[{{\"id\":{d},\"planet_id\":{d}}}]}}", .{ denId(c), den_planet }) catch unreachable;
+}
+
+/// GET /characters/{id}/structures/mercenary-dens/{den}: its state, skyhook, infomorphs and
+/// evolution, and the end of its reinforcement while it has one.
+pub fn mercenaryDen(world: *World, request: *const Request, answer: *Answer) void {
+    const c = own(world, request, answer) orelse return;
+    answer.group = "char-structure";
+    if (pathId(request.path, 4) != denId(c)) {
+        world.unexpected(request, "a den the stand-in never listed");
+        answer.status = 404;
+        return answer.body.writeAll("{\"error\":\"Mercenary den not found\"}") catch unreachable;
+    }
+    answer.cache_s = 3600;
+    answer.body.print("{{\"id\":{d},\"type_id\":85230,\"state\":\"{s}\",\"skyhook\":{{\"id\":{d},\"corporation_id\":{d},\"planet_id\":{d}}}," ++
+        "\"infomorphs\":{{\"amount\":120}},\"evolution\":{{\"anarchy\":{{\"amount\":3,\"level\":\"Level1\"}},\"development\":{{\"amount\":50,\"level\":\"Level2\"}}}}", .{
+        denId(c), if (c.den_reinforced > 0) "Paused" else "Running", denId(c) + 1, c.corp, den_planet,
+    }) catch unreachable;
+    var end: [20]u8 = undefined;
+    if (c.den_reinforced > 0) answer.body.print(",\"reinforcement_timer\":{{\"end\":\"{s}\"}}", .{isoDate(c.den_reinforced, &end)}) catch unreachable;
+    answer.body.writeByte('}') catch unreachable;
+}
+
+/// GET /characters/{id}/mercenary-tactical-operations: the one operation its den offers.
+pub fn denOperations(world: *World, request: *const Request, answer: *Answer) void {
+    const c = own(world, request, answer) orelse return;
+    assert(answer.status == 200);
+    answer.cache_s = 300;
+    answer.group = "char-activity";
+    var id: [36]u8 = undefined;
+    answer.body.print("{{\"operations\":[{{\"id\":\"{s}\",\"mercenary_den_id\":{d}}}]}}", .{ operationId(c, &id), denId(c) }) catch unreachable;
+}
+
+/// GET /characters/{id}/mercenary-tactical-operations/{operation}: available, for two days.
+pub fn denOperation(world: *World, request: *const Request, answer: *Answer) void {
+    const c = own(world, request, answer) orelse return;
+    answer.group = "char-activity";
+    var id: [36]u8 = undefined;
+    if (!std.mem.endsWith(u8, request.path, operationId(c, &id))) {
+        world.unexpected(request, "an operation the stand-in never listed");
+        answer.status = 404;
+        return answer.body.writeAll("{\"error\":\"Operation not found\"}") catch unreachable;
+    }
+    answer.cache_s = 300;
+    var expires: [20]u8 = undefined;
+    answer.body.print("{{\"id\":\"{s}\",\"mercenary_den_id\":{d},\"dungeon_type_id\":{d},\"expires\":\"{s}\",\"state\":\"Available\"}}", .{
+        operationId(c, &id), denId(c), den_dungeon, isoDate(world.started + 2 * 86_400, &expires),
     }) catch unreachable;
 }
 
@@ -754,6 +828,8 @@ fn controlLine(world: *World, line: []const u8) !void {
         c.queue_end = value;
     } else if (std.mem.eql(u8, verb, "job")) {
         c.job_end = value;
+    } else if (std.mem.eql(u8, verb, "den")) {
+        c.den_reinforced = value;
     } else if (std.mem.eql(u8, verb, "extractor")) {
         c.extractor_end = value;
         c.colony_update = world.now();

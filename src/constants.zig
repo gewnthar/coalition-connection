@@ -217,6 +217,15 @@ pub const login_colonies_max: u32 = 2;
 /// src/live/login_colonies.zig checks it at compile time.
 pub const login_colonies_size_max: u32 = 352 * 1024;
 
+/// Mercenary dens page jobs the login routes hold at once (src/live/login_dens.zig): one
+/// per page being read from Postgres or written out. Reason: as the planets page's.
+pub const login_dens_max: u32 = 2;
+
+/// The login routes' copy of one mercenary dens page job: 256 characters, and 1,000 lines
+/// with every name at their longest. Reason: they come to under 352 KiB;
+/// src/live/login_dens.zig checks it at compile time.
+pub const login_dens_size_max: u32 = 352 * 1024;
+
 /// Build page jobs the login routes hold at once (src/live/login_build.zig): one per page
 /// being read from Postgres or written out. Reason: as Inventory's, a page holds one only for
 /// its few statements and the writing of its answer; one past them is answered 503.
@@ -896,6 +905,34 @@ pub const industry_alert_gap_s: u32 = 1_800;
 /// Reason: twice an hour finds new jobs, and the reads stay far inside ESI's 600 requests
 /// in 15 minutes.
 pub const industry_read_gap_max_s: u32 = 1_800;
+
+/// Mercenary dens kept for one character. Reason: EVE lets a character run a handful of
+/// dens, as many as its skills allow; sixteen leave room, and more is refused by name.
+pub const dens_max: u8 = 16;
+
+/// Mercenary tactical operations kept for one character. Reason: a den offers a few at a
+/// time; 32 leave room for several dens' worth, and more is refused by name.
+pub const den_operations_max: u8 = 32;
+
+/// Den details read in one round of a character's read, at most. Reason: the dens' list
+/// and each den's detail share 30 requests in 15 minutes; a round takes the list and ten
+/// details, so even a pilot's page and the sweep in one window stay inside, and the rest
+/// wait for the next round.
+pub const dens_details_max: u8 = 10;
+
+/// Seconds between two reads of a character's dens' list, and of one den's detail. Reason:
+/// ESI keeps both for an hour.
+pub const dens_list_gap_s: u32 = 3_600;
+
+/// Seconds between two reads of a character's operations, which is the dens' read's gap.
+/// Reason: four times an hour, inside ESI's 150 requests in 15 minutes for a round of the
+/// list and every operation's detail.
+pub const dens_read_gap_s: u32 = 900;
+
+/// Lines one mercenary dens page shows (src/live/dens_page.zig): a den's own, and one for
+/// each operation not yet ended. Reason: as the planets page's, far past what a pilot's
+/// characters run; more is cut with a note.
+pub const dens_lines_max: u32 = 1_000;
 
 /// Rows one inventory page shows (src/live/inventory_page.zig). Reason: 500 rows of names
 /// at their longest fit the page's buffer and the job's copy; the page links to the next.
@@ -1867,6 +1904,11 @@ pub const memory_table = [_]MemoryRow{
         .size = login_colonies_size_max,
     },
     .{
+        .name = "Login routes' copy of a mercenary dens page job, one per job held",
+        .count = login_dens_max,
+        .size = login_dens_size_max,
+    },
+    .{
         .name = "Login routes' copy of a Build page job, one per job held",
         .count = login_builds_max,
         .size = login_build_size_max,
@@ -2112,7 +2154,7 @@ comptime {
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
     assert(login_lists_max > 0 and login_choices_max > 0 and login_accounts_max > 0 and login_groups_max > 0);
     assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max + admin_views_max + login_groups_max +
-        login_contacts_max + login_mines_max + login_inventories_max + login_colonies_max + login_builds_max + login_notes_max + login_setups_max + 1 <= postgres_jobs_max);
+        login_contacts_max + login_mines_max + login_inventories_max + login_colonies_max + login_dens_max + login_builds_max + login_notes_max + login_setups_max + 1 <= postgres_jobs_max);
     assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
@@ -2369,6 +2411,7 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, login_mines_max) * login_mine_size_max +
         @as(u64, login_inventories_max) * login_inventory_size_max +
         @as(u64, login_colonies_max) * login_colonies_size_max +
+        @as(u64, login_dens_max) * login_dens_size_max +
         @as(u64, login_builds_max) * login_build_size_max +
         2 * @as(u64, industry_book_size_max) +
         industry_planner_size_max +
@@ -2386,6 +2429,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 42), rows);
+    try std.testing.expectEqual(@as(u32, 43), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

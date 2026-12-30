@@ -67,6 +67,11 @@ pub const Part = enum(u8) {
     /// from the cursor kept, then the details due (src/esi/projects_walk.zig). Read by the
     /// corporation project alerts' sweep alone.
     corp_projects,
+    /// Mercenary dens: the operations' list and each one's detail, the dens' list hourly
+    /// and the details due, at most `dens_details_max` a round, as one read
+    /// (src/esi/dens_walk.zig). Its route is the operations' list, whose esi_reads row
+    /// vouches for the whole read.
+    dens,
     /// Planets: the list of colonies and each colony's layout, as one read
     /// (src/esi/planets_walk.zig). Its route is the list's, whose esi_reads row vouches for
     /// the whole read.
@@ -90,6 +95,7 @@ pub const Part = enum(u8) {
             .planets => .planets,
             .inventory => .assets,
             .industry_jobs => .industry_jobs,
+            .dens => .den_operations,
         };
     }
 
@@ -103,6 +109,7 @@ pub const Part = enum(u8) {
             .contracts, .corp_contracts => 5,
             .corp_projects => 6,
             .industry_jobs => 7,
+            .dens => 8,
         };
         assert(result >= 1);
         assert((result == 1) == (@backingInt(part) < 5));
@@ -125,6 +132,7 @@ pub const Part = enum(u8) {
             .inventory => comptime scopes.bitOf("esi-assets.read_assets.v1").? | scopes.bitOf("esi-characters.read_blueprints.v1").? |
                 scopes.bitOf("esi-universe.read_structures.v1").?,
             .industry_jobs => comptime scopes.bitOf("esi-industry.read_character_jobs.v1").?,
+            .dens => comptime scopes.bitOf("esi-structures.read_character.v1").? | scopes.bitOf("esi-activities.read_character.v1").?,
         };
     }
 
@@ -140,6 +148,8 @@ pub const Part = enum(u8) {
             // The sweep's round less the judge's wait, so a list is always due when its watch
             // is, however late its last read started within the wait.
             .contracts, .corp_contracts, .corp_projects => constants.contracts_read_gap_s - constants.alerts_judge_wait_s,
+            // As those: the operations are read four times an hour.
+            .dens => constants.dens_read_gap_s - constants.alerts_judge_wait_s,
         };
         assert(result > 0);
         assert(result >= constants.character_read_fast_gap_s);

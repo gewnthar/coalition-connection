@@ -22,8 +22,10 @@
 //!   6. Industry jobs, ticked in step one: the first read only noted, and a job done is
 //!      told once, on the notifications page and in the Discord post alike, and My
 //!      characters says it is done;
-//!   7. a character leaves its corporation;
-//!   8. the ticks go one by one, and the tables that held what was read are empty.
+//!   7. Mercenary dens, ticked in step one: the first read only noted, and a den
+//!      reinforced is told once, with when its reinforcement ends;
+//!   8. a character leaves its corporation;
+//!   9. the ticks go one by one, and the tables that held what was read are empty.
 //! At the end the stand-in must have refused nothing it didn't mean to; tools/live_check.sh
 //! then checks the server is alive and stops with exit 0, its log holds only the warnings
 //! tools/live_check_warnings.txt lists, and Postgres logged no error.
@@ -57,8 +59,9 @@ const steps = [_]Step{
     .{ .name = "four: a corporation with more than 5 pages", .run = stepManyPages },
     .{ .name = "five: a corporation project half done, told once to each", .run = stepProjects },
     .{ .name = "six: an industry job done, told once", .run = stepIndustry },
-    .{ .name = "seven: a character leaves its corporation", .run = stepLeaves },
-    .{ .name = "eight: the ticks go one by one", .run = stepUnticks },
+    .{ .name = "seven: a mercenary den reinforced, told once", .run = stepDens },
+    .{ .name = "eight: a character leaves its corporation", .run = stepLeaves },
+    .{ .name = "nine: the ticks go one by one", .run = stepUnticks },
 };
 
 pub fn main(init: std.process.Init.Minimal) u8 {
@@ -308,7 +311,7 @@ const Check = struct {
 
     fn runAll(check: *Check) u8 {
         assert(check.started > 0);
-        assert(steps.len == 8);
+        assert(steps.len == 9);
         check.waitReady() catch |err| {
             std.debug.print("live-check: the server never served: {t}\n", .{err});
             return 1;
@@ -618,8 +621,8 @@ fn stepEverything(check: *Check) !void {
 
 fn tickEverything(check: *Check, person: *Person) !void {
     assert(person.session_len > 0);
-    _ = try check.page(person, "POST", "/characters/features", "feature=1&feature=2&feature=3&feature=4&feature=5&feature=6&feature=7");
-    _ = try check.page(person, "POST", "/notifications/kinds", "kind=1&kind=2&kind=3&kind=4&kind=5&kind=6&discord=1&discord=2&discord=3&discord=4&discord=5&discord=6");
+    _ = try check.page(person, "POST", "/characters/features", "feature=1&feature=2&feature=3&feature=4&feature=5&feature=6&feature=7&feature=8");
+    _ = try check.page(person, "POST", "/notifications/kinds", "kind=1&kind=2&kind=3&kind=4&kind=5&kind=6&kind=7&discord=1&discord=2&discord=3&discord=4&discord=5&discord=6&discord=7");
     var body: [256]u8 = undefined;
     var escaped: [256]u8 = undefined;
     const hook = try percent(person.webhook, &escaped);
@@ -1028,6 +1031,41 @@ fn jobDoneShown(check: *Check) !bool {
     return std.mem.find(u8, (try check.page(&check.one, "GET", "/my-characters", "")).body, "1 done") != null;
 }
 
+/// Mercenary dens were ticked in step one with everything else, and each character's den
+/// and its operation read there and only noted. Now pilot one's den is reinforced: its
+/// person is told once, with when the reinforcement ends, and the dens page shows it.
+fn stepDens(check: *Check) !void {
+    assert(check.one.session_len > 0);
+    try check.waitFor("the dens read and only noted", densNoted);
+    const until = nowSeconds() + 2 * 3600;
+    var commands: [64]u8 = undefined;
+    try check.control(try std.fmt.bufPrint(&commands, "den {d} {d}\n", .{ live.pilot_one, until }));
+    // A den's detail is read hourly: moved back, it is read at the next round.
+    _ = try check.sql("UPDATE character_dens SET detail_at = detail_at - interval '1 hour'");
+    var at: [16]u8 = undefined;
+    var line: [160]u8 = undefined;
+    const told = [_][]const u8{try std.fmt.bufPrint(&line, "Live Pilot One: Mercenary den reinforced until {s}: the den on planet {d}", .{ minute(until, &at), live.den_planet })};
+    try expectTold(check, &told, &.{}, .settle);
+    try check.waitFor("the dens page shows the reinforcement", denShown);
+}
+
+/// Every dens watch judged a whole read, each den's detail and operation is kept, and
+/// nothing was told.
+fn densNoted(check: *Check) !bool {
+    assert(check.started > 0);
+    const out = try check.sql("SELECT (SELECT count(*) FROM den_alert_marks) = (SELECT count(*) FROM alert_watches WHERE kind = 7) " ++
+        "AND (SELECT count(*) FROM alert_watches WHERE kind = 7) > 0 AND NOT EXISTS (SELECT 1 FROM character_dens WHERE detail_at IS NULL) " ++
+        "AND (SELECT count(*) FROM den_alert_operations) = (SELECT count(*) FROM alert_watches WHERE kind = 7) " ++
+        "AND NOT EXISTS (SELECT 1 FROM alerts WHERE kind = 7)");
+    return std.mem.startsWith(u8, out, "t");
+}
+
+fn denShown(check: *Check) !bool {
+    assert(check.one.session_len > 0);
+    const page = (try check.page(&check.one, "GET", "/dens", "")).body;
+    return std.mem.find(u8, page, "paused, 120 infomorphs") != null and std.mem.find(u8, page, "Operation available") != null;
+}
+
 const too_many_notice = "run to more pages at EVE than this site reads at once (5 for contracts";
 
 fn tooManyShown(check: *Check) !bool {
@@ -1064,14 +1102,15 @@ fn movedSeen(check: *Check) !bool {
 
 /// The tables that hold what was read of the characters, and the alerts' state.
 const read_tables = [_][]const u8{
-    "character_skills",     "character_queue",         "character_state",     "character_online",
-    "character_inventory",  "character_items",         "character_item_rows", "character_item_names",
-    "character_structures", "character_blueprints",    "character_planets",   "planet_colonies",
-    "planet_pins",          "planet_contents",         "contracts",           "contract_lists",
-    "contract_watch_lists", "contract_alert_states",   "planet_alert_states", "alert_watches",
-    "alerts",               "projects",                "project_lists",       "project_watch_lists",
-    "project_alert_states", "character_industry_jobs", "industry_alert_jobs", "industry_alert_marks",
-    "industry_alert_words",
+    "character_skills",     "character_queue",         "character_state",          "character_online",
+    "character_inventory",  "character_items",         "character_item_rows",      "character_item_names",
+    "character_structures", "character_blueprints",    "character_planets",        "planet_colonies",
+    "planet_pins",          "planet_contents",         "contracts",                "contract_lists",
+    "contract_watch_lists", "contract_alert_states",   "planet_alert_states",      "alert_watches",
+    "alerts",               "projects",                "project_lists",            "project_watch_lists",
+    "project_alert_states", "character_industry_jobs", "industry_alert_jobs",      "industry_alert_marks",
+    "industry_alert_words", "character_dens",          "character_den_operations", "character_den_reads",
+    "den_alert_dens",       "den_alert_operations",    "den_alert_marks",
 };
 
 fn stepUnticks(check: *Check) !void {

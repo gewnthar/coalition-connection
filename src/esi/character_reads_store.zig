@@ -36,6 +36,8 @@ const contracts_walk = @import("contracts_walk.zig");
 const projects_store = @import("projects_store.zig");
 const projects_walk = @import("projects_walk.zig");
 const industry_jobs_store = @import("industry_jobs_store.zig");
+const dens_store = @import("dens_store.zig");
+const dens_walk = @import("dens_walk.zig");
 
 const slots_max = reads.running_max;
 
@@ -77,6 +79,7 @@ const Exchange = struct {
     contract_texts: contracts_store.Texts = .{},
     project_texts: projects_store.Texts = .{},
     job_texts: industry_jobs_store.Texts = .{},
+    den_texts: dens_store.Texts = .{},
 };
 
 /// Generic over `Storage`: the driver, or a test's stand-in with its `stopping` and
@@ -189,6 +192,49 @@ fn startQuery(exchange: *Exchange, writer: *wire.Writer) Error!query.Query {
         .planets => |step| return startPlanets(exchange, step, writer),
         .contracts => |step| return startContracts(exchange, step, writer),
         .projects => |step| return startProjects(exchange, step, writer),
+        .dens => |step| return startDens(exchange, step, writer),
+    }
+}
+
+fn startDens(exchange: *Exchange, step: dens_walk.Job, writer: *wire.Writer) Error!query.Query {
+    assert(exchange.job.? == .dens);
+    assert(exchange.failure == null);
+    switch (step) {
+        .begin => |b| return query.startExtended(writer, dens_store.Begin, &dens_store.headParameters(b.who.character_id, b.who.user_id)),
+        .list => |l| return query.startExtended(writer, dens_store.StoreList, &dens_store.listParameters(l.who.character_id, l.who.user_id, l.rows, &exchange.den_texts)),
+        .due_dens => |d| return query.startExtended(writer, dens_store.DueDens, &dens_store.headParameters(d.who.character_id, d.who.user_id)),
+        .den => |d| return query.startExtended(writer, dens_store.StoreDen, &dens_store.denParameters(d.who.character_id, d.who.user_id, d.den_id, d.den)),
+        .operations => |o| return query.startExtended(writer, dens_store.StoreOperations, &dens_store.operationsParameters(o.who.character_id, o.who.user_id, o.rows, &exchange.den_texts)),
+        .due_operations => |d| return query.startExtended(writer, dens_store.DueOperations, &dens_store.headParameters(d.who.character_id, d.who.user_id)),
+        .operation => |o| return query.startExtended(writer, dens_store.StoreOperation, &dens_store.operationParameters(o.who.character_id, o.who.user_id, o.id, o.operation)),
+        .switch_read => |w| return query.startExtended(writer, dens_store.Switch, &dens_store.switchParameters(w.who.character_id, w.who.user_id, w.expires)),
+        .stop => |w| return query.startExtended(writer, dens_store.Stop, &dens_store.stopParameters(w.who.character_id, w.who.user_id, w.expires, w.failure)),
+        .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.who.character_id, r.who.user_id, .dens)),
+    }
+}
+
+/// One row of a dens read's statement: `Begin`'s and the due lists' are decoded into the
+/// walk; every other returns the character's ID, which is all a row says.
+fn takeDensRow(exchange: *Exchange, step: dens_walk.Job, row: *query.Row) Error!void {
+    assert(exchange.job.? == .dens);
+    assert(exchange.failure == null);
+    switch (step) {
+        .begin => |b| {
+            if (row.columns != 2) return error.RowInvalid;
+            const character = try row.field();
+            b.out.* = try dens_store.decodeBegin(character, try row.field());
+        },
+        .due_dens => |d| {
+            if (row.columns != 2) return error.RowInvalid;
+            const character = try row.field();
+            try dens_store.decodeDueDens(character, try row.field(), d.out);
+        },
+        .due_operations => |d| {
+            if (row.columns != 2) return error.RowInvalid;
+            const character = try row.field();
+            try dens_store.decodeDueOperations(character, try row.field(), d.out);
+        },
+        else => if (row.columns != 1) return error.RowInvalid,
     }
 }
 
@@ -320,6 +366,7 @@ fn takeRow(exchange: *Exchange, row: *query.Row) Error!void {
             else => if (row.columns != 1) return error.RowInvalid,
         },
         .projects => |step| try takeProjectsRow(exchange, step, row),
+        .dens => |step| try takeDensRow(exchange, step, row),
         .planets => |step| {
             assert(row.columns == 1);
             switch (step) {

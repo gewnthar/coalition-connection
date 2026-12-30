@@ -104,6 +104,17 @@ const migration24_kinds = kinds.all[0..1];
 /// The body of the function that makes person `uid`'s watches what they should be, for
 /// the kinds `list`.
 pub fn syncSql(comptime list: []const kinds.Kind) []const u8 {
+    return syncSqlHeld(list, "<> 0");
+}
+
+/// As `syncSql`, but a watch needs every scope of its kind: a kind may take more than
+/// one (Mercenary dens). Migrations from 33 on use it; the older ones' texts stay as they
+/// ran.
+pub fn syncSqlWhole(comptime list: []const kinds.Kind) []const u8 {
+    return syncSqlHeld(list, "= k.scope");
+}
+
+fn syncSqlHeld(comptime list: []const kinds.Kind, comptime held: []const u8) []const u8 {
     comptime assert(list.len > 0 and list.len <= kinds.all.len);
     comptime assert(list[0].id == kinds.skill_queues);
     return std.fmt.comptimePrint(
@@ -113,14 +124,14 @@ pub fn syncSql(comptime list: []const kinds.Kind) []const u8 {
         \\        JOIN alert_choices a ON a.user_id = c.user_id
         \\        JOIN {[values]s} ON k.kind = a.kind
         \\        JOIN user_features f ON f.user_id = c.user_id AND f.feature = k.feature
-        \\        WHERE c.user_id = uid AND t.scopes & k.scope <> 0
+        \\        WHERE c.user_id = uid AND t.scopes & k.scope {[held]s}
         \\    ), gone AS (
         \\        DELETE FROM alert_watches w USING characters c WHERE c.character_id = w.character_id AND c.user_id = uid
         \\            AND NOT EXISTS (SELECT 1 FROM wanted x WHERE x.character_id = w.character_id AND x.kind = w.kind)
         \\    )
         \\    INSERT INTO alert_watches (character_id, kind) SELECT character_id, kind FROM wanted
         \\        ON CONFLICT (character_id, kind) DO NOTHING;
-    , .{ .values = kindsValues(list) });
+    , .{ .values = kindsValues(list), .held = held });
 }
 
 /// The body of the trigger function on a tick or an untick: a feature some kind of `list`
