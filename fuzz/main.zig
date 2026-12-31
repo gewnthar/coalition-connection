@@ -174,6 +174,10 @@
 //!   my_rows        the My characters pages' rows from Postgres, read back exactly, and a
 //!                  changed byte refused by name or read inside every bound (see
 //!                  fuzz/my_rows.zig).
+//!   unsubscribe    the unsubscribe link's query: links written and changed, well-formed
+//!                  queries with one fault each, cut at every byte, and random bytes,
+//!                  checked against a model, with every refusal and every outcome of the
+//!                  link's check required to come up (see fuzz/unsubscribe.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -223,6 +227,7 @@ const sde_fuzz = @import("sde.zig");
 const industry_fuzz = @import("industry.zig");
 const planner_fuzz = @import("planner.zig");
 const my_rows_fuzz = @import("my_rows.zig");
+const unsubscribe_fuzz = @import("unsubscribe.zig");
 
 const capacity: u32 = 16;
 const Queue = cc.BoundedQueue(u32, capacity);
@@ -1327,6 +1332,7 @@ fn runSeed(seed: u64) FuzzError!void {
     try industry_fuzz.run(seed);
     try planner_fuzz.run(seed);
     try my_rows_fuzz.run(seed);
+    try unsubscribe_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };
