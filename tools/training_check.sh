@@ -94,6 +94,32 @@ test "$(count 90000002 '')" -eq 47
 test -z "$(run 2 'EXECUTE training_remove(:person, 90000002, 1001, 1);')"
 test "$(count 90000002 '')" -eq 47
 
+# Two adds at once for Bob: the first, 1020 at 5 (100 levels), holds its transaction open
+# while the second, 1012 at 5 (60 levels it shares), waits on the character's lock. Once
+# the first commits, the second counts its 100 levels: 160 is past the limit, so it adds
+# nothing and fails nothing.
+first() {
+    # shellcheck disable=SC2086
+    {
+        grep '^PREPARE training_' "$sql"
+        printf "SELECT id AS person FROM users ORDER BY id OFFSET 1 LIMIT 1 \\gset\nBEGIN;\nEXECUTE training_add(:person, 90000003, '1020', '5', NULL, 6);\nSELECT pg_sleep(2);\nCOMMIT;\n"
+    } | $psql -X -q -tA -v ON_ERROR_STOP=1 > "$work/first.txt"
+}
+first &
+sleep 1
+test -z "$(run 2 "EXECUTE training_add(:person, 90000003, '1012', '5', NULL, 6);")"
+wait
+grep -q '^Bob$' "$work/first.txt"
+test "$(count 90000003 '')" -eq 100
+# Levels trained since leave the plan with the next add, and stop counting at once.
+# shellcheck disable=SC2086
+$psql -X -q -v ON_ERROR_STOP=1 -c "INSERT INTO character_skills (character_id, skill_id, trained_level, active_level, skill_points)
+    SELECT 90000003, 1000 + n, 5, 5, 512000 FROM generate_series(1, 20) n" > /dev/null
+test "$(run 2 "EXECUTE training_add(:person, 90000003, '1030', '5', NULL, 6);")" = "Bob"
+test "$(count 90000003 '')" -eq 50
+# A goal the static data knows nothing of adds nothing: no row.
+test -z "$(run 2 "EXECUTE training_add(:person, 90000003, '9999', '1', NULL, 6);")"
+
 # Removing the character takes its plan.
 # shellcheck disable=SC2086
 $psql -X -q -v ON_ERROR_STOP=1 -c 'DELETE FROM characters WHERE character_id = 90000002' > /dev/null

@@ -234,12 +234,12 @@ pub fn startChoosing(self: anytype, index: u32, now: u64) void {
         if (choice.tag == null) break at;
     } else return self.finish(index, .unavailable);
     const choice = &self.choices[slot];
-    choice.job = switch (wait.route) {
+    // A plan's goal is set up in place: it is too large to copy.
+    if (wait.route == .plan_add) choice.job.initPlanAdd(wait.user, @intCast(wait.chosen), &wait.plan_ask) else choice.job = switch (wait.route) {
         .choose_main => .init(.make_main, wait.user, wait.chosen),
         .remove_character => .init(.remove, wait.user, wait.chosen),
         .label_character => .initLabel(wait.user, wait.chosen, &wait.label),
         .remove_access => .init(.remove_access, wait.user, wait.chosen),
-        .plan_add => .initPlanAdd(wait.user, @intCast(wait.chosen), &wait.plan_ask),
         .plan_remove => .initPlanRemove(wait.user, @intCast(wait.chosen), wait.plan_seed),
         .choose_features => .initFeatures(wait.user, wait.features),
         else => unreachable, // onUserLookup starts a choice only for these.

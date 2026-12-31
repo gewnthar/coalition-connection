@@ -28,6 +28,7 @@ const plan_done = html.markup("<p>Everything in the plan is trained.</p>\n");
 const plan_skills_unread = html.markup("<p>Skills aren't read yet, so levels already trained may still show.</p>\n");
 const plan_attributes_unread = html.markup("<p>Attributes aren't read yet: times show once they are.</p>\n");
 const plan_unknown = html.markup("<p>Some skills aren't in the static data yet: their times show once it loads.</p>\n");
+const plan_cap = html.markup(std.fmt.comptimePrint("<p>A plan holds at most {d} levels to train: an add past that changes nothing.</p>\n", .{training.levels_max}));
 const plan_table = html.markup("<table>\n<thead><tr><th>Skill</th><th>Level</th><th>Time</th><th>For</th><th></th></tr></thead>\n<tbody>\n");
 const plan_table_end = html.markup("</tbody>\n</table>\n");
 const line_start = html.markup("<tr><td>");
@@ -80,6 +81,7 @@ pub fn writePlan(writer: *Writer, job: *const mine_type.Job, known: Known) Error
     try writer.raw(totals_start);
     try writeTotals(writer, left, if (job.attributes != null and !unknown) total else null);
     try writer.raw(totals_end);
+    try writer.raw(plan_cap);
     try writeImport(writer, items, sorted, job);
 }
 
@@ -165,12 +167,12 @@ pub fn writeDuration(writer: *Writer, seconds: u64) Error!void {
 }
 
 pub fn durationText(out: *[72]u8, seconds: u64) []const u8 {
-    assert(out.len == 72);
     assert(seconds <= std.math.maxInt(u64) - 60);
     const minutes = (seconds + 59) / 60;
     const days = minutes / (24 * 60);
     const hours = (minutes / 60) % 24;
     const rest = minutes % 60;
+    assert((days * 24 + hours) * 60 + rest == minutes);
     if (days > 0) return fits.print(out, "{d}d {d}h {d}m", .{ days, hours, rest });
     if (hours > 0) return fits.print(out, "{d}h {d}m", .{ hours, rest });
     return fits.print(out, "{d}m", .{rest});
@@ -273,8 +275,8 @@ pub const goal_value_size_max: u32 = 2 + training.seeds_max * ("2147483647-5.".l
 /// `login_characters.planForm` reads back.
 pub fn goalValue(out: *[goal_value_size_max]u8, kind: training.Kind, seeds: *const Seeds) []const u8 {
     assert(seeds.count >= 1 and seeds.count <= training.seeds_max);
-    assert(@backingInt(kind) <= 9);
     var writer: std.Io.Writer = .fixed(out);
+    defer assert(writer.end >= 4 and out[1] == '_');
     // Each seed fits its share of the buffer, and the kind its two bytes.
     comptime assert(2 + training.seeds_max * std.fmt.count(".{d}-{d}", .{ std.math.maxInt(i32), 5 }) <= goal_value_size_max + 1);
     writer.print("{d}_", .{@backingInt(kind)}) catch unreachable;

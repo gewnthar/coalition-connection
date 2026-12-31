@@ -91,11 +91,14 @@ pub const Choose = struct {
         return .{ .action = action, .user = user, .character = character };
     }
 
-    /// A job that adds `ask`'s goal to the character's training plan.
-    pub fn initPlanAdd(user: UserId, character: u32, ask: *const training.Ask) Choose {
+    /// Sets `choose` up in place to add `ask`'s goal to the character's training plan:
+    /// the goal and its lists are too large to return by value.
+    pub fn initPlanAdd(choose: *Choose, user: UserId, character: u32, ask: *const training.Ask) void {
         assert(user > 0 and user <= std.math.maxInt(i64));
         assert(character > 0 and ask.len >= 1 and ask.len <= training.seeds_max);
-        return .{ .action = .plan_add, .user = user, .character = character, .plan = ask.* };
+        choose.* = .{ .action = .plan_add, .user = user, .character = character };
+        choose.plan = ask.*;
+        assert(choose.plan.len == ask.len);
     }
 
     /// A job that takes `seed`, and what needs it, out of the character's training plan.

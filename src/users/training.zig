@@ -62,9 +62,10 @@ pub const Kind = enum(u8) {
 
     pub fn words(kind: Kind) []const u8 {
         const at = @backingInt(kind);
-        assert(at >= 1 and at <= kind_words.len);
+        comptime assert(kind_words.len == kind_max);
         const result = kind_words[at - 1];
-        assert(result.len > 0);
+        assert(result.len > 0 and result.len <= 24);
+        assert(std.mem.findScalar(u8, result, '<') == null);
         return result;
     }
 };
@@ -120,8 +121,9 @@ pub fn digitsOf(text: []const u8, max: u32) Error!u32 {
     for (text) |byte| if (!std.ascii.isDigit(byte)) return error.ValueInvalid;
     const value = std.fmt.parseUnsigned(u64, text, 10) catch return error.ValueInvalid;
     if (value > max) return error.ValueInvalid;
-    assert(value <= std.math.maxInt(u32));
-    return @intCast(value);
+    const result: u32 = @intCast(value);
+    assert(std.fmt.count("{d}", .{result}) <= text.len);
+    return result;
 }
 
 /// Migration 36's table of planned levels. A character's rows go with it.
@@ -133,16 +135,27 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\    goal_type_id int4 CHECK (goal_type_id BETWEEN 1 AND {[id]d}),
     \\    goal_kind int2 NOT NULL CHECK (goal_kind BETWEEN 1 AND {[kind]d}),
     \\    PRIMARY KEY (character_id, skill_id, level)
-    \\)
+    \\);
+    \\CREATE FUNCTION training_plan_left(c int8) RETURNS int8 LANGUAGE sql VOLATILE AS $left$
+    \\    SELECT count(*) FROM training_plans p LEFT JOIN character_skills cs
+    \\        ON cs.character_id = p.character_id AND cs.skill_id = p.skill_id
+    \\    WHERE p.character_id = c AND p.level > coalesce(cs.trained_level, 0)
+    \\$left$
 , .{ .id = id_max, .kind = kind_max });
 
 /// Person $1's character $2: the goal's skills $3 and levels $4 (comma lists), its thing
 /// $5 (null for slots) and kind $6. Every level up to each, and every prerequisite's,
-/// through sde_skills, goes in unless trained or planned; nothing goes in when the plan
-/// would pass `levels_max`. A skill the static data doesn't know is left out. Each level is
-/// looked up in the plan through its key, never by reading every plan. Returns the
-/// character's name when the plan has room, else no row. The character's row is locked
-/// first, so two adds never both find room.
+/// through sde_skills, goes in unless trained or planned; nothing goes in when the plan's
+/// levels left to train would pass `levels_max`, and levels trained since leave it. Each
+/// level is looked up in the plan through its key, never by reading every plan. Returns
+/// the character's name when the plan had room and the static data knows one of the
+/// goal's skills, else no row.
+///
+/// Two adds at once: the character's row is locked first, and the levels left are counted
+/// by `training_plan_left`, a volatile function, which reads with a snapshot of its own
+/// taken once the lock is held, so the second add sees the first one's rows. Its own new
+/// levels were picked on the statement's older snapshot: a level the first add put in is
+/// skipped on conflict, and counted as new, so the check only ever errs on refusing.
 pub const AddPlan = query.Statement(std.fmt.comptimePrint(
     "WITH RECURSIVE own AS (SELECT character_id, name FROM characters WHERE user_id = $1 AND character_id = $2 FOR UPDATE), " ++
         "seed AS (SELECT s.id, s.level FROM unnest(string_to_array($3, ',')::int4[], string_to_array($4, ',')::int2[]) AS s(id, level)), " ++
@@ -154,11 +167,14 @@ pub const AddPlan = query.Statement(std.fmt.comptimePrint(
         "WHERE p.character_id = own.character_id AND p.skill_id = w.skill_id AND p.level = w.level LIMIT 1) x ON true " ++
         "WHERE x.planned IS NULL AND w.level > coalesce((SELECT cs.trained_level FROM character_skills cs " ++
         "WHERE cs.character_id = own.character_id AND cs.skill_id = w.skill_id), 0)), " ++
-        "room AS (SELECT (SELECT count(*) FROM training_plans p, own WHERE p.character_id = own.character_id) + " ++
-        "(SELECT count(*) FROM fresh) <= {d} AS fits), " ++
+        "room AS (SELECT training_plan_left(own.character_id) + (SELECT count(*) FROM fresh) <= {d} " ++
+        "AND EXISTS (SELECT 1 FROM seed JOIN sde_skills k ON k.id = seed.id) AS fits FROM own), " ++
+        "trained AS (DELETE FROM training_plans p USING own, character_skills cs WHERE p.character_id = own.character_id " ++
+        "AND cs.character_id = p.character_id AND cs.skill_id = p.skill_id AND p.level <= cs.trained_level RETURNING 1), " ++
         "added AS (INSERT INTO training_plans (character_id, skill_id, level, goal_type_id, goal_kind) " ++
-        "SELECT own.character_id, f.skill_id, f.level, $5, $6 FROM own, fresh f, room WHERE room.fits RETURNING 1) " ++
-        "SELECT own.name FROM own, room WHERE room.fits AND (SELECT count(*) FROM added) >= 0",
+        "SELECT own.character_id, f.skill_id, f.level, $5, $6 FROM own, fresh f, room WHERE room.fits " ++
+        "ON CONFLICT (character_id, skill_id, level) DO NOTHING RETURNING 1) " ++
+        "SELECT own.name FROM own, room WHERE room.fits AND (SELECT count(*) FROM added) + (SELECT count(*) FROM trained) >= 0",
     .{levels_max},
 ), &.{ .int8, .int8, .text, .text, .int4, .int2 }, &.{.text});
 
@@ -328,8 +344,8 @@ fn decodeRequires(item: *Item, field: ?[]const u8) Error!void {
 }
 
 fn decodeName(name: *Name, field: ?[]const u8) Error!void {
-    assert(name.bytes.len == name_size_max);
-    defer assert(name.len <= name_size_max);
+    assert(name.len <= name_size_max);
+    defer assert(name.len == 0 or std.unicode.utf8ValidateSlice(name.slice()));
     const bytes = field orelse {
         name.len = 0;
         return;
@@ -597,7 +613,7 @@ test "training: the add's lists and parameters, and the statements' shape" {
     var slots: Ask = .{ .kind = .slots };
     try parseSeeds("24625-4", &slots);
     try testing.expect(addParameters(4, 1, &slots, &lists)[4] == null);
-    try testing.expect(std.mem.find(u8, AddPlan.text, "(SELECT count(*) FROM fresh) <= 150 AS fits") != null);
+    try testing.expect(std.mem.find(u8, AddPlan.text, "training_plan_left(own.character_id) + (SELECT count(*) FROM fresh) <= 150 ") != null);
     try testing.expect(std.mem.find(u8, Plan.text, "LIMIT 151") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "goal_kind BETWEEN 1 AND 6") != null);
     const removed = removeParameters(4, 9, .{ .skill = 3380, .level = 2 });
