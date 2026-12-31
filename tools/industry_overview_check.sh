@@ -20,7 +20,7 @@ trap 'rm -rf "$work"' EXIT
 # shellcheck disable=SC2086 # $PSQL is a command line, split into its words.
 grep -v '^PREPARE ' "$sql" | $psql -X -q -v ON_ERROR_STOP=1 > /dev/null
 
-grep '^PREPARE \(industry_who\|industry_jobs\|planets_lines\) ' "$sql" > "$work/fill.sql"
+grep '^PREPARE \(industry_who\|industry_jobs\|planets_lines\|build_slots\) ' "$sql" > "$work/fill.sql"
 cat >> "$work/fill.sql" <<'SQL'
 SET client_min_messages = warning;
 WITH a AS (INSERT INTO users DEFAULT VALUES RETURNING id), b AS (INSERT INTO users DEFAULT VALUES RETURNING id)
@@ -59,6 +59,11 @@ SELECT 90000000 + n, 1, 40000000 + n * 10 + k, 1000000000 + (n * 10 + k) * 100 +
 FROM generate_series(1, 260) n, generate_series(1, 6) k, generate_series(0, 3) p;
 SQL
 
+# The industry jobs' route, as the Build page's slots statement names it: odd characters'
+# jobs were read.
+route=$(grep '^PREPARE build_slots ' "$sql" | sed 's/.*x\.route = \([0-9]*\) .*/\1/')
+printf 'INSERT INTO esi_reads (route, subject, page, expires_at, read_at) SELECT %s, 90000000 + n, 0, now(), now() FROM generate_series(1, 260, 2) n;\n' "$route" >> "$work/fill.sql"
+
 # shellcheck disable=SC2086 # $PSQL is a command line, split into its words.
 $psql -X -q -v ON_ERROR_STOP=1 < "$work/fill.sql" > /dev/null
 
@@ -66,17 +71,20 @@ $psql -X -q -v ON_ERROR_STOP=1 < "$work/fill.sql" > /dev/null
 run() {
     # shellcheck disable=SC2086
     {
-        grep '^PREPARE \(industry_who\|industry_jobs\|planets_lines\) ' "$sql"
+        grep '^PREPARE \(industry_who\|industry_jobs\|planets_lines\|build_slots\) ' "$sql"
         printf 'SELECT id AS person, extract(epoch FROM now())::int8 AS now FROM users ORDER BY id OFFSET %s - 1 LIMIT 1 \\gset\n%s\n' "$1" "$2"
     } | $psql -X -q -tA -F ' ' -v ON_ERROR_STOP=1
 }
 run 1 'EXECUTE industry_who(:person, :now);' > "$work/who.txt"
 run 1 'EXECUTE industry_jobs(:person, :now);' > "$work/jobs.txt"
 run 2 'EXECUTE industry_who(:person, :now);' > "$work/bob.txt"
+run 1 'EXECUTE build_slots(:person);' > "$work/slots.txt"
+run 2 'EXECUTE build_slots(:person);' > "$work/bob_slots.txt"
 run 1 '\timing on
 EXECUTE industry_who(:person, :now);
 EXECUTE industry_jobs(:person, :now);
-EXECUTE planets_lines(:person);' > "$work/timing.txt"
+EXECUTE planets_lines(:person);
+EXECUTE build_slots(:person);' > "$work/timing.txt"
 
 # Columns: id, name, label, scopes, timezone, two ticks, two esi_reads rows (3 each), the 7
 # levels, then held and done per class (manufacturing, science, reactions, unknown).
@@ -92,6 +100,11 @@ test "$counts" = "21 30 10 2 4 1 1 1"
 head -1 "$work/who.txt" | grep -q 'Label 1'
 tail -1 "$work/who.txt" | grep -q '^90000099 Pilot 99  8192'
 test "$(wc -l < "$work/jobs.txt")" -eq 1001
+# The Build page's slots: the same counts held by key, and jobs not read without a read.
+test "$(wc -l < "$work/slots.txt")" -eq 256
+test "$(wc -l < "$work/bob_slots.txt")" -eq 4
+grep -qx '90000004 21 30 10 f' "$work/slots.txt"
+grep -qx '90000005 21 30 10 t' "$work/slots.txt"
 # The soonest end first: the paused jobs, whose old ends passed longest ago, lead.
 head -1 "$work/jobs.txt" | grep -q '^900000[0-9]* 1 3 '
 if grep -q '^9000025[7-9]\|^90000260' "$work/jobs.txt"; then echo "FAILED: another person's jobs"; exit 1; fi

@@ -302,9 +302,10 @@ pub const Invented = struct { copies: u64, tries_hundredths: u64, cost: ?u64 };
 pub fn inventedFor(book: *const Book, activity: *const mine.Activity, runs: u32, ppm: u32) Invented {
     assert(activity.kind == .invented_from and activity.runs >= 1);
     assert(ppm >= 1 and ppm <= 1_000_000);
-    const copies = std.math.divCeil(u64, runs, activity.runs) catch unreachable;
-    // At most 1,000,000 runs a copy each, at a chance of at least one in a million.
-    const tries_hundredths = std.math.divCeil(u64, copies * 100_000_000, ppm) catch unreachable;
+    const copies = ceilDiv(runs, activity.runs);
+    // At most 2^32 copies, at a chance of at least one in a million: within 64 bits.
+    const tries: u128 = ceilDiv(@as(u128, copies) * 100_000_000, ppm);
+    const tries_hundredths: u64 = @intCast(tries);
     var per_try: u128 = 0;
     var priced = true;
     for (activity.materialSlice()) |material| {
@@ -312,10 +313,18 @@ pub fn inventedFor(book: *const Book, activity: *const mine.Activity, runs: u32,
         const cents = if (item) |known| known.average_cents else null;
         if (cents) |each| per_try += @as(u128, each) * material.quantity else priced = false;
     }
-    const total = std.math.divCeil(u128, per_try * copies * 1_000_000, ppm) catch unreachable;
+    const total = ceilDiv(per_try * copies * 1_000_000, ppm);
     const cost: ?u64 = if (priced and total <= std.math.maxInt(u64)) @intCast(total) else null;
     assert(tries_hundredths >= copies * 100);
     return .{ .copies = copies, .tries_hundredths = tries_hundredths, .cost = cost };
+}
+
+/// `a / b` rounded up; `b` is never 0.
+fn ceilDiv(a: anytype, b: anytype) @TypeOf(a) {
+    assert(b > 0);
+    const result = a / b + @intFromBool(a % b != 0);
+    assert(result * b >= a);
+    return result;
 }
 
 /// The invention's part of the page; returns the datacores' cost it adds, if known.
