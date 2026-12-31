@@ -1250,7 +1250,8 @@ fn unreachableOf(arena: Allocator, proof: []const u8) ![]const u8 {
     assert(proof.len < 128);
     return std.mem.concat(arena, u8, &.{
         "const std = @import(\"std\");\nconst assert = std.debug.assert;\npub fn f(b: *[4]u8, x: u8) []u8 {\n",
-        "    assert(x > 0);\n    assert(b.len > 0);\n", proof,
+        "    assert(x > 0);\n    assert(b.len > 0);\n",
+        proof,
         "    return std.fmt.bufPrint(b, \"{d}\", .{x}) catch unreachable;\n}\n",
     });
 }

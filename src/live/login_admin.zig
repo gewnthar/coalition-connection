@@ -471,9 +471,7 @@ pub fn adminPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     const buffer = self.characters_buffer;
     // Each page's fixed parts and every value at its longest fit its `page_size_max`, and
     // every page fits the shared buffer.
-    comptime assert(@max(admin.menu_size_max, leave_list.page_size_max, inactivity.page_size_max, checkin.page_size_max,
-        availability.page_size_max, group_pages.groups_page_size_max, group_pages.group_page_size_max,
-        group_pages.requests_page_size_max, user_pages.users_page_size_max, user_pages.user_page_size_max) <= login.pages_buffer_size);
+    comptime assert(@max(admin.menu_size_max, leave_list.page_size_max, inactivity.page_size_max, checkin.page_size_max, availability.page_size_max, group_pages.groups_page_size_max, group_pages.group_page_size_max, group_pages.requests_page_size_max, user_pages.users_page_size_max, user_pages.user_page_size_max) <= login.pages_buffer_size);
     assert(buffer.len == login.pages_buffer_size);
     const slot = wait.view orelse return admin.renderMenu(buffer, admin.pages, wait.permissions) catch unreachable;
     const written = switch (self.views[slot].job) {

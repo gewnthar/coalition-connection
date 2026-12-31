@@ -138,8 +138,7 @@ fn arrayLength(comptime T: type) u32 {
     return comptime blk: {
         const Array = switch (@typeInfo(T)) {
             .array => T,
-            .pointer => |pointer| if (pointer.size == .one) pointer.child else
-                @compileError("fits: a slice has no length bound: " ++ @typeName(T)),
+            .pointer => |pointer| if (pointer.size == .one) pointer.child else @compileError("fits: a slice has no length bound: " ++ @typeName(T)),
             else => @compileError("fits: not an array: " ++ @typeName(T)),
         };
         if (@typeInfo(Array) != .array) @compileError("fits: not an array: " ++ @typeName(T));

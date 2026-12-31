@@ -92,7 +92,6 @@ pub fn weekday(days: i64) u8 {
 
 const testing = std.testing;
 
-
 /// "YYYY-MM-DD" for `date`, whose year has at most four digits.
 pub fn writeDate(out: *[10]u8, date: Date) void {
     assert(date.year >= 0 and date.year <= 9999);
