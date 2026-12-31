@@ -325,7 +325,7 @@ pub fn formatMoment(out: *[moment_size]u8, time: i64) []const u8 {
     tz.civil.writeDate(out[4..14], date);
     out[14] = ' ';
     tz.civil.writeClock(out[15..20], minute);
-    assert(out[7] == '-' and out[17] == ':');
+    assert(out[8] == '-' and out[17] == ':');
     return out;
 }
 

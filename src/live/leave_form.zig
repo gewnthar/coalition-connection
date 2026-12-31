@@ -323,7 +323,7 @@ fn formatDay(out: *[day_size]u8, day: i64) []const u8 {
     @memcpy(out[0..3], names[tz.civil.weekday(day)]);
     out[3] = ' ';
     tz.civil.writeDate(out[4..14], date);
-    assert(out[7] == '-' and out[10] == '-');
+    assert(out[8] == '-' and out[11] == '-');
     return out;
 }
 

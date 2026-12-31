@@ -487,7 +487,7 @@ test "group forms: each form makes its change and goes back to its page" {
     try testing.expectEqualStrings("/admin/group?id=40", locationAfter(&create, 40).write(&buffer));
     const delete = try parseForm(.delete, "group=3&confirm=yes");
     try testing.expectEqualStrings("/admin/groups", locationAfter(&delete, 0).write(&buffer));
-    const longest: Location = .{ .group = std.math.maxInt(i64) };
+    const longest: Location = .{ .group = std.math.maxInt(u64) };
     try testing.expectEqual(@as(usize, Location.size_max), longest.write(&buffer).len);
 }
 
