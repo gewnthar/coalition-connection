@@ -391,3 +391,159 @@ fn writeProjects(writer: *html.Writer, job: *const Job, now: i64) html.render.Er
     try writer.raw(table_end);
     if (job.cut) try writer.raw(cut_note);
 }
+
+// ---- Tests -------------------------------------------------------------------------------
+
+const testing = std.testing;
+const now_s: i64 = 1_800_000_000;
+
+fn testWho(who: *Who, id: u32, name: []const u8, shown_at: ?i64) void {
+    who.* = std.mem.zeroes(Who);
+    who.id = id;
+    @memcpy(who.name[0..name.len], name);
+    who.name_len = @intCast(name.len);
+    who.scopes = contracts_store.character_scope | contracts_store.corporation_scope | projects_store.scope;
+    who.ticked = true;
+    who.shown_at = shown_at;
+}
+
+fn testName(name: *ct.EveName, text: []const u8) void {
+    @memcpy(name.bytes[0..text.len], text);
+    name.len = @intCast(text.len);
+}
+
+fn testRow(row: *Row, id: u32, title: []const u8, status_value: contracts.Status) void {
+    row.* = std.mem.zeroes(Row);
+    row.contract_id = id;
+    testName(&row.owner, "Ann");
+    row.type = .courier;
+    @memcpy(row.title[0..title.len], title);
+    row.title_len = @intCast(title.len);
+    row.issuer.id = 90;
+    testName(&row.issuer.name, "Issuer <b>");
+    row.acceptor.id = 91;
+    row.reward_cents = 150_000;
+    row.volume = 1_234_567;
+    row.status = status_value;
+    row.expires = now_s + 3_600;
+}
+
+const Static = struct {
+    var job: Job = undefined;
+    var buffer: [@import("../constants.zig").login_characters_page_size_max]u8 = undefined;
+};
+
+test "contracts page: the query names the character, type, state and both starts" {
+    var ask: Ask = undefined;
+    parseQuery("character=90000001&type=item_exchange&state=finished&start=100&corp_start=200", &ask);
+    try testing.expectEqual(@as(u32, 90000001), ask.character);
+    try testing.expectEqual(contracts.Type.item_exchange, ask.type.?);
+    try testing.expectEqual(ct.State.finished, ask.state);
+    try testing.expectEqual(@as(u32, 100), ask.start);
+    try testing.expectEqual(@as(u32, 200), ask.corp_start);
+    // Anything unknown or malformed is the default.
+    parseQuery("character=-1&type=&state=x&start=999999999999&corp_start=1e3&other=1", &ask);
+    try testing.expectEqual(@as(u32, 0), ask.character);
+    try testing.expect(ask.type == null);
+    try testing.expectEqual(ct.State.all, ask.state);
+    try testing.expectEqual(@as(u32, 0), ask.start);
+    try testing.expectEqual(@as(u32, 0), ask.corp_start);
+}
+
+test "contracts page: each reason is told in My characters' order, and a whole read shows its age" {
+    var who: Who = undefined;
+    testWho(&who, 1, "A", null);
+    who.ticked = false;
+    who.shown_at = now_s - 60;
+    // The tick comes first, even before a read shown.
+    try testing.expectEqual(Status.not_ticked, status(&who, .contracts, now_s));
+    who.ticked = true;
+    try testing.expectEqual(Status{ .age = 60 }, status(&who, .contracts, now_s));
+    who.shown_at = null;
+    who.stored.refused = true;
+    who.scopes = contracts_store.character_scope;
+    // A token without the projects scope needs a grant before a refusal counts.
+    try testing.expectEqual(Status.needs_grant, status(&who, .projects, now_s));
+    try testing.expectEqual(Status.refused, status(&who, .contracts, now_s));
+    who.stored.refused = false;
+    try testing.expectEqual(Status.not_read_yet, status(&who, .contracts, now_s));
+    who.scopes = null;
+    try testing.expectEqual(Status.needs_grant, status(&who, .contracts, now_s));
+}
+
+test "contracts page: rows escape players' text, and the parts page with the filter kept" {
+    const job = &Static.job;
+    job.init(7, &.{ .type = .courier, .start = 100 });
+    job.done = true;
+    testWho(&job.who[0], 90000001, "Ann", now_s - 120);
+    testWho(&job.who[1], 90000002, "Bo <i>", null);
+    job.who[1].ticked = false;
+    job.who_count = 2;
+    testRow(&job.own[0], 5, "Haul <script>alert(1)</script>", .outstanding);
+    testRow(&job.own[1], 6, "", .finished);
+    job.own_count = 2;
+    job.own_total = 250;
+    const page = render(&Static.buffer, job, now_s);
+    try testing.expect(std.mem.find(u8, page, "<script>") == null);
+    try testing.expect(std.mem.find(u8, page, "Haul &lt;script&gt;alert(1)&lt;/script&gt;") != null);
+    try testing.expect(std.mem.find(u8, page, "Bo &lt;i&gt;: not shown, not ticked.") != null);
+    try testing.expect(std.mem.find(u8, page, "<td>Issuer &lt;b&gt;</td><td>-</td><td>ID 91</td>") != null);
+    try testing.expect(std.mem.find(u8, page, "12,345.67 m³") != null);
+    try testing.expect(std.mem.find(u8, page, "<p>Rows 101 to 102 of 250.</p>") != null);
+    try testing.expect(std.mem.find(u8, page, "<input type=\"hidden\" name=\"type\" value=\"courier\">") != null);
+    // Earlier rows of the own part, and later ones; the corporations' part has none.
+    try testing.expect(std.mem.find(u8, page, "name=\"start\" value=\"0\"><input type=\"hidden\" name=\"corp_start\" value=\"0\"><button type=\"submit\">Earlier rows") != null);
+    try testing.expect(std.mem.find(u8, page, "name=\"start\" value=\"102\"><input type=\"hidden\" name=\"corp_start\" value=\"0\"><button type=\"submit\">Later rows") != null);
+    try testing.expect(std.mem.find(u8, page, "<h2>Corporation contracts</h2>\n<p>Shown through") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, page, "<p>None to show.</p>"));
+    try testing.expect(!html.layout.formsNest(page));
+    try testing.expect(std.mem.endsWith(u8, page, "</body>\n</html>\n"));
+}
+
+test "contracts page: both parts full of the longest names fit, and the projects page shows its meter" {
+    const job = &Static.job;
+    job.init(7, &.{});
+    job.done = true;
+    job.who_count = ct.who_max;
+    const w37: [37]u8 = @splat('W');
+    const owner_name: [200]u8 = @splat('o');
+    const issuer_name: [200]u8 = @splat('i');
+    const long_title: [ct.title_size_max]u8 = @splat('x');
+    const long: []const u8 = &long_title;
+    for (job.who[0..ct.who_max], 0..) |*who, index| testWho(who, @intCast(90_000_000 + index), &w37, null);
+    for ([_]*[ct.rows_max]Row{ &job.own, &job.corp }) |rows| {
+        for (rows) |*row| {
+            testRow(row, 7, long, .in_progress);
+            testName(&row.owner, &owner_name);
+            testName(&row.issuer.name, &issuer_name);
+        }
+    }
+    job.own_count = ct.rows_max;
+    job.corp_count = ct.rows_max;
+    job.own_total = ct.rows_max;
+    job.corp_total = ct.rows_max;
+    const page = render(&Static.buffer, job, now_s);
+    try testing.expectEqual(@as(usize, 2 * ct.rows_max), std.mem.count(u8, page, long));
+    try testing.expect(std.mem.endsWith(u8, page, "</body>\n</html>\n"));
+    job.init(7, &.{ .kind = .projects });
+    job.done = true;
+    testWho(&job.who[0], 90000001, "Ann", now_s);
+    job.who_count = 1;
+    const project = &job.projects[0];
+    project.* = std.mem.zeroes(ct.Project);
+    project.corporation.id = 98000001;
+    @memcpy(project.name[0..6], "Ore <>");
+    project.name_len = 6;
+    project.state = .active;
+    project.current = 2_500;
+    project.desired = 10_000;
+    project.reward_cents = 1_000_000_00;
+    project.remaining_cents = 750_000_00;
+    job.project_count = 1;
+    job.cut = true;
+    const projects_page = render(&Static.buffer, job, now_s);
+    try testing.expect(std.mem.find(u8, projects_page, "<td>ID 98000001</td><td>Ore &lt;&gt;</td><td><meter max=\"10000\" value=\"2500\"></meter> 2,500 of 10,000") != null);
+    try testing.expect(std.mem.find(u8, projects_page, "1,000,000.00 ISK</td><td>750,000.00 ISK</td><td>") != null);
+    try testing.expect(std.mem.find(u8, projects_page, "No end") != null);
+    try testing.expect(std.mem.find(u8, projects_page, "Some projects were left out") != null);
+}

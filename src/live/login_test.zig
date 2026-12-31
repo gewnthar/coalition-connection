@@ -1103,6 +1103,7 @@ test {
     _ = @import("industry_page.zig");
     _ = @import("login_industry_test.zig");
     _ = @import("login_dens_test.zig");
+    _ = @import("login_contracts_test.zig");
     _ = @import("inventory_page.zig");
     _ = @import("login_notifications.zig");
     _ = @import("login_notifications_test.zig");
