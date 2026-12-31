@@ -28,6 +28,7 @@ const scopes = @import("../sso/scopes.zig");
 const parts = @import("../esi/character_parts.zig");
 const form = @import("form.zig");
 const inv = @import("../users/inventory.zig");
+const inv_value = @import("../users/inventory_value.zig");
 const mine_page = @import("my_characters_page.zig");
 
 const Job = inv.Job;
@@ -169,8 +170,14 @@ const page_head = html.markup(
     \\<p><label>Search <input type="search" name="q" maxlength="100"
 );
 const search_end = html.markup("></label>\n<label>Show <select name=\"filter\">");
-const filter_options = [_][2][]const u8{ .{ "all", "Everything" }, .{ "blueprints", "All blueprints" }, .{ "originals", "Originals" }, .{ "copies", "Copies" } };
-const sort_options = [_][2][]const u8{ .{ "item", "Item" }, .{ "character", "Character" }, .{ "place", "Place" } };
+pub const filter_options = [_][2][]const u8{
+    .{ "all", "Everything" }, .{ "blueprints", "All blueprints" },                .{ "originals", "Originals" },
+    .{ "copies", "Copies" },  .{ "researching", "Originals with research left" },
+};
+const sort_options = [_][2][]const u8{ .{ "item", "Item" }, .{ "character", "Character" }, .{ "place", "Place" }, .{ "product", "What it makes" } };
+comptime {
+    assert(filter_options.len == std.enums.values(inv.Filter).len and sort_options.len == std.enums.values(inv.Sort).len);
+}
 const filter_end = html.markup("</select></label>\n<label>Character <select name=\"character\"><option value=\"0\">All</option>");
 const option_start = html.markup("<option");
 const option_selected = html.markup(" selected>");
@@ -186,7 +193,7 @@ const missing_start = html.markup("<p>");
 const missing_middle = html.markup(": not shown, ");
 const reading_start = html.markup("<p>Characters being read now: ");
 const reading_end = html.markup(". Look again in a minute.</p>\n");
-const table_start = html.markup("<table>\n<thead><tr><th>Item</th><th>Name</th><th>Group</th><th>Quantity</th><th>Character</th><th>Place</th><th>Blueprint</th></tr></thead>\n<tbody>\n");
+const table_start = html.markup("<table>\n<thead><tr><th>Item</th><th>Name</th><th>Group</th><th>Quantity</th><th>Value</th><th>Character</th><th>Place</th><th>Blueprint</th></tr></thead>\n<tbody>\n");
 const row_start = html.markup("<tr><td>");
 const cell = html.markup("</td><td>");
 const row_end = html.markup("</td></tr>\n");
@@ -197,6 +204,12 @@ const shown_to = html.markup(" to ");
 const shown_of = html.markup(" of ");
 const shown_end = html.markup(".</p>\n");
 const keep_start = html.markup("<form method=\"get\" action=\"/inventory\">\n<input type=\"hidden\" name=\"q\"");
+const keep_start_blueprints = html.markup("<form method=\"get\" action=\"/blueprints\">\n<input type=\"hidden\" name=\"q\"");
+/// Whose prices these are, said wherever a value is shown.
+pub const prices_note = "EVE's average prices, as CCP's ESI gives them for the whole game, not any one market";
+const worth_start = html.markup("<p>Worth of these rows: ");
+const by_start = html.markup("<table>\n<thead><tr><th>");
+const by_middle = html.markup("</th><th>Value</th><th>Left out</th></tr></thead>\n<tbody>\n");
 const keep_filter = html.markup(">\n<input type=\"hidden\" name=\"filter\"");
 const keep_character = html.markup(">\n<input type=\"hidden\" name=\"character\"");
 const keep_sort = html.markup(">\n<input type=\"hidden\" name=\"sort\"");
@@ -265,12 +278,13 @@ fn write(buffer: []u8, job: *const Job, ask: *const Ask, view: *const View) html
         try writer.raw(body_end);
         return writer.written();
     }
+    try writeTotals(&writer, job);
     const shown = try writeRows(&writer, buffer.len - tail_reserve, job);
     try writeFooter(&writer, job, ask, shown);
     return writer.written();
 }
 
-fn writeOption(writer: *html.Writer, value: []const u8, label: []const u8, selected: bool) html.render.Error!void {
+pub fn writeOption(writer: *html.Writer, value: []const u8, label: []const u8, selected: bool) html.render.Error!void {
     assert(writer.context == .text);
     assert(value.len > 0);
     try writer.raw(option_start);
@@ -299,7 +313,7 @@ fn writeForm(writer: *html.Writer, job: *const Job, ask: *const Ask) html.render
 }
 
 /// The oldest shown read's age, each character not shown and why, and how many are read.
-fn writeReads(writer: *html.Writer, job: *const Job, ask: *const Ask, view: *const View) html.render.Error!void {
+pub fn writeReads(writer: *html.Writer, job: *const Job, ask: *const Ask, view: *const View) html.render.Error!void {
     assert(job.who_count > 0);
     assert(writer.context == .text);
     var oldest: ?i64 = null;
@@ -343,11 +357,11 @@ fn writeReading(writer: *html.Writer, reading: u32, ask: *const Ask) html.render
 
 /// A GET form back to the page with `ask`'s search, filter, character and sort, from row
 /// `start`: a button, so the search goes back as the browser encodes any form.
-fn writeKeep(writer: *html.Writer, ask: *const Ask, start: u32, comptime button: html.Markup) html.render.Error!void {
+pub fn writeKeep(writer: *html.Writer, ask: *const Ask, start: u32, comptime button: html.Markup) html.render.Error!void {
     assert(start <= start_max + inv.rows_max);
     assert(writer.context == .text);
     var digits: [12]u8 = undefined;
-    try writer.raw(keep_start);
+    if (ask.page == .blueprints) try writer.raw(keep_start_blueprints) else try writer.raw(keep_start);
     try writer.attribute("value", ask.searchSlice());
     try writer.raw(keep_filter);
     try writer.attribute("value", @tagName(ask.filter));
@@ -358,6 +372,77 @@ fn writeKeep(writer: *html.Writer, ask: *const Ask, start: u32, comptime button:
     try writer.raw(keep_start_row);
     try writer.attribute("value", fits.print(&digits, "{d}", .{start}));
     try writer.raw(button);
+}
+
+/// A row's worth: none for a copy, which has no value, and none without a price.
+pub fn writeValue(writer: *html.Writer, row: *const Row) html.render.Error!void {
+    assert(writer.context == .text);
+    assert(row.quantity >= 1);
+    if (row.runs != null and row.runs.? >= 0) return writer.text("A copy: no value");
+    var text: [64]u8 = undefined;
+    const cents = row.worth() orelse return writer.text("No price");
+    try writer.text(mine_page.isk(&text, cents));
+}
+
+/// What a group left out of its worth: rows without a price, and copies.
+fn writeLeftOut(writer: *html.Writer, worth: *const inv_value.Worth) html.render.Error!void {
+    assert(writer.context == .text);
+    assert(worth.cents <= inv_value.worth_max);
+    var number: [40]u8 = undefined;
+    if (worth.unpriced == 0 and worth.copy_rows == 0) return writer.text("Nothing");
+    if (worth.unpriced > 0) {
+        try writer.text(mine_page.grouped(&number, worth.unpriced));
+        try writer.text(if (worth.unpriced == 1) " row without a price" else " rows without a price");
+    }
+    if (worth.unpriced > 0 and worth.copy_rows > 0) try writer.text("; ");
+    if (worth.copy_rows > 0) {
+        try writer.text(mine_page.grouped(&number, worth.copy_rows));
+        try writer.text(if (worth.copy_rows == 1) " copy" else " copies");
+    }
+}
+
+/// The matching rows' worth, then by character and by the places worth the most; nothing
+/// when the sums weren't read.
+fn writeTotals(writer: *html.Writer, job: *const Job) html.render.Error!void {
+    assert(writer.context == .text);
+    const totals = &job.totals;
+    assert(totals.character_count <= job.who_count and totals.place_count <= inv_value.places_max);
+    if (!totals.read) return;
+    var text: [64]u8 = undefined;
+    try writer.raw(worth_start);
+    try writer.text(mine_page.isk(&text, @intCast(totals.all.cents)));
+    try writer.text(", at ");
+    try writer.text(prices_note);
+    try writer.text(". Left out: ");
+    try writeLeftOut(writer, &totals.all);
+    try writer.raw(sentence_end);
+    if (totals.character_count > 0) {
+        try writer.raw(by_start);
+        try writer.text("Character");
+        try writer.raw(by_middle);
+        for (totals.characters[0..totals.character_count]) |*one| try writeBy(writer, whoName(job, one.id), &one.worth);
+        try writer.raw(table_end);
+    }
+    if (totals.place_count > 0) {
+        try writer.raw(by_start);
+        try writer.text("Place (those worth the most)");
+        try writer.raw(by_middle);
+        for (totals.places[0..totals.place_count]) |*one| try writeBy(writer, one.spotSlice(), &one.worth);
+        try writer.raw(table_end);
+    }
+}
+
+fn writeBy(writer: *html.Writer, label: []const u8, worth: *const inv_value.Worth) html.render.Error!void {
+    assert(writer.context == .text);
+    assert(worth.cents <= inv_value.worth_max);
+    var text: [64]u8 = undefined;
+    try writer.raw(row_start);
+    try writer.text(label);
+    try writer.raw(cell);
+    try writer.text(mine_page.isk(&text, @intCast(worth.cents)));
+    try writer.raw(cell);
+    try writeLeftOut(writer, worth);
+    try writer.raw(row_end);
 }
 
 /// The rows that fit before `limit`, each whole; returns how many were written.
@@ -411,6 +496,8 @@ fn writeRow(writer: *html.Writer, job: *const Job, row: *const Row) html.render.
         try writer.text(" stacks");
     }
     try writer.raw(cell);
+    try writeValue(writer, row);
+    try writer.raw(cell);
     try writer.text(whoName(job, row.character_id));
     try writer.raw(cell);
     try writePlace(writer, row);
@@ -419,7 +506,7 @@ fn writeRow(writer: *html.Writer, job: *const Job, row: *const Row) html.render.
     try writer.raw(row_end);
 }
 
-fn writeTypeName(writer: *html.Writer, name: *const inv.EveName, id: u32) html.render.Error!void {
+pub fn writeTypeName(writer: *html.Writer, name: *const inv.EveName, id: u32) html.render.Error!void {
     assert(id > 0);
     assert(writer.context == .text);
     if (name.len > 0) return writer.text(name.slice());
@@ -428,7 +515,7 @@ fn writeTypeName(writer: *html.Writer, name: *const inv.EveName, id: u32) html.r
 }
 
 /// The character's name, from the job's own list; a row's character is always in it.
-fn whoName(job: *const Job, id: u32) []const u8 {
+pub fn whoName(job: *const Job, id: u32) []const u8 {
     assert(id > 0);
     assert(job.who_count <= inv.who_max);
     for (job.who[0..job.who_count]) |*who| {
@@ -486,7 +573,7 @@ pub fn writeBlueprint(writer: *html.Writer, row: *const Row) html.render.Error!v
 }
 
 /// Which rows these are of how many, and the buttons that keep the search.
-fn writeFooter(writer: *html.Writer, job: *const Job, ask: *const Ask, shown: u32) html.render.Error!void {
+pub fn writeFooter(writer: *html.Writer, job: *const Job, ask: *const Ask, shown: u32) html.render.Error!void {
     assert(shown <= job.count);
     assert(writer.context == .text);
     var number: [40]u8 = undefined;
@@ -545,7 +632,7 @@ test "inventory page: a search past 100 bytes or 5 words, or not UTF-8, is refus
     try testing.expect(parseQuery("q=%G1", &ask));
 }
 
-fn fillBlank(row: *Row) void {
+pub fn fillBlank(row: *Row) void {
     assert(@intFromPtr(row) != 0);
     row.* = .{
         .type_id = 1,
@@ -566,11 +653,16 @@ fn fillBlank(row: *Row) void {
         .in_job = false,
         .quantity = 1,
         .stacks = 1,
+        .product_id = 0,
+        .product_name = .{},
+        .unit_cents = null,
     };
     assert(row.place.hasId());
 }
 
-fn testJob(job: *Job, ask: *const Ask, rows: u32) void {
+pub fn testJob(job: *Job, ask: *const Ask, rows: u32) void {
+    assert(rows <= inv.rows_max);
+    assert(ask.word_count <= words_max);
     job.init(7, ask, true);
     job.who_count = 2;
     for (job.who[0..2], [_][]const u8{ "Ann <Bee>", "Cid" }, 0..) |*who, name, index| {
@@ -618,6 +710,36 @@ test "inventory page: rows, reasons, the oldest read and the buttons that keep t
     try testing.expect(std.mem.find(u8, page, "name=\"start\" value=\"0\">\n<button type=\"submit\">Previous page") != null);
     try testing.expect(std.mem.find(u8, page, "http-equiv") == null);
     try testing.expect(std.mem.endsWith(u8, page, "</html>\n"));
+}
+
+test "inventory page: each row's value, copies and missing prices said, and the totals by character and place" {
+    var ask: Ask = .{};
+    var job: Job = undefined;
+    testJob(&job, &ask, 3);
+    job.rows[0].unit_cents = 1_250;
+    job.rows[0].quantity = 1_000_000;
+    job.rows[2].runs = 5;
+    job.totals = .{ .read = true, .all = .{ .cents = 1_250_000_000, .unpriced = 1, .copy_rows = 1 } };
+    job.totals.characters[0] = .{ .id = 90000001, .worth = .{ .cents = 1_250_000_000 } };
+    job.totals.character_count = 1;
+    job.totals.places[0] = .{ .spot = undefined, .spot_len = 4, .worth = .{ .cents = 5, .unpriced = 2 } };
+    @memcpy(job.totals.places[0].spot[0..4], "Jita");
+    job.totals.place_count = 1;
+    var held: [inv.who_max]bool = @splat(false);
+    var buffer: [64 * 1024]u8 = undefined;
+    const view: View = .{ .now = 1_800_000_000, .held = &held, .refused = false };
+    const page = render(&buffer, &job, &ask, &view);
+    try testing.expect(std.mem.find(u8, page, "<td>12,500,000.00 ISK</td>") != null);
+    try testing.expect(std.mem.find(u8, page, "<td>No price</td>") != null);
+    try testing.expect(std.mem.find(u8, page, "<td>A copy: no value</td>") != null);
+    try testing.expect(std.mem.find(u8, page, "Worth of these rows: 12,500,000.00 ISK, at EVE&#39;s average prices") != null);
+    try testing.expect(std.mem.find(u8, page, "Left out: 1 row without a price; 1 copy.") != null);
+    try testing.expect(std.mem.find(u8, page, "<tr><td>Ann &lt;Bee&gt;</td><td>12,500,000.00 ISK</td><td>Nothing</td></tr>") != null);
+    try testing.expect(std.mem.find(u8, page, "<tr><td>Jita</td><td>0.05 ISK</td><td>2 rows without a price</td></tr>") != null);
+    // Unread sums say nothing rather than a total of nothing.
+    job.totals.read = false;
+    const plain = render(&buffer, &job, &ask, &view);
+    try testing.expect(std.mem.find(u8, plain, "Worth of these rows") == null);
 }
 
 test "inventory page: a page that fills its buffer ends after a whole row, and next starts after it" {

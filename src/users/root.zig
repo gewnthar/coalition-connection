@@ -72,6 +72,8 @@ pub const account = @import("account.zig");
 pub const my_characters = @import("my_characters.zig");
 /// What the inventory page shows: the job that reads a page of a person's stored rows.
 pub const inventory = @import("inventory.zig");
+/// What the inventory's rows are worth, summed by character and by place.
+pub const inventory_value = @import("inventory_value.zig");
 /// What the planets page shows: the job that reads a person's colonies.
 pub const planets = @import("planets.zig");
 /// What the mercenary dens page shows: the job that reads a person's dens.
@@ -601,6 +603,7 @@ test {
     _ = list;
     _ = my_characters;
     _ = inventory;
+    _ = inventory_value;
     _ = planets;
     _ = dens;
     _ = contracts;

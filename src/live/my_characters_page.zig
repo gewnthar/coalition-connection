@@ -29,6 +29,7 @@ const html = @import("../html/root.zig");
 const tz = @import("../tz/root.zig");
 const scopes = @import("../sso/scopes.zig");
 const mine_type = @import("../users/my_characters.zig");
+const inventory_value = @import("../users/inventory_value.zig");
 const training_page = @import("training_page.zig");
 const parts = @import("../esi/character_parts.zig");
 
@@ -178,6 +179,10 @@ const totals_unallocated = html.markup(", and unallocated: ");
 const detail_sp_start = html.markup("<p>Skill points: ");
 const detail_sp_end = html.markup(".</p>\n");
 const totals_isk = html.markup(". Wallets: ");
+const totals_items = html.markup(". Items at average prices: ");
+const totals_both = html.markup(". Wallets and items: ");
+const items_start = html.markup("<br><small>Items: ");
+const items_end = html.markup("</small>");
 const page_end = html.markup(".</p>\n</body>\n</html>\n");
 const too_long = html.markup(
     \\<!doctype html>
@@ -395,6 +400,7 @@ fn writeList(buffer: []u8, job: *const Job, view: *const View, zone: ?*const tz.
     var sp_total: u128 = 0;
     var unallocated_total: u128 = 0;
     var isk_total: i128 = 0;
+    var items_total: ?u128 = null;
     for (ordered(job, view.sort, view.descending, &indexes)) |index| {
         const mine = &job.rows[index];
         if (previous == null or labelOrder(previous.?, mine) != .eq) {
@@ -411,8 +417,10 @@ fn writeList(buffer: []u8, job: *const Job, view: *const View, zone: ?*const tz.
             unallocated_total += @intCast(mine.unallocated_sp orelse 0);
         }
         if (status(mine, .wallet, job.ticked, false, view.now) == .age) isk_total += mine.wallet_cents orelse 0;
+        // Each is at most worth_max over all the person's rows, so the sum stays below it.
+        if (mine.inventory_cents) |cents| items_total = (items_total orelse 0) + cents;
     }
-    try writeTotals(&writer, job.count, .{ sp_total, unallocated_total }, isk_total);
+    try writeTotals(&writer, job.count, .{ sp_total, unallocated_total }, isk_total, items_total);
     return writer.written();
 }
 
@@ -428,7 +436,7 @@ fn writeHeadings(writer: *html.Writer, view: *const View) html.render.Error!void
 }
 
 /// The totals line: characters, skill points with the unallocated among them, and ISK.
-fn writeTotals(writer: *html.Writer, count: u32, sp: [2]u128, isk_total: i128) html.render.Error!void {
+fn writeTotals(writer: *html.Writer, count: u32, sp: [2]u128, isk_total: i128, items: ?u128) html.render.Error!void {
     assert(writer.context == .text);
     // Only a list with rows has totals.
     assert(count > 0);
@@ -444,6 +452,13 @@ fn writeTotals(writer: *html.Writer, count: u32, sp: [2]u128, isk_total: i128) h
     }
     try writer.raw(totals_isk);
     try writer.text(isk(&money, isk_total));
+    if (items) |cents| {
+        assert(cents <= inventory_value.worth_max);
+        try writer.raw(totals_items);
+        try writer.text(isk(&money, @intCast(cents)));
+        try writer.raw(totals_both);
+        try writer.text(isk(&money, isk_total + @as(i128, @intCast(cents))));
+    }
     try writer.raw(page_end);
 }
 
@@ -471,6 +486,23 @@ fn writePartCell(writer: *html.Writer, value: Status, comptime writeValue: anyty
     try writer.raw(cell_end);
 }
 
+/// The wallet's cell as any part's, and beside it what the items of the shown inventory
+/// read are worth, whatever became of the wallet.
+fn writeWalletCell(writer: *html.Writer, value: Status, mine: *const Mine) html.render.Error!void {
+    assert(writer.context == .text);
+    assert(mine.id > 0);
+    try writePartCell(writer, value, writeWallet, .{mine});
+    const cents = mine.inventory_cents orelse return;
+    var money: [64]u8 = undefined;
+    // Back over the cell's end, so the worth stands in the wallet's cell.
+    assert(std.mem.endsWith(u8, writer.written(), cell_end.trusted_bytes));
+    writer.len -= cell_end.trusted_bytes.len;
+    try writer.raw(items_start);
+    try writer.text(isk(&money, @intCast(cents)));
+    try writer.raw(items_end);
+    try writer.raw(cell_end);
+}
+
 fn writeRow(writer: *html.Writer, job: *const Job, mine: *const Mine, view: *const View, held: bool, zone: ?*const tz.Zone) html.render.Error!void {
     assert(writer.context == .text);
     assert(job.count > 0 and mine.id > 0);
@@ -491,7 +523,7 @@ fn writeRow(writer: *html.Writer, job: *const Job, mine: *const Mine, view: *con
     try writePartCell(writer, queue, writeEnds, .{ mine.queue_ends, mine.training_id != 0, zone });
     try writePartCell(writer, status(mine, .location, job.ticked, held, view.now), writePlace, .{mine});
     try writePartCell(writer, status(mine, .ship, job.ticked, held, view.now), writeShip, .{mine});
-    try writePartCell(writer, status(mine, .wallet, job.ticked, held, view.now), writeWallet, .{mine});
+    try writeWalletCell(writer, status(mine, .wallet, job.ticked, held, view.now), mine);
     try writePartCell(writer, industryStatus(mine, held, view.now), writeIndustry, .{ mine, zone });
     try writer.raw(row_end);
 }

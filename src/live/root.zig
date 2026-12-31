@@ -53,6 +53,8 @@ pub const group_list = @import("group_list.zig");
 pub const groups_page = @import("groups_page.zig");
 /// The inventory page: its query and its words.
 pub const inventory_page = @import("inventory_page.zig");
+/// The blueprint library: the inventory's rows, blueprints only, grouped by product.
+pub const blueprints_page = @import("blueprints_page.zig");
 /// The Build page: its address, what it works out, and its words.
 pub const build_address = @import("build_address.zig");
 pub const build_plan = @import("build_plan.zig");
@@ -95,6 +97,7 @@ test {
     _ = http_response;
     _ = login;
     _ = contact_page;
+    _ = blueprints_page;
     _ = build_address;
     _ = build_plan;
     _ = training_page;
