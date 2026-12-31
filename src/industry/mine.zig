@@ -12,7 +12,12 @@
 //!   security and its cost indexes. For the whole chain (roadmap core 85): `Owned`, the
 //!   person's best efficiency of each blueprint or formula the chain may use, and `Stock`,
 //!   how many of each item the chain may name they hold, again leaving out what is fitted;
-//!   `Stock` only when they ticked Inventory. Every statement filters on the session's
+//!   `Stock` only when they ticked Inventory. For who can do it (roadmap core 87):
+//!   `Activities`, the blueprint's copying, research and invention, and the blueprint whose
+//!   invention makes it, each with its skills (and, for invention, its datacores and
+//!   chance), read before `Skills`, whose list then holds their skills too; `Names`, each
+//!   of those skills' names; and `Slots`, each character's jobs holding a slot of each kind
+//!   and whether its jobs were read. Every statement filters on the session's
 //!   user, a parameter: another person's characters read as no rows at all.
 //!
 //!   Rows read back are untrusted: each value is checked against what the tables allow,
@@ -23,7 +28,8 @@
 //!   system's name.
 //!
 //! Limits (src/constants.zig):
-//!   characters_per_user_max, sde_activity_materials_max, sde_activity_skills_max.
+//!   characters_per_user_max, sde_activity_materials_max, sde_activity_skills_max,
+//!   build_skills_max.
 
 const std = @import("std");
 const fits = @import("../fits.zig");
@@ -33,12 +39,26 @@ const wire = @import("../pg/wire.zig");
 const query = @import("../pg/query.zig");
 const driver = @import("../pg/driver.zig");
 const features = @import("../users/features.zig");
+const constants = @import("../constants.zig");
+const overview = @import("../users/industry.zig");
+const parts = @import("../esi/character_parts.zig");
+const jobs_store = @import("../esi/industry_jobs_store.zig");
 const book_type = @import("book.zig");
 const planner = @import("planner.zig");
+const fill = @import("fill.zig");
+const slots = @import("slots.zig");
 
 pub const who_max = users.characters_per_user_max;
 pub const inputs_max = book_type.recipe_inputs_max;
 pub const skills_max = book_type.recipe_skills_max;
+/// Most different skills the job reads for each character.
+pub const skill_union_max = constants.build_skills_max;
+/// Most rows of `Activities`: four of the blueprint's own and the one it is invented from.
+pub const activities_max: u32 = 5;
+/// The skills the chain may fill an ask to: room is kept for every activity's skills, which
+/// the job adds once it has read them, so those are never cut.
+pub const chain_skills_max: u32 = skill_union_max - activities_max * skills_max;
+pub const skill_name_size_max = book_type.name_size_max;
 pub const system_name_size_max: u32 = 64;
 /// Most items, and most blueprints, one chain may name.
 pub const chain_max = planner.parts_max;
@@ -50,6 +70,8 @@ comptime {
     assert(who_max <= std.math.maxInt(u16));
     assert(system_name_size_max <= std.math.maxInt(u8));
     assert(chain_max >= inputs_max and chain_max <= std.math.maxInt(u16));
+    assert(skill_union_max >= skills_max * activities_max and skill_union_max <= std.math.maxInt(u16));
+    assert(skill_name_size_max <= std.math.maxInt(u8));
 }
 
 pub const Error = users.Error || query.Error || error{
@@ -144,7 +166,100 @@ pub const Stock = query.Statement(
     &.{ .int8, .int8 },
 );
 
-pub const Phase = enum(u8) { who, best, held, skills, system, owned, stock };
+const activity_kinds = "(VALUES ('copying', 0::int2), ('research_material', 1::int2), ('research_time', 2::int2), " ++
+    "('invention', 3::int2)) AS k (name, n)";
+
+/// Blueprint $1's copying, material and time research and invention (kinds 0 to 3), then the
+/// published blueprint of lowest ID whose invention makes $1 (kind 4): kind, source, the
+/// chance in parts per million and the runs a success gives (kind 4 only, else 0), and the
+/// materials and skills as "type:amount" lists.
+pub const Activities = query.Statement(
+    "SELECT k.n, b.id::int8, 0::int8, 0::int8, " ++ fill.list("b.activities->k.name->'materials'", "quantity") ++ ", " ++
+        fill.list("b.activities->k.name->'skills'", "level") ++ " FROM sde_blueprints b CROSS JOIN " ++ activity_kinds ++
+        " WHERE b.id = $1 AND b.activities ? k.name UNION ALL (SELECT 4::int2, b.id::int8, " ++
+        "round((p->>'probability')::numeric * 1000000)::int8, (p->>'quantity')::int8, " ++
+        fill.list("b.activities->'invention'->'materials'", "quantity") ++ ", " ++
+        fill.list("b.activities->'invention'->'skills'", "level") ++ " FROM sde_blueprints b " ++
+        "JOIN sde_types t ON t.id = b.id AND t.published " ++
+        "CROSS JOIN LATERAL jsonb_array_elements(b.activities->'invention'->'products') AS p " ++
+        "WHERE b.activities ? 'invention' AND (p->>'type_id')::int8 = $1 ORDER BY b.id LIMIT 1) ORDER BY 1",
+    &.{.int4},
+    &.{ .int2, .int8, .int8, .int8, .text, .text },
+);
+
+/// The name of each type in list $1, by type.
+pub const Names = query.Statement(
+    "SELECT t.id::int8, t.name FROM sde_types t WHERE t.id = ANY (string_to_array($1, ',')::int4[]) ORDER BY t.id",
+    &.{.text},
+    &.{ .int8, .text },
+);
+
+/// Person $1's characters' jobs holding a manufacturing, science and reaction slot, read
+/// through the jobs' key, and whether the person ticked industry jobs and the character's
+/// jobs were read.
+pub const Slots = query.Statement(
+    blk: {
+        @setEvalBranchQuota(20_000);
+        break :blk std.fmt.comptimePrint("SELECT c.character_id, coalesce(ij.m, 0), coalesce(ij.s, 0), coalesce(ij.r, 0), " ++
+            "EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = c.user_id AND f.feature = {[feature]d}) " ++
+            "AND EXISTS (SELECT 1 FROM esi_reads x WHERE x.route = {[route]d} AND x.subject = c.character_id " ++
+            "AND x.page = 0 AND x.read_at IS NOT NULL) FROM characters c LEFT JOIN LATERAL (SELECT " ++
+            "count(*) FILTER (WHERE {[m]s}) AS m, count(*) FILTER (WHERE {[s]s}) AS s, count(*) FILTER (WHERE {[r]s}) AS r " ++
+            "FROM character_industry_jobs j WHERE j.character_id = c.character_id AND j.status IN ({[holding]s})) ij ON true " ++
+            "WHERE c.user_id = $1", .{
+            .feature = jobs_store.feature_id,
+            .route = @backingInt(parts.Part.industry_jobs.routeOf()),
+            .m = overview.classWhere(.manufacturing),
+            .s = overview.classWhere(.science),
+            .r = overview.classWhere(.reactions),
+            .holding = overview.holding,
+        });
+    },
+    &.{.int8},
+    &.{ .int8, .int8, .int8, .int8, .bool },
+);
+
+pub const Phase = enum(u8) { who, best, held, activities, skills, names, slots, system, owned, stock };
+
+/// What an `Activities` row is: one of the blueprint's own, or the invention that makes it.
+pub const Kind = enum(u8) { copying, material, time, invention, invented_from };
+
+pub const Activity = struct {
+    kind: Kind,
+    source: u32,
+    /// The base chance of success in parts per million: kind `invented_from` only.
+    chance_ppm: u32,
+    /// The runs an invented copy has: kind `invented_from` only.
+    runs: u32,
+    materials: [inputs_max]book_type.Input,
+    materials_len: u8,
+    skills: [skills_max]book_type.Skill,
+    skills_len: u8,
+
+    pub fn materialSlice(activity: *const Activity) []const book_type.Input {
+        assert(activity.materials_len <= inputs_max);
+        assert(activity.source > 0);
+        return activity.materials[0..activity.materials_len];
+    }
+
+    pub fn skillSlice(activity: *const Activity) []const book_type.Skill {
+        assert(activity.skills_len <= skills_max);
+        assert(activity.source > 0);
+        return activity.skills[0..activity.skills_len];
+    }
+};
+
+pub const SkillName = struct {
+    bytes: [skill_name_size_max]u8,
+    len: u8,
+};
+
+/// A character's jobs holding a slot of each kind (manufacturing, science, reactions), and
+/// whether they were read.
+pub const SlotUse = struct {
+    held: [3]u16,
+    read: bool,
+};
 
 pub const Character = struct {
     id: u32,
@@ -190,8 +305,17 @@ pub const Ask = struct {
     blueprint: u32 = 0,
     materials: [inputs_max]u32 = undefined,
     material_count: u8 = 0,
-    skills: [skills_max]u32 = undefined,
-    skill_count: u8 = 0,
+    /// The skills to read, sorted, each once; the blueprint's other activities add theirs.
+    skills: [skill_union_max]u32 = undefined,
+    skill_count: u16 = 0,
+    /// More skills were wanted than fit, so some go unread.
+    skills_cut: bool = false,
+    /// Read the blueprint's other activities: copying, research, invention.
+    activities: bool = false,
+    /// Read the skills' names.
+    names: bool = false,
+    /// Read each character's jobs holding a slot.
+    slots: bool = false,
     system: [system_name_size_max]u8 = undefined,
     system_len: u8 = 0,
     /// The blueprints and formulas the chain may use, sorted; none for none.
@@ -200,6 +324,34 @@ pub const Ask = struct {
     /// The items the chain may name, sorted.
     chain_types: [chain_max]u32 = undefined,
     chain_type_count: u16 = 0,
+
+    /// Adds `skill` to the sorted list of skills to read, unless it is there or full.
+    pub fn addSkill(ask: *Ask, skill: u32) void {
+        assert(skill > 0 and skill <= id_max);
+        assert(ask.skill_count <= skill_union_max);
+        ask.skill_count = insertSorted(&ask.skills, ask.skill_count, skill, &ask.skills_cut);
+        assert(ask.skill_count >= 1);
+    }
+
+    /// Adds a skill a part of the chain names, keeping room for the skills of the
+    /// blueprint's other activities, which the job adds once it has read them.
+    pub fn addChainSkill(ask: *Ask, skill: u32) void {
+        assert(skill > 0 and skill <= id_max);
+        assert(ask.skill_count <= skill_union_max);
+        if (ask.skill_count >= chain_skills_max and std.sort.binarySearch(u32, ask.skillSlice(), skill, orderU32) == null) {
+            ask.skills_cut = true;
+            return;
+        }
+        const before = ask.skill_count;
+        ask.addSkill(skill);
+        assert(ask.skill_count <= @max(before, chain_skills_max));
+    }
+
+    pub fn skillSlice(ask: *const Ask) []const u32 {
+        assert(ask.skill_count <= skill_union_max);
+        assert(ask.skill_count == 0 or ask.skills[0] > 0);
+        return ask.skills[0..ask.skill_count];
+    }
 
     pub fn chainSources(ask: *const Ask) []const u32 {
         assert(ask.chain_source_count <= chain_max);
@@ -229,8 +381,18 @@ pub const Job = struct {
     best: ?Blueprint = null,
     /// How many of each of `ask.materials` are held, by index.
     held: [inputs_max]u64 = @splat(0),
-    /// Each character's level of each of `ask.skills`, by index; 0 when not trained.
-    levels: [who_max][skills_max]u8 = undefined,
+    /// The skills read: the ask's, then those of the blueprint's other activities.
+    skills: [skill_union_max]u32 = undefined,
+    skill_count: u16 = 0,
+    skills_cut: bool = false,
+    /// Each character's level of each of `skills`, by index; 0 when not trained.
+    levels: [who_max][skill_union_max]u8 = undefined,
+    /// Each of `skills`' name, by index; empty when the static data hasn't it.
+    names: [skill_union_max]SkillName = undefined,
+    activities: [activities_max]Activity = undefined,
+    activity_count: u8 = 0,
+    /// Each character's jobs holding a slot, by index in `who`.
+    slot_use: [who_max]SlotUse = undefined,
     system: ?SolarSystem = null,
     /// The person's best efficiency of each of `ask.chain_sources` they own, by source.
     owned: [chain_max]planner.Owned = undefined,
@@ -247,6 +409,9 @@ pub const Job = struct {
         assert(user > 0 and user <= std.math.maxInt(i64));
         assert(ask.material_count <= inputs_max and ask.skill_count <= skills_max);
         job.* = .{ .user = user, .ask = ask };
+        @memcpy(job.skills[0..ask.skill_count], ask.skillSlice());
+        job.skill_count = ask.skill_count;
+        job.skills_cut = ask.skills_cut;
         assert(job.phase == .who);
     }
 
@@ -283,6 +448,8 @@ pub const Job = struct {
                     job.failure = error.QueryRefused;
                     return .{ .done = outcome.status };
                 }
+                // The skills of the blueprint's other activities join the list to read.
+                if (job.phase == .activities) job.addActivitySkills();
                 const next = job.nextPhase() orelse {
                     job.done = true;
                     return .{ .done = outcome.status };
@@ -300,7 +467,10 @@ pub const Job = struct {
             .who => try job.takeWho(row),
             .best => try job.takeBest(row),
             .held => try job.takeHeld(row),
+            .activities => try job.takeActivity(row),
             .skills => try job.takeSkill(row),
+            .names => try job.takeName(row),
+            .slots => try job.takeSlots(row),
             .system => try job.takeSystem(row),
             .owned => try job.takeOwned(row),
             .stock => try job.takeStock(row),
@@ -314,13 +484,16 @@ pub const Job = struct {
         var phase = job.phase;
         var steps: u8 = 0;
         while (phase != .stock) : (steps += 1) {
-            assert(steps < 7);
+            assert(steps < std.enums.values(Phase).len);
             phase = @fromBackingInt(@intCast(@backingInt(phase) + 1));
             const wanted = switch (phase) {
                 .who => unreachable,
                 .best => job.ask.blueprint != 0 and job.who_count > 0,
                 .held => job.ask.material_count > 0 and job.who_count > 0,
-                .skills => job.ask.skill_count > 0 and job.who_count > 0,
+                .activities => job.ask.activities and job.ask.blueprint != 0,
+                .skills => job.skill_count > 0 and job.who_count > 0,
+                .names => job.ask.names and job.skill_count > 0,
+                .slots => job.ask.slots and job.who_count > 0,
                 .system => job.ask.system_len > 0,
                 .owned => job.ask.chain_source_count > 0 and job.who_count > 0,
                 .stock => job.ask.chain_type_count > 0 and job.who_count > 0 and job.inventory_ticked,
@@ -339,9 +512,18 @@ pub const Job = struct {
             .who => unreachable,
             .best => job.query = try query.startExtended(writer, Best, &.{ user, .{ .int4 = @intCast(job.ask.blueprint) } }),
             .held => job.query = try query.startExtended(writer, Held, &.{ user, .{ .text = job.listOf(job.ask.materials[0..job.ask.material_count]) } }),
+            .activities => job.query = try query.startExtended(writer, Activities, &.{.{ .int4 = @intCast(job.ask.blueprint) }}),
             .skills => {
                 for (job.levels[0..job.who_count]) |*levels| levels.* = @splat(0);
-                job.query = try query.startExtended(writer, Skills, &.{ user, .{ .text = job.listOf(job.ask.skills[0..job.ask.skill_count]) } });
+                job.query = try query.startExtended(writer, Skills, &.{ user, .{ .text = job.listOf(job.skillSlice()) } });
+            },
+            .names => {
+                for (job.names[0..job.skill_count]) |*name| name.len = 0;
+                job.query = try query.startExtended(writer, Names, &.{.{ .text = job.listOf(job.skillSlice()) }});
+            },
+            .slots => {
+                for (job.slot_use[0..job.who_count]) |*use| use.* = .{ .held = @splat(0), .read = false };
+                job.query = try query.startExtended(writer, Slots, &.{user});
             },
             .system => job.query = try query.startExtended(writer, System, &.{.{ .text = job.ask.system[0..job.ask.system_len] }}),
             .owned => job.query = try query.startExtended(writer, Owned, &.{ user, .{ .text = job.listOf(job.ask.chainSources()) } }),
@@ -350,7 +532,8 @@ pub const Job = struct {
     }
 
     fn listOf(job: *Job, ids: []const u32) []const u8 {
-        assert(ids.len <= chain_max);
+        assert(ids.len <= @max(chain_max, skill_union_max));
+        comptime assert(skill_union_max <= chain_max);
         var w: std.Io.Writer = .fixed(&job.list);
         comptime assert(chain_max * (1 + fits.decimalMax(u32)) <= job.list.len);
         for (ids, 0..) |id, at| {
@@ -415,14 +598,106 @@ pub const Job = struct {
         const level = try intOf(i16, try row.field());
         if (level < 0 or level > 5) return error.ValueInvalid;
         const who = job.characterAt(character) orelse return error.ValueInvalid;
-        var matched = false;
-        for (job.ask.skills[0..job.ask.skill_count], 0..) |wanted, index| {
-            if (wanted != skill) continue;
-            job.levels[who][index] = @intCast(level);
-            matched = true;
-        }
-        if (!matched) return error.ValueInvalid;
+        const index = std.sort.binarySearch(u32, job.skillSlice(), skill, orderU32) orelse return error.ValueInvalid;
+        job.levels[who][index] = @intCast(level);
         assert(row.taken == Skills.column_types.len);
+    }
+
+    pub fn takeActivity(job: *Job, row: *query.Row) Error!void {
+        assert(job.phase == .activities);
+        assert(job.ask.blueprint != 0);
+        if (job.activity_count == activities_max) return error.RowsTooMany;
+        const kind = try intOf(i16, try row.field());
+        if (kind < 0 or kind >= activities_max) return error.ValueInvalid;
+        // Rows come by kind, each once.
+        if (job.activity_count > 0 and kind <= @backingInt(job.activities[job.activity_count - 1].kind)) return error.ValueInvalid;
+        const activity = &job.activities[job.activity_count];
+        activity.kind = @fromBackingInt(@intCast(kind));
+        activity.source = try idOf(try row.field());
+        const chance = try intOf(i64, try row.field());
+        const runs = try intOf(i64, try row.field());
+        const invented = activity.kind == .invented_from;
+        if (invented and (chance < 1 or chance > 1_000_000 or runs < 1 or runs > id_max)) return error.ValueInvalid;
+        if (!invented and (chance != 0 or runs != 0 or activity.source != job.ask.blueprint)) return error.ValueInvalid;
+        activity.chance_ppm = @intCast(chance);
+        activity.runs = @intCast(runs);
+        activity.materials_len = try pairsInto(book_type.Input, &activity.materials, try row.field());
+        activity.skills_len = try pairsInto(book_type.Skill, &activity.skills, try row.field());
+        job.activity_count += 1;
+        assert(row.taken == Activities.column_types.len);
+    }
+
+    pub fn takeName(job: *Job, row: *query.Row) Error!void {
+        assert(job.phase == .names);
+        assert(job.skill_count > 0);
+        const skill = try idOf(try row.field());
+        const index = std.sort.binarySearch(u32, job.skillSlice(), skill, orderU32) orelse return error.ValueInvalid;
+        const name = (try row.field()) orelse return error.TextInvalid;
+        if (name.len == 0 or name.len > skill_name_size_max or !std.unicode.utf8ValidateSlice(name)) return error.TextInvalid;
+        if (job.names[index].len != 0) return error.ValueInvalid;
+        @memcpy(job.names[index].bytes[0..name.len], name);
+        job.names[index].len = @intCast(name.len);
+        assert(row.taken == Names.column_types.len);
+    }
+
+    pub fn takeSlots(job: *Job, row: *query.Row) Error!void {
+        assert(job.phase == .slots);
+        assert(job.who_count > 0);
+        const who = job.characterAt(try idOf(try row.field())) orelse return error.ValueInvalid;
+        const use = &job.slot_use[who];
+        for (&use.held) |*held| {
+            const count = try intOf(i64, try row.field());
+            // More jobs than slots is shown as it is; past what any count could be is not.
+            if (count < 0 or count > std.math.maxInt(u16)) return error.ValueInvalid;
+            held.* = @intCast(count);
+        }
+        use.read = try boolOf(try row.field());
+        assert(row.taken == Slots.column_types.len);
+    }
+
+    /// Adds each skill the blueprint's other activities name to the skills to read.
+    fn addActivitySkills(job: *Job) void {
+        assert(job.phase == .activities);
+        assert(job.activity_count <= activities_max);
+        for (job.activities[0..job.activity_count]) |*activity| {
+            for (activity.skillSlice()) |skill| {
+                job.skill_count = insertSorted(&job.skills, job.skill_count, skill.type_id, &job.skills_cut);
+            }
+        }
+        assert(job.skill_count <= skill_union_max);
+    }
+
+    pub fn skillSlice(job: *const Job) []const u32 {
+        assert(job.skill_count <= skill_union_max);
+        assert(job.skill_count >= job.ask.skill_count);
+        return job.skills[0..job.skill_count];
+    }
+
+    /// Character `who`'s level of `skill`, 0 when not trained; null when it wasn't read.
+    pub fn levelOf(job: *const Job, who: u32, skill: u32) ?u8 {
+        assert(who < job.who_count);
+        assert(skill > 0);
+        const index = std.sort.binarySearch(u32, job.skillSlice(), skill, orderU32) orelse return null;
+        return job.levels[who][index];
+    }
+
+    /// `skill`'s name, or an empty one when it wasn't read.
+    pub fn nameOf(job: *const Job, skill: u32) []const u8 {
+        assert(skill > 0);
+        assert(job.skill_count <= skill_union_max);
+        if (!job.ask.names) return "";
+        const index = std.sort.binarySearch(u32, job.skillSlice(), skill, orderU32) orelse return "";
+        return job.names[index].bytes[0..job.names[index].len];
+    }
+
+    /// The activity of `kind` the job read, if any.
+    pub fn activityOf(job: *const Job, kind: Kind) ?*const Activity {
+        assert(job.activity_count <= activities_max);
+        assert(job.ask.blueprint != 0 or job.activity_count == 0);
+        for (job.activities[0..job.activity_count]) |*activity| {
+            if (activity.kind == kind) return activity;
+        }
+        return null;
     }
 
     pub fn takeSystem(job: *Job, row: *query.Row) Error!void {
@@ -503,6 +778,45 @@ pub const Job = struct {
 
 fn orderU32(key: u32, item: u32) std.math.Order {
     return std.math.order(key, item);
+}
+
+/// Puts `id` in its place in the sorted `list` of `count`, unless it is there; when the list
+/// is full, sets `cut` instead. Returns the new count.
+fn insertSorted(list: *[skill_union_max]u32, count: u16, id: u32, cut: *bool) u16 {
+    assert(count <= skill_union_max);
+    assert(id > 0);
+    const at = std.sort.lowerBound(u32, list[0..count], id, orderU32);
+    if (at < count and list[at] == id) return count;
+    if (count == skill_union_max) {
+        cut.* = true;
+        return count;
+    }
+    var move: usize = count;
+    while (move > at) : (move -= 1) list[move] = list[move - 1];
+    list[at] = id;
+    assert(std.sort.isSorted(u32, list[0 .. count + 1], {}, std.sort.asc(u32)));
+    return count + 1;
+}
+
+/// A "type:amount" list of at most `out.len`, each amount fitting its field.
+fn pairsInto(comptime T: type, out: []T, field: ?[]const u8) Error!u8 {
+    const text = field orelse return error.TextInvalid;
+    assert(out.len <= std.math.maxInt(u8));
+    var pairs: book_type.Pairs = .{ .text = text };
+    var count: u8 = 0;
+    // Each pair takes at least four bytes ("1:1,"), so the text bounds the loop.
+    while (pairs.next() catch return error.ValueInvalid) |pair| : (count += 1) {
+        assert(count <= out.len);
+        if (count == out.len) return error.RowsTooMany;
+        out[count] = if (T == book_type.Skill) blk: {
+            if (pair.value < 1 or pair.value > slots.level_max) return error.ValueInvalid;
+            break :blk .{ .type_id = pair.id, .level = @intCast(pair.value) };
+        } else blk: {
+            if (pair.value < 1) return error.ValueInvalid;
+            break :blk .{ .type_id = pair.id, .quantity = pair.value };
+        };
+    }
+    return count;
 }
 
 fn intOf(comptime T: type, field: ?[]const u8) Error!T {

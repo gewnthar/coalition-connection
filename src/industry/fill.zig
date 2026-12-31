@@ -60,7 +60,7 @@ const recipes_cte =
     "WHERE (x->>'input')::bool), '[]'::jsonb " ++
     "FROM sde_schematics s CROSS JOIN LATERAL jsonb_array_elements(s.types) AS p WHERE NOT (p->>'input')::bool)";
 
-fn list(comptime column: []const u8, comptime field: []const u8) []const u8 {
+pub fn list(comptime column: []const u8, comptime field: []const u8) []const u8 {
     return "coalesce((SELECT string_agg((m->>'type_id') || ':' || (m->>'" ++ field ++ "'), ',' ORDER BY o) " ++
         "FROM jsonb_array_elements(" ++ column ++ ") WITH ORDINALITY AS e (m, o)), '')";
 }

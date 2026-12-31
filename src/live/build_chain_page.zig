@@ -21,6 +21,7 @@ const mine = @import("../industry/mine.zig");
 const planner_type = @import("../industry/planner.zig");
 const address = @import("build_address.zig");
 const page = @import("build_page.zig");
+const who_page = @import("build_who_page.zig");
 const planets_address = @import("planets_address.zig");
 
 const Book = book_type.Book;
@@ -72,6 +73,8 @@ pub fn write(writer: *Writer, book: *const Book, ask: *const Ask, job: *const mi
     }
     try writeSummary(writer, ask, job, planner, cut);
     try writeShopping(writer, book, ask, job, planner, &sums);
+    try writeMultibuy(writer, book, planner);
+    try writeChainWho(writer, book, job, planner);
     for (hauls[0..planner.steps], 1..) |*haul, step| try writeStep(writer, book, ask, planner, @intCast(step), haul);
     try writeHiddenSwitches(writer, ask, planner);
     try writer.raw(chain_end);
@@ -197,8 +200,7 @@ fn writeShopping(writer: *Writer, book: *const Book, ask: *const Ask, job: *cons
     try writer.raw(shopping_start);
     for (planner.partsInOrder()) |index| {
         const part = &planner.parts[index];
-        if (part.how == .made and part.bought == 0) continue;
-        if (part.how == .bought and part.need == 0) continue;
+        if (!shopped(&planner.parts[index])) continue;
         try writeShoppingRow(writer, book, ask, job, part);
     }
     try writer.raw(table_end);
@@ -216,6 +218,54 @@ fn writeShopping(writer: *Writer, book: *const Book, ask: *const Ask, job: *cons
     try writeHaul(writer, ask, sums.volume_all);
     try writer.text(if (sums.unsized) ". An item without a known size is left out." else ".");
     try writer.raw(p_end);
+}
+
+const multibuy_all = html.markup("<p><label>Everything, for EVE&#39;s Multibuy<br><textarea readonly rows=\"6\" cols=\"40\">");
+const multibuy_missing = html.markup("<p><label>What is missing, for EVE&#39;s Multibuy<br><textarea readonly rows=\"6\" cols=\"40\">");
+const multibuy_end = html.markup("</textarea></label></p>\n");
+
+/// Whether the shopping list has a row for `part`.
+fn shopped(part: *const Part) bool {
+    assert(part.type_id > 0);
+    assert(part.bought <= part.need or part.how == .made);
+    if (part.how == .made) return part.bought > 0;
+    return part.need > 0;
+}
+
+/// The shopping list twice as lines of a name, a tab and an amount, as EVE's Multibuy
+/// takes them: once for everything, once for what is missing. No script: select and copy.
+fn writeMultibuy(writer: *Writer, book: *const Book, planner: *const Planner) Error!void {
+    assert(planner.order_count == planner.count);
+    assert(writer.context == .text);
+    inline for ([2]bool{ false, true }) |missing_only| {
+        try writer.raw(if (missing_only) multibuy_missing else multibuy_all);
+        for (planner.partsInOrder()) |index| {
+            const part = &planner.parts[index];
+            if (!shopped(part)) continue;
+            const line = planner_type.lineOf(part);
+            const amount = if (missing_only) line.missing else line.needed;
+            if (amount == 0) continue;
+            try page.writeName(writer, book, part.type_id);
+            var buffer: [24]u8 = undefined;
+            try writer.text(fits.print(&buffer, "\t{d}\n", .{amount}));
+        }
+        try writer.raw(multibuy_end);
+    }
+}
+
+/// Who can make each part the chain makes.
+fn writeChainWho(writer: *Writer, book: *const Book, job: *const mine.Job, planner: *const Planner) Error!void {
+    assert(planner.order_count == planner.count);
+    assert(planner.count <= planner_type.parts_max);
+    var made: [planner_type.parts_max]u32 = undefined;
+    var count: u32 = 0;
+    for (planner.partsInOrder()) |index| {
+        const part = &planner.parts[index];
+        if (part.how != .made) continue;
+        made[count] = part.type_id;
+        count += 1;
+    }
+    try who_page.writeChainWho(writer, book, job, made[0..count]);
 }
 
 fn writeShoppingRow(writer: *Writer, book: *const Book, ask: *const Ask, job: *const mine.Job, part: *const Part) Error!void {

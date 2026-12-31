@@ -240,10 +240,17 @@ pub const login_industry_size_max: u32 = 640 * 1024;
 /// its few statements and the writing of its answer; one past them is answered 503.
 pub const login_builds_max: u32 = 4;
 
-/// The login routes' copy of one Build page job: 256 characters with their skill levels,
-/// the recipe, the address, and the whole chain's blueprints and holdings, 512 of each.
-/// Reason: they come to under 64 KiB; src/live/login_build.zig checks it at compile time.
-pub const login_build_size_max: u32 = 64 * 1024;
+/// The login routes' copy of one Build page job: 256 characters with their levels of up to
+/// `build_skills_max` skills and the skills' names, the recipe, the blueprint's other
+/// activities, the address, and the whole chain's blueprints and holdings, 512 of each.
+/// Reason: they come to under 128 KiB; src/live/login_build.zig checks it at compile time.
+pub const login_build_size_max: u32 = 128 * 1024;
+
+/// The most different skills one Build page reads for each character: those of the thing's
+/// recipe and its blueprint's other activities, of every recipe its chain may use, and the
+/// slot skills. Reason: the real static data of December 2026 names about 110 skills in all
+/// industry activities together; past this the page says which skills it couldn't check.
+pub const build_skills_max: u32 = 128;
 
 /// The login routes' copy of one inventory page job: 256 characters, and 500 rows with
 /// every name at its longest, and the page's question. Reason: they come to under 704 KiB;

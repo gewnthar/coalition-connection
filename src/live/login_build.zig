@@ -9,6 +9,13 @@
 //!   whole chain may name is listed from the book (src/industry/planner.zig), so the job
 //!   reads what the person holds and owns of each. The book comes through `BookHook`, from
 //!   the two copies beside the login (src/industry/shelf.zig), with the planner.
+//!
+//!   Who can do it (roadmap core 87): the job also reads the blueprint's other activities,
+//!   the skills' names and each character's jobs holding a slot, and its skills are those of
+//!   the recipe, the slot skills and every recipe the chain may use, as many as fit beside
+//!   room kept for the other activities' skills. A search that finds things runs a job too,
+//!   for the person's characters and the skills of what was found, so each result says how
+//!   many can make it.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -21,6 +28,7 @@ const mine = @import("../industry/mine.zig");
 const address = @import("build_address.zig");
 const plan = @import("build_plan.zig");
 const page = @import("build_page.zig");
+const by_hand = @import("../industry/by_hand.zig");
 const login = @import("login.zig");
 
 const Wait = login.Wait;
@@ -51,6 +59,8 @@ pub const BuildHeld = struct {
     chain_cut: bool = false,
     /// The book's stamp when the chain was listed: a fill since may name other items.
     book_stamp: u64 = 0,
+    /// The job is a search's: no recipe was copied.
+    search: bool = false,
 
     pub fn free(held: *const BuildHeld) bool {
         assert(held.ended == null or held.tag != null);
@@ -82,9 +92,11 @@ pub fn startReading(self: anytype, index: u32, now: u64) void {
     assert(wait.user != 0 and wait.route == .build);
     const book = bookOf(self);
     const recipe = if (book != null and wait.build_ask.product != 0) book.?.recipeOf(wait.build_ask.product) else null;
-    // The search page, or a thing nothing makes: written from the book and the address
+    var found: [book_type.found_max]u32 = undefined;
+    const found_count = if (book != null and recipe == null) searchOf(book.?, &wait.build_ask, &found) else 0;
+    // An empty search, or a thing nothing makes: written from the book and the address
     // alone, with no slot and no Postgres.
-    if (recipe == null) return self.finish(index, .build_page);
+    if (recipe == null and found_count == 0) return self.finish(index, .build_page);
     const storage = self.storage orelse return self.finish(index, .unavailable);
     if (storage.stopping) return self.finish(index, .unavailable);
     const slot = for (self.builds, 0..) |*held, at| {
@@ -92,13 +104,9 @@ pub fn startReading(self: anytype, index: u32, now: u64) void {
     } else return self.finish(index, .unavailable);
     const held = &self.builds[slot];
     held.ask = wait.build_ask;
-    held.snapshot.take(book.?, recipe.?);
-    held.snapshot.askOf(&held.ask, &held.mine_ask);
-    const reached = planner_type.reach(self.books.?.planner, book.?, recipe.?.product, &held.mine_ask.chain_types, &held.mine_ask.chain_sources);
-    held.mine_ask.chain_type_count = reached.types;
-    held.mine_ask.chain_source_count = reached.sources;
-    held.chain_cut = reached.cut;
-    held.book_stamp = book.?.stamp;
+    if (recipe) |known| {
+        askThing(self, held, book.?, known);
+    } else askFound(held, book.?, found[0..found_count]);
     // The person is the session's user, never a field of the request.
     held.job.init(wait.user, &held.mine_ask);
     held.ran = true;
@@ -113,6 +121,55 @@ pub fn startReading(self: anytype, index: u32, now: u64) void {
     wait.step = .reading_build;
     wait.tag = tag;
     assert((tag & index_mask) == index);
+}
+
+/// What a search finds, when it is one the page runs: nothing for no search.
+fn searchOf(book: *const book_type.Book, ask: *const address.Ask, out: *[book_type.found_max]u32) u8 {
+    assert(ask.product == 0 or book.recipeOf(ask.product) == null);
+    assert(ask.search_len <= book_type.search_size_max);
+    if (ask.product != 0 or ask.search_refused or ask.search_len < book_type.search_size_min) return 0;
+    const result = book.search(ask.searchSlice(), out);
+    assert(result.count <= book_type.found_max);
+    return result.count;
+}
+
+/// The job for a thing's page: its recipe, its chain and who can do each.
+fn askThing(self: anytype, held: *BuildHeld, book: *const book_type.Book, recipe: *const book_type.Recipe) void {
+    assert(recipe.product == held.ask.product);
+    assert(held.tag == null and !held.ran);
+    held.search = false;
+    held.snapshot.take(book, recipe);
+    held.snapshot.askOf(&held.ask, &held.mine_ask);
+    const ask = &held.mine_ask;
+    for (by_hand.slot_skills) |skill| ask.addSkill(skill.id);
+    ask.activities = true;
+    ask.names = true;
+    ask.slots = true;
+    const reached = planner_type.reach(self.books.?.planner, book, recipe.product, &ask.chain_types, &ask.chain_sources);
+    ask.chain_type_count = reached.types;
+    ask.chain_source_count = reached.sources;
+    held.chain_cut = reached.cut;
+    held.book_stamp = book.stamp;
+    for (ask.chainTypes()) |type_id| {
+        const part = book.recipeOf(type_id) orelse continue;
+        for (book.skillsOf(part)) |skill| ask.addChainSkill(skill.type_id);
+    }
+    assert(ask.skill_count <= mine.skill_union_max);
+}
+
+/// The job for a search: the person's characters and the skills of what was found.
+fn askFound(held: *BuildHeld, book: *const book_type.Book, found: []const u32) void {
+    assert(found.len > 0 and found.len <= book_type.found_max);
+    assert(held.tag == null and !held.ran);
+    held.search = true;
+    held.chain_cut = false;
+    held.book_stamp = book.stamp;
+    held.mine_ask = .{};
+    for (found) |product| {
+        const recipe = book.recipeOf(product).?;
+        for (book.skillsOf(recipe)) |skill| held.mine_ask.addSkill(skill.type_id);
+    }
+    assert(held.mine_ask.material_count == 0 and held.mine_ask.blueprint == 0);
 }
 
 fn bookOf(self: anytype) ?*const book_type.Book {
@@ -181,6 +238,10 @@ pub fn buildPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     };
     const held = &self.builds[slot];
     assert(held.owned and held.tag == null and held.ran);
+    if (held.search) {
+        const found: page.View = .{ .book = bookOf(self), .snapshot = null, .job = &held.job };
+        return page.render(self.characters_buffer, &held.ask, &found);
+    }
     const view: page.View = .{
         .book = bookOf(self),
         .snapshot = &held.snapshot,

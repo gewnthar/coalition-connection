@@ -314,17 +314,21 @@ pub const Book = struct {
         return item.nameSlice();
     }
 
-    /// Things whose name holds `needle` in any case, those starting with it first, each
-    /// part in the book's order; at most `found_max`. Returns how many, and whether more
-    /// matched than fit.
+    /// Things whose name, or whose blueprint's or formula's name, holds `needle` in any
+    /// case, those starting with it first, each part in the book's order; at most
+    /// `found_max`, each named by what is made. Returns how many, and whether more matched
+    /// than fit.
     pub fn search(book: *const Book, needle: []const u8, out: *[found_max]u32) Found {
         assert(needle.len >= search_size_min and needle.len <= search_size_max);
         assert(book.recipe_count <= recipes_max);
         var found: Found = .{};
         for ([2]bool{ true, false }) |starting| {
             for (book.recipes[0..book.recipe_count]) |*recipe| {
-                const name = book.nameOf(recipe.product);
-                const at = std.ascii.findIgnoreCase(name, needle) orelse continue;
+                const by_product = std.ascii.findIgnoreCase(book.nameOf(recipe.product), needle);
+                // A planet schematic's ID is no item's: only blueprints and formulas count.
+                const by_source = if (recipe.activity == .planet) null else std.ascii.findIgnoreCase(book.nameOf(recipe.source), needle);
+                if (by_product == null and by_source == null) continue;
+                const at = @min(by_product orelse std.math.maxInt(usize), by_source orelse std.math.maxInt(usize));
                 if ((at == 0) != starting) continue;
                 if (found.count == found_max) {
                     found.more = true;
@@ -374,13 +378,13 @@ fn lowerBound(comptime T: type, items: []const T, key: u32, comptime keyOf: fn (
 }
 
 /// "id:value" pairs, comma separated, each part decimal digits.
-const Pairs = struct {
+pub const Pairs = struct {
     text: []const u8,
     at: u32 = 0,
 
-    const Pair = struct { id: u32, value: u32 };
+    pub const Pair = struct { id: u32, value: u32 };
 
-    fn next(pairs: *Pairs) Error!?Pair {
+    pub fn next(pairs: *Pairs) Error!?Pair {
         assert(pairs.at <= pairs.text.len);
         if (pairs.at == pairs.text.len) return null;
         if (pairs.at > 0) {
@@ -514,6 +518,34 @@ test "book: items and groups look up by ID, and search finds names starting firs
     try testing.expectEqual(@as(u32, 100), out[1]);
     try testing.expect(!found.more);
     try testing.expectEqual(@as(u8, 0), book.search("zz", &out).count);
+}
+
+test "book: a search finds a blueprint or formula by its own name and opens what it makes" {
+    const book = try testing.allocator.create(Book);
+    defer testing.allocator.destroy(book);
+    book.* = .{};
+    _ = try book.addRecipe(&rifter_row);
+    // A planet schematic's ID may be any item's: its name is never searched.
+    _ = try book.addRecipe(&.{ .product = 2393, .source = 691, .activity = .planet, .per_run = 20, .time = 1800, .inputs = "", .skills = "" });
+    _ = try book.addRecipe(&reaction_row);
+    try book.addItem(&testItem(587, 25, "Rifter", null, null, null));
+    try book.addItem(&testItem(691, 105, "Rifter Blueprint", null, null, null));
+    try book.addItem(&testItem(2393, 1, "Bacteria", null, null, null));
+    try book.addItem(&testItem(16679, 2, "Fullerides", null, null, null));
+    try book.addItem(&testItem(46209, 3, "Fullerides Reaction Formula", null, null, null));
+    var out: [found_max]u32 = undefined;
+    var found = book.search("blueprint", &out);
+    try testing.expectEqual(@as(u8, 1), found.count);
+    try testing.expectEqual(@as(u32, 587), out[0]);
+    found = book.search("formula", &out);
+    try testing.expectEqual(@as(u8, 1), found.count);
+    try testing.expectEqual(@as(u32, 16679), out[0]);
+    // Found by both names, a thing is listed once; starting with the needle comes first.
+    found = book.search("ful", &out);
+    try testing.expectEqual(@as(u8, 1), found.count);
+    found = book.search("rifter", &out);
+    try testing.expectEqual(@as(u8, 1), found.count);
+    try testing.expectEqual(@as(u32, 587), out[0]);
 }
 
 test "book: a search stops at its limit and says more matched" {

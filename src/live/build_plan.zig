@@ -56,8 +56,7 @@ pub const Snapshot = struct {
         if (snapshot.recipe.activity == .manufacturing) out.blueprint = snapshot.recipe.source;
         for (snapshot.inputSlice(), 0..) |input, at| out.materials[at] = input.type_id;
         out.material_count = snapshot.recipe.inputs_len;
-        for (snapshot.skillSlice(), 0..) |skill, at| out.skills[at] = skill.type_id;
-        out.skill_count = snapshot.recipe.skills_len;
+        for (snapshot.skillSlice()) |skill| out.addSkill(skill.type_id);
         @memcpy(out.system[0..ask.system_len], ask.systemSlice());
         out.system_len = ask.system_len;
     }
@@ -183,10 +182,21 @@ fn feeOf(snapshot: *const Snapshot, ask: *const address.Ask, job: *const mine.Jo
 pub fn canBuild(snapshot: *const Snapshot, job: *const mine.Job, who: u32) bool {
     assert(who < job.who_count);
     assert(snapshot.recipe.skills_len <= skills_max);
-    for (snapshot.skillSlice(), 0..) |skill, at| {
-        if (job.levels[who][at] < skill.level) return false;
+    return missingCount(snapshot.skillSlice(), job, who) == 0;
+}
+
+/// How many of `skills` character `who` lacks at the level named; a skill not read counts
+/// as lacking.
+pub fn missingCount(skills: []const book_type.Skill, job: *const mine.Job, who: u32) u32 {
+    assert(who < job.who_count);
+    assert(skills.len <= skills_max);
+    var count: u32 = 0;
+    for (skills) |skill| {
+        const held = job.levelOf(who, skill.type_id) orelse 0;
+        if (held < skill.level) count += 1;
     }
-    return true;
+    assert(count <= skills.len);
+    return count;
 }
 
 // ---- Tests -------------------------------------------------------------------------------
