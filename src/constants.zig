@@ -228,6 +228,16 @@ pub const login_dens_max: u32 = 2;
 /// src/live/login_dens.zig checks it at compile time.
 pub const login_dens_size_max: u32 = 352 * 1024;
 
+/// Contracts and projects page jobs the login routes hold at once
+/// (src/live/login_contracts.zig): one per page being read from Postgres or written out.
+/// Reason: as the planets page's.
+pub const login_contracts_max: u32 = 2;
+
+/// The login routes' copy of one contracts or projects page job: 256 characters, two pages
+/// of contracts and the projects, with every name at its longest. Reason: they come to
+/// under 448 KiB; src/live/login_contracts.zig checks it at compile time.
+pub const login_contracts_size_max: u32 = 448 * 1024;
+
 /// Industry overview jobs the login routes hold at once (src/live/login_industry.zig): one
 /// per page being read from Postgres or written out. Reason: as the planets page's.
 pub const login_industry_max: u32 = 2;
@@ -977,6 +987,14 @@ pub const dens_lines_max: u32 = 1_000;
 /// Rows one inventory page shows (src/live/inventory_page.zig). Reason: 500 rows of names
 /// at their longest fit the page's buffer and the job's copy; the page links to the next.
 pub const inventory_list_rows_max: u32 = 500;
+
+/// Contracts one page of /contracts shows in each of its parts, the pilot's own and their
+/// corporations'. Reason: a page a browser shows at once; the rest is a page further on.
+pub const contracts_list_rows_max: u32 = 100;
+
+/// Corporation projects /projects shows. Reason: a corporation keeps a few dozen at once,
+/// and ended ones go after `projects_kept_days`; past it the page says some were left out.
+pub const projects_list_rows_max: u32 = 200;
 
 /// Bytes of UTF-8 one inventory search may hold. Reason: a few item names' worth; a longer
 /// one is refused with a note, never cut.
@@ -1949,6 +1967,11 @@ pub const memory_table = [_]MemoryRow{
         .size = login_dens_size_max,
     },
     .{
+        .name = "Login routes' copy of a contracts or projects page job, one per job held",
+        .count = login_contracts_max,
+        .size = login_contracts_size_max,
+    },
+    .{
         .name = "Login routes' copy of an industry overview job, one per job held",
         .count = login_industry_max,
         .size = login_industry_size_max,
@@ -2199,7 +2222,7 @@ comptime {
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
     assert(login_lists_max > 0 and login_choices_max > 0 and login_accounts_max > 0 and login_groups_max > 0);
     assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max + admin_views_max + login_groups_max +
-        login_contacts_max + login_mines_max + login_inventories_max + login_colonies_max + login_dens_max + login_industry_max + login_builds_max + login_notes_max + login_setups_max + 1 <= postgres_jobs_max);
+        login_contacts_max + login_mines_max + login_inventories_max + login_colonies_max + login_dens_max + login_contracts_max + login_industry_max + login_builds_max + login_notes_max + login_setups_max + 1 <= postgres_jobs_max);
     assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
@@ -2457,6 +2480,7 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, login_inventories_max) * login_inventory_size_max +
         @as(u64, login_colonies_max) * login_colonies_size_max +
         @as(u64, login_dens_max) * login_dens_size_max +
+        @as(u64, login_contracts_max) * login_contracts_size_max +
         @as(u64, login_industry_max) * login_industry_size_max +
         @as(u64, login_builds_max) * login_build_size_max +
         2 * @as(u64, industry_book_size_max) +
@@ -2475,6 +2499,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 44), rows);
+    try std.testing.expectEqual(@as(u32, 45), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

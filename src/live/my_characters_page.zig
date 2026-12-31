@@ -174,6 +174,9 @@ const age_end = html.markup("</small>");
 const row_end = html.markup("</tr>\n");
 const totals_start = html.markup("</tbody>\n</table>\n<p>Characters: ");
 const totals_sp = html.markup(". Skill points: ");
+const totals_unallocated = html.markup(", of which unallocated: ");
+const detail_sp_start = html.markup("<p>Skill points: ");
+const detail_sp_end = html.markup(".</p>\n");
 const totals_isk = html.markup(". Wallets: ");
 const page_end = html.markup(".</p>\n</body>\n</html>\n");
 const too_long = html.markup(
@@ -390,6 +393,7 @@ fn writeList(buffer: []u8, job: *const Job, view: *const View, zone: ?*const tz.
     var indexes: [rows_max]u16 = undefined;
     var previous: ?*const Mine = null;
     var sp_total: u128 = 0;
+    var unallocated_total: u128 = 0;
     var isk_total: i128 = 0;
     for (ordered(job, view.sort, view.descending, &indexes)) |index| {
         const mine = &job.rows[index];
@@ -402,10 +406,13 @@ fn writeList(buffer: []u8, job: *const Job, view: *const View, zone: ?*const tz.
         }
         previous = mine;
         try writeRow(&writer, job, mine, view, view.held[index], zone);
-        if (status(mine, .skills, job.ticked, false, view.now) == .age) sp_total += @intCast(mine.total_sp orelse 0);
+        if (status(mine, .skills, job.ticked, false, view.now) == .age) {
+            sp_total += @intCast(mine.total_sp orelse 0);
+            unallocated_total += @intCast(mine.unallocated_sp orelse 0);
+        }
         if (status(mine, .wallet, job.ticked, false, view.now) == .age) isk_total += mine.wallet_cents orelse 0;
     }
-    try writeTotals(&writer, job.count, sp_total, isk_total);
+    try writeTotals(&writer, job.count, .{ sp_total, unallocated_total }, isk_total);
     return writer.written();
 }
 
@@ -420,7 +427,8 @@ fn writeHeadings(writer: *html.Writer, view: *const View) html.render.Error!void
     try writer.raw(table_head_end);
 }
 
-fn writeTotals(writer: *html.Writer, count: u32, sp_total: u128, isk_total: i128) html.render.Error!void {
+/// The totals line: characters, skill points with the unallocated among them, and ISK.
+fn writeTotals(writer: *html.Writer, count: u32, sp: [2]u128, isk_total: i128) html.render.Error!void {
     assert(writer.context == .text);
     // Only a list with rows has totals.
     assert(count > 0);
@@ -429,7 +437,11 @@ fn writeTotals(writer: *html.Writer, count: u32, sp_total: u128, isk_total: i128
     try writer.raw(totals_start);
     try writer.text(grouped(&number, count));
     try writer.raw(totals_sp);
-    try writer.text(grouped(&number, sp_total));
+    try writer.text(grouped(&number, sp[0]));
+    if (sp[1] > 0) {
+        try writer.raw(totals_unallocated);
+        try writer.text(grouped(&number, sp[1]));
+    }
     try writer.raw(totals_isk);
     try writer.text(isk(&money, isk_total));
     try writer.raw(page_end);
@@ -485,8 +497,15 @@ fn writeRow(writer: *html.Writer, job: *const Job, mine: *const Mine, view: *con
 }
 
 fn writeSp(writer: *html.Writer, mine: *const Mine) html.render.Error!void {
+    assert(writer.context == .text);
     var number: [40]u8 = undefined;
     try writer.text(grouped(&number, @intCast(mine.total_sp orelse 0)));
+    const unallocated = mine.unallocated_sp orelse 0;
+    assert(unallocated >= 0);
+    if (unallocated == 0) return;
+    try writer.text(" (");
+    try writer.text(grouped(&number, @intCast(unallocated)));
+    try writer.text(" unallocated)");
 }
 
 fn writeTraining(writer: *html.Writer, mine: *const Mine) html.render.Error!void {
@@ -614,6 +633,11 @@ fn writeDetail(buffer: []u8, job: *const Job, now: i64, busy: bool, held: bool, 
     try writer.raw(detail_title_end);
     try writeTimes(&writer, job, zone != null);
     const skills_status = status(mine, .skills, job.ticked, held, now);
+    if (skills_status == .age) {
+        try writer.raw(detail_sp_start);
+        try writeSp(&writer, mine);
+        try writer.raw(detail_sp_end);
+    }
     try training_page.writePlan(&writer, job, .{ .skills = skills_status == .age });
     try writer.raw(skills_start);
     try writeStatusLine(&writer, skills_status);
@@ -782,6 +806,7 @@ test "my characters page: 256 characters fit the page, with their totals" {
         testMine(mine, @intCast(90_000_000 + index), std.fmt.bufPrint(&name, "Pilot With A Long Name Number {d:0>3}", .{index}) catch unreachable, 1_800_000_000 - 60);
         mine.label = try @import("../users/label.zig").parse("Account <one> & 'two' ...");
         mine.total_sp = 100_000_000;
+        mine.unallocated_sp = 1_000_000;
         mine.wallet_cents = 1_000_000_000_00;
         testName(&mine.corporation, &mine.corporation_id, 98_000_001);
         testName(&mine.alliance, &mine.alliance_id, 99_000_001);
@@ -797,7 +822,7 @@ test "my characters page: 256 characters fit the page, with their totals" {
     const view: View = .{ .now = 1_800_000_000, .busy = true, .held = &static.held };
     // The buffer the login writes the page into.
     const page = renderList(static.buffer[0..page_buffer_size], job, &view);
-    try testing.expect(std.mem.endsWith(u8, page, "Characters: 256. Skill points: 25,600,000,000. Wallets: 256,000,000,000.00 ISK.</p>\n</body>\n</html>\n"));
+    try testing.expect(std.mem.endsWith(u8, page, "Characters: 256. Skill points: 25,600,000,000, of which unallocated: 256,000,000. Wallets: 256,000,000,000.00 ISK.</p>\n</body>\n</html>\n"));
     try testing.expect(std.mem.find(u8, page, "http-equiv=\"refresh\" content=\"5\"") != null);
     try testing.expectEqual(@as(usize, rows_max), std.mem.count(u8, page, "<a href=\"/my-characters/9"));
     // Five per row: docked at a station, the place names the station alone.

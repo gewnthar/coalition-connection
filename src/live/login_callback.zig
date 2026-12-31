@@ -651,6 +651,8 @@ const page_links = html.markup(
     \\<p><a href="/industry">Industry: slots, planets, jobs and colonies of every character</a></p>
     \\<p><a href="/planets">Planets: your colonies, and the planners</a></p>
     \\<p><a href="/dens">Mercenary dens: your dens and the operations they offer</a></p>
+    \\<p><a href="/contracts">Contracts: yours and your corporations'</a></p>
+    \\<p><a href="/projects">Projects: your corporations' projects and their pay</a></p>
     \\<p><a href="/notifications">Notifications</a>
 );
 const page_notes_new = html.markup(" (");

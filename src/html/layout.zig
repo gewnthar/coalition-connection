@@ -82,6 +82,7 @@ fn styleHash() u64 {
 const nav_links =
     "<a href=\"/\">Home</a>\n<a href=\"/my-characters\">My characters</a>\n<a href=\"/inventory\">Inventory</a>\n" ++
     "<a href=\"/build\">Build</a>\n<a href=\"/industry\">Industry</a>\n<a href=\"/planets\">Planets</a>\n<a href=\"/dens\">Mercenary dens</a>\n" ++
+    "<a href=\"/contracts\">Contracts</a>\n<a href=\"/projects\">Projects</a>\n" ++
     "<a href=\"/notifications\">Notifications</a>\n<a href=\"/groups\">Groups</a>\n" ++
     "<a href=\"/characters\">Characters and features</a>\n<a href=\"/account\">Account</a>\n";
 
