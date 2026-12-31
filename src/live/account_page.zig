@@ -37,6 +37,8 @@ const setup = @import("../users/setup.zig");
 const features = @import("../users/features.zig");
 const users = @import("../users/root.zig");
 const setup_section = @import("setup_section.zig");
+const inactivity = @import("../admin/inactivity.zig");
+const leave_list = @import("../admin/leave_list.zig");
 
 const Settings = account.Settings;
 const Availability = account.Availability;
@@ -234,6 +236,22 @@ const saved_start = html.markup(
     \\<p>Timezone: <strong>
 );
 const saved_none = html.markup("Not set");
+/// What leadership sees about the person (account.Seen), with the words for what isn't
+/// there that the inactivity list uses.
+const seen_start = html.markup(
+    \\<h2>What leadership sees</h2>
+    \\<p>What admins with the inactivity list see about you. Time in game is time logged in, read every half hour while a character is online and every hour while it isn't, across all your characters: it is not activity, as EVE doesn't tell whether you are at the keyboard. Times are EVE time (UTC).</p>
+    \\<ul>
+    \\
+);
+const seen_item_start = html.markup("<li>");
+const seen_item_middle = html.markup(": <strong>");
+const seen_item_end = html.markup("</strong></li>\n");
+const seen_end = html.markup("</ul>\n");
+const seen_labels = [_][]const u8{ "Last time in game", "Last sign-in here", "Last check-in email", "Last hour in game", "Last two hours in game" };
+const seen_size_max: u32 = seen_start.trusted_bytes.len + seen_end.trusted_bytes.len + seen_labels.len *
+    (seen_item_start.trusted_bytes.len + seen_item_middle.trusted_bytes.len + seen_item_end.trusted_bytes.len + 22 +
+        @as(u32, @max(inactivity.none_since.len + leave_list.moment_size, inactivity.never_login.len)));
 const saved_utc = html.markup("UTC (EVE time)");
 const saved_play = html.markup("</strong></p>\n<p>When you usually play, in your timezone: <strong>");
 const saved_every = html.markup("every day, ");
@@ -387,7 +405,7 @@ pub const page_size_max: u32 = page_start.trusted_bytes.len + setup_section.sect
     play_every_start.trusted_bytes.len + play_every_end.trusted_bytes.len + play_weekday.trusted_bytes.len +
     play_table.trusted_bytes.len + checked.trusted_bytes.len + 2 * time_value_size + day_rows_size_max +
     form_end.trusted_bytes.len + leave_form.section_size_max + contact_page.section_size_max +
-    page_end.trusted_bytes.len;
+    seen_size_max + page_end.trusted_bytes.len;
 
 comptime {
     assert(page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
@@ -429,6 +447,7 @@ pub fn render(
     try setup_section.render(&writer, checklist, email_on);
     try writer.raw(saved_start);
     try renderSaved(&writer, settings);
+    try renderSeen(&writer, &settings.seen);
     try writer.raw(week_start);
     try renderWeek(&writer, settings, now);
     try renderZones(&writer, settings.timezone.slice());
@@ -439,6 +458,28 @@ pub fn render(
     const written = writer.written();
     assert(std.mem.endsWith(u8, written, "</html>\n"));
     return written;
+}
+
+/// What leadership sees about the person: the same dates and words as the inactivity list.
+fn renderSeen(writer: *html.Writer, seen: *const account.Seen) html.render.Error!void {
+    assert(seen.shared or seen.since == null);
+    assert(writer.context == .text);
+    var text: [leave_list.moment_size]u8 = undefined;
+    try writer.raw(seen_start);
+    for (seen_labels, 0..) |label, at| {
+        try writer.raw(seen_item_start);
+        try writer.text(label);
+        try writer.raw(seen_item_middle);
+        switch (at) {
+            0 => try writer.text(if (seen.in_game) |time| leave_list.formatMoment(&text, time) else if (seen.shared) inactivity.never_login else inactivity.never_game),
+            1 => try writer.text(if (seen.last_login) |time| leave_list.formatMoment(&text, time) else inactivity.never_login),
+            2 => try writer.text(if (seen.checkin) |time| leave_list.formatMoment(&text, time) else inactivity.never_checkin),
+            3 => try inactivity.renderStretch(writer, seen.shared, seen.hour_end, seen.since),
+            else => try inactivity.renderStretch(writer, seen.shared, seen.two_hours_end, seen.since),
+        }
+        try writer.raw(seen_item_end);
+    }
+    try writer.raw(seen_end);
 }
 
 /// The saved section after "Timezone: <strong>": the timezone, then the availability.
@@ -836,7 +877,14 @@ test "account page: the longest page fits its bound" {
         if (entry.name.len > longest_name.len) longest_name = entry.name;
     }
     const days: [days_per_week]?Window = @splat(testWindow(23 * 60 + 59, 23 * 60 + 58));
-    const longest: Settings = .{ .timezone = try account.parseTimezone(longest_name), .availability = .{ .per_weekday = days } };
+    // What leadership sees, every date there: none stands in for a longer word.
+    const longest: Settings = .{ .timezone = try account.parseTimezone(longest_name), .availability = .{ .per_weekday = days }, .seen = .{
+        .shared = true,
+        .in_game = 1_773_230_400,
+        .last_login = 1_773_230_400,
+        .checkin = 1_773_230_400,
+        .since = 1_773_230_400,
+    } };
     // A note of quotes, each escaped at the longest, on a leave still to come.
     const quotes: [leave.note_size_max]u8 = @splat('"');
     const note = try leave.parseNote(&quotes);
@@ -874,4 +922,25 @@ test "account page: times and moments are written as before" {
     try testing.expectEqualStrings("00:00", formatTime(&time, 0));
     var moment: [moment_size]u8 = undefined;
     try testing.expectEqualStrings("Thu 2026-12-31 04:05", formatMoment(&moment, 1_798_689_900));
+}
+
+test "account page: the person sees what leadership sees about them" {
+    var buffer: [page_size_max]u8 = undefined;
+    const day: i64 = 86_400;
+    const now: i64 = 1_797_940_800; // 2026-12-22 12:00 UTC.
+    // Shared: a stretch of an hour, none of two yet since recording began.
+    const shared: Settings = .{ .seen = .{ .shared = true, .in_game = now - day, .last_login = now - 2 * day, .since = now - 9 * day, .hour_end = now - 3 * day } };
+    const page = try render(&buffer, &.{}, false, &shared, null, null, now);
+    try testing.expect(std.mem.find(u8, page, "<h2>What leadership sees</h2>") != null);
+    try testing.expect(std.mem.find(u8, page, "it is not activity") != null);
+    try testing.expect(std.mem.find(u8, page, "<li>Last time in game: <strong>Mon 2026-12-21 12:00</strong></li>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "<li>Last sign-in here: <strong>Sun 2026-12-20 12:00</strong></li>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "<li>Last check-in email: <strong>none</strong></li>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "<li>Last hour in game: <strong>Sat 2026-12-19 12:00</strong></li>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "<li>Last two hours in game: <strong>none since Sun 2026-12-13 12:00</strong></li>\n") != null);
+    // Not shared: neither the time in game nor the stretches.
+    const private: Settings = .{};
+    const other = try render(&buffer, &.{}, false, &private, null, null, now);
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, other, "<strong>not shared</strong>"));
+    try testing.expect(std.mem.find(u8, other, "<li>Last sign-in here: <strong>not since this was recorded</strong></li>") != null);
 }

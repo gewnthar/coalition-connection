@@ -34,6 +34,7 @@ const checked = .{
     .{ "time_online_claim", app.esi.online.Claim },
     .{ "time_inactive", app.admin.inactivity.ListInactive },
     .{ "time_checkin_candidates", app.admin.checkin.Candidates },
+    .{ "time_read_account", app.users.account.ReadAccount },
     .{ "alerts_claim", watch.Claim },
     .{ "planet_alerts_claim", app.alerts.planets_watch.Claim },
     .{ "contract_alerts_claim", app.alerts.contracts_watch.ClaimOwn },

@@ -18,20 +18,27 @@ const leave_note_size_max = stand_in.leave_note_size_max;
 const leave_seconds_max = stand_in.leave_seconds_max;
 const leave_time_max = stand_in.leave_time_max;
 
-/// `ReadAccount`: the user's timezone and availability, or no row for a user it
-/// doesn't hold.
+/// `ReadAccount`: the user's timezone, availability and what leadership sees, or no row
+/// for a user it doesn't hold.
 pub fn readAccount(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
     assert(self.state == .ready);
     const row = store.userRow(try self.boundId(0)) orelse return null;
     assert(row.id > 0);
     try out.begin('D');
-    try out.int(i16, 2);
+    try out.int(i16, 9);
     for ([_]?[]const u8{ row.timezoneSlice(), row.availabilitySlice() }) |field| {
         if (field) |bytes| {
             try out.int(i32, @intCast(bytes.len));
             try out.bytes(bytes);
         } else try out.int(i32, -1);
     }
+    // What leadership sees: no time in game is recorded here, so only the sign-in, the
+    // check-in and whether Last time in game is ticked.
+    try optionalInt(out, row.last_login);
+    try optionalInt(out, row.last_checkin);
+    try out.int(i32, 1);
+    try out.bytes(&.{@intFromBool((row.features & 4) != 0)});
+    for (0..4) |_| try out.int(i32, -1);
     out.finish();
     return null;
 }

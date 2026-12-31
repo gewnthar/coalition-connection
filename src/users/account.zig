@@ -128,6 +128,23 @@ pub const Timezone = struct {
 pub const Settings = struct {
     timezone: Timezone = .{},
     availability: Availability = .unset,
+    /// Read only: what leadership sees about the person. A save ignores it.
+    seen: Seen = .{},
+};
+
+/// What leadership sees about a person (src/admin/inactivity.zig), shown to the person
+/// too: their last time in game, last sign-in here and last check-in email, and the ends
+/// of their latest stretches in game of an hour and of two (src/esi/time_in_game.zig)
+/// with when recording them began. Times are Unix seconds; the time in game and the
+/// stretches are null unless the person shares Last time in game.
+pub const Seen = struct {
+    shared: bool = false,
+    in_game: ?i64 = null,
+    last_login: ?i64 = null,
+    checkin: ?i64 = null,
+    since: ?i64 = null,
+    hour_end: ?i64 = null,
+    two_hours_end: ?i64 = null,
 };
 
 /// The timezone named `name`, which must be built in; empty is none.
@@ -309,11 +326,14 @@ pub const schema_sql = std.fmt.comptimePrint(
 , .{ window_pattern, day_pattern, day_pattern, same_pattern });
 
 /// The timezone and availability of user `$1`; no row when Postgres holds no such user.
-pub const ReadAccount = query.Statement(
-    "SELECT timezone, availability FROM users WHERE id = $1",
-    &.{.int8},
-    &.{ .text, .text },
-);
+pub const ReadAccount = query.Statement(std.fmt.comptimePrint(
+    "SELECT u.timezone, u.availability, extract(epoch FROM u.last_login_at)::int8, extract(epoch FROM u.last_checkin_at)::int8, " ++
+        "EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = u.id AND f.feature = {d}), " ++
+        "(SELECT extract(epoch FROM max(o.seen_at))::int8 FROM characters c JOIN character_online o ON o.character_id = c.character_id " ++
+        "WHERE c.user_id = u.id), extract(epoch FROM ti.since_at)::int8, extract(epoch FROM ti.hour_end)::int8, " ++
+        "extract(epoch FROM ti.two_hours_end)::int8 FROM users u LEFT JOIN user_time_in_game ti ON ti.user_id = u.id WHERE u.id = $1",
+    .{@import("../esi/online.zig").feature_id},
+), &.{.int8}, &.{ .text, .text, .int8, .int8, .bool, .int8, .int8, .int8, .int8 });
 
 /// Saves user `$1`'s timezone (`$2`) and availability (`$3`), NULL for none; returns the
 /// user's ID, or no row when Postgres holds no such user.
@@ -344,6 +364,9 @@ pub fn saveParameters(
 }
 
 pub const JobError = users.Error || query.Error || Error || error{
+    /// A time read back that isn't a non-negative int8, a flag that isn't a bool, or a
+    /// time in game or a stretch with nothing shared.
+    SeenInvalid,
     /// The statement returned more than its one row.
     RowsTooMany,
     /// Postgres refused the statement (its SQLSTATE in `sqlstate`).
@@ -352,6 +375,35 @@ pub const JobError = users.Error || query.Error || Error || error{
 
 /// What the job does: read the user's settings for the page, or save the page's.
 pub const Action = enum(u8) { read, save };
+
+fn decodeSeenTime(field: ?[]const u8) JobError!?i64 {
+    const bytes = field orelse return null;
+    const time = query.decodeInt(i64, bytes) catch return error.SeenInvalid;
+    if (time < 0 or time > constants_time_max) return error.SeenInvalid;
+    assert(time >= 0);
+    return time;
+}
+
+/// The latest Unix second a time read back may name: the year 9999.
+const constants_time_max: i64 = 253_402_300_799;
+
+/// `ReadAccount`'s columns after the availability: what leadership sees.
+fn decodeSeen(row: *query.Row) JobError!Seen {
+    var seen: Seen = .{};
+    seen.last_login = try decodeSeenTime(try row.field());
+    seen.checkin = try decodeSeenTime(try row.field());
+    seen.shared = query.decodeBool((try row.field()) orelse return error.SeenInvalid) catch return error.SeenInvalid;
+    seen.in_game = try decodeSeenTime(try row.field());
+    seen.since = try decodeSeenTime(try row.field());
+    seen.hour_end = try decodeSeenTime(try row.field());
+    seen.two_hours_end = try decodeSeenTime(try row.field());
+    const stretches = seen.hour_end != null or seen.two_hours_end != null;
+    if (!seen.shared and (seen.in_game != null or seen.since != null)) return error.SeenInvalid;
+    if (stretches and seen.since == null) return error.SeenInvalid;
+    assert(seen.shared or seen.since == null);
+    assert(!stretches or seen.since != null);
+    return seen;
+}
 
 /// One Postgres job that runs `ReadAccount` or `SaveAccount` for one user. Like the
 /// choice job (choose.zig), it is a driver `Exchange` whose context is this struct: it
@@ -456,7 +508,7 @@ pub const Job = struct {
             .read => {
                 const timezone = try decodeTimezone(try row.field());
                 const availability = try decodeAvailability(try row.field());
-                self.settings = .{ .timezone = timezone, .availability = availability };
+                self.settings = .{ .timezone = timezone, .availability = availability, .seen = try decodeSeen(row) };
             },
             .save => {
                 const bytes = (try row.field()) orelse return error.UserIdInvalid;
@@ -768,4 +820,47 @@ test "account job: the stand-in makes migration 6's checks, so a value the app r
     try testing.expectEqualStrings("Europe/London", store.userRow(user).?.timezoneSlice().?);
     try testing.expect(!try saveRefused(&store, user, null, null));
     try testing.expect(store.userRow(user).?.timezoneSlice() == null);
+}
+
+/// A row of `ReadAccount`'s seven columns after the availability: the sign-in and the
+/// check-in, a flag byte, then the time in game, since, and the two stretches' ends.
+fn seenRow(bytes: *[256]u8, times: [6]?i64, flag: u8) query.Row {
+    var writer: std.Io.Writer = .fixed(bytes);
+    writer.writeInt(i16, 7, .big) catch unreachable;
+    for (times, 0..) |time, at| {
+        if (at == 2) {
+            writer.writeInt(i32, 1, .big) catch unreachable;
+            writer.writeByte(flag) catch unreachable;
+        }
+        if (time) |value| {
+            writer.writeInt(i32, 8, .big) catch unreachable;
+            writer.writeInt(i64, value, .big) catch unreachable;
+        } else writer.writeInt(i32, -1, .big) catch unreachable;
+    }
+    var row: query.Row = .{ .reader = .init(writer.buffered()), .columns = 7 };
+    _ = row.reader.int16() catch unreachable;
+    return row;
+}
+
+test "account: what leadership sees is read back with named errors" {
+    try testing.expect(std.mem.find(u8, ReadAccount.text, "LEFT JOIN user_time_in_game ti ON ti.user_id = u.id WHERE u.id = $1") != null);
+    try testing.expect(std.mem.find(u8, ReadAccount.text, "f.feature = 2)") != null);
+    var bytes: [256]u8 = undefined;
+    // Login, check-in, then (after the flag) in game, since, the hour's end.
+    var row = seenRow(&bytes, .{ 10, null, 30, 20, 25, null }, 1);
+    const seen = try decodeSeen(&row);
+    try testing.expect(seen.shared);
+    try testing.expectEqual(@as(?i64, 10), seen.last_login);
+    try testing.expectEqual(@as(?i64, 30), seen.in_game);
+    try testing.expectEqual(@as(?i64, 25), seen.hour_end);
+    row = seenRow(&bytes, .{ 10, null, 30, null, null, null }, 0);
+    try testing.expectError(error.SeenInvalid, decodeSeen(&row));
+    row = seenRow(&bytes, .{ 10, null, null, null, 25, null }, 1);
+    try testing.expectError(error.SeenInvalid, decodeSeen(&row));
+    row = seenRow(&bytes, .{ -1, null, null, null, null, null }, 0);
+    try testing.expectError(error.SeenInvalid, decodeSeen(&row));
+    row = seenRow(&bytes, .{ null, null, null, null, null, null }, 2);
+    try testing.expectError(error.SeenInvalid, decodeSeen(&row));
+    row = seenRow(&bytes, .{ null, null, null, null, null, null }, 0);
+    try testing.expectEqual(Seen{}, try decodeSeen(&row));
 }

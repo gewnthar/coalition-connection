@@ -470,8 +470,9 @@ const privacy_page = html.markup(
     \\the feature ticked and the character's token holds that part's scope, and no sooner than a minute (where it
     \\is, what ship) or five minutes (the rest) after it was last read. A read starts when you open My characters
     \\or one of its characters' pages and a part is due. Last time in game reads when each character was last in
-    \\the game (the scope esi-location.read_online.v1), once a day for each character whose token holds that
-    \\scope, while you have the feature ticked. Inventory reads everything each character owns and where it is,
+    \\the game (the scope esi-location.read_online.v1), every half hour while the character is in the game and
+    \\every hour while it isn't, for each character whose token holds that scope, while you have the feature
+    \\ticked. Inventory reads everything each character owns and where it is,
     \\each blueprint's runs and efficiencies, and the names of the player structures its items are in (the scopes
     \\esi-assets.read_assets.v1, esi-characters.read_blueprints.v1 and esi-universe.read_structures.v1), only while
     \\you have it ticked and the character's token holds all three, and
@@ -497,9 +498,16 @@ const privacy_page = html.markup(
     \\runs, and is wiped when it ends.</li>
     \\<li>For each character read for Last time in game: one time, the moment of the read if the character was in
     \\the game then, otherwise the later of its last login and last logout as EVE gives them, or none when EVE
-    \\gives neither; and with it, as above, when it was last read, when EVE says it may be read again, EVE's version
-    \\tag for it, and when EVE last refused it. A day's read that can't start because the server is busy, or that
-    \\fails, waits for the next day.</li>
+    \\gives neither; and with it, as above, when it was last read, when EVE says it may be read again, and when EVE
+    \\last refused it (no version tag is kept for it). A read that can't start because the server is busy, or that
+    \\fails, waits an hour.</li>
+    \\<li>For you, from those reads across all your characters: when recording began (when you ticked Last time in
+    \\game), your current stretch in game, from its first login to the last moment a read saw, where sessions of
+    \\your characters that overlap or are at most 5 minutes apart count as one, and the end of your latest stretch
+    \\of an hour or more and of two hours or more. No list of sessions is kept. A stretch is a lower bound: a
+    \\session that ends unseen counts up to the last read that saw it. It is time logged in, not activity: EVE
+    \\doesn't tell whether you are at the keyboard. Unticking Last time in game, or removing your last character,
+    \\deletes it; removing one character of several keeps it.</li>
     \\<li>For each character read for Inventory: each item it owns, with its type, quantity, location flag, where
     \\it is (a station, a solar system, a structure, or the ship or container that holds it) and whether it is a
     \\single unpacked item; each blueprint, with its type, where it is, its location flag, its runs (an original,
@@ -682,9 +690,11 @@ const privacy_page = html.markup(
     \\hasn't been seen is written in the audit log; opening the list of people or a groups page is not.</li>
     \\<li>Admins with the inactivity permission see, for each person not seen here or in the game for at least 14
     \\days: their main, its corporation, when they last logged in here, the latest time in game of all their
-    \\characters, a leave of absence that hasn't ended, and when leadership last sent them a check-in. The time in
-    \\game shows only while you have Last time in game ticked; otherwise the list says "not shared". It is the one
-    \\feature whose reads anyone but you sees.</li>
+    \\characters, the ends of their latest stretches in game of an hour and of two, a leave of absence that hasn't
+    \\ended, and when leadership last sent them a check-in. Leadership can count someone as seen by any login, or
+    \\only by a stretch in game of an hour or two. The time in game and the stretches show only while you have Last
+    \\time in game ticked; otherwise the list says "not shared". It is the one feature whose reads anyone but you
+    \\sees. Your account page shows you the same dates about yourself.</li>
     \\<li>No page shows your contact address to anyone but you, and no page shows your Discord webhook at all.</li>
     \\<li>Anyone who can read the Discord channel your webhook posts to sees the alerts posted there, and Discord
     \\keeps them under its own rules.</li>
@@ -889,6 +899,11 @@ test "contact page: the privacy page is whole and fits a response" {
     // Last time in game and the last login (src/esi/online.zig): what is kept, and who sees it.
     try testing.expect(std.mem.find(u8, page, "When you last logged in here, noted at each login.") != null);
     try testing.expect(std.mem.find(u8, page, "otherwise the list says \"not shared\"") != null);
+    // Time in game (src/esi/time_in_game.zig): how often, what is kept, who sees it.
+    try testing.expect(std.mem.find(u8, page, "every half hour while the character is in the game and\nevery hour while it isn't") != null);
+    try testing.expect(std.mem.find(u8, page, "No list of sessions is kept.") != null);
+    try testing.expect(std.mem.find(u8, page, "Your account page shows you the same dates about yourself.") != null);
+    try testing.expect(std.mem.find(u8, page, "waits for the next day") == null);
     try testing.expect(std.mem.find(u8, page, "reads with a token") == null);
     // The names (src/esi/names.zig): looked up with no token, and kept.
     try testing.expect(std.mem.find(u8, page, "public list of names with no token") != null);

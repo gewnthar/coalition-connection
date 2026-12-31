@@ -61,7 +61,7 @@ pub const all = [_]Feature{
     .{
         .id = 2,
         .name = "Last time in game",
-        .reads = "When each character was last in the game. Leadership sees the latest time of all your characters, so nobody removes you by mistake.",
+        .reads = "When each character was last in the game, read every half hour while it is online and every hour while it isn't, and from that the last date you were in game for an hour or more and for two hours or more across all your characters. That is time logged in, not activity. Leadership sees these dates, and so do you on your account page, so nobody removes you by mistake.",
         .scopes = scopeBits(&.{"esi-location.read_online.v1"}),
     },
     .{

@@ -87,6 +87,9 @@ list() {
 later=$((t + 40 * 86400))
 test "$(list "EXECUTE time_inactive($later, 2592000, 0, 1);" | cut -d ' ' -f 1,13,14 | tr '\n' ';')" = "Bob  ;Ann $((t + 6400)) $((t - 1800));"
 test "$(list "EXECUTE time_inactive($later, 2592000, 0, 2);" | cut -d ' ' -f 1 | tr '\n' ';')" = "Bob;Ann;"
+# Ann's account page reads the same dates: shared, both stretches' ends.
+test "$(list "$(grep '^PREPARE time_read_account ' "$sql")
+EXECUTE time_read_account($ann);" | cut -d ' ' -f 5,8,9)" = "t $((t + 6400)) $((t - 1800))"
 # By any login, Ann's login is within the days and Bob's isn't.
 test "$(list "EXECUTE time_inactive($later, 2592000, 0, 0);" | cut -d ' ' -f 1)" = "Bob"
 test -z "$(list "EXECUTE time_checkin_candidates($later, 2592000, 0, 0, 1);")"
