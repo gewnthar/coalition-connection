@@ -108,6 +108,8 @@ pub fn pathOf(entry: *const Entry, buffer: *[128]u8) []const u8 {
         .operation => "{operation_id}",
         else => "",
     };
+    // With the assertion above: the longest ID and planet placeholders fit the 32 bytes left.
+    comptime assert("{character_id}".len + "{mercenary_den_id}".len <= 32);
     const path = std.fmt.bufPrint(buffer, "{s}{s}{s}{s}", .{ info.before, id, info.after, planet }) catch unreachable;
     assert(path[0] == '/' and path[path.len - 1] != '/');
     return path;

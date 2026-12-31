@@ -21,6 +21,7 @@
 //! reads' limits.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const users = @import("../users/root.zig");
 const label = @import("../users/label.zig");
@@ -33,7 +34,7 @@ const leave_list = @import("leave_list.zig");
 const rows_max = reads.rows_max;
 const escape = html.render.escape_expansion_max;
 /// Digits of an int8 above zero.
-const id_digits_max: u32 = 19;
+const id_digits_max: u32 = fits.decimalMax(i64);
 const value_attribute = " value=\"\"".len;
 
 fn head(comptime title: []const u8) []const u8 {
@@ -125,11 +126,11 @@ fn userRow(writer: *html.Writer, row: *const reads.UserRow) html.render.Error!vo
     assert(row.characters <= reads.characters_max);
     var digits: [id_digits_max]u8 = undefined;
     try writer.raw(user_row_start);
-    try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{row.user}) catch unreachable);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{row.user}));
     try writer.raw(user_row_name);
     if (row.main.slice()) |name| try writer.text(name) else try writer.raw(no_main);
     try writer.raw(user_row_count);
-    try writer.text(std.fmt.bufPrint(&digits, "{d}", .{row.characters}) catch unreachable);
+    try writer.text(fits.print(&digits, "{d}", .{row.characters}));
     try writer.raw(row_end);
 }
 
@@ -141,6 +142,7 @@ fn pager(writer: *html.Writer, query: *const reads.UsersQuery, page: *const read
     if (page.rows.len == 0) return;
     var text: [pager_text_size_max]u8 = undefined;
     try writer.raw(pager_start);
+    comptime assert(fits.longest("More than {d} in all.", struct { @TypeOf(total) }) <= text.len);
     const counted = if (query.search.len > 0)
         std.fmt.bufPrint(&text, "{d} found.", .{total})
     else if (total > reads.users_counted_max)
@@ -172,7 +174,7 @@ fn pagerButton(writer: *html.Writer, query: *const reads.UsersQuery, row: *const
         try writer.attribute("value", name);
     }
     if (before) try writer.raw(pager_before) else try writer.raw(pager_after);
-    try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{row.user}) catch unreachable);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{row.user}));
 }
 
 // ---- One person --------------------------------------------------------------------------
@@ -257,7 +259,7 @@ fn groupRow(writer: *html.Writer, group: *const reads.GroupRow, link: bool) html
     try writer.raw(group_row_start);
     if (link) {
         try writer.raw(group_link_start);
-        try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{group.group}) catch unreachable);
+        try writer.attribute("value", fits.print(&digits, "{d}", .{group.group}));
         try writer.raw(group_link_name);
         try writer.text(group.name.slice());
         try writer.raw(group_link_end);

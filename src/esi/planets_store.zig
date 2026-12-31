@@ -255,6 +255,8 @@ pub const Texts = struct {
 
     fn list(texts: *Texts, rows: anytype, context: anytype, comptime get: anytype) []const u8 {
         assert(texts.len <= texts_size_max);
+        // Every list of a colony at its longest: its pins' and its contents'.
+        comptime assert(planets.pins_max * pin_row_max + planets.layout_contents_max * content_row_max <= texts.bytes.len);
         const start = texts.len;
         var writer: std.Io.Writer = .fixed(texts.bytes[texts.len..]);
         for (rows, 0..) |*row, index| {
@@ -309,6 +311,8 @@ fn writeExpiry(_: *const Layout, pin: *const Pin, writer: *W) W.Error!void {
 /// Each content as its pin's ID, its type or its amount, by `which`.
 fn writeContents(texts: *Texts, layout: *const Layout, comptime which: enum { pin, type, amount }) []const u8 {
     assert(texts.len <= texts_size_max);
+    // Every list of a colony at its longest: its pins' and its contents'.
+    comptime assert(planets.pins_max * pin_row_max + planets.layout_contents_max * content_row_max <= texts_size_max);
     const start = texts.len;
     var writer: W = .fixed(texts.bytes[texts.len..]);
     var first = true;

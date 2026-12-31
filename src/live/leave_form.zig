@@ -317,13 +317,14 @@ fn dayShown(day: i64) bool {
 /// "Mon 2026-12-21" for local day `day`.
 fn formatDay(out: *[day_size]u8, day: i64) []const u8 {
     assert(dayShown(day));
-    const names = [7][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    const names = [7]*const [3:0]u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
     const date = tz.civil.civilFromDays(day);
-    const written = std.mem.print(out, "{s} {d:0>4}-{d:0>2}-{d:0>2}", .{
-        names[tz.civil.weekday(day)], @as(u32, @intCast(date.year)), date.month, date.day,
-    }) catch unreachable;
-    assert(written.len == day_size);
-    return written;
+    comptime assert(day_size == 3 + 1 + 10);
+    @memcpy(out[0..3], names[tz.civil.weekday(day)]);
+    out[3] = ' ';
+    tz.civil.writeDate(out[4..14], date);
+    assert(out[8] == '-' and out[11] == '-');
+    return out;
 }
 
 const testing = std.testing;
@@ -508,4 +509,9 @@ test "leave form: the section shows a running leave with End now, a coming one w
     const far = try leave.Leave.init(leave.time_max - seconds_per_day, leave.time_max, &.{}, test_now);
     const unshown = try renderTest(&buffer, &far, "", test_now);
     try testing.expect(std.mem.find(u8, unshown, "its dates can't be shown") != null);
+}
+
+test "leave form: a day is written as before" {
+    var text: [day_size]u8 = undefined;
+    try testing.expectEqualStrings("Mon 2026-12-21", formatDay(&text, tz.civil.daysFromCivil(.{ .year = 2026, .month = 12, .day = 21 })));
 }

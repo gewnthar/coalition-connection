@@ -202,6 +202,8 @@ pub fn groupsPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
     count.* = 2;
     // The page's fixed parts and every part at its most rows fit (`page_size_max`).
+    comptime assert(groups_page.page_size_max <= login.pages_buffer_size);
+    assert(self.characters_buffer.len == login.pages_buffer_size);
     const written = groups_page.render(self.characters_buffer, &held.job.list, wait.groups_view) catch unreachable;
     assert(written.len > 0 and written.ptr == self.characters_buffer.ptr);
     return written;
@@ -214,6 +216,8 @@ pub fn groupsNoticePage(self: anytype, wait: *const Wait, count: *u32) []const u
     assert(wait.grouping == null);
     self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
     count.* = 2;
+    comptime assert(groups_page.notice_page_size_max <= login.pages_buffer_size);
+    assert(self.characters_buffer.len == login.pages_buffer_size);
     const written = groups_page.renderNotice(self.characters_buffer, wait.group_notice) catch unreachable;
     assert(written.len > 0 and written.ptr == self.characters_buffer.ptr);
     return written;

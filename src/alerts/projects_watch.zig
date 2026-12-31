@@ -166,8 +166,10 @@ fn claimSql() []const u8 {
             "AND NOT EXISTS (SELECT 1 FROM characters o JOIN project_watch_lists ow ON ow.character_id = o.character_id AND ow.kind = {[kind]d} " ++
             "AND ow.corporation_id = e.owner WHERE o.user_id = e.user_id AND o.corporation_id = e.owner AND o.character_id < e.character_id) " ++
             "RETURNING user_id, mailing, posting), " ++ mail.mark_due_keyed_sql ++ ", " ++ hook.mark_due_keyed_sql ++ ", " ++
-            "aged AS (DELETE FROM projects WHERE number IN (SELECT number FROM projects WHERE ended_at < now() - interval '{[kept]d} days' " ++
-            "ORDER BY ended_at LIMIT {[expire]d})), " ++
+            // Each aged project by its key, as the alerts below: a join of the numbers would
+            // be judged cheaper by reading every project.
+            "aged AS (DELETE FROM projects WHERE number = ANY (ARRAY(SELECT number FROM projects WHERE ended_at < now() - interval '{[kept]d} days' " ++
+            "ORDER BY ended_at LIMIT {[expire]d}))), " ++
             "expired AS (DELETE FROM alerts WHERE id = ANY (ARRAY(SELECT id FROM alerts " ++
             "WHERE made_at < now() - interval '{[kept_alerts]d} days' ORDER BY made_at LIMIT {[expire]d}))), " ++ "{[claimed]s}" ++
             "SELECT character_id, user_id, NULL::int8 FROM picked UNION ALL SELECT NULL, NULL, count(*) FROM judged",
@@ -217,7 +219,7 @@ test "project alerts: each event's test, quiet reads only note, and a person is 
     try testing.expect(std.mem.find(u8, text, "r.route = 19") != null);
     try testing.expect(std.mem.find(u8, text, "SELECT DISTINCT ON (corporation_id) character_id, user_id FROM claimed") != null);
     try testing.expect(std.mem.find(u8, text, "WHERE w2.kind = 5 AND w2.step = 0 AND c2.corporation_id IN") != null);
-    try testing.expect(std.mem.find(u8, text, "aged AS (DELETE FROM projects WHERE number IN") != null);
+    try testing.expect(std.mem.find(u8, text, "aged AS (DELETE FROM projects WHERE number = ANY (ARRAY(SELECT number FROM projects") != null);
     try testing.expect(std.mem.find(u8, text, "WHERE NOT s.fresh AND pw.character_id = s.character_id AND pw.kind = 5") != null);
 }
 

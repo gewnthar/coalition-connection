@@ -26,6 +26,7 @@
 //!   mail_sender_name_size_max.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const unsubscribe = @import("unsubscribe.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
@@ -142,6 +143,12 @@ pub fn writeRequest(
 ) u32 {
     assert(queue.uuidValid(idempotency_key));
     assert(mail.text.len > 0 and mail.text.len <= text_size_max);
+    // The head, the body's length as a u32, and the body at its longest fit.
+    comptime assert(head_start.len + api_key_size_max + head_end.len + fits.longest("{d}\r\n\r\n", struct { u32 }) <= head_size_max);
+    comptime assert(head_size_max + body_size_max <= request_size_max);
+    assert(settings.apiKey().len <= api_key_size_max);
+    // writeBody writes at most `body_size_max`: every field escaped to its longest.
+    comptime assert(body_size_max <= request_size_max - head_size_max);
     var body: std.Io.Writer = .fixed(out[head_size_max..]);
     writeBody(&body, settings, mail, idempotency_key, unsubscribe_url) catch unreachable;
     const body_len: u32 = @intCast(body.end);

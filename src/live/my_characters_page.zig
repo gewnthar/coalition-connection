@@ -23,6 +23,7 @@
 //!   answered with a short page that says so, never cut.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const html = @import("../html/root.zig");
 const tz = @import("../tz/root.zig");
@@ -212,7 +213,7 @@ pub fn grouped(out: *[40]u8, value: u128) []const u8 {
     // 30 digits and their 9 commas fit; more than any count or sum here comes to.
     assert(value < std.math.pow(u128, 10, 30));
     var digits: [40]u8 = undefined;
-    const plain = std.fmt.bufPrint(&digits, "{d}", .{value}) catch unreachable;
+    const plain = fits.print(&digits, "{d}", .{value});
     var at: u32 = 0;
     for (plain, 0..) |digit, index| {
         if (index > 0 and (plain.len - index) % 3 == 0) {
@@ -232,6 +233,8 @@ pub fn isk(out: *[64]u8, cents: i128) []const u8 {
     var whole: [40]u8 = undefined;
     const text = grouped(&whole, magnitude / 100);
     const sign: []const u8 = if (cents < 0) "-" else "";
+    // A sign, the grouped whole at its longest and the cents.
+    comptime assert(1 + whole.len + fits.longest(".{d:0>2} ISK", struct { u8 }) <= out.len);
     const written = std.fmt.bufPrint(out, "{s}{s}.{d:0>2} ISK", .{ sign, text, @as(u8, @intCast(magnitude % 100)) }) catch unreachable;
     assert(written.len >= "0.00 ISK".len);
     return written;
@@ -247,6 +250,7 @@ pub fn timeText(out: *[32]u8, zone: ?*const tz.Zone, time: i64) []const u8 {
 /// How long ago, roughly: "just now", "4 min ago", "3 h ago", "2 days ago".
 pub fn ageText(out: *[32]u8, seconds: i64) []const u8 {
     assert(seconds >= 0);
+    comptime assert(fits.longest("{d} days ago", struct { i64 }) <= out.len);
     const written = if (seconds < 60)
         std.fmt.bufPrint(out, "just now", .{})
     else if (seconds < 3600)
@@ -434,7 +438,7 @@ fn writeTotals(writer: *html.Writer, count: u32, sp_total: u128, isk_total: i128
 fn writeEveName(writer: *html.Writer, name: *const mine_type.EveName, id: u32) html.render.Error!void {
     if (name.len > 0) return writer.text(name.slice());
     var text: [24]u8 = undefined;
-    try writer.text(std.fmt.bufPrint(&text, "ID {d}", .{id}) catch unreachable);
+    try writer.text(fits.print(&text, "ID {d}", .{id}));
 }
 
 /// A part's cell: its value and age, or why it is missing.
@@ -488,7 +492,7 @@ fn writeTraining(writer: *html.Writer, mine: *const Mine) html.render.Error!void
     if (mine.training_id == 0) return writer.text("not training");
     try writeEveName(writer, &mine.training, mine.training_id);
     var level: [4]u8 = undefined;
-    try writer.text(std.fmt.bufPrint(&level, " {d}", .{mine.training_level}) catch unreachable);
+    try writer.text(fits.print(&level, " {d}", .{mine.training_level}));
 }
 
 /// A time, "paused" for a skill in training with none, or nothing.
@@ -531,9 +535,9 @@ fn writeIndustry(writer: *html.Writer, mine: *const Mine, zone: ?*const tz.Zone)
     assert(writer.context == .text);
     if (industry.running == 0 and industry.done == 0) return writer.text("no jobs");
     var text: [64]u8 = undefined;
-    if (industry.running > 0) try writer.text(std.fmt.bufPrint(&text, "{d} running", .{industry.running}) catch unreachable);
+    if (industry.running > 0) try writer.text(fits.print(&text, "{d} running", .{industry.running}));
     if (industry.running > 0 and industry.done > 0) try writer.text(", ");
-    if (industry.done > 0) try writer.text(std.fmt.bufPrint(&text, "{d} done", .{industry.done}) catch unreachable);
+    if (industry.done > 0) try writer.text(fits.print(&text, "{d} done", .{industry.done}));
     const next = industry.next orelse return;
     var time: [32]u8 = undefined;
     try writer.text(", next at ");
@@ -634,10 +638,10 @@ fn writeSkill(writer: *html.Writer, skill: *const mine_type.Skill) html.render.E
     try writeEveName(writer, &skill.name, skill.id);
     try writer.raw(cell_end);
     try writer.raw(cell_start);
-    try writer.text(std.fmt.bufPrint(&level, "{d}", .{skill.trained}) catch unreachable);
+    try writer.text(fits.print(&level, "{d}", .{skill.trained}));
     try writer.raw(cell_end);
     try writer.raw(cell_start);
-    try writer.text(std.fmt.bufPrint(&level, "{d}", .{skill.active}) catch unreachable);
+    try writer.text(fits.print(&level, "{d}", .{skill.active}));
     try writer.raw(cell_end);
     try writer.raw(cell_start);
     try writer.text(grouped(&number, @intCast(skill.points)));
@@ -653,7 +657,7 @@ fn writeQueued(writer: *html.Writer, entry: *const mine_type.Queued, zone: ?*con
     try writeEveName(writer, &entry.name, entry.id);
     try writer.raw(cell_end);
     try writer.raw(cell_start);
-    try writer.text(std.fmt.bufPrint(&level, "{d}", .{entry.level}) catch unreachable);
+    try writer.text(fits.print(&level, "{d}", .{entry.level}));
     try writer.raw(cell_end);
     try writer.raw(cell_start);
     try writeEnds(writer, entry.starts, false, zone);
@@ -892,4 +896,14 @@ test "my characters page: industry jobs say how many run and are done, the next 
     writer = .init(&place.buffer);
     try writeIndustry(&writer, mine, null);
     try testing.expectEqualStrings("2 running, next at 2027-01-15 09:00", writer.written());
+}
+
+test "my characters: the longest ISK and age fit their buffers" {
+    var out: [64]u8 = undefined;
+    try testing.expectEqualStrings("-1,234.05 ISK", isk(&out, -123_405));
+    // The most `grouped` takes: 30 digits of whole ISK.
+    const most = isk(&out, -(std.math.pow(i128, 10, 32) - 1));
+    try testing.expectEqual(@as(usize, 1 + 30 + 9 + ".99 ISK".len), most.len);
+    var age: [32]u8 = undefined;
+    try testing.expectEqualStrings("106751991167300 days ago", ageText(&age, std.math.maxInt(i64)));
 }

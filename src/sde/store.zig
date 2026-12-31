@@ -450,17 +450,25 @@ pub fn Store(comptime Storage: type) type {
             return self.rows;
         }
 
+        /// Keeps the batch's release and version, which the index checked.
+        fn keepNames(self: *Self, batch: Batch) void {
+            assert(batch.release.len > 0 and batch.version.len > 0);
+            self.release.set(batch.release) catch unreachable;
+            self.version.set(batch.version) catch unreachable;
+            assert(self.release.len == batch.release.len);
+        }
+
         /// Writes each column of the batch's rows, separated, into `text`.
         fn copyBatch(self: *Self, batch: Batch) void {
             assert(batch.rows.len <= batch.table.batchRows());
             assert(self.job == null);
-            self.release.set(batch.release) catch unreachable; // The index checked it.
-            self.version.set(batch.version) catch unreachable; // The index checked it.
+            self.keepNames(batch);
             var writer: std.Io.Writer = .fixed(&self.text);
             switch (batch.table) {
                 inline else => |table| inline for (comptime columns(table), 0..) |column, at| {
+                    // Every column of every row at its longest, each with its separator.
+                    comptime assert(textSizeMax(table) <= text_size_max);
                     for (batch.rows, 0..) |*row, n| {
-                        // `text_size_max` holds every column of every row at its longest.
                         if (n > 0) writer.writeByte(separator) catch unreachable;
                         column.write(row, &writer) catch unreachable;
                     }

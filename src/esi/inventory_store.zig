@@ -478,6 +478,8 @@ pub const Texts = struct {
     /// the list's text.
     fn list(texts: *Texts, rows: anytype, separator: u8, comptime get: anytype) []const u8 {
         assert(texts.len <= texts_size_max);
+        // Every list of one statement at its longest: a page of assets, of blueprints, or of names.
+        comptime assert(@max(inventory.page_rows_max * @max(item_row_max, blueprint_row_max), inventory.names_ids_max * name_row_max) <= texts.bytes.len);
         const start = texts.len;
         var writer: std.Io.Writer = .fixed(texts.bytes[texts.len..]);
         for (rows, 0..) |*row, index| {

@@ -38,6 +38,7 @@
 //!   permission and only show.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const http_request = @import("http_request.zig");
@@ -468,7 +469,10 @@ pub fn adminPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
     count.* = 2;
     const buffer = self.characters_buffer;
-    // Each page's fixed parts and every value at its longest fit its `page_size_max`.
+    // Each page's fixed parts and every value at its longest fit its `page_size_max`, and
+    // every page fits the shared buffer.
+    comptime assert(@max(admin.menu_size_max, leave_list.page_size_max, inactivity.page_size_max, checkin.page_size_max, availability.page_size_max, group_pages.groups_page_size_max, group_pages.group_page_size_max, group_pages.requests_page_size_max, user_pages.users_page_size_max, user_pages.user_page_size_max) <= login.pages_buffer_size);
+    assert(buffer.len == login.pages_buffer_size);
     const slot = wait.view orelse return admin.renderMenu(buffer, admin.pages, wait.permissions) catch unreachable;
     const written = switch (self.views[slot].job) {
         .leave_list => |*job| leave_list.render(buffer, job),
@@ -498,6 +502,8 @@ pub fn noticePage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
     count.* = 2;
     // The page's fixed parts, the longest notice and the longest link fit its bound.
+    comptime assert(group_pages.notice_page_size_max <= login.pages_buffer_size);
+    assert(self.characters_buffer.len == login.pages_buffer_size);
     const written = group_pages.renderNotice(self.characters_buffer, wait.notice, wait.location) catch unreachable;
     assert(written.len > 0 and written.ptr == self.characters_buffer.ptr);
     return written;
@@ -546,6 +552,7 @@ fn detailOf(wait: *const Wait, out: *[inactive_detail_size_max]u8) []const u8 {
     assert(wait.admin_target != null);
     assert(wait.inactive_view.page <= inactivity.page_max);
     if (wait.admin_target != admin.inactive_page) return "";
+    comptime assert(fits.longest("days={d} page={d}", struct { @TypeOf(wait.inactive_view.days), @TypeOf(wait.inactive_view.page) }) <= inactive_detail_size_max);
     return std.fmt.bufPrint(out, "days={d} page={d}", .{ wait.inactive_view.days, wait.inactive_view.page }) catch unreachable;
 }
 

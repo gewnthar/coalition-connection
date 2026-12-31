@@ -124,6 +124,8 @@ comptime {
 pub fn confirmationText(out: *[mail_text_size_max]u8, origin: []const u8, token: *const contact.TokenText) []const u8 {
     assert(std.mem.startsWith(u8, origin, "https://"));
     assert(origin.len <= constants.sso_callback_url_size_max);
+    comptime assert(text_head.len + 2 * constants.sso_callback_url_size_max + text_link.len + confirm_page_path.len +
+        "?t=".len + @typeInfo(contact.TokenText).array.len + text_tail.len <= mail_text_size_max);
     const written = std.fmt.bufPrint(out, text_head ++ "{s}" ++ text_link ++ "{s}" ++ confirm_page_path ++ "?t={s}" ++ text_tail, .{
         origin, origin, token,
     }) catch unreachable;

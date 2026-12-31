@@ -162,6 +162,10 @@ pub const Texts = struct {
     fn add(texts: *Texts, list: u8, index: u32, value: ?i64) void {
         assert(list < texts.lens.len and texts.lens[list] <= list_size_max);
         assert(value == null or (value.? >= 0 and value.? <= 9_999_999_999));
+        // One entry, a comma and the longest value, takes no more than each job's room,
+        // and the list has that room left: it holds at most `jobs_max` entries.
+        comptime assert(1 + std.fmt.count("{d}", .{9_999_999_999}) <= list_size_max / jobs_max);
+        assert(list_size_max - texts.lens[list] >= list_size_max / jobs_max);
         var writer: std.Io.Writer = .fixed(texts.bytes[list][texts.lens[list]..]);
         if (index > 0) writer.writeByte(',') catch unreachable;
         if (value) |number| writer.print("{d}", .{number}) catch unreachable;

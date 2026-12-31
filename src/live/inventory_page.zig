@@ -21,6 +21,7 @@
 //!   Everything from EVE or the pilot is escaped as any other text.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const html = @import("../html/root.zig");
 const scopes = @import("../sso/scopes.zig");
@@ -289,7 +290,7 @@ fn writeForm(writer: *html.Writer, job: *const Job, ask: *const Ask) html.render
     try writer.raw(filter_end);
     var digits: [12]u8 = undefined;
     for (job.who[0..job.who_count]) |*who| {
-        const id = std.fmt.bufPrint(&digits, "{d}", .{who.id}) catch unreachable;
+        const id = fits.print(&digits, "{d}", .{who.id});
         try writeOption(writer, id, who.nameSlice(), who.id == ask.character);
     }
     try writer.raw(character_end);
@@ -351,11 +352,11 @@ fn writeKeep(writer: *html.Writer, ask: *const Ask, start: u32, comptime button:
     try writer.raw(keep_filter);
     try writer.attribute("value", @tagName(ask.filter));
     try writer.raw(keep_character);
-    try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{ask.character}) catch unreachable);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{ask.character}));
     try writer.raw(keep_sort);
     try writer.attribute("value", @tagName(ask.sort));
     try writer.raw(keep_start_row);
-    try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{start}) catch unreachable);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{start}));
     try writer.raw(button);
 }
 
@@ -423,7 +424,7 @@ fn writeTypeName(writer: *html.Writer, name: *const inv.EveName, id: u32) html.r
     assert(writer.context == .text);
     if (name.len > 0) return writer.text(name.slice());
     var digits: [24]u8 = undefined;
-    try writer.text(std.fmt.bufPrint(&digits, "Type {d}", .{id}) catch unreachable);
+    try writer.text(fits.print(&digits, "Type {d}", .{id}));
 }
 
 /// The character's name, from the job's own list; a row's character is always in it.
@@ -441,7 +442,7 @@ pub fn writePlace(writer: *html.Writer, row: *const Row) html.render.Error!void 
     assert(writer.context == .text);
     assert((row.place_id == 0) != row.place.hasId());
     var digits: [24]u8 = undefined;
-    const id = std.fmt.bufPrint(&digits, "{d}", .{row.place_id}) catch unreachable;
+    const id = fits.print(&digits, "{d}", .{row.place_id});
     switch (row.place) {
         // A structure's name is one of the person's own characters was given, if any.
         .station, .system, .structure => if (row.place_name.len > 0) try writer.text(row.place_name.slice()) else {
@@ -475,6 +476,7 @@ pub fn writeBlueprint(writer: *html.Writer, row: *const Row) html.render.Error!v
     const runs = row.runs orelse return;
     assert(runs >= -1);
     var text: [96]u8 = undefined;
+    comptime assert(fits.longest("Copy, {d} runs left, ME {d}, TE {d}", struct { @TypeOf(runs), @TypeOf(row.material_efficiency), @TypeOf(row.time_efficiency) }) <= text.len);
     const kind = if (runs == -1)
         std.fmt.bufPrint(&text, "Original, ME {d}, TE {d}", .{ row.material_efficiency, row.time_efficiency })
     else

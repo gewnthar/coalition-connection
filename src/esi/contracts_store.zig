@@ -303,6 +303,8 @@ pub const Texts = struct {
     fn list(texts: *Texts, rows: []const contracts.Contract, separator: u8, comptime get: fn (*const contracts.Contract, *W) W.Error!void) []const u8 {
         assert(texts.len <= texts_size_max);
         assert(rows.len <= batch_rows_max);
+        // Every list of a batch at its longest: each row's parts in all of them sum to `row_max`.
+        comptime assert(batch_rows_max * row_max <= texts.bytes.len);
         const start = texts.len;
         var writer: W = .fixed(texts.bytes[texts.len..]);
         for (rows, 0..) |*row, index| {

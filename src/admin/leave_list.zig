@@ -24,6 +24,7 @@
 //! Limits (src/constants.zig): admin_leave_days_ahead, admin_leave_rows_max.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const users = @import("../users/root.zig");
@@ -283,7 +284,7 @@ pub fn render(buffer: []u8, job: *const Job) html.render.Error![]const u8 {
     if (job.total > rows.len) {
         var text: [more_size_max]u8 = undefined;
         try writer.raw(more_start);
-        try writer.text(std.fmt.bufPrint(&text, "Showing the first {d} of {d}.", .{ rows.len, job.total }) catch unreachable);
+        try writer.text(fits.print(&text, "Showing the first {d} of {d}.", .{ rows.len, job.total }));
         try writer.raw(more_end);
     }
     try writer.raw(page_end);
@@ -300,7 +301,7 @@ fn renderRow(writer: *html.Writer, row: *const Row) html.render.Error!void {
     try writer.raw(row_start);
     try writer.text(row.nameSlice());
     try writer.raw(cell_next);
-    try writer.text(std.fmt.bufPrint(&text, "{d}", .{row.characters}) catch unreachable);
+    try writer.text(fits.print(&text, "{d}", .{row.characters}));
     try writer.raw(cell_next);
     try writer.text(formatMoment(&text, row.leave.start));
     try writer.raw(cell_next);
@@ -310,7 +311,7 @@ fn renderRow(writer: *html.Writer, row: *const Row) html.render.Error!void {
     try writer.raw(row_end);
 }
 
-const weekday_names = [7][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+const weekday_names = [7]*const [3:0]u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
 
 /// "Sun 2026-12-20 23:00" for UTC second `time`, which a leave keeps within four-digit years.
 pub fn formatMoment(out: *[moment_size]u8, time: i64) []const u8 {
@@ -318,12 +319,14 @@ pub fn formatMoment(out: *[moment_size]u8, time: i64) []const u8 {
     const days = @divFloor(time, seconds_per_day);
     const date = tz.civil.civilFromDays(days);
     const minute: u16 = @intCast(@divFloor(time - days * seconds_per_day, 60));
-    const written = std.fmt.bufPrint(out, "{s} {d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
-        weekday_names[tz.civil.weekday(days)], @as(u32, @intCast(date.year)), date.month, date.day,
-        minute / 60,                           minute % 60,
-    }) catch unreachable;
-    assert(written.len == moment_size);
-    return written;
+    comptime assert(moment_size == 3 + 1 + 10 + 1 + 5);
+    @memcpy(out[0..3], weekday_names[tz.civil.weekday(days)]);
+    out[3] = ' ';
+    tz.civil.writeDate(out[4..14], date);
+    out[14] = ' ';
+    tz.civil.writeClock(out[15..20], minute);
+    assert(out[8] == '-' and out[17] == ':');
+    return out;
 }
 
 // ---- Tests -------------------------------------------------------------------------------

@@ -424,7 +424,8 @@ SELECT w.character_id, w.kind, j.job_id FROM alert_watches w JOIN character_indu
 WHERE w.kind = 6 AND j.ends_at <= now() AND j.job_id % 2 = 0;
 WITH made AS (INSERT INTO alerts (user_id, character_id, kind, event, about_at, made_at)
     SELECT c.user_id, w.character_id, 6, 15, now() - interval '3 hours', now() - interval '2 hours'
-    FROM alert_watches w JOIN characters c ON c.character_id = w.character_id WHERE w.kind = 6 AND w.character_id % 10 = 0
+    FROM alert_watches w JOIN characters c ON c.character_id = w.character_id CROSS JOIN generate_series(1, 100)
+    WHERE w.kind = 6 AND w.character_id % 10 = 0
     RETURNING id, character_id)
 INSERT INTO industry_alert_words (alert_id, jobs, type_id, activity, runs)
 SELECT id, 1 + character_id % 64, 587, 1 + character_id % 11, 10 FROM made;

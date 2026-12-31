@@ -31,6 +31,7 @@
 //! dens_list_gap_s.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const query = @import("../pg/query.zig");
@@ -287,6 +288,9 @@ pub const Texts = struct {
     fn add(texts: *Texts, list: u8, index: u32, value: []const u8) void {
         assert(list < texts.lens.len and texts.lens[list] <= list_size_max);
         assert(value.len >= 1 and value.len <= uuid_size);
+        // One entry, a comma and the value, fits what the list has left.
+        comptime assert(@max(@as(u32, dens_max) * (1 + fits.decimalMax(i64) - 1), @as(u32, operations_max) * (1 + uuid_size)) <= list_size_max);
+        assert(list_size_max - texts.lens[list] >= 1 + value.len);
         var writer: std.Io.Writer = .fixed(texts.bytes[list][texts.lens[list]..]);
         if (index > 0) writer.writeByte(',') catch unreachable;
         writer.writeAll(value) catch unreachable;
@@ -297,7 +301,7 @@ pub const Texts = struct {
     fn number(texts: *Texts, list: u8, index: u32, value: u64) void {
         assert(value >= 1 and value <= route.item_id_max);
         var digits: [20]u8 = undefined;
-        const text = std.fmt.bufPrint(&digits, "{d}", .{value}) catch unreachable;
+        const text = fits.print(&digits, "{d}", .{value});
         assert(text.len >= 1);
         texts.add(list, index, text);
     }

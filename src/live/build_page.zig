@@ -11,6 +11,7 @@
 //!   materials (build_chain_page.zig), in the same form.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const html = @import("../html/root.zig");
 const by_hand = @import("../industry/by_hand.zig");
@@ -110,14 +111,14 @@ pub fn writeName(writer: *Writer, book: *const Book, type_id: u32) Error!void {
     const name = book.nameOf(type_id);
     if (name.len > 0) return writer.text(name);
     var buffer: [24]u8 = undefined;
-    try writer.text(std.fmt.bufPrint(&buffer, "Type {d}", .{type_id}) catch unreachable);
+    try writer.text(fits.print(&buffer, "Type {d}", .{type_id}));
 }
 
 /// `value` with a comma every three digits.
 pub fn writeCount(writer: *Writer, value: u64) Error!void {
     assert(writer.context == .text);
     var digits: [20]u8 = undefined;
-    const plain = std.fmt.bufPrint(&digits, "{d}", .{value}) catch unreachable;
+    const plain = fits.print(&digits, "{d}", .{value});
     var out: [27]u8 = undefined;
     var len: u32 = 0;
     for (plain, 0..) |digit, at| {
@@ -136,9 +137,9 @@ pub fn writeCount(writer: *Writer, value: u64) Error!void {
 fn writeHundredths(writer: *Writer, value: u64) Error!void {
     assert(writer.context == .text);
     try writeCount(writer, value / 100);
-    var buffer: [3]u8 = undefined;
-    const decimals = std.fmt.bufPrint(&buffer, ".{d:0>2}", .{value % 100}) catch unreachable;
-    assert(decimals.len == buffer.len);
+    var buffer: [4]u8 = undefined;
+    const decimals = fits.print(&buffer, ".{d:0>2}", .{@as(u7, @intCast(value % 100))});
+    assert(decimals.len == 3);
     try writer.text(decimals);
 }
 
@@ -161,6 +162,8 @@ pub fn writeTime(writer: *Writer, seconds: u64) Error!void {
     assert(writer.context == .text);
     assert(writer.written().len > 0);
     var buffer: [48]u8 = undefined;
+    // Days as a u64, then hours, minutes and seconds, each below 60, with their spaces.
+    comptime assert(fits.longest("{d}{c}", struct { u64, u8 }) + 3 * fits.longest(" {d}{c}", struct { u6, u8 }) <= buffer.len);
     var w: std.Io.Writer = .fixed(&buffer);
     const parts = [_]struct { size: u64, unit: u8 }{ .{ .size = 86_400, .unit = 'd' }, .{ .size = 3_600, .unit = 'h' }, .{ .size = 60, .unit = 'm' }, .{ .size = 1, .unit = 's' } };
     var left = seconds;
@@ -318,9 +321,9 @@ fn writeChoices(writer: *Writer, recipe: *const book_type.Recipe, ask: *const As
     var buffer: [16]u8 = undefined;
     try writer.numberedForm("/build/", recipe.product);
     try writer.raw(choices_quantity);
-    try writer.attribute("value", std.fmt.bufPrint(&buffer, "{d}", .{ask.quantity}) catch unreachable);
+    try writer.attribute("value", fits.print(&buffer, "{d}", .{ask.quantity}));
     try writer.raw(choices_efficiency);
-    try writer.attribute("value", if (ask.efficiency) |typed| std.fmt.bufPrint(&buffer, "{d}", .{typed}) catch unreachable else "");
+    try writer.attribute("value", if (ask.efficiency) |typed| fits.print(&buffer, "{d}", .{typed}) else "");
     try writer.raw(choices_where);
     for (std.enums.values(by_hand.Structure)) |structure| {
         try writer.raw(option_start);
@@ -336,15 +339,15 @@ fn writeChoices(writer: *Writer, recipe: *const book_type.Recipe, ask: *const As
     try writer.raw(choices_system);
     try writer.attribute("value", ask.systemSlice());
     try writer.raw(choices_cargo);
-    try writer.attribute("value", if (ask.cargo_m3 > 0) std.fmt.bufPrint(&buffer, "{d}", .{ask.cargo_m3}) catch unreachable else "");
+    try writer.attribute("value", if (ask.cargo_m3 > 0) fits.print(&buffer, "{d}", .{ask.cargo_m3}) else "");
     try writer.raw(choices_end);
 }
 
 /// Basis points as a percent with two decimals, as the address takes it back.
 pub fn percentText(buffer: *[16]u8, bp: u32) []const u8 {
     assert(bp <= by_hand.whole_bp);
-    assert(buffer.len >= 8);
-    return std.fmt.bufPrint(buffer, "{d}.{d:0>2}", .{ bp / 100, bp % 100 }) catch unreachable;
+    comptime assert(by_hand.whole_bp / 100 <= std.math.maxInt(u7));
+    return fits.print(buffer, "{d}.{d:0>2}", .{ @as(u7, @intCast(bp / 100)), @as(u7, @intCast(bp % 100)) });
 }
 
 fn writeWhere(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask: *const Ask, job: *const mine.Job, plan: *const Plan) Error!void {
@@ -369,9 +372,12 @@ fn writeWhere(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask
     const system = job.system orelse return sentence(writer, "No solar system has that name.");
     try writer.raw(p_start);
     try writer.text(system.nameSlice());
-    var buffer: [16]u8 = undefined;
+    var buffer: [24]u8 = undefined;
     const tenths: u8 = @intCast(@abs(system.security));
-    try writer.text(std.fmt.bufPrint(&buffer, ": security {s}{d}.{d}.", .{ if (system.security < 0) "-" else "", tenths / 10, tenths % 10 }) catch unreachable);
+    try writer.text(if (system.security < 0)
+        fits.print(&buffer, ": security -{d}.{d}.", .{ tenths / 10, tenths % 10 })
+    else
+        fits.print(&buffer, ": security {d}.{d}.", .{ tenths / 10, tenths % 10 }));
     const limit: ?i32 = switch (needs) {
         .reactor => by_hand.reaction_security_max,
         .capital_shipyard, .supercapital_shipyard => by_hand.capital_security_max,
@@ -397,7 +403,7 @@ fn writeEfficiency(writer: *Writer, snapshot: *const Snapshot, job: *const mine.
     if (plan.from == .not_applicable) return;
     var buffer: [48]u8 = undefined;
     try writer.raw(p_start);
-    try writer.text(std.fmt.bufPrint(&buffer, "Material efficiency {d}: ", .{plan.efficiency}) catch unreachable);
+    try writer.text(fits.print(&buffer, "Material efficiency {d}: ", .{plan.efficiency}));
     switch (plan.from) {
         .typed => try writer.text("as typed."),
         .none_owned => try writer.text(if (job.inventory_ticked) "you own no blueprint for it." else "tick Inventory to use your own blueprints."),
@@ -409,7 +415,7 @@ fn writeEfficiency(writer: *Writer, snapshot: *const Snapshot, job: *const mine.
             if (best.runs < 0) {
                 try writer.text("'s original.");
             } else {
-                try writer.text(std.fmt.bufPrint(&buffer, "'s copy with {d} runs left.", .{best.runs}) catch unreachable);
+                try writer.text(fits.print(&buffer, "'s copy with {d} runs left.", .{best.runs}));
             }
         },
         .not_applicable => unreachable,
@@ -432,7 +438,7 @@ fn writeMaterials(writer: *Writer, book: *const Book, snapshot: *const Snapshot,
     try writer.text("Materials");
     try writer.raw(h3_end);
     var runs: [48]u8 = undefined;
-    try sentence(writer, std.fmt.bufPrint(&runs, "{d} runs make {d}.", .{ plan.runs, plan.made }) catch unreachable);
+    try sentence(writer, fits.print(&runs, "{d} runs make {d}.", .{ plan.runs, plan.made }));
     if (!job.inventory_ticked) try writer.raw(tick_inventory);
     try writer.raw(table_start);
     for (plan.lines[0..plan.count]) |*line| {
@@ -536,7 +542,7 @@ fn writeHauling(writer: *Writer, book: *const Book, snapshot: *const Snapshot, a
         try writer.text(volume.label);
         try writeVolume(writer, volume.micro);
         if (ask.cargo_m3 > 0) {
-            try writer.text(std.fmt.bufPrint(&buffer, ", {d} trips.", .{cost.trips(volume.micro, ask.cargo_m3)}) catch unreachable);
+            try writer.text(fits.print(&buffer, ", {d} trips.", .{cost.trips(volume.micro, ask.cargo_m3)}));
         } else try writer.text(".");
         try writer.raw(p_end);
     }
@@ -697,4 +703,10 @@ test "build page: numbers have commas, cents two decimals, sizes round up" {
     try writer.text(" ");
     try writeTime(&writer, 90_061);
     try testing.expectEqualStrings("1,234,567 1,000.05 ISK 0.01 m³ 1d 1h 1m 1s", writer.written());
+}
+
+test "build page: a whole percent and its least" {
+    var buffer: [16]u8 = undefined;
+    try testing.expectEqualStrings("100.00", percentText(&buffer, by_hand.whole_bp));
+    try testing.expectEqualStrings("0.01", percentText(&buffer, 1));
 }

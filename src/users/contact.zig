@@ -110,7 +110,7 @@ pub fn parseAddress(text: []const u8) Error!Address {
     @memcpy(address.bytes[0..text.len], text);
     // Every address taken is one the mail queue takes as a recipient.
     const probe: message.Message = .{ .recipient = address.slice(), .subject = "-", .text = "-" };
-    probe.check() catch unreachable;
+    probe.check() catch return error.AddressInvalid;
     assert(address.len >= address_size_min);
     return address;
 }

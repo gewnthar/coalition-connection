@@ -262,14 +262,17 @@ const held_types: [held_max]query.Type = @splat(.int8);
 
 /// Drops up to `expire_rows_max` rows past their give-up time, or done with their last try
 /// and due again, or whose topic's choice is off, returning each one's kind, but none the
-/// sweep holds; and forgets daily counts older than yesterday.
+/// sweep holds; and forgets up to `expire_rows_max` daily counts older than yesterday.
 pub const Expire = query.Statement(
     std.fmt.comptimePrint(
         "WITH mail_expired AS (DELETE FROM mail_queue WHERE id IN (SELECT id FROM mail_queue " ++
             "WHERE (give_up_at <= now() OR (tries >= {d} AND next_try_at <= now()) OR NOT {s}) {s} ORDER BY id LIMIT {d} " ++
             "FOR UPDATE SKIP LOCKED) RETURNING kind), " ++
-            "old_days AS (DELETE FROM mail_days WHERE day < {s} - 1) SELECT kind FROM mail_expired",
-        .{ tries_max, wanted("mail_queue"), notHeld(1), expire_rows_max, today },
+            // Each old count by its row, found through the key's leading day: a range on a
+            // stable time would be judged a third of the table, and read whole.
+            "old_days AS (DELETE FROM mail_days WHERE ctid = ANY (ARRAY(SELECT ctid FROM mail_days WHERE day < {s} - 1 " ++
+            "ORDER BY day LIMIT {d}))) SELECT kind FROM mail_expired",
+        .{ tries_max, wanted("mail_queue"), notHeld(1), expire_rows_max, today, expire_rows_max },
     ),
     &held_types,
     &.{.int2},

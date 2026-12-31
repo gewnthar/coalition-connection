@@ -13,6 +13,7 @@
 //!   published spec has no route that names planets.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const html = @import("../html/root.zig");
 const scopes = @import("../sso/scopes.zig");
@@ -266,7 +267,7 @@ fn writeDen(writer: *html.Writer, job: *const Job, lines: []const Line, now: i64
     var digits: [64]u8 = undefined;
     try writer.raw(den_start);
     if (den.kind == .den) {
-        try writer.text(std.fmt.bufPrint(&digits, "Planet {d}", .{den.planet_id}) catch unreachable);
+        try writer.text(fits.print(&digits, "Planet {d}", .{den.planet_id}));
         if (den.type_name.len > 0) {
             try writer.text(", ");
             try writer.text(den.type_name.slice());
@@ -285,7 +286,7 @@ fn writeDen(writer: *html.Writer, job: *const Job, lines: []const Line, now: i64
         try writer.text("Operation ");
         try writer.text(operationStateText(operation.operation_state));
         if (operation.dungeon_type_id > 0) {
-            try writer.text(std.fmt.bufPrint(&digits, " (dungeon {d})", .{operation.dungeon_type_id}) catch unreachable);
+            try writer.text(fits.print(&digits, " (dungeon {d})", .{operation.dungeon_type_id}));
         }
         if (operation.expires) |at| {
             var when: [48]u8 = undefined;

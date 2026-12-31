@@ -51,6 +51,7 @@
 //! alert_hook_stored_size_max, alert_hook_request_size_max, alert_hook_reply_size_max.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const query = @import("../pg/query.zig");
@@ -549,9 +550,15 @@ comptime {
 pub fn writeContent(out: *[content_max]u8, origin: []const u8, person: *const Person, zone: ?*const tz.Zone, listed: []const mail.Listed) []const u8 {
     assert(std.mem.startsWith(u8, origin, "https://") and origin.len <= constants.sso_callback_url_size_max);
     assert(listed.len > 0 and listed.len <= listed_max and listed.len <= person.marked);
+    // The head, the longest line and the tail fit: the zone's name escaped to twice its
+    // size, and the count of the rest as a u32.
+    comptime assert(head_text.len + 2 * account.timezone_size_max + head_end.len + line_size_max +
+        fits.longest(more_text, struct { u32 }) + link_start.len + constants.sso_callback_url_size_max + link_end.len <= content_max);
     var writer: std.Io.Writer = .fixed(out);
     writer.writeAll(head_text) catch unreachable;
-    if (zone != null) writeEscaped(&writer, person.timezone.slice()) else writer.writeAll(head_utc) catch unreachable;
+    if (zone != null) {
+        writeEscaped(&writer, person.timezone.slice()) catch unreachable;
+    } else writer.writeAll(head_utc) catch unreachable;
     writer.writeAll(head_end) catch unreachable;
     var line: [line_size_max]u8 = undefined;
     var shown: u32 = 0;
@@ -572,7 +579,7 @@ pub fn writeContent(out: *[content_max]u8, origin: []const u8, person: *const Pe
 
 /// One alert's line at its longest: a time, the name escaped two bytes to one, and the
 /// longest words with their time.
-const line_size_max: u32 = 16 + between.len + 2 * users.name_size_max + colon.len + kinds.wordsSize(2 * kinds.about_words_size_max) + 1;
+const line_size_max: u32 = tz.minute_text_size + between.len + 2 * users.name_size_max + colon.len + kinds.wordsSize(2 * kinds.about_words_size_max) + 1;
 
 comptime {
     assert(head_size_max + line_size_max + tail_size_max <= content_max);
@@ -580,19 +587,22 @@ comptime {
 
 fn writeLine(out: *[line_size_max]u8, alert: *const mail.Listed, zone: ?*const tz.Zone) []const u8 {
     comptime assert(kinds.all.len == 7);
+    // A time, the name escaped to twice its size, and the words with the planet's escaped.
+    comptime assert(tz.minute_text_size + between.len + 2 * users.name_size_max + colon.len +
+        kinds.wordsSize(2 * kinds.about_words_size_max) + 1 <= line_size_max);
     assert(kinds.eventFits(alert.kind, @backingInt(alert.event)));
     var writer: std.Io.Writer = .fixed(out);
     var time: [32]u8 = undefined;
     writer.print("{s}" ++ between, .{tz.minuteText(&time, zone, alert.made)}) catch unreachable;
-    writeEscaped(&writer, alert.nameSlice());
+    writeEscaped(&writer, alert.nameSlice()) catch unreachable;
     writer.writeAll(colon) catch unreachable;
     // The planet's words are the static data's, escaped as a pilot's text is: they can
     // neither mention anyone nor make a link.
     var planet: [2 * kinds.about_words_size_max]u8 = undefined;
     var escaped: std.Io.Writer = .fixed(&planet);
-    writeEscaped(&escaped, alert.planetSlice());
+    writeEscaped(&escaped, alert.planetSlice()) catch unreachable;
     const about = if (alert.about) |at| tz.minuteText(&time, zone, at) else null;
-    kinds.writeWords(&writer, alert.kind, alert.event, about, escaped.buffered());
+    kinds.writeWords(&writer, alert.kind, alert.event, about, escaped.buffered()) catch unreachable;
     writer.writeAll("\n") catch unreachable;
     assert(writer.end <= line_size_max);
     return writer.buffered();
@@ -600,16 +610,16 @@ fn writeLine(out: *[line_size_max]u8, alert: *const mail.Listed, zone: ?*const t
 
 /// A pilot's text with Discord's Markdown escaped: a backslash before every ASCII mark,
 /// which Discord shows as the mark itself, and a space for any control byte. At most two
-/// bytes to one; the caller sized the room.
-pub fn writeEscaped(writer: *std.Io.Writer, text: []const u8) void {
+/// bytes to one; the caller proves the room.
+pub fn writeEscaped(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     assert(text.len <= @max(2 * users.name_size_max, kinds.about_words_size_max));
     const start = writer.end;
     for (text) |byte| {
         if (byte < 0x20 or byte == 0x7f) {
-            writer.writeByte(' ') catch unreachable;
+            try writer.writeByte(' ');
         } else if (isMark(byte)) {
-            writer.writeAll(&.{ '\\', byte }) catch unreachable;
-        } else writer.writeByte(byte) catch unreachable;
+            try writer.writeAll(&.{ '\\', byte });
+        } else try writer.writeByte(byte);
     }
     assert(writer.end - start <= 2 * text.len);
 }
@@ -644,6 +654,9 @@ pub fn writeRequest(webhook: *const Webhook, content: []const u8, out: *[request
     writeJson(&body, content) catch return null;
     body.writeAll(body_end) catch return null;
     const body_len: u32 = @intCast(body.end);
+    // The head with the longest stored webhook and the body's length as a u32.
+    comptime assert(request_head.len + stored_size_max + fits.longest(request_rest ++ "{d}\r\n\r\n", struct { u32 }) <= request_head_size_max);
+    assert(webhook.slice().len <= stored_size_max);
     var head: std.Io.Writer = .fixed(out[0..request_head_size_max]);
     head.print(request_head ++ "{s}" ++ request_rest ++ "{d}\r\n\r\n", .{ webhook.slice(), body_len }) catch unreachable;
     const head_len: u32 = @intCast(head.end);
@@ -859,10 +872,10 @@ test "hook: a webhook seals for its person alone, and opens checked" {
 test "hook: names are escaped for Discord's Markdown" {
     var out: [64]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&out);
-    writeEscaped(&writer, "**@everyone** _x_ <#1> a\nb");
+    try writeEscaped(&writer, "**@everyone** _x_ <#1> a\nb");
     try testing.expectEqualStrings("\\*\\*\\@everyone\\*\\* \\_x\\_ \\<\\#1\\> a b", writer.buffered());
     var plain: std.Io.Writer = .fixed(&out);
-    writeEscaped(&plain, "Ann Bee 9");
+    try writeEscaped(&plain, "Ann Bee 9");
     try testing.expectEqualStrings("Ann Bee 9", plain.buffered());
 }
 

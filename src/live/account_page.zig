@@ -492,9 +492,10 @@ fn writeWindow(writer: *html.Writer, window: Window) html.render.Error!void {
 /// "HH:MM" for `minute` of the day.
 fn formatTime(out: *[time_size]u8, minute: u16) []const u8 {
     assert(minute < account.minutes_per_day);
-    const written = std.mem.print(out, "{d:0>2}:{d:0>2}", .{ minute / 60, minute % 60 }) catch unreachable;
-    assert(written.len == time_size and written[2] == ':');
-    return written;
+    comptime assert(time_size == 5);
+    tz.civil.writeClock(out, minute);
+    assert(out[0] <= '2' and out[3] <= '5');
+    return out;
 }
 
 /// The week's table, or a line saying why there is none.
@@ -513,9 +514,11 @@ fn renderWeek(writer: *html.Writer, settings: *const Settings, now: i64) html.re
         assert(date.year >= tz.civil.year_min and date.year <= tz.civil.year_max);
         var text: [moment_size]u8 = undefined;
         try writer.raw(week_row_start);
-        try writer.text(std.mem.print(&text, "{s} {d:0>4}-{d:0>2}-{d:0>2}", .{
-            weekday_names[day], @as(u32, @intCast(date.year)), date.month, date.day,
-        }) catch unreachable);
+        try writer.text(weekday_names[day]);
+        var day_text: [11]u8 = undefined;
+        day_text[0] = ' ';
+        tz.civil.writeDate(day_text[1..11], date);
+        try writer.text(&day_text);
         try writer.raw(week_cell);
         const window = settings.availability.windowOn(@intCast(day));
         if (window) |local| try writeWindow(writer, local) else try writer.raw(week_off);
@@ -540,12 +543,14 @@ pub fn formatMoment(out: *[moment_size]u8, time: i64) []const u8 {
     const days = @divFloor(time, seconds_per_day);
     const date = tz.civil.civilFromDays(days);
     const minute: u16 = @intCast(@divFloor(time - days * seconds_per_day, 60));
-    const written = std.mem.print(out, "{s} {d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
-        weekday_names[tz.civil.weekday(days)][0..3], @as(u32, @intCast(date.year)), date.month, date.day,
-        minute / 60,                                 minute % 60,
-    }) catch unreachable;
-    assert(written.len == moment_size);
-    return written;
+    comptime assert(moment_size == 3 + 1 + 10 + 1 + 5);
+    @memcpy(out[0..3], weekday_names[tz.civil.weekday(days)][0..3]);
+    out[3] = ' ';
+    tz.civil.writeDate(out[4..14], date);
+    out[14] = ' ';
+    tz.civil.writeClock(out[15..20], minute);
+    assert(out[8] == '-' and out[17] == ':');
+    return out;
 }
 
 /// The form's start and the timezone select: not set, UTC as EVE time, then each region's
@@ -861,4 +866,12 @@ test "account page: the longest page fits its bound" {
     const select_start = std.mem.find(u8, page, "<optgroup").?;
     const select_end = std.mem.find(u8, page, "</select>").?;
     try testing.expectEqual(@as(usize, zones_size_max), select_end - select_start);
+}
+
+test "account page: times and moments are written as before" {
+    var time: [time_size]u8 = undefined;
+    try testing.expectEqualStrings("23:59", formatTime(&time, 23 * 60 + 59));
+    try testing.expectEqualStrings("00:00", formatTime(&time, 0));
+    var moment: [moment_size]u8 = undefined;
+    try testing.expectEqualStrings("Thu 2026-12-31 04:05", formatMoment(&moment, 1_798_689_900));
 }

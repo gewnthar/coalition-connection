@@ -62,6 +62,7 @@
 //!   renamed.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const http_request = @import("http_request.zig");
@@ -240,6 +241,8 @@ pub fn charactersPage(self: anytype, wait: *const Wait, count: *u32) []const u8 
     count.* = 2;
     const buffer = self.characters_buffer[0..characters_page_size_max];
     // The page's fixed parts and every row at its longest fit (`characters_page_size_max`).
+    comptime assert(characters_page_size_max <= login.pages_buffer_size);
+    assert(self.characters_buffer.len == login.pages_buffer_size);
     const written = renderCharacters(buffer, listing.job.listed(), listing.job.features, wait.descending) catch unreachable;
     assert(written.len > 0 and written.ptr == self.characters_buffer.ptr);
     return written;
@@ -296,6 +299,8 @@ const characters_group_end = html.markup("</h2></li>\n");
 const characters_group_none = html.markup("<li><h2>No label</h2></li>\n");
 /// Digits in the largest character ID, an int8 above zero.
 const character_digits_max: u32 = 19;
+/// The most bytes a character ID takes written out: its type's, not just a valid one's.
+const character_text_max: u32 = fits.decimalMax(u64);
 const characters_list_end = html.markup("</ul>\n");
 const characters_add_plain = html.markup(
     \\<p><a href="/login">Add a character</a>: log in with it while logged in here.</p>
@@ -360,7 +365,7 @@ const access_remove_end = html.markup(">Remove access</button></form>");
 /// the longest set, and the removal form with the longest ID.
 const access_size_max: u32 = size: {
     var size: u32 = access_grant_start.trusted_bytes.len + access_grant_end.trusted_bytes.len +
-        access_remove_start.trusted_bytes.len + access_remove_end.trusted_bytes.len + 3 * (" value=\"\"".len + character_digits_max) +
+        access_remove_start.trusted_bytes.len + access_remove_end.trusted_bytes.len + 3 * (" value=\"\"".len + character_text_max) +
         access_grant_scopes.trusted_bytes.len;
     for (features.all) |feature| size += access_start.trusted_bytes.len + feature.name.len + access_needed_end.trusted_bytes.len;
     break :size size;
@@ -382,7 +387,7 @@ comptime {
 /// The label form at its longest: the longest ID and the longest label.
 const characters_label_size_max: u32 = characters_label_start.trusted_bytes.len +
     characters_label_middle.trusted_bytes.len + characters_label_end.trusted_bytes.len +
-    2 * " value=\"\"".len + character_digits_max + label_escaped_max;
+    2 * " value=\"\"".len + character_text_max + label_escaped_max;
 /// The longest group heading: the longest label, escaped.
 const characters_group_size_max: u32 = @max(
     characters_group_start.trusted_bytes.len + label_escaped_max + characters_group_end.trusted_bytes.len,
@@ -395,7 +400,7 @@ const characters_row_size_max: u32 = characters_group_size_max + characters_alt_
     users.name_size_max * html.render.escape_expansion_max +
     characters_choose_start.trusted_bytes.len + characters_choose_end.trusted_bytes.len +
     characters_remove_start.trusted_bytes.len + characters_remove_end.trusted_bytes.len +
-    2 * (" value=\"\"".len + character_digits_max) + characters_label_size_max +
+    2 * (" value=\"\"".len + character_text_max) + characters_label_size_max +
     access_size_max + characters_row_end.trusted_bytes.len;
 
 pub const characters_page_size_max: u32 = characters_start.trusted_bytes.len +
@@ -403,7 +408,7 @@ pub const characters_page_size_max: u32 = characters_start.trusted_bytes.len +
     characters_list_start.trusted_bytes.len + users.characters_per_user_max * characters_row_size_max +
     characters_list_end.trusted_bytes.len + features_size_max +
     @max(characters_add_plain.trusted_bytes.len, characters_add_start.trusted_bytes.len + characters_add_end.trusted_bytes.len +
-        " value=\"\"".len + character_digits_max) + characters_end.trusted_bytes.len;
+        " value=\"\"".len + character_text_max) + characters_end.trusted_bytes.len;
 
 comptime {
     // The main's row, which has no heading of its own, is never longer than an alt's.
@@ -443,12 +448,12 @@ fn renderCharacters(buffer: []u8, rows: []const users.Listed, chosen: features.S
         }
         try writer.raw(characters_list_end);
     }
-    var digits: [character_digits_max]u8 = undefined;
+    var digits: [character_text_max]u8 = undefined;
     if (chosen == 0) {
         try writer.raw(characters_add_plain);
     } else {
         try writer.raw(characters_add_start);
-        try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{chosen}) catch unreachable);
+        try writer.attribute("value", fits.print(&digits, "{d}", .{chosen}));
         try writer.raw(characters_add_end);
     }
     try writer.raw(characters_end);
@@ -477,9 +482,9 @@ fn renderGroup(writer: *html.Writer, row: *const users.Listed, previous: ?*const
 fn renderRow(writer: *html.Writer, row: *const users.Listed, chosen: features.Set) html.render.Error!void {
     assert(row.id > 0 and row.id <= std.math.maxInt(i64));
     assert(row.name_len > 0);
-    var digits: [character_digits_max]u8 = undefined;
+    var digits: [character_text_max]u8 = undefined;
     // Digits only: nothing in them for the writer to escape.
-    const id = std.fmt.bufPrint(&digits, "{d}", .{row.id}) catch unreachable;
+    const id = fits.print(&digits, "{d}", .{row.id});
     if (row.main) {
         try writer.raw(characters_main_start);
         try writer.text(row.nameSlice());
@@ -518,14 +523,14 @@ fn renderAccess(writer: *html.Writer, row: *const users.Listed, chosen: features
         if ((has & bit) != 0) try writer.raw(access_granted_end) else try writer.raw(access_needed_end);
     }
     if (has != chosen) {
-        var digits: [character_digits_max]u8 = undefined;
+        var digits: [character_text_max]u8 = undefined;
         try writer.raw(access_grant_start);
-        try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{chosen}) catch unreachable);
+        try writer.attribute("value", fits.print(&digits, "{d}", .{chosen}));
         // The scopes the token holds already, asked for too, so the new token holds every
         // one of them and replaces it, whatever features were dropped since.
         if (row.scopes != 0) {
             try writer.raw(access_grant_scopes);
-            try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{row.scopes}) catch unreachable);
+            try writer.attribute("value", fits.print(&digits, "{d}", .{row.scopes}));
         }
         try writer.raw(access_grant_end);
     }

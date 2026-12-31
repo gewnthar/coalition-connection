@@ -36,6 +36,7 @@
 //! admin_inactive_rows_max.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const users = @import("../users/root.zig");
@@ -515,8 +516,11 @@ comptime {
 pub fn writeText(out: *[text_size_max]u8, origin: []const u8, candidate: *const Candidate, now: i64) []const u8 {
     assert(std.mem.startsWith(u8, origin, "https://"));
     assert(origin.len <= constants.sso_callback_url_size_max);
+    // Each part at its longest: the origin three times, the main, and the days as an i64.
+    comptime assert(text_head.len + 3 * constants.sso_callback_url_size_max + text_about.len + users.name_size_max +
+        @max(fits.longest(text_days, struct { i64 }), text_never.len) + text_login.len + login_path.len + text_leave.len +
+        account_path.len + text_tail.len <= text_size_max);
     var writer: std.Io.Writer = .fixed(out);
-    // Each part is sized above, so none can run past `out`.
     writer.print(text_head ++ "{s}" ++ text_about ++ "{s}", .{ origin, candidate.nameSlice() }) catch unreachable;
     if (candidate.seen) |time| {
         const days = @divFloor(@max(now - time, 0), seconds_per_day);
@@ -638,18 +642,18 @@ pub fn render(buffer: []u8, job: *const Job) html.render.Error![]const u8 {
     inline for (counts) |entry| {
         const number = job.counted(entry.outcome);
         // Sized at compile time for the most rows a page holds.
-        if (number > 0 or entry.outcome == .sent) try renderLine(&writer, std.fmt.bufPrint(&line, entry.words, .{number}) catch unreachable);
+        if (number > 0 or entry.outcome == .sent) try renderLine(&writer, fits.print(&line, entry.words, .{number}));
     }
     if (job.stopped) |outcome| {
         try renderLine(&writer, stoppedWords(outcome));
         // The one it stopped at, and every one after it.
         const left = job.count - job.next;
-        if (left > 0) try renderLine(&writer, std.fmt.bufPrint(&line, "Not sent: {d}.", .{left}) catch unreachable);
+        if (left > 0) try renderLine(&writer, fits.print(&line, "Not sent: {d}.", .{left}));
     }
     try writer.raw(back_start);
-    try writer.attribute("value", std.fmt.bufPrint(&line, "{d}", .{job.asked.view.days}) catch unreachable);
+    try writer.attribute("value", fits.print(&line, "{d}", .{job.asked.view.days}));
     try writer.raw(back_page);
-    try writer.attribute("value", std.fmt.bufPrint(&line, "{d}", .{job.asked.view.page}) catch unreachable);
+    try writer.attribute("value", fits.print(&line, "{d}", .{job.asked.view.page}));
     try writer.raw(back_end);
     const written = writer.written();
     assert(written.len <= page_size_max);

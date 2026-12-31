@@ -21,6 +21,7 @@
 //! Limits: `url_size_max`, `query_size_max`.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const keys_file = @import("../tokens/keys.zig");
@@ -67,8 +68,14 @@ pub const mac_input_length: u32 = 10;
 pub const mac_length: u32 = Hmac.mac_length;
 const mac_hex_length: u32 = 2 * mac_length;
 
+/// The longest topic's name.
+const topic_size_max: u32 = longest: {
+    var most: u32 = 0;
+    for (std.enums.values(Topic)) |topic| most = @max(most, @tagName(topic).len);
+    break :longest most;
+};
 /// The longest query a link carries: the longest user ID, topic word and key ID.
-pub const query_size_max: u32 = "u=".len + 19 + "&t=".len + "leadership".len + "&k=".len + 3 + "&m=".len + mac_hex_length;
+pub const query_size_max: u32 = "u=".len + 19 + "&t=".len + topic_size_max + "&k=".len + 3 + "&m=".len + mac_hex_length;
 /// The longest URL: the site's origin at its longest, the path, "?" and the query.
 pub const url_size_max: u32 = constants.sso_callback_url_size_max + path.len + 1 + query_size_max;
 
@@ -119,6 +126,7 @@ pub fn writeUrl(out: *[url_size_max]u8, keys: *const Keys, origin: []const u8, u
     const key_id = keys.current();
     const link: Link = .{ .user = user, .topic = topic, .key_id = key_id, .mac = macOf(keys.find(key_id).?, user, topic, key_id) };
     var query: [query_size_max]u8 = undefined;
+    comptime assert(constants.sso_callback_url_size_max + path.len + 1 + query_size_max <= url_size_max);
     const written = std.fmt.bufPrint(out, "{s}" ++ path ++ "?{s}", .{ origin, writeQuery(&query, &link) }) catch unreachable;
     assert(verify(keys, &link));
     return written;
@@ -148,8 +156,10 @@ pub fn withLink(out: []u8, text: []const u8, keys: *const Keys, origin: []const 
 pub fn writeQuery(out: *[query_size_max]u8, link: *const Link) []const u8 {
     assert(link.user > 0 and link.user <= std.math.maxInt(i64));
     const hex = std.fmt.bytesToHex(link.mac, .lower);
+    // The user as an int8 above zero, the longest topic, the key and the MAC.
+    comptime assert(fits.longest("u={d}&t=&k={d}&m={s}", struct { u63, u8, @TypeOf(hex) }) + topic_size_max <= query_size_max);
     const written = std.fmt.bufPrint(out, "u={d}&t={s}&k={d}&m={s}", .{
-        link.user, @tagName(link.topic), link.key_id, &hex,
+        @as(u63, @intCast(link.user)), @tagName(link.topic), link.key_id, &hex,
     }) catch unreachable;
     // What is written reads back as the same link.
     assert(std.meta.eql(parse(written).?, link.*));
@@ -350,4 +360,18 @@ test "unsubscribe: topics read back from a row" {
     try testing.expectEqual(@as(?Topic, null), Topic.fromInt(0));
     try testing.expectEqual(@as(?Topic, null), Topic.fromInt(3));
     try testing.expectEqual(@as(?Topic, null), Topic.fromInt(-1));
+}
+
+test "unsubscribe: the longest user and topic fit the query" {
+    var keys: Keys = undefined;
+    try testKeys(&.{ 2, 1 }, &keys);
+    var out: [url_size_max]u8 = undefined;
+    var longest: Topic = .leadership;
+    for (std.enums.values(Topic)) |topic| {
+        if (@tagName(topic).len > @tagName(longest).len) longest = topic;
+    }
+    const origin = "https://" ++ @as([constants.sso_callback_url_size_max - "https://".len]u8, @splat('a'));
+    const url = writeUrl(&out, &keys, origin, std.math.maxInt(i64), longest);
+    try testing.expectEqual(@as(usize, url_size_max - (3 - 1)), url.len);
+    try testing.expectEqual(@as(u64, std.math.maxInt(i64)), parse(queryOf(url)).?.user);
 }

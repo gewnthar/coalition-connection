@@ -25,6 +25,7 @@
 //! Limits: the group texts' (src/access/groups.zig) and the lists' pages (group_reads.zig).
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const users = @import("../users/root.zig");
@@ -284,10 +285,11 @@ pub const Location = union(enum) {
     requests,
 
     /// Bytes of the longest: "/admin/group?id=" and an int8's digits.
-    pub const size_max: u32 = "/admin/group?id=".len + 19;
+    pub const size_max: u32 = "/admin/group?id=".len + fits.decimalMax(u64);
 
     /// The path, written into `buffer`.
     pub fn write(location: Location, buffer: *[size_max]u8) []const u8 {
+        comptime assert(fits.longest("/admin/group?id={d}", struct { u64 }) <= size_max);
         const written = switch (location) {
             .groups => std.fmt.bufPrint(buffer, "/admin/groups", .{}),
             .group => |id| std.fmt.bufPrint(buffer, "/admin/group?id={d}", .{id}),
@@ -485,7 +487,7 @@ test "group forms: each form makes its change and goes back to its page" {
     try testing.expectEqualStrings("/admin/group?id=40", locationAfter(&create, 40).write(&buffer));
     const delete = try parseForm(.delete, "group=3&confirm=yes");
     try testing.expectEqualStrings("/admin/groups", locationAfter(&delete, 0).write(&buffer));
-    const longest: Location = .{ .group = std.math.maxInt(i64) };
+    const longest: Location = .{ .group = std.math.maxInt(u64) };
     try testing.expectEqual(@as(usize, Location.size_max), longest.write(&buffer).len);
 }
 

@@ -18,6 +18,7 @@
 //!   it. Opening the page changes nothing. Character names are escaped as any other text.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const constants = @import("../constants.zig");
 const assert = std.debug.assert;
 const html = @import("../html/root.zig");
@@ -196,7 +197,7 @@ fn write(buffer: []u8, job: *const Job, zone: ?*const tz.Zone, mail_on: bool, re
         // The newest shown, which the button marks up to: never one that came since.
         var digits: [24]u8 = undefined;
         try writer.raw(seen_start);
-        try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{alerts[0].id}) catch unreachable);
+        try writer.attribute("value", fits.print(&digits, "{d}", .{alerts[0].id}));
         try writer.raw(seen_end);
         try writer.raw(table_start);
         for (alerts) |*alert| try writeAlert(&writer, alert, job.seen_id, zone);
@@ -223,9 +224,11 @@ fn writeAlert(writer: *html.Writer, alert: *const Alert, seen_id: i64, zone: ?*c
     assert(kinds.eventFits(alert.kind, @backingInt(alert.event)));
     // The words go in as text, escaped: a planet's carry a system's name.
     var words: [kinds.words_size_max]u8 = undefined;
+    // Words from storage of at most `about_words_size_max` bytes, and a time of at most 32.
+    comptime assert(kinds.wordsSize(kinds.about_words_size_max) <= words.len and time.len <= 32);
     var said: std.Io.Writer = .fixed(&words);
     const about = if (alert.about) |at| mine_page.timeText(&time, zone, at) else null;
-    kinds.writeWords(&said, alert.kind, alert.event, about, alert.planetSlice());
+    kinds.writeWords(&said, alert.kind, alert.event, about, alert.planetSlice()) catch unreachable;
     try writer.text(said.buffered());
     if (alert.id > seen_id) try writer.raw(new_mark) else try writer.raw(row_end);
 }

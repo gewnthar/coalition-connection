@@ -7,6 +7,12 @@
 //! rule only. It also counts the app functions of 8 lines or more with just one assertion,
 //! and fails when there are more than `one_assertion_max`.
 //!
+//! In app code, every `catch unreachable` needs a proof before it in the same function: a
+//! `comptime assert(...)` that the longest possible output fits, a comparison such as
+//! `comptime assert(longest <= buffer.len)`. Where the input comes from
+//! storage or the network there is no such proof: return a named error instead. A
+//! `catch unreachable` outside any function runs at compile time and is its own proof.
+//!
 //! Prints each breach on stderr as "path:line: rule: function" and exits 1 if there is one;
 //! a clean tree prints nothing. Built and run by `zig build rules` and by `zig build test`;
 //! never installed. Like the other tools it reads its input whole at startup, into an arena.
@@ -56,6 +62,20 @@ pub const exempt = [_]Exempt{
     .{ .path = "src/users/contact.zig", .name = "sealedColumns", .reason = "builds SQL text at compile time" },
     .{ .path = "src/users/my_characters.zig", .name = "listTypes", .reason = "builds a fixed list of column types at compile time" },
     .{ .path = "src/users/my_characters.zig", .name = "testListRow", .reason = "a test helper other files' tests share" },
+};
+
+/// An app function whose `catch unreachable` has no comptime proof, and why it can't fail.
+pub const unreachable_exempt = [_]Exempt{
+    .{ .path = "src/io/real.zig", .name = "queue", .reason = "fewer than slots_count are in flight, asserted above, so the ring has an entry" },
+    .{ .path = "src/live/login_callback.zig", .name = "redirectEve", .reason = "urlFor refuses only scopes it doesn't know, and checkRedirect checked every one at start" },
+    .{ .path = "src/live/planets_page.zig", .name = "lineOf", .reason = "writeChain worked the same line out once already" },
+    .{ .path = "src/main.zig", .name = "submitPhase", .reason = "the only job, asserted above: the queue refuses only when every job is open" },
+    .{ .path = "src/main.zig", .name = "checkSchema", .reason = "the only job, asserted above: the queue refuses only when every job is open" },
+    .{ .path = "src/main.zig", .name = "checkTokens", .reason = "the only job, asserted above: the queue refuses only when every job is open" },
+    .{ .path = "src/pg/driver.zig", .name = "dispatch", .reason = "the slot is idle, asserted above, the one state acquireSlot takes" },
+    .{ .path = "src/pg/startup.zig", .name = "feed", .reason = "a test harness: the tests frame their own bytes" },
+    .{ .path = "src/sde/store.zig", .name = "keepNames", .reason = "the index checked the release and version before the batch was read" },
+    .{ .path = "src/valkey/driver.zig", .name = "dispatch", .reason = "the slot is idle, asserted above, the one state acquireSlot takes" },
 };
 
 const directories = [_][]const u8{ "src", "fuzz", "sim", "tools" };
@@ -395,6 +415,16 @@ pub const Checker = struct {
 
     /// Resolves every call of every function, then reports what breaks the rules.
     pub fn check(checker: *Checker, writer: *std.Io.Writer, exempted: []const Exempt, limit: u32) !Result {
+        return checker.checkWith(writer, exempted, &unreachable_exempt, limit);
+    }
+
+    pub fn checkWith(
+        checker: *Checker,
+        writer: *std.Io.Writer,
+        exempted: []const Exempt,
+        unproven: []const Exempt,
+        limit: u32,
+    ) !Result {
         assert(checker.files.items.len <= files_max);
         for (checker.functions.items, 0..) |*function, index| {
             try checker.resolveCalls(@intCast(index), function);
@@ -403,6 +433,7 @@ pub const Checker = struct {
         try checker.markTestOnly();
         var result: Result = .{};
         try checker.checkFunctions(writer, exempted, &result);
+        try checker.checkUnreachables(writer, unproven, &result);
         try checker.checkCircles(writer, &result);
         if (result.one_assertion > limit) {
             try writer.print("tools/rules_check.zig: assertions: {d} app functions of {d} lines or more " ++
@@ -440,6 +471,73 @@ pub const Checker = struct {
             result.breaches += 1;
         }
         assert(used.len == exempted.len);
+    }
+
+    /// Reports each app function with a `catch unreachable` that no comptime assertion
+    /// before it, in the same function, proves.
+    fn checkUnreachables(checker: *Checker, writer: *std.Io.Writer, unproven: []const Exempt, result: *Result) !void {
+        const used = try checker.arena.alloc(bool, unproven.len);
+        @memset(used, false);
+        const breaches_before = result.breaches;
+        for (checker.functions.items, 0..) |function, index| {
+            if (function.returns_type or function.test_block or !function.app or function.test_only) continue;
+            const line = checker.firstUnproven(@intCast(index)) orelse continue;
+            const path = checker.files.items[function.file].path;
+            if (findExempt(unproven, path, function.name)) |entry| {
+                used[entry] = true;
+                continue;
+            }
+            try writer.print("{s}:{d}: unreachable: {s} has a catch unreachable without a proof. Put " ++
+                "`comptime assert(<longest output> <= <buffer length>);` before it in {s}, or return a " ++
+                "named error when the input comes from storage or the network\n", .{ path, line, function.name, function.name });
+            result.breaches += 1;
+        }
+        for (unproven, used) |entry, was_used| {
+            if (entry.reason.len == 0) {
+                try writer.print("tools/rules_check.zig: unreachable_exempt: {s} in {s} gives no reason\n", .{ entry.name, entry.path });
+                result.breaches += 1;
+            }
+            if (was_used) continue;
+            try writer.print("tools/rules_check.zig: unreachable_exempt: {s} in {s} is not an app function " ++
+                "with an unproven catch unreachable\n", .{ entry.name, entry.path });
+            result.breaches += 1;
+        }
+        assert(result.breaches >= breaches_before);
+    }
+
+    /// The line of the first `catch unreachable` in `index`'s own body, not a nested
+    /// function's, with no `comptime assert` before it there.
+    fn firstUnproven(checker: *const Checker, index: u32) ?u32 {
+        const function = checker.functions.items[index];
+        const tree = &checker.files.items[function.file].tree;
+        assert(function.body_first <= function.body_last);
+        var proven = false;
+        var token = function.body_first;
+        while (token < function.body_last) : (token += 1) {
+            const tag = tree.tokenTag(token);
+            if (tag != .keyword_comptime and tag != .keyword_catch) continue;
+            if (checker.innermostFunction(function.file, token) != index) continue;
+            if (tree.tokenTag(token) == .keyword_comptime and isBound(tree, token + 1)) proven = true;
+            if (tree.tokenTag(token) != .keyword_catch or tree.tokenTag(token + 1) != .keyword_unreachable) continue;
+            if (!proven) return checker.lineOf(function.file, token);
+        }
+        assert(token == function.body_last);
+        return null;
+    }
+
+    /// The function or test with the narrowest body around `token` in `file`.
+    fn innermostFunction(checker: *const Checker, file: u32, token: Ast.TokenIndex) u32 {
+        assert(file < checker.files.items.len);
+        var best: u32 = none;
+        var width: u32 = none;
+        for (checker.functions.items, 0..) |function, index| {
+            if (function.file != file or token < function.body_first or token > function.body_last) continue;
+            if (function.body_last - function.body_first >= width) continue;
+            width = function.body_last - function.body_first;
+            best = @intCast(index);
+        }
+        assert(best != none);
+        return best;
     }
 
     fn resolveCalls(checker: *Checker, caller: u32, function: *Function) !void {
@@ -718,6 +816,48 @@ fn countAssertions(tree: *const Ast, first: Ast.TokenIndex, last: Ast.TokenIndex
     return count;
 }
 
+/// Whether `token` starts an assertion of a bound: its argument compares with `<`, `<=`,
+/// `>` or `>=`.
+fn isBound(tree: *const Ast, token: Ast.TokenIndex) bool {
+    assert(token > 0 and token < tree.tokens.len);
+    if (!isAssertion(tree, token)) return false;
+    var open = token;
+    // isAssertion found the paren within `std.debug.assert(`.
+    while (tree.tokenTag(open) != .l_paren) : (open += 1) assert(open < token + 5);
+    var depth: u32 = 0;
+    var compared = false;
+    var at = open;
+    while (at < tree.tokens.len) : (at += 1) {
+        switch (tree.tokenTag(at)) {
+            .l_paren => depth += 1,
+            .r_paren => {
+                depth -= 1;
+                if (depth == 0) break;
+            },
+            .angle_bracket_left, .angle_bracket_left_equal, .angle_bracket_right, .angle_bracket_right_equal => compared = true,
+            else => {},
+        }
+    }
+    assert(at > open);
+    return compared;
+}
+
+/// Whether `token` starts a call of an assertion: `assert(`, `assertFits(` or
+/// `std.debug.assert(`.
+fn isAssertion(tree: *const Ast, token: Ast.TokenIndex) bool {
+    assert(token > 0 and token < tree.tokens.len);
+    var name = token;
+    if (token + 5 < tree.tokens.len and tree.tokenTag(token) == .identifier and
+        std.mem.eql(u8, tree.tokenSlice(token), "std") and tree.tokenTag(token + 2) == .identifier and
+        std.mem.eql(u8, tree.tokenSlice(token + 2), "debug"))
+    {
+        name = token + 4;
+    }
+    assert(name >= token);
+    if (name + 1 >= tree.tokens.len or tree.tokenTag(name) != .identifier) return false;
+    return tree.tokenTag(name + 1) == .l_paren and std.mem.startsWith(u8, tree.tokenSlice(name), "assert");
+}
+
 /// Each `name: Type` parameter between `fn` and the body, with the last identifier of its
 /// type (`self: *const Self` gives Self).
 fn parametersOf(arena: Allocator, tree: *const Ast, fn_token: Ast.TokenIndex, body: Ast.TokenIndex) ![]const Parameter {
@@ -918,7 +1058,7 @@ fn checkSources(arena: Allocator, sources: []const Source, exempted: []const Exe
     var checker: Checker = .{ .arena = arena };
     for (sources) |source| try checker.addFile(source.path, try arena.dupeSentinel(u8, source.source, 0));
     var output: std.Io.Writer.Allocating = .init(arena);
-    const result = try checker.check(&output.writer, exempted, limit);
+    const result = try checker.checkWith(&output.writer, exempted, &.{}, limit);
     assert(checker.files.items.len == sources.len);
     return .{ .result = result, .output = output.written() };
 }
@@ -1109,4 +1249,88 @@ test "assertions: a function inside a test-only one is test code, one app code n
     // App code calls f through a receiver the checker can't follow, a test calls it plainly.
     const unresolved = try std.mem.concat(a, u8, &.{ inner, "test \"t\" {\n    f(1);\n}\npub fn g(s: anytype) void {\n    s.f(1);\n}\n" });
     try expectOne(try checkSources(a, &.{.{ .path = "src/x.zig", .source = unresolved }}, &.{}, 0), "assertions: f has 8 lines");
+}
+
+/// An app function `f` that writes into a 4-byte buffer, with `proof` before the write.
+fn unreachableOf(arena: Allocator, proof: []const u8) ![]const u8 {
+    assert(proof.len < 128);
+    return std.mem.concat(arena, u8, &.{
+        "const std = @import(\"std\");\nconst assert = std.debug.assert;\npub fn f(b: *[4]u8, x: u8) []u8 {\n",
+        "    assert(x > 0);\n    assert(b.len > 0);\n",
+        proof,
+        "    return std.fmt.bufPrint(b, \"{d}\", .{x}) catch unreachable;\n}\n",
+    });
+}
+
+fn checkUnproven(arena: Allocator, source: []const u8, unproven: []const Exempt) !Checked {
+    assert(source.len > 0);
+    var checker: Checker = .{ .arena = arena };
+    try checker.addFile("src/x.zig", try arena.dupeSentinel(u8, source, 0));
+    var output: std.Io.Writer.Allocating = .init(arena);
+    const result = try checker.checkWith(&output.writer, &.{}, unproven, 0);
+    return .{ .result = result, .output = output.written() };
+}
+
+test "unreachable: a comptime bound before it passes, none fails and says how to prove one" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const proven = try checkUnproven(a, try unreachableOf(a, "    comptime assert(3 <= 4);\n"), &.{});
+    try std.testing.expectEqualStrings("", proven.output);
+    const qualified = try checkUnproven(a, try unreachableOf(a, "    comptime std.debug.assert(3 <= 4);\n"), &.{});
+    try std.testing.expectEqualStrings("", qualified.output);
+    const unproven = try checkUnproven(a, try unreachableOf(a, ""), &.{});
+    try expectOne(unproven, "src/x.zig:6: unreachable: f has a catch unreachable without a proof");
+    try std.testing.expect(std.mem.find(u8, unproven.output, "comptime assert(<longest output> <= <buffer length>);") != null);
+    try std.testing.expect(std.mem.find(u8, unproven.output, "named error") != null);
+}
+
+test "unreachable: a runtime or comparison-free assertion is no proof" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "    assert(x <= 4);\n", "    comptime assert(true);\n", "    comptime assert(4 == 4);\n" }) |proof| {
+        try expectOne(try checkUnproven(a, try unreachableOf(a, proof), &.{}), "unreachable: f has");
+    }
+    // A proof after the catch doesn't count either.
+    const after = "const std = @import(\"std\");\nconst assert = std.debug.assert;\npub fn f(b: *[4]u8) void {\n" ++
+        "    _ = std.fmt.bufPrint(b, \"x\", .{}) catch unreachable;\n    comptime assert(1 <= 4);\n}\n";
+    try expectOne(try checkUnproven(a, after, &.{}), "src/x.zig:4: unreachable");
+}
+
+test "unreachable: tests, tools, outside functions and other functions' proofs" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bare = try unreachableOf(a, "");
+    const in_test = try std.mem.concat(a, u8, &.{ "test \"t\" {\n    var b: [4]u8 = undefined;\n", "    _ = @import(\"std\").fmt.bufPrint(&b, \"x\", .{}) catch unreachable;\n}\n" });
+    const top = "const std = @import(\"std\");\nconst x = std.fmt.parseInt(u8, \"7\", 10) catch unreachable;\n";
+    for ([_][]const u8{ in_test, top }) |source| {
+        try std.testing.expectEqualStrings("", (try checkUnproven(a, source, &.{})).output);
+    }
+    var tools: Checker = .{ .arena = a };
+    try tools.addFile("tools/x.zig", try a.dupeSentinel(u8, bare, 0));
+    var output: std.Io.Writer.Allocating = .init(a);
+    try std.testing.expectEqual(@as(u32, 0), (try tools.checkWith(&output.writer, &.{}, &.{}, 0)).breaches);
+    // A nested function's proof doesn't prove its parent's write.
+    const nested = "const std = @import(\"std\");\nconst assert = std.debug.assert;\npub fn f(b: *[4]u8) type {\n" ++
+        "    _ = std.fmt.bufPrint(b, \"x\", .{}) catch unreachable;\n    return struct {\n        fn g() void {\n" ++
+        "            comptime assert(1 <= 4);\n        }\n    };\n}\npub fn h(b: *[4]u8) void {\n    const S = struct {\n" ++
+        "        fn g() void {\n            comptime assert(1 <= 4);\n        }\n    };\n    _ = S;\n" ++
+        "    _ = std.fmt.bufPrint(b, \"x\", .{}) catch unreachable;\n}\n";
+    const checked = try checkUnproven(a, nested, &.{});
+    try std.testing.expect(std.mem.find(u8, checked.output, "src/x.zig:18: unreachable: h has") != null);
+    try std.testing.expect(std.mem.find(u8, checked.output, "unreachable: g has") == null);
+}
+
+test "unreachable: an exempt function passes, an unused entry fails" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const listed = [_]Exempt{.{ .path = "src/x.zig", .name = "f", .reason = "test" }};
+    try std.testing.expectEqualStrings("", (try checkUnproven(a, try unreachableOf(a, ""), &listed)).output);
+    const proven = try unreachableOf(a, "    comptime assert(3 <= 4);\n");
+    try expectOne(try checkUnproven(a, proven, &listed), "unreachable_exempt: f in src/x.zig");
+    const silent = [_]Exempt{.{ .path = "src/x.zig", .name = "f", .reason = "" }};
+    try expectOne(try checkUnproven(a, try unreachableOf(a, ""), &silent), "unreachable_exempt: f in src/x.zig gives no reason");
 }

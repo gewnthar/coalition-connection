@@ -175,10 +175,14 @@ pub const Job = struct {
     fn start(context: *anyopaque, writer: *wire.Writer) error{ExchangeFailed}!void {
         const job: *Job = @ptrCast(@alignCast(context));
         assert(!job.done and job.count == 0);
+        const choices = if (job.action == .choose)
+            watch.choicesParameters(job.user, job.set, job.emailed_set, job.discord_set) catch |err| return job.fail(err)
+        else
+            undefined;
         const user: i64 = @intCast(job.user);
         job.query = switch (job.action) {
             .read => query.startExtended(writer, Read, &.{.{ .int8 = user }}),
-            .choose => query.startExtended(writer, watch.SetChoices, &(watch.choicesParameters(job.user, job.set, job.emailed_set, job.discord_set) catch unreachable)),
+            .choose => query.startExtended(writer, watch.SetChoices, &choices),
             .seen => query.startExtended(writer, watch.MarkSeen, &.{ .{ .int8 = user }, .{ .int8 = job.up_to } }),
             .hook => query.startExtended(writer, hook.ChangeHook, &hook.changeParameters(job.user, job.hook_change, if (job.hook_change == .set) &job.sealed_hook else null)),
         } catch |err| return job.fail(err);

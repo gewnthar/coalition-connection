@@ -28,6 +28,7 @@
 //! Limits (src/constants.zig): users_max, admin_availability_names_max.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const users = @import("../users/root.zig");
@@ -325,8 +326,8 @@ pub fn parseCell(text: []const u8) error{CellInvalid}!u8 {
     const cell = std.fmt.parseUnsigned(u16, text, 10) catch return error.CellInvalid;
     if (cell >= cells) return error.CellInvalid;
     // One form per cell: written back, it gives the same text.
-    var again: [3]u8 = undefined;
-    assert(std.mem.eql(u8, std.fmt.bufPrint(&again, "{d}", .{cell}) catch unreachable, text));
+    var again: [5]u8 = undefined;
+    assert(std.mem.eql(u8, fits.print(&again, "{d}", .{cell}), text));
     return @intCast(cell);
 }
 
@@ -434,7 +435,7 @@ pub fn render(buffer: []u8, job: *Job, shown: Shown) html.render.Error![]const u
     } else if (shown.zone_missing) try writer.raw(shown_missing) else try writer.raw(shown_eve);
     var text: [number_size_max]u8 = undefined;
     try writer.raw(unknown_start);
-    try writer.text(std.fmt.bufPrint(&text, "{d}.", .{job.unknown}) catch unreachable);
+    try writer.text(fits.print(&text, "{d}.", .{job.unknown}));
     try writer.raw(paragraph_end);
     try renderGrid(&writer, job, shown.zone_name != null);
     if (job.chosen) |cell| try renderNames(&writer, job, cell);
@@ -455,12 +456,12 @@ fn renderGrid(writer: *html.Writer, job: *const Job, local: bool) html.render.Er
         const local_day = job.week.first_day + @as(i64, @intCast(day));
         const date = tz.civil.civilFromDays(local_day);
         try writer.raw(head_start);
-        try writer.text(std.fmt.bufPrint(&text, "{s} {d:0>2}-{d:0>2}", .{ weekday_names[tz.civil.weekday(local_day)], date.month, date.day }) catch unreachable);
+        try writer.text(fits.print(&text, "{s} {d:0>2}-{d:0>2}", .{ weekday_names[tz.civil.weekday(local_day)], date.month, date.day }));
         try writer.raw(head_end);
     }
     inline for (0..hours) |hour| {
         try writer.raw(grid_row_start);
-        try writer.text(std.fmt.bufPrint(&text, "{d:0>2}:00", .{hour}) catch unreachable);
+        try writer.text(fits.print(&text, "{d:0>2}:00", .{hour}));
         try writer.raw(head_end);
         inline for (0..days) |day| try renderCell(writer, job, day * hours + hour, local);
     }
@@ -476,7 +477,7 @@ fn renderCell(writer: *html.Writer, job: *const Job, comptime cell: u8, local: b
     const href = std.fmt.comptimePrint("<td><a href=\"/admin/availability?cell={d}", .{cell});
     if (local) try writer.raw(comptime html.markup(href ++ "&amp;in=local\">")) else try writer.raw(comptime html.markup(href ++ "\">"));
     var text: [number_size_max]u8 = undefined;
-    try writer.text(std.fmt.bufPrint(&text, "{d}", .{job.counts[cell]}) catch unreachable);
+    try writer.text(fits.print(&text, "{d}", .{job.counts[cell]}));
     try writer.raw(link_end);
     try writer.raw(cell_end);
 }
@@ -489,9 +490,9 @@ fn renderNames(writer: *html.Writer, job: *Job, cell: u8) html.render.Error!void
     const local_day = job.week.first_day + @as(i64, cell / hours);
     const date = tz.civil.civilFromDays(local_day);
     try writer.raw(names_start);
-    try writer.text(std.fmt.bufPrint(&text, "{s} {d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:00", .{
+    try writer.text(fits.print(&text, "{s} {d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:00", .{
         weekday_names[tz.civil.weekday(local_day)], @as(u32, @intCast(date.year)), date.month, date.day, cell % hours,
-    }) catch unreachable);
+    }));
     try writer.raw(names_title_end);
     if (job.week.starts[cell] == null) return writer.raw(names_skipped);
     const names = job.chosenNames();
@@ -505,12 +506,12 @@ fn renderNames(writer: *html.Writer, job: *Job, cell: u8) html.render.Error!void
     try writer.raw(names_list_end);
     if (job.names_more > 0) {
         try writer.raw(html.markup("<p>"));
-        try writer.text(std.fmt.bufPrint(&text, "And {d} more.", .{job.names_more}) catch unreachable);
+        try writer.text(fits.print(&text, "And {d} more.", .{job.names_more}));
         try writer.raw(paragraph_end);
     }
 }
 
-const weekday_names = [7][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+const weekday_names = [7]*const [3:0]u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
 
 comptime {
     assert(std.fmt.count("{d}", .{constants.users_max}) + 8 <= number_size_max);
