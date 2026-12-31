@@ -1052,7 +1052,7 @@ fn checkSources(arena: Allocator, sources: []const Source, exempted: []const Exe
     var checker: Checker = .{ .arena = arena };
     for (sources) |source| try checker.addFile(source.path, try arena.dupeSentinel(u8, source.source, 0));
     var output: std.Io.Writer.Allocating = .init(arena);
-    const result = try checker.check(&output.writer, exempted, limit);
+    const result = try checker.checkWith(&output.writer, exempted, &.{}, limit);
     assert(checker.files.items.len == sources.len);
     return .{ .result = result, .output = output.written() };
 }
@@ -1243,4 +1243,85 @@ test "assertions: a function inside a test-only one is test code, one app code n
     // App code calls f through a receiver the checker can't follow, a test calls it plainly.
     const unresolved = try std.mem.concat(a, u8, &.{ inner, "test \"t\" {\n    f(1);\n}\npub fn g(s: anytype) void {\n    s.f(1);\n}\n" });
     try expectOne(try checkSources(a, &.{.{ .path = "src/x.zig", .source = unresolved }}, &.{}, 0), "assertions: f has 8 lines");
+}
+
+/// An app function `f` that writes into a 4-byte buffer, with `proof` before the write.
+fn unreachableOf(arena: Allocator, proof: []const u8) ![]const u8 {
+    assert(proof.len < 128);
+    return std.mem.concat(arena, u8, &.{
+        "const std = @import(\"std\");\nconst assert = std.debug.assert;\npub fn f(b: *[4]u8, x: u8) []u8 {\n",
+        "    assert(x > 0);\n    assert(b.len > 0);\n", proof,
+        "    return std.fmt.bufPrint(b, \"{d}\", .{x}) catch unreachable;\n}\n",
+    });
+}
+
+fn checkUnproven(arena: Allocator, source: []const u8, unproven: []const Exempt) !Checked {
+    assert(source.len > 0);
+    var checker: Checker = .{ .arena = arena };
+    try checker.addFile("src/x.zig", try arena.dupeSentinel(u8, source, 0));
+    var output: std.Io.Writer.Allocating = .init(arena);
+    const result = try checker.checkWith(&output.writer, &.{}, unproven, 0);
+    return .{ .result = result, .output = output.written() };
+}
+
+test "unreachable: a comptime bound before it passes, none fails and says how to prove one" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const proven = try checkUnproven(a, try unreachableOf(a, "    comptime assert(3 <= 4);\n"), &.{});
+    try std.testing.expectEqualStrings("", proven.output);
+    const qualified = try checkUnproven(a, try unreachableOf(a, "    comptime std.debug.assert(3 <= 4);\n"), &.{});
+    try std.testing.expectEqualStrings("", qualified.output);
+    const unproven = try checkUnproven(a, try unreachableOf(a, ""), &.{});
+    try expectOne(unproven, "src/x.zig:6: unreachable: f has a catch unreachable without a proof");
+    try std.testing.expect(std.mem.find(u8, unproven.output, "comptime assert(<longest output> <= <buffer length>);") != null);
+    try std.testing.expect(std.mem.find(u8, unproven.output, "named error") != null);
+}
+
+test "unreachable: a runtime or comparison-free assertion is no proof" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "    assert(x <= 4);\n", "    comptime assert(true);\n", "    comptime assert(4 == 4);\n" }) |proof| {
+        try expectOne(try checkUnproven(a, try unreachableOf(a, proof), &.{}), "unreachable: f has");
+    }
+    // A proof after the catch doesn't count either.
+    const after = "const std = @import(\"std\");\nconst assert = std.debug.assert;\npub fn f(b: *[4]u8) void {\n" ++
+        "    _ = std.fmt.bufPrint(b, \"x\", .{}) catch unreachable;\n    comptime assert(1 <= 4);\n}\n";
+    try expectOne(try checkUnproven(a, after, &.{}), "src/x.zig:4: unreachable");
+}
+
+test "unreachable: tests, tools, outside functions and other functions' proofs" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bare = try unreachableOf(a, "");
+    const in_test = try std.mem.concat(a, u8, &.{ "test \"t\" {\n    var b: [4]u8 = undefined;\n", "    _ = @import(\"std\").fmt.bufPrint(&b, \"x\", .{}) catch unreachable;\n}\n" });
+    const top = "const std = @import(\"std\");\nconst x = std.fmt.parseInt(u8, \"7\", 10) catch unreachable;\n";
+    for ([_][]const u8{ in_test, top }) |source| {
+        try std.testing.expectEqualStrings("", (try checkUnproven(a, source, &.{})).output);
+    }
+    var tools: Checker = .{ .arena = a };
+    try tools.addFile("tools/x.zig", try a.dupeSentinel(u8, bare, 0));
+    var output: std.Io.Writer.Allocating = .init(a);
+    try std.testing.expectEqual(@as(u32, 0), (try tools.checkWith(&output.writer, &.{}, &.{}, 0)).breaches);
+    // A nested function's proof doesn't prove its parent's write.
+    const nested = "const std = @import(\"std\");\nconst assert = std.debug.assert;\npub fn f(b: *[4]u8) type {\n" ++
+        "    _ = std.fmt.bufPrint(b, \"x\", .{}) catch unreachable;\n    return struct {\n        fn g() void {\n" ++
+        "            comptime assert(1 <= 4);\n        }\n    };\n}\npub fn h(b: *[4]u8) void {\n    const S = struct {\n" ++
+        "        fn g() void {\n            comptime assert(1 <= 4);\n        }\n    };\n    _ = S;\n" ++
+        "    _ = std.fmt.bufPrint(b, \"x\", .{}) catch unreachable;\n}\n";
+    const checked = try checkUnproven(a, nested, &.{});
+    try std.testing.expect(std.mem.find(u8, checked.output, "src/x.zig:18: unreachable: h has") != null);
+    try std.testing.expect(std.mem.find(u8, checked.output, "unreachable: g has") == null);
+}
+
+test "unreachable: an exempt function passes, an unused entry fails" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const listed = [_]Exempt{.{ .path = "src/x.zig", .name = "f", .reason = "test" }};
+    try std.testing.expectEqualStrings("", (try checkUnproven(a, try unreachableOf(a, ""), &listed)).output);
+    const proven = try unreachableOf(a, "    comptime assert(3 <= 4);\n");
+    try expectOne(try checkUnproven(a, proven, &listed), "unreachable_exempt: f in src/x.zig");
 }

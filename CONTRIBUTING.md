@@ -66,8 +66,11 @@ version. In short:
 5. **At least two assertions per function:** preconditions, postconditions and invariants,
    in both the positive and the negative space.
 6. **Data lives in the smallest possible scope.**
-7. **Every error is handled explicitly.** No `catch unreachable` unless an assertion proves
-   it can't happen.
+7. **Every error is handled explicitly.** No `catch unreachable` unless a comptime
+   assertion before it proves it can't happen: `comptime assert(longest <= buffer.len)`.
+   A write of something read from storage or the network returns a named error instead.
+   `fits.print` in [`src/fits.zig`](src/fits.zig) is the proof for numbers and fixed
+   texts: it works out the longest output from the argument types.
 8. **comptime stays boring:** sizes and tables, not code generation.
 9. **Minimal pointer indirection.** Function pointers only in a few reviewed places.
 10. **Explicitly sized integers** (`u32`, not `usize`) wherever an interface allows.
@@ -75,12 +78,14 @@ version. In short:
     the simulator can replace it.
 12. **ReleaseSafe builds, zero warnings,** and tests for everything you add.
 
-`zig build rules` checks rules 1, 4 and 5 on every file ([`tools/rules_check.zig`](tools/rules_check.zig)):
+`zig build rules` checks rules 1, 4, 5 and 7 on every file ([`tools/rules_check.zig`](tools/rules_check.zig)):
 a function over 70 lines, functions that call themselves or each other in a circle, and an
 app function of 8 lines or more with no assertion fail it. Tests, stand-ins, fuzz, sim and
 tools are left out of the assertion rule only. A function with nothing honest to assert
 goes on the tool's short list with its reason, and the number of app functions with just
-one assertion may only go down. `zig build test` runs the check too.
+one assertion may only go down. In app code, a `catch unreachable` with no comptime
+assertion of a bound before it in the same function fails it too, unless the function is
+on the tool's `unreachable_exempt` list with its reason. `zig build test` runs the check too.
 
 Code targets the latest stable Zig release, pinned as `ZIG_VERSION` in
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Code written for older Zig versions
