@@ -19,8 +19,8 @@
 //!   session of 90 minutes or more is credited with an hour at least.
 //!
 //!   Migration 37 makes `user_time_in_game`: one row a person who ticked Last time in game,
-//!   added with the tick (`since_at`, when recording began) and deleted when the tick goes
-//!   or the person's last character does. It keeps the running stretch and the two dates,
+//!   added with the tick, or with a character after the last one went (`since_at`, when
+//!   recording began), and deleted when the tick goes or the person's last character does. It keeps the running stretch and the two dates,
 //!   and no log of sessions.
 //!
 //! Inputs:
@@ -34,6 +34,9 @@ const assert = std.debug.assert;
 const parts = @import("character_parts.zig");
 const online = @import("online.zig");
 
+/// Seconds ESI may serve an online answer from its cache: a character seen online counts
+/// only up to this long before the read, never to a moment it may have left in.
+pub const online_cache_s: i64 = 60;
 /// Seconds between two sessions that still join one stretch.
 pub const join_gap_s: i64 = 300;
 /// The two lengths whose latest end is kept.
@@ -67,14 +70,14 @@ pub const SessionError = error{
     LogoutBeforeLogin,
 };
 
-/// The character's latest session as one read shows it. A logout later than now is cut
-/// to now.
+/// The character's latest session as one read shows it: while online, up to ESI's cache
+/// time before now (or the login, if later). A logout later than now is cut to now.
 pub fn sessionOf(answer: parts.Online, now: i64) SessionError!Session {
     assert(now >= 0);
     assert(answer.last_login == null or answer.last_login.? >= 0);
     const login = answer.last_login orelse return error.LoginMissing;
     if (login > now) return error.LoginAhead;
-    if (answer.online) return .{ .start = login, .end = now };
+    if (answer.online) return .{ .start = login, .end = @max(login, now - online_cache_s) };
     const logout = answer.last_logout orelse return error.LogoutMissing;
     if (logout < login) return error.LogoutBeforeLogin;
     const session: Session = .{ .start = login, .end = @min(logout, now) };
@@ -166,7 +169,16 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\END
     \\$gone$;
     \\CREATE TRIGGER user_time_in_game_character_gone AFTER DELETE ON characters
-    \\    FOR EACH ROW EXECUTE FUNCTION user_time_in_game_character_gone()
+    \\    FOR EACH ROW EXECUTE FUNCTION user_time_in_game_character_gone();
+    \\CREATE FUNCTION user_time_in_game_character_added() RETURNS trigger LANGUAGE plpgsql AS $added$
+    \\BEGIN
+    \\    INSERT INTO user_time_in_game (user_id) SELECT NEW.user_id FROM user_features
+    \\        WHERE user_id = NEW.user_id AND feature = {[feature]d} ON CONFLICT (user_id) DO NOTHING;
+    \\    RETURN NULL;
+    \\END
+    \\$added$;
+    \\CREATE TRIGGER user_time_in_game_character_added AFTER INSERT ON characters
+    \\    FOR EACH ROW EXECUTE FUNCTION user_time_in_game_character_added()
 , .{ .feature = online.feature_id });
 
 const joins = "(t.stretch_end IS NOT NULL AND EXCLUDED.stretch_start <= t.stretch_end + interval '300 seconds' " ++
@@ -214,7 +226,9 @@ const testing = std.testing;
 
 test "time in game: a read becomes a session, or a named error" {
     const now: i64 = 100_000;
-    try testing.expectEqual(Session{ .start = 90_000, .end = now }, try sessionOf(.{ .online = true, .last_login = 90_000, .last_logout = 80_000 }, now));
+    try testing.expectEqual(Session{ .start = 90_000, .end = now - 60 }, try sessionOf(.{ .online = true, .last_login = 90_000, .last_logout = 80_000 }, now));
+    // A login within the cache time: the session is the login alone.
+    try testing.expectEqual(Session{ .start = now - 30, .end = now - 30 }, try sessionOf(.{ .online = true, .last_login = now - 30 }, now));
     try testing.expectEqual(Session{ .start = 90_000, .end = 95_000 }, try sessionOf(.{ .online = false, .last_login = 90_000, .last_logout = 95_000 }, now));
     try testing.expectEqual(Session{ .start = 90_000, .end = now }, try sessionOf(.{ .online = false, .last_login = 90_000, .last_logout = now + 60 }, now));
     try testing.expectError(error.LoginMissing, sessionOf(.{ .online = true }, now));
@@ -272,7 +286,7 @@ test "time in game: a relog between reads counts up to the last read online" {
     // Half an hour on, a new login: the first session ended unseen after now0.
     const relog = try sessionOf(.{ .online = true, .last_login = now0 + 1200, .last_logout = now0 + 900 }, now0 + 1800);
     state = merge(state, relog);
-    try testing.expectEqual(s(now0 + 1200, now0 + 1800), state.stretch.?);
+    try testing.expectEqual(s(now0 + 1200, now0 + 1800 - 60), state.stretch.?);
     try testing.expectEqual(@as(?i64, null), state.hour_end);
 }
 

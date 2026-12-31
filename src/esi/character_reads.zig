@@ -368,9 +368,6 @@ comptime {
     assert(mine_bits != 0 and (mine_bits & (@as(u16, 1) << @backingInt(Part.inventory))) == 0);
 }
 
-/// Whether the job in `slot` may still read one of My characters' parts: it isn't planned
-/// yet, or such a part at or after the one it is on is due. Parts go in order, so once it
-/// is on a later part the earlier ones are done.
 /// What an online answer stores: its one time, its session (none when the answer can't
 /// give one: each such error is a session unknown, and the time is kept still), and when
 /// the character is due again.
@@ -384,6 +381,9 @@ fn onlineResult(meta: Meta, answer: parts.Online, wall: i64) Job {
     return .{ .online = .{ .meta = meta, .seen = answer.seenAt(wall), .session = session, .due_s = due_s } };
 }
 
+/// Whether the job in `slot` may still read one of My characters' parts: it isn't planned
+/// yet, or such a part at or after the one it is on is due. Parts go in order, so once it
+/// is on a later part the earlier ones are done.
 fn readsMine(slot: *const Slot) bool {
     assert(@as(u32, slot.due) >> parts.all.len == 0);
     if (slot.phase == .free) return false;
@@ -1237,4 +1237,20 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             }
         }
     };
+}
+
+test "character reads: an online answer is due again in half an hour, an offline one in an hour" {
+    const meta: Meta = .{ .character_id = 7, .user_id = 3, .etag = null, .expires = 0 };
+    const now: i64 = 1_800_000_000;
+    const on = onlineResult(meta, .{ .online = true, .last_login = now - 4000 }, now).online;
+    try std.testing.expectEqual(@as(u32, 1800), on.due_s);
+    try std.testing.expectEqual(time_in_game.Session{ .start = now - 4000, .end = now - 60 }, on.session.?);
+    try std.testing.expectEqual(@as(?i64, now), on.seen);
+    const off = onlineResult(meta, .{ .online = false, .last_login = now - 4000, .last_logout = now - 100 }, now).online;
+    try std.testing.expectEqual(@as(u32, 3600), off.due_s);
+    try std.testing.expectEqual(time_in_game.Session{ .start = now - 4000, .end = now - 100 }, off.session.?);
+    // No logout: the session is unknown, and the time is kept still.
+    const unknown = onlineResult(meta, .{ .online = false, .last_login = now - 4000 }, now).online;
+    try std.testing.expectEqual(@as(?time_in_game.Session, null), unknown.session);
+    try std.testing.expectEqual(@as(?i64, now - 4000), unknown.seen);
 }

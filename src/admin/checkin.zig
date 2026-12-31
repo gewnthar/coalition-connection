@@ -172,7 +172,7 @@ pub const Candidates = query.Statement(std.fmt.comptimePrint(
         "ORDER BY l.last NULLS FIRST, l.main COLLATE \"C\", l.id",
     .{
         .seen = inactivity.seenSql(5),
-        .unseen = inactivity.unseen_sql,
+        .unseen = inactivity.unseenSql(5),
         .order = inactivity.order_sql,
         .rows = rows_max,
         .sealed = confirmed_fields,
@@ -495,6 +495,10 @@ const text_head = "Hello,\n\nLeadership on Coalition Connection (";
 const text_about = ") is checking in on ";
 const text_days = ", last seen there or in the game {d} days ago.";
 const text_never = ", not seen there or in the game since this was recorded.";
+/// By an hour or two in game: the days since the latest such stretch ended, or since
+/// recording began while there is none.
+const text_hour = ", with no hour in the game recorded there in the last {d} days.";
+const text_two_hours = ", with no two hours in the game recorded there in the last {d} days.";
 const text_login = "\n\nIf you are still around, log in to show it:\n";
 const text_leave = "\n\nIf you are taking a break, set a leave of absence on your account page, so nobody removes you by mistake:\n";
 const text_tail = "\n";
@@ -504,7 +508,7 @@ const account_path = "/account";
 /// The longest text before its unsubscribe link: the fixed parts, the origin three times,
 /// the main and the days at their longest.
 const text_size_max: u32 = text_head.len + 3 * constants.sso_callback_url_size_max + text_about.len + users.name_size_max +
-    @max(text_days.len + 20, text_never.len) + text_login.len + login_path.len + text_leave.len + account_path.len + text_tail.len;
+    @max(text_two_hours.len + 20, text_never.len) + text_login.len + login_path.len + text_leave.len + account_path.len + text_tail.len;
 /// The text with its link.
 pub const mail_text_size_max: u32 = text_size_max + unsubscribe.footer_size_max;
 
@@ -515,18 +519,22 @@ comptime {
 
 /// Writes the email's text, before its unsubscribe link, for `candidate` at `now`, for
 /// the site at `origin` ("https://host").
-pub fn writeText(out: *[text_size_max]u8, origin: []const u8, candidate: *const Candidate, now: i64) []const u8 {
+pub fn writeText(out: *[text_size_max]u8, origin: []const u8, candidate: *const Candidate, seen: inactivity.Seen, now: i64) []const u8 {
     assert(std.mem.startsWith(u8, origin, "https://"));
     assert(origin.len <= constants.sso_callback_url_size_max);
     // Each part at its longest: the origin three times, the main, and the days as an i64.
     comptime assert(text_head.len + 3 * constants.sso_callback_url_size_max + text_about.len + users.name_size_max +
-        @max(fits.longest(text_days, struct { i64 }), text_never.len) + text_login.len + login_path.len + text_leave.len +
+        @max(fits.longest(text_two_hours, struct { i64 }), text_never.len) + text_login.len + login_path.len + text_leave.len +
         account_path.len + text_tail.len <= text_size_max);
     var writer: std.Io.Writer = .fixed(out);
     writer.print(text_head ++ "{s}" ++ text_about ++ "{s}", .{ origin, candidate.nameSlice() }) catch unreachable;
     if (candidate.seen) |time| {
         const days = @divFloor(@max(now - time, 0), seconds_per_day);
-        writer.print(text_days, .{days}) catch unreachable;
+        switch (seen) {
+            .login => writer.print(text_days, .{days}) catch unreachable,
+            .hour => writer.print(text_hour, .{days}) catch unreachable,
+            .two_hours => writer.print(text_two_hours, .{days}) catch unreachable,
+        }
     } else writer.writeAll(text_never) catch unreachable;
     writer.print(text_login ++ "{s}" ++ login_path ++ text_leave ++ "{s}" ++ account_path ++ text_tail, .{ origin, origin }) catch unreachable;
     const written = writer.buffered();
@@ -561,7 +569,7 @@ pub fn sealNext(comptime IO: type, sealing: Sealing(IO), job: *Job) bool {
             job.record(.cannot_email);
             continue;
         };
-        const body = writeText(&text, sealing.origin, candidate, job.now);
+        const body = writeText(&text, sealing.origin, candidate, job.asked.view.seen, job.now);
         // Sized to fit above; were it not to, nothing is sent rather than an email without its link.
         const linked = unsubscribe.withLink(&whole, body, sealing.keys, sealing.origin, candidate.user, .leadership) orelse {
             job.record(.interrupted);
@@ -705,7 +713,7 @@ test "checkin: the statements check the rules, and queue with the leadership top
     const read = Candidates.text;
     try testing.expect(std.mem.find(u8, read, "c.leadership AND c.confirmed_version IS NOT NULL AND l.leave_end IS NULL") != null);
     try testing.expect(std.mem.find(u8, read, "l.last_checkin_at <= to_timestamp($1) - interval '14 days'") != null);
-    try testing.expect(std.mem.find(u8, read, inactivity.unseen_sql ++ " " ++ inactivity.order_sql ++ " LIMIT 100 OFFSET $3") != null);
+    try testing.expect(std.mem.find(u8, read, comptime inactivity.unseenSql(5) ++ " " ++ inactivity.order_sql ++ " LIMIT 100 OFFSET $3") != null);
     try testing.expect(std.mem.find(u8, Queue.text, "mail_admit(a.who, $2)") != null);
     try testing.expect(std.mem.find(u8, Queue.text, "$8, 1 FROM admitted") != null);
     try testing.expect(std.mem.find(u8, Queue.text, "SELECT $9, 'admin.inactive.checkin', user_id, '' FROM mail_queued") != null);
@@ -843,7 +851,14 @@ test "checkin: a seal that fails stops the rest, and the longest text fits" {
     try feed(&job, 5, &name, 0, &(try testAddress(&keys, 5, "ann@example.org")));
     var text: [text_size_max]u8 = undefined;
     const origin: [constants.sso_callback_url_size_max]u8 = ("https://" ++ @as([constants.sso_callback_url_size_max - 8]u8, @splat('a'))).*;
-    try testing.expect(writeText(&text, &origin, &job.candidates[0], leave.time_max).len <= text_size_max);
+    try testing.expect(writeText(&text, &origin, &job.candidates[0], .two_hours, leave.time_max).len <= text_size_max);
+    // The words follow what counts as seen: seen at 0, so the days since the epoch.
+    const days = @divFloor(leave.time_max, 86_400);
+    var line: [96]u8 = undefined;
+    inline for ([_]struct { inactivity.Seen, []const u8 }{ .{ .login, text_days }, .{ .hour, text_hour }, .{ .two_hours, text_two_hours } }) |pair| {
+        const written = writeText(&text, &origin, &job.candidates[0], pair[0], leave.time_max);
+        try testing.expect(std.mem.find(u8, written, try std.fmt.bufPrint(&line, pair[1], .{days})) != null);
+    }
     job.done = true;
     job.startQueueing();
     var random: message.TestRandom = .{ .fail = true };

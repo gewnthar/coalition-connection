@@ -198,7 +198,7 @@ const pinned = struct {
     /// The industry book workload (sim/book.zig).
     const book: Pin = .{ .trace = 0x101d32c2d14e82cf, .counts = 0x8194e115ba2481b7 };
     /// The time in game workload (sim/time_in_game.zig): counts only, as it keeps no trace.
-    const time_in_game_counts: u64 = 0x57764dc0384c6e8c;
+    const time_in_game_counts: u64 = 0x57fe4bc038c004be;
     const sde: Pin = .{ .trace = 0xe23af70495a09814, .counts = 0x495f2fc169917ac3 };
     /// The character read workload (sim/character_reads.zig); moved when a full claim of
     /// the sweep came to send the next one at once, and when each read came to ask for the

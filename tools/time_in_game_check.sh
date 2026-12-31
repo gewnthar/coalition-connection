@@ -90,6 +90,10 @@ test "$(list "EXECUTE time_inactive($later, 2592000, 0, 2);" | cut -d ' ' -f 1 |
 # Ann's account page reads the same dates: shared, both stretches' ends.
 test "$(list "$(grep '^PREPARE time_read_account ' "$sql")
 EXECUTE time_read_account($ann);" | cut -d ' ' -f 5,8,9)" = "t $((t + 6400)) $((t - 1800))"
+# An hour after her hour's stretch ended, by an hour Ann was seen within the hour; by two
+# hours, not since her older stretch.
+test "$(list "EXECUTE time_inactive($((t + 7200)), 3600, 0, 1);" | cut -d ' ' -f 1 | tr '\n' ';')" = "Bob;"
+test "$(list "EXECUTE time_inactive($((t + 7200)), 3600, 0, 2);" | cut -d ' ' -f 1 | tr '\n' ';')" = "Bob;Ann;"
 # By any login, Ann's login is within the days and Bob's isn't.
 test "$(list "EXECUTE time_inactive($later, 2592000, 0, 0);" | cut -d ' ' -f 1)" = "Bob"
 test -z "$(list "EXECUTE time_checkin_candidates($later, 2592000, 0, 0, 1);")"
@@ -104,11 +108,21 @@ q 'DELETE FROM characters WHERE character_id = 90000002' > /dev/null
 test "$(q "SELECT count(*) FROM user_time_in_game WHERE user_id = $ann")" -eq 1
 q 'DELETE FROM characters WHERE character_id = 90000001' > /dev/null
 test "$(q "SELECT count(*) FROM user_time_in_game WHERE user_id = $ann")" -eq 0
+# A character added again starts recording afresh, as the tick does.
+q "INSERT INTO characters (character_id, user_id, owner_hash, name) VALUES (90000004, $ann, 'h4', 'Ann Again')" > /dev/null
+test "$(state "$ann")" = "-1 -1 -1 -1"
 # Taking the tick away deletes them; ticking again starts recording afresh.
 q "DELETE FROM user_features WHERE user_id = $bob" > /dev/null
 test "$(q "SELECT count(*) FROM user_time_in_game WHERE user_id = $bob")" -eq 0
 q "INSERT INTO user_features (user_id, feature) VALUES ($bob, 2)" > /dev/null
 test "$(state "$bob")" = "-1 -1 -1 -1"
+
+# Before the stretch, a gap of 5 minutes and a second more stays apart; 5 minutes joins.
+store 90000003 "$bob" $((t + 3600)) $((t + 5400)) 3600 > /dev/null
+store 90000003 "$bob" $t $((t + 3299)) 3600 > /dev/null
+test "$(state "$bob")" = "$((t + 3600)) $((t + 5400)) -1 -1"
+store 90000003 "$bob" $t $((t + 3300)) 3600 > /dev/null
+test "$(state "$bob")" = "$t $((t + 5400)) $((t + 5400)) -1"
 
 # Timing at the limit: 262,144 characters of 1,024 people each with 256, all due, on
 # tables without statistics. A claim of 4 and a store each stay well under a second.

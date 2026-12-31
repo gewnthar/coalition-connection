@@ -13,9 +13,12 @@
 //! Invariants: after every read, neither kept date is later than the end of the latest
 //! true stretch that long (sessions of a person's characters that overlap or lie at most
 //! 5 minutes apart are one stretch). A session of 90 minutes or more whose end a later
-//! read sees (offline) is credited with an hour as soon as that read lands; one of 95
+//! read sees (offline) is credited with an hour as soon as that read lands: the hour was
+//! raised to a date within its own true stretch, not merely by a later one. One of 95
 //! minutes or more that ends in a relog no read saw is credited too, when its reads were
-//! on time. Every loop is bounded; a seed replays exactly.
+//! on time. A stretch made only of shorter sessions of several characters whose reads
+//! land out of order may go uncredited: the kept dates are a lower bound, and only one
+//! running stretch is kept. Every loop is bounded; a seed replays exactly.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -62,10 +65,15 @@ const Character = struct {
     checked: [sessions_max]bool = @splat(false),
 };
 
+const history_max = 2048;
+
 const World = struct {
     prng: std.Random.DefaultPrng,
     chars: [characters]Character,
     states: [people]tig.State,
+    /// Every date each person's hour has been raised to, in order.
+    hours: [people][history_max]i64,
+    hours_len: [people]u32,
     counts: Counts,
 };
 
@@ -156,6 +164,43 @@ fn truthLatest(w: *const World, person: u8, now: i64, seconds: i64) ?i64 {
     return latest;
 }
 
+/// The end of the person's true stretch, by `now`, that holds the moment `at`.
+fn truthStretchEnd(w: *const World, person: u8, now: i64, at: i64) ?i64 {
+    assert(person < people and at <= now);
+    var spans: [characters_per_person * sessions_max]tig.Session = undefined;
+    var count: u32 = 0;
+    for (&w.chars) |*c| {
+        if (c.person != person) continue;
+        for (c.sessions[0..c.count]) |s| {
+            if (s.start > now) break;
+            spans[count] = .{ .start = s.start, .end = @min(s.end, now) };
+            count += 1;
+        }
+    }
+    std.mem.sortUnstable(tig.Session, spans[0..count], {}, lessByStart);
+    var index: u32 = 0;
+    while (index < count) {
+        var stretch = spans[index];
+        index += 1;
+        while (index < count and spans[index].start <= stretch.end + tig.join_gap_s) : (index += 1) {
+            stretch.end = @max(stretch.end, spans[index].end);
+        }
+        if (stretch.start <= at and at <= stretch.end) return stretch.end;
+    }
+    assert(index == count);
+    return null;
+}
+
+/// Whether the person's hour was ever raised to a date within `low` to `high`: the
+/// credit of one stretch, which no later stretch can stand in for.
+fn credited(w: *const World, person: u8, low: i64, high: i64) bool {
+    assert(person < people and w.hours_len[person] <= history_max);
+    for (w.hours[person][0..w.hours_len[person]]) |date| {
+        if (date >= low and date <= high) return true;
+    }
+    return false;
+}
+
 fn lessByStart(_: void, a: tig.Session, b: tig.Session) bool {
     return a.start < b.start;
 }
@@ -208,6 +253,11 @@ fn read(w: *World, index: u32, now: i64) Error!void {
         },
     }
     const after = w.states[c.person];
+    if ((after.hour_end orelse 0) > (before.hour_end orelse 0)) {
+        if (w.hours_len[c.person] == history_max) return error.OutOfBounds;
+        w.hours[c.person][w.hours_len[c.person]] = after.hour_end.?;
+        w.hours_len[c.person] += 1;
+    }
     w.counts.hour_dates += @intFromBool((after.hour_end orelse 0) > (before.hour_end orelse 0));
     w.counts.two_hour_dates += @intFromBool((after.two_hours_end orelse 0) > (before.two_hours_end orelse 0));
     try checkBound(w, c.person, now);
@@ -238,7 +288,8 @@ fn checkBound(w: *World, person: u8, now: i64) Error!void {
 }
 
 /// Sessions of character `index` that ended before `now` and were not yet checked: each
-/// long enough is credited with an hour by now, unless its reads were disturbed.
+/// long enough has had the person's hour raised to a date within its own true stretch by
+/// now, unless its reads were disturbed.
 fn checkCredit(w: *World, index: u32, now: i64) Error!void {
     const c = &w.chars[index];
     assert(c.count > 0);
@@ -254,14 +305,16 @@ fn checkCredit(w: *World, index: u32, now: i64) Error!void {
                 w.counts.disturbed += 1;
                 continue;
             }
-            if (kept < s.start + tig.hour_s) return error.InvariantBroken;
+            const end = truthStretchEnd(w, c.person, now, s.start) orelse return error.InvariantBroken;
+            if (!credited(w, c.person, s.start + tig.hour_s, end)) return error.InvariantBroken;
             w.counts.credited_logout += 1;
         } else if (relogged and s.end - s.start >= 95 * 60) {
             if (c.disturbed[at]) {
                 w.counts.disturbed += 1;
                 continue;
             }
-            if (kept < s.start + tig.hour_s) return error.InvariantBroken;
+            const end = truthStretchEnd(w, c.person, now, s.start) orelse return error.InvariantBroken;
+            if (!credited(w, c.person, s.start + tig.hour_s, end)) return error.InvariantBroken;
             w.counts.credited_relog += 1;
         }
     }
@@ -273,7 +326,7 @@ pub fn run(seed: u64) Error!Counts {
         var world: World = undefined;
     };
     const w = &static.world;
-    w.* = .{ .prng = .init(seed ^ 0x7169_0000_7169_0000), .chars = undefined, .states = @splat(.{}), .counts = .{} };
+    w.* = .{ .prng = .init(seed ^ 0x7169_0000_7169_0000), .chars = undefined, .states = @splat(.{}), .hours = undefined, .hours_len = @splat(0), .counts = .{} };
     for (&w.chars, 0..) |*c, index| {
         c.* = .{ .person = @intCast(index / characters_per_person) };
         generate(w, c);

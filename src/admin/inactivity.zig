@@ -149,8 +149,14 @@ pub fn seenSql(comptime mode: u8) []const u8 {
         .{ .feature = online.feature_id, .mode = mode },
     );
 }
-/// Who of `seen` is unseen since before `$1 - $2`, and the list's order.
-pub const unseen_sql = "WHERE last IS NULL OR last <= to_timestamp($1 - $2)";
+/// Who of `seen` is unseen since before `$1 - $2` by what `$mode` counts as seen. With
+/// any login, someone never seen comes first; with an hour or two in game, someone who
+/// doesn't share has no such time and is left out, never inactive for ever.
+pub fn unseenSql(comptime mode: u8) []const u8 {
+    comptime assert(mode >= 2);
+    comptime assert(mode <= 5);
+    return std.fmt.comptimePrint("WHERE (last IS NULL AND ${d}::int2 = 0) OR last <= to_timestamp($1 - $2)", .{mode});
+}
 pub const order_sql = "ORDER BY last NULLS FIRST, main COLLATE \"C\", id";
 
 /// One page of the people unseen since before `$1 - $2` (UTC seconds), from row `$3`, by
@@ -165,7 +171,7 @@ pub const ListInactive = query.Statement(std.fmt.comptimePrint(
         "extract(epoch FROM leave_start)::int8, extract(epoch FROM leave_end)::int8, extract(epoch FROM last_checkin_at)::int8, " ++
         "count(*) OVER (), id, emailable, extract(epoch FROM since)::int8, extract(epoch FROM hour)::int8, " ++
         "extract(epoch FROM two)::int8 FROM seen {[unseen]s} {[order]s} LIMIT {[rows]d} OFFSET $3",
-    .{ .seen = seenSql(4), .unseen = unseen_sql, .order = order_sql, .rows = rows_max },
+    .{ .seen = seenSql(4), .unseen = unseenSql(4), .order = order_sql, .rows = rows_max },
 ), &.{ .int8, .int8, .int8, .int2 }, &.{ .text, .text, .int8, .bool, .int8, .int8, .int8, .int8, .int8, .int8, .bool, .int8, .int8, .int8 });
 
 pub const Error = users.Error || query.Error || error{
@@ -422,7 +428,7 @@ const page_start = html.markup(
     \\
 ++ html.layout.admin_nav ++
     \\<h1>Who hasn't been seen</h1>
-    \\<p>With any login, unseen counts from the later of the last login here and the last time in game. With an hour or two in game, it counts from the end of the latest stretch that long, across all of someone's characters, or from when recording began while there is none. That is time logged in, read every half hour to every hour, not activity: EVE doesn't tell whether someone is at the keyboard. Times are EVE time (UTC).</p>
+    \\<p>With any login, unseen counts from the later of the last login here and the last time in game. With an hour or two in game, it counts from the end of the latest stretch that long, across all of someone's characters, or from when recording began while there is none. People who don't share Last time in game are left out of those two. That is time logged in, read every half hour to every hour, not activity: EVE doesn't tell whether someone is at the keyboard. Times are EVE time (UTC).</p>
     \\<p>Unseen for at least:
 );
 const seen_start = html.markup("<p>Seen means:");
@@ -717,7 +723,7 @@ test "inactivity: the query takes a filter of the four choices and a page" {
 test "inactivity: the statement counts from the later time, longest unseen first" {
     const text = ListInactive.text;
     try testing.expect(std.mem.find(u8, text, "ELSE greatest(last_login_at, CASE WHEN shared THEN game END) END AS last") != null);
-    try testing.expect(std.mem.find(u8, text, "WHERE last IS NULL OR last <= to_timestamp($1 - $2)") != null);
+    try testing.expect(std.mem.find(u8, text, "WHERE (last IS NULL AND $4::int2 = 0) OR last <= to_timestamp($1 - $2)") != null);
     try testing.expect(std.mem.endsWith(u8, text, "ORDER BY last NULLS FIRST, main COLLATE \"C\", id LIMIT 100 OFFSET $3"));
     try testing.expect(std.mem.find(u8, text, "f.feature = 2) AS shared") != null);
     var job: Job = .init(test_now, .{ .days = 60, .page = 3 });

@@ -502,7 +502,7 @@ const privacy_page = html.markup(
     \\last refused it (no version tag is kept for it). A read that can't start because the server is busy, or that
     \\fails, waits an hour.</li>
     \\<li>For you, from those reads across all your characters: when recording began (when you ticked Last time in
-    \\game), your current stretch in game, from its first login to the last moment a read saw, where sessions of
+    \\game, when this site began to record it, or when you added a character again after removing them all), your current stretch in game, from its first login to the last moment a read saw, where sessions of
     \\your characters that overlap or are at most 5 minutes apart count as one, and the end of your latest stretch
     \\of an hour or more and of two hours or more. No list of sessions is kept. A stretch is a lower bound: a
     \\session that ends unseen counts up to the last read that saw it. It is time logged in, not activity: EVE
@@ -688,11 +688,12 @@ const privacy_page = html.markup(
     \\<li>Admins, by the permissions they hold, see people's characters, groups, requests, availability and leave of
     \\absence. Opening one person's page, the do-not-kick list, the availability overview or the list of who
     \\hasn't been seen is written in the audit log; opening the list of people or a groups page is not.</li>
-    \\<li>Admins with the inactivity permission see, for each person not seen here or in the game for at least 14
+    \\<li>Admins with the inactivity permission see, for each person not seen, by their choice below, for at least 14
     \\days: their main, its corporation, when they last logged in here, the latest time in game of all their
     \\characters, the ends of their latest stretches in game of an hour and of two, a leave of absence that hasn't
     \\ended, and when leadership last sent them a check-in. Leadership can count someone as seen by any login, or
-    \\only by a stretch in game of an hour or two. The time in game and the stretches show only while you have Last
+    \\only by a stretch in game of an hour or two: then the list holds those with no such stretch for those days,
+    \\even if they logged in, and leaves out anyone who doesn't share Last time in game. The time in game and the stretches show only while you have Last
     \\time in game ticked; otherwise the list says "not shared". It is the one feature whose reads anyone but you
     \\sees. Your account page shows you the same dates about yourself.</li>
     \\<li>No page shows your contact address to anyone but you, and no page shows your Discord webhook at all.</li>

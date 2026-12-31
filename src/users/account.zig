@@ -380,7 +380,6 @@ fn decodeSeenTime(field: ?[]const u8) JobError!?i64 {
     const bytes = field orelse return null;
     const time = query.decodeInt(i64, bytes) catch return error.SeenInvalid;
     if (time < 0 or time > constants_time_max) return error.SeenInvalid;
-    assert(time >= 0);
     return time;
 }
 
@@ -400,8 +399,9 @@ fn decodeSeen(row: *query.Row) JobError!Seen {
     const stretches = seen.hour_end != null or seen.two_hours_end != null;
     if (!seen.shared and (seen.in_game != null or seen.since != null)) return error.SeenInvalid;
     if (stretches and seen.since == null) return error.SeenInvalid;
-    assert(seen.shared or seen.since == null);
-    assert(!stretches or seen.since != null);
+    // Every column of the statement was read.
+    assert(row.taken == row.columns);
+    assert(row.columns == ReadAccount.column_types.len);
     return seen;
 }
 
@@ -826,7 +826,7 @@ test "account job: the stand-in makes migration 6's checks, so a value the app r
 /// check-in, a flag byte, then the time in game, since, and the two stretches' ends.
 fn seenRow(bytes: *[256]u8, times: [6]?i64, flag: u8) query.Row {
     var writer: std.Io.Writer = .fixed(bytes);
-    writer.writeInt(i16, 7, .big) catch unreachable;
+    writer.writeInt(i16, 9, .big) catch unreachable;
     for (times, 0..) |time, at| {
         if (at == 2) {
             writer.writeInt(i32, 1, .big) catch unreachable;
@@ -837,7 +837,8 @@ fn seenRow(bytes: *[256]u8, times: [6]?i64, flag: u8) query.Row {
             writer.writeInt(i64, value, .big) catch unreachable;
         } else writer.writeInt(i32, -1, .big) catch unreachable;
     }
-    var row: query.Row = .{ .reader = .init(writer.buffered()), .columns = 7 };
+    // The timezone and availability count as taken already.
+    var row: query.Row = .{ .reader = .init(writer.buffered()), .columns = 9, .taken = 2 };
     _ = row.reader.int16() catch unreachable;
     return row;
 }
