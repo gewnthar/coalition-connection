@@ -43,6 +43,7 @@ pub fn decimalMax(comptime T: type) u32 {
 pub fn longest(comptime format: []const u8, comptime Args: type) u32 {
     return comptime blk: {
         @setEvalBranchQuota(100_000);
+        assert(format.len > 0);
         const info = @typeInfo(Args).@"struct";
         const types = info.field_types;
         var total: u32 = 0;
@@ -81,6 +82,7 @@ pub fn longest(comptime format: []const u8, comptime Args: type) u32 {
 /// The most bytes one placeholder, the text between its braces, writes for a `T`.
 fn placeholderMax(comptime spec: []const u8, comptime T: type) u32 {
     return comptime blk: {
+        assert(spec.len > 0);
         const colon = std.mem.findScalar(u8, spec, ':');
         const kind = if (colon) |at| spec[0..at] else spec;
         const width: u32 = if (colon) |at| widthOf(spec[at + 1 ..]) else 0;
@@ -104,6 +106,7 @@ fn placeholderMax(comptime spec: []const u8, comptime T: type) u32 {
 /// The width of options such as "0>2" or ">12": the digits at their end.
 fn widthOf(comptime options: []const u8) u32 {
     return comptime blk: {
+        assert(options.len > 0);
         var first: u32 = options.len;
         while (first > 0 and std.ascii.isDigit(options[first - 1])) first -= 1;
         if (first == options.len) @compileError("fits: options without a width: " ++ options);
@@ -117,16 +120,17 @@ fn widthOf(comptime options: []const u8) u32 {
 /// The length of an array type, or of the array a pointer type points to.
 fn arrayLength(comptime T: type) u32 {
     return comptime blk: {
-        const info = @typeInfo(T);
-        const Child = switch (info) {
-            .array => break :blk info.array.len,
+        const Array = switch (@typeInfo(T)) {
+            .array => T,
             .pointer => |pointer| if (pointer.size == .one) pointer.child else
                 @compileError("fits: a slice has no length bound: " ++ @typeName(T)),
             else => @compileError("fits: not an array: " ++ @typeName(T)),
         };
-        if (@typeInfo(Child) != .array) @compileError("fits: not an array: " ++ @typeName(T));
-        assert(@typeInfo(Child).array.child == u8);
-        break :blk @typeInfo(Child).array.len;
+        if (@typeInfo(Array) != .array) @compileError("fits: not an array: " ++ @typeName(T));
+        const array = @typeInfo(Array).array;
+        assert(array.child == u8);
+        assert(array.len <= std.math.maxInt(u32));
+        break :blk array.len;
     };
 }
 
