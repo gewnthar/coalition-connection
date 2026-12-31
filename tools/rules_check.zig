@@ -1331,4 +1331,6 @@ test "unreachable: an exempt function passes, an unused entry fails" {
     try std.testing.expectEqualStrings("", (try checkUnproven(a, try unreachableOf(a, ""), &listed)).output);
     const proven = try unreachableOf(a, "    comptime assert(3 <= 4);\n");
     try expectOne(try checkUnproven(a, proven, &listed), "unreachable_exempt: f in src/x.zig");
+    const silent = [_]Exempt{.{ .path = "src/x.zig", .name = "f", .reason = "" }};
+    try expectOne(try checkUnproven(a, try unreachableOf(a, ""), &silent), "unreachable_exempt: f in src/x.zig gives no reason");
 }
