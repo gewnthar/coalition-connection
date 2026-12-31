@@ -8,6 +8,7 @@
 //!   mine.zig     the Postgres job that reads what one person has for the page
 //!   planner.zig  the whole chain of one thing, down to the raw materials
 //!   planets.zig  the planet planners: tiers, factories, and what planets can make
+//!   slots.zig    industry slots and planets: what skills allow, what a job holds
 
 pub const by_hand = @import("by_hand.zig");
 pub const cost = @import("cost.zig");
@@ -17,6 +18,7 @@ pub const shelf = @import("shelf.zig");
 pub const mine = @import("mine.zig");
 pub const planner = @import("planner.zig");
 pub const planets = @import("planets.zig");
+pub const slots = @import("slots.zig");
 
 test {
     _ = by_hand;
@@ -27,4 +29,5 @@ test {
     _ = mine;
     _ = planner;
     _ = planets;
+    _ = slots;
 }

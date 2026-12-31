@@ -34,6 +34,9 @@ pub const style =
     \\fieldset{border:1px solid var(--line);min-width:0}
     \\code{font-size:.85em}
     \\li{margin:.25rem 0}
+    \\details{border-bottom:1px solid var(--line);padding:.35rem 0}
+    \\summary{cursor:pointer}
+    \\meter{width:4rem;vertical-align:middle}
     \\
 ;
 
@@ -50,7 +53,7 @@ fn styleHash() u64 {
 
 const nav_links =
     "<a href=\"/\">Home</a>\n<a href=\"/my-characters\">My characters</a>\n<a href=\"/inventory\">Inventory</a>\n" ++
-    "<a href=\"/build\">Build</a>\n<a href=\"/planets\">Planets</a>\n<a href=\"/dens\">Mercenary dens</a>\n" ++
+    "<a href=\"/build\">Build</a>\n<a href=\"/industry\">Industry</a>\n<a href=\"/planets\">Planets</a>\n<a href=\"/dens\">Mercenary dens</a>\n" ++
     "<a href=\"/notifications\">Notifications</a>\n<a href=\"/groups\">Groups</a>\n" ++
     "<a href=\"/characters\">Characters and features</a>\n<a href=\"/account\">Account</a>\n";
 

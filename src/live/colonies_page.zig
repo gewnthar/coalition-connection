@@ -23,6 +23,7 @@ const scopes = @import("../sso/scopes.zig");
 const parts = @import("../esi/character_parts.zig");
 const pl = @import("../users/planets.zig");
 const mine_page = @import("my_characters_page.zig");
+const colony_state = @import("../users/colony_state.zig");
 
 const Job = pl.Job;
 const Who = pl.Who;
@@ -128,7 +129,7 @@ fn failureText(failure: pl.Failure) []const u8 {
 
 /// A planet in words: its system, or the system's ID until the static data names it, and
 /// its type.
-fn writePlanet(writer: *html.Writer, line: *const Line) html.render.Error!void {
+pub fn writePlanet(writer: *html.Writer, line: *const Line) html.render.Error!void {
     assert(line.kind == .colony);
     assert(line.system_id > 0);
     var digits: [24]u8 = undefined;
@@ -195,7 +196,7 @@ fn write(buffer: []u8, job: *const Job, view: *const View) html.render.Error![]c
     var at: u32 = 0;
     while (at < job.count) {
         assert(job.lines[at].kind == .colony);
-        const end = colonyEnd(job, at);
+        const end: u32 = @intCast(colony_state.colonyEnd(job.lines[0..job.count], at));
         // A colony that would leave no room for the page's end isn't begun.
         if (writer.len + tail_reserve >= buffer.len) {
             cut = true;
@@ -207,16 +208,6 @@ fn write(buffer: []u8, job: *const Job, view: *const View) html.render.Error![]c
     if (cut) try writer.raw(cut_note);
     try writer.raw(body_end);
     return writer.written();
-}
-
-/// Where the colony whose own line is at `start` ends.
-fn colonyEnd(job: *const Job, start: u32) u32 {
-    assert(start < job.count);
-    assert(job.lines[start].kind == .colony);
-    var end = start + 1;
-    while (end < job.count and job.lines[end].kind != .colony) : (end += 1) {}
-    assert(end <= job.count);
-    return end;
 }
 
 /// The oldest shown read's age, each character not shown and why, and how many are read.
@@ -279,7 +270,8 @@ fn writeColony(writer: *html.Writer, job: *const Job, lines: []const Line, now: 
     try writer.text(whoName(job, colony.character_id));
     try writer.text(fits.print(&digits, ", command center level {d}. As of ", .{colony.level}));
     try writer.text(mine_page.ageText(digits[0..32], @max(now - colony.last_update, 0)));
-    try writer.text(", when you last opened it in the game");
+    try writer.text(", when you last opened it in the game. State: ");
+    try writer.text(colony_state.judge(lines, now).text());
     try writer.raw(colony_end);
     if (lines.len == 1) return;
     try writer.raw(list_start);
@@ -291,7 +283,7 @@ fn writeColony(writer: *html.Writer, job: *const Job, lines: []const Line, now: 
     try writer.raw(list_end);
 }
 
-fn writeItemName(writer: *html.Writer, line: *const Line) html.render.Error!void {
+pub fn writeItemName(writer: *html.Writer, line: *const Line) html.render.Error!void {
     assert(line.kind != .colony);
     assert(line.item > 0);
     var digits: [24]u8 = undefined;
@@ -417,7 +409,7 @@ test "planets page: a colony with its extractor, storage, contents and factories
             return std.mem.find(u8, text, part) != null;
         }
     }.f;
-    try testing.expect(has(page, "<h2>Jita, Plasma planet</h2>\n<p>Ann &lt;Pilot&gt;, command center level 4. As of 2 h ago, when you last opened it in the game.</p>"));
+    try testing.expect(has(page, "<h2>Jita, Plasma planet</h2>\n<p>Ann &lt;Pilot&gt;, command center level 4. As of 2 h ago, when you last opened it in the game. State: factories idle.</p>"));
     try testing.expect(has(page, "<li>Extractor: Base Metals, 7,012 a cycle of 30 min; stops in 1 h 20 min</li>"));
     try testing.expect(has(page, "<li>Storage Facility: 1,234 of 12,000 m³ used</li>\n<li>Holds 3,000 Base Metals</li>"));
     try testing.expect(has(page, "<li>Making Reactive Metals: 3 factories, 1 idle</li>"));
@@ -430,6 +422,7 @@ test "planets page: a colony with its extractor, storage, contents and factories
     job.cut = true;
     const again = render(&static.buffer, job, &view);
     try testing.expect(has(again, "stopped 1 h 30 min ago"));
+    try testing.expect(has(again, "when you last opened it in the game. State: extractor stopped.</p>"));
     try testing.expect(has(again, "Some lines were left out"));
 }
 

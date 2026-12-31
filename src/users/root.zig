@@ -76,6 +76,10 @@ pub const inventory = @import("inventory.zig");
 pub const planets = @import("planets.zig");
 /// What the mercenary dens page shows: the job that reads a person's dens.
 pub const dens = @import("dens.zig");
+/// A colony's state, judged once for the planets page and the industry overview.
+pub const colony_state = @import("colony_state.zig");
+/// What the industry overview shows: the job that reads a person's slots, jobs and colonies.
+pub const industry = @import("industry.zig");
 pub const notifications = @import("notifications.zig");
 /// The pilot's leave of absence: its stored form and the job that reads or saves it.
 pub const leave = @import("leave.zig");
@@ -593,6 +597,8 @@ test {
     _ = inventory;
     _ = planets;
     _ = dens;
+    _ = colony_state;
+    _ = industry;
     _ = notifications;
     _ = choose;
     _ = label;

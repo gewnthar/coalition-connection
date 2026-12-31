@@ -5,7 +5,7 @@
 //!   tax at an NPC station and the most a structure may charge; the SCC surcharge; and the
 //!   groups whose ships need a particular shipyard, by the group's English name.
 //!   The raw materials each kind of planet has, by their English names.
-//!   tools/static_data_check.sh fails when one of those groups or raw materials is gone
+//!   tools/static_data_check.sh fails when one of those groups, raw materials or slot skills is gone
 //!   from the export.
 //!
 //! Units: savings and rates in basis points (1/100 of a percent), so 1% is 100.
@@ -253,6 +253,21 @@ pub fn planetsWith(raws: u16) u8 {
     return planets;
 }
 
+/// A skill that adds industry slots or planets, by its ID and English name.
+pub const SlotSkill = struct { id: u32, name: []const u8 };
+
+/// Checked on 2026-12-31 against the static data's skill names, and checked again by name
+/// in tools/static_data_check.sh: each level of these adds one slot or one planet.
+pub const slot_skills = [_]SlotSkill{
+    .{ .id = 3387, .name = "Mass Production" },
+    .{ .id = 24625, .name = "Advanced Mass Production" },
+    .{ .id = 3406, .name = "Laboratory Operation" },
+    .{ .id = 24624, .name = "Advanced Laboratory Operation" },
+    .{ .id = 45748, .name = "Mass Reactions" },
+    .{ .id = 45749, .name = "Advanced Mass Reactions" },
+    .{ .id = 2495, .name = "Interplanetary Consolidation" },
+};
+
 comptime {
     assert(scc_surcharge_bp < whole_bp and tax_max_bp < whole_bp and npc_tax_bp <= tax_max_bp);
     assert(rig_saving_max_bp < whole_bp);
@@ -264,6 +279,10 @@ comptime {
     for (planet_raw_masks) |mask| every |= mask;
     assert(@popCount(every) == planet_raw_names.len);
     for (planet_raw_names[1..], 0..) |name, at| assert(std.mem.order(u8, planet_raw_names[at], name) == .lt);
+    // The slot skills are distinct.
+    for (slot_skills, 0..) |skill, at| {
+        for (slot_skills[at + 1 ..]) |other| assert(skill.id != other.id);
+    }
 }
 
 const testing = std.testing;
