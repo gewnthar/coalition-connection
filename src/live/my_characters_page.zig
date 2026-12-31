@@ -235,7 +235,6 @@ pub fn isk(out: *[64]u8, cents: i128) []const u8 {
     const sign: []const u8 = if (cents < 0) "-" else "";
     // A sign, the grouped whole at its longest and the cents.
     comptime assert(1 + whole.len + fits.longest(".{d:0>2} ISK", struct { u8 }) <= out.len);
-    assert(text.len <= whole.len);
     const written = std.fmt.bufPrint(out, "{s}{s}.{d:0>2} ISK", .{ sign, text, @as(u8, @intCast(magnitude % 100)) }) catch unreachable;
     assert(written.len >= "0.00 ISK".len);
     return written;
@@ -897,4 +896,14 @@ test "my characters page: industry jobs say how many run and are done, the next 
     writer = .init(&place.buffer);
     try writeIndustry(&writer, mine, null);
     try testing.expectEqualStrings("2 running, next at 2027-01-15 09:00", writer.written());
+}
+
+test "my characters: the longest ISK and age fit their buffers" {
+    var out: [64]u8 = undefined;
+    try testing.expectEqualStrings("-1,234.05 ISK", isk(&out, -123_405));
+    // The most `grouped` takes: 30 digits of whole ISK.
+    const most = isk(&out, -(std.math.pow(i128, 10, 32) - 1));
+    try testing.expectEqual(@as(usize, 1 + 30 + 9 + ".99 ISK".len), most.len);
+    var age: [32]u8 = undefined;
+    try testing.expectEqualStrings("106751991167300 days ago", ageText(&age, std.math.maxInt(i64)));
 }

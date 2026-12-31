@@ -460,3 +460,10 @@ test "planets page: times to come and gone" {
     try testing.expectEqualStrings("2 h 0 min ago", whenText(&out, 1000, 8200));
     try testing.expectEqualStrings("in 1 d 1 h", whenText(&out, 90_000, 0));
 }
+
+test "colonies: the longest span fits" {
+    var out: [48]u8 = undefined;
+    try testing.expectEqualStrings("in 5 h 7 min", whenText(&out, 3_600 * 5 + 7 * 60, 0));
+    const far = whenText(&out, 0, std.math.maxInt(i64));
+    try testing.expectEqualStrings("106751991167300 d 15 h ago", far);
+}

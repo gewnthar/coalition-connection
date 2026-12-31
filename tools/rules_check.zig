@@ -74,7 +74,7 @@ pub const unreachable_exempt = [_]Exempt{
     .{ .path = "src/main.zig", .name = "checkTokens", .reason = "the only job, asserted above: the queue refuses only when every job is open" },
     .{ .path = "src/pg/driver.zig", .name = "dispatch", .reason = "the slot is idle, asserted above, the one state acquireSlot takes" },
     .{ .path = "src/pg/startup.zig", .name = "feed", .reason = "a test harness: the tests frame their own bytes" },
-    .{ .path = "src/sde/store.zig", .name = "copyBatch", .reason = "the index checked the release before the batch was read" },
+    .{ .path = "src/sde/store.zig", .name = "keepNames", .reason = "the index checked the release and version before the batch was read" },
     .{ .path = "src/valkey/driver.zig", .name = "dispatch", .reason = "the slot is idle, asserted above, the one state acquireSlot takes" },
 };
 
@@ -493,6 +493,10 @@ pub const Checker = struct {
             result.breaches += 1;
         }
         for (unproven, used) |entry, was_used| {
+            if (entry.reason.len == 0) {
+                try writer.print("tools/rules_check.zig: unreachable_exempt: {s} in {s} gives no reason\n", .{ entry.name, entry.path });
+                result.breaches += 1;
+            }
             if (was_used) continue;
             try writer.print("tools/rules_check.zig: unreachable_exempt: {s} in {s} is not an app function " ++
                 "with an unproven catch unreachable\n", .{ entry.name, entry.path });
@@ -510,6 +514,8 @@ pub const Checker = struct {
         var proven = false;
         var token = function.body_first;
         while (token < function.body_last) : (token += 1) {
+            const tag = tree.tokenTag(token);
+            if (tag != .keyword_comptime and tag != .keyword_catch) continue;
             if (checker.innermostFunction(function.file, token) != index) continue;
             if (tree.tokenTag(token) == .keyword_comptime and isBound(tree, token + 1)) proven = true;
             if (tree.tokenTag(token) != .keyword_catch or tree.tokenTag(token + 1) != .keyword_unreachable) continue;

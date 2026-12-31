@@ -108,7 +108,7 @@ pub fn writeClock(out: *[5]u8, minute: u32) void {
     out.* = "00:00".*;
     fits.digits(out[0..2], minute / 60);
     fits.digits(out[3..5], minute % 60);
-    assert(out[2] == ':');
+    assert(out[0] <= '2' and out[3] <= '5');
 }
 
 test "civil: known dates" {

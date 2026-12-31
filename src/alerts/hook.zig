@@ -554,7 +554,6 @@ pub fn writeContent(out: *[content_max]u8, origin: []const u8, person: *const Pe
     // size, and the count of the rest as a u32.
     comptime assert(head_text.len + 2 * account.timezone_size_max + head_end.len + line_size_max +
         fits.longest(more_text, struct { u32 }) + link_start.len + constants.sso_callback_url_size_max + link_end.len <= content_max);
-    assert(person.timezone.slice().len <= account.timezone_size_max);
     var writer: std.Io.Writer = .fixed(out);
     writer.writeAll(head_text) catch unreachable;
     if (zone != null) {

@@ -26,11 +26,11 @@ pub fn load(name: []const u8, zone: *Zone) LoadError!void {
     assert(zone.type_count >= 1);
 }
 
-/// Writes `time` (UTC seconds) as "YYYY-MM-DD HH:MM" in `zone`, or in UTC when there is
-/// none or the zone can't place it; a time outside the calendar's range is clamped.
 /// Bytes of a `minuteText`: "YYYY-MM-DD HH:MM".
 pub const minute_text_size: u32 = 16;
 
+/// Writes `time` (UTC seconds) as "YYYY-MM-DD HH:MM" in `zone`, or in UTC when there is
+/// none or the zone can't place it; a time outside the calendar's range is clamped.
 pub fn minuteText(out: *[32]u8, zone: ?*const Zone, time: i64) []const u8 {
     const clamped = std.math.clamp(time, civil.time_min + civil.seconds_per_day, civil.time_max - civil.seconds_per_day);
     const offset: i64 = if (zone) |z| (if (convert.localType(z, clamped)) |local| local.utoff else |_| 0) else 0;
@@ -42,7 +42,8 @@ pub fn minuteText(out: *[32]u8, zone: ?*const Zone, time: i64) []const u8 {
     civil.writeDate(out[0..10], date);
     out[10] = ' ';
     civil.writeClock(out[11..16], @intCast(@divFloor(second, 60)));
-    const written = out[0..16];
+    comptime assert(minute_text_size == 10 + 1 + 5);
+    const written = out[0..minute_text_size];
     assert(written[4] == '-' and written[13] == ':');
     return written;
 }
@@ -199,4 +200,12 @@ test "tz: refused times and names" {
     try testing.expectError(error.TimeOutOfRange, convert.toUtc(&zone, civil.time_max - window + 1));
     _ = try convert.toUtc(&zone, civil.time_min + window);
     _ = try convert.toUtc(&zone, civil.time_max - window);
+}
+
+test "tz: minuteText writes 16 bytes at both ends of the calendar" {
+    var out: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("2026-12-31 04:05", minuteText(&out, null, 1_798_689_900));
+    const first = minuteText(&out, null, std.math.minInt(i64));
+    try std.testing.expectEqual(@as(usize, minute_text_size), first.len);
+    try std.testing.expectEqual(@as(usize, minute_text_size), minuteText(&out, null, std.math.maxInt(i64)).len);
 }

@@ -704,3 +704,9 @@ test "build page: numbers have commas, cents two decimals, sizes round up" {
     try writeTime(&writer, 90_061);
     try testing.expectEqualStrings("1,234,567 1,000.05 ISK 0.01 m³ 1d 1h 1m 1s", writer.written());
 }
+
+test "build page: a whole percent and its least" {
+    var buffer: [16]u8 = undefined;
+    try testing.expectEqualStrings("100.00", percentText(&buffer, by_hand.whole_bp));
+    try testing.expectEqualStrings("0.01", percentText(&buffer, 1));
+}

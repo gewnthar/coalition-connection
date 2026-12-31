@@ -289,7 +289,7 @@ pub const Texts = struct {
         assert(list < texts.lens.len and texts.lens[list] <= list_size_max);
         assert(value.len >= 1 and value.len <= uuid_size);
         // One entry, a comma and the value, fits what the list has left.
-        comptime assert(1 + uuid_size <= list_size_max);
+        comptime assert(@max(@as(u32, dens_max) * (1 + fits.decimalMax(i64) - 1), @as(u32, operations_max) * (1 + uuid_size)) <= list_size_max);
         assert(list_size_max - texts.lens[list] >= 1 + value.len);
         var writer: std.Io.Writer = .fixed(texts.bytes[list][texts.lens[list]..]);
         if (index > 0) writer.writeByte(',') catch unreachable;

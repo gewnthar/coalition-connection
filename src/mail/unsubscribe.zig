@@ -68,14 +68,14 @@ pub const mac_input_length: u32 = 10;
 pub const mac_length: u32 = Hmac.mac_length;
 const mac_hex_length: u32 = 2 * mac_length;
 
-/// The longest query a link carries: the longest user ID, topic word and key ID.
 /// The longest topic's name.
 const topic_size_max: u32 = longest: {
     var most: u32 = 0;
     for (std.enums.values(Topic)) |topic| most = @max(most, @tagName(topic).len);
     break :longest most;
 };
-pub const query_size_max: u32 = "u=".len + 19 + "&t=".len + "leadership".len + "&k=".len + 3 + "&m=".len + mac_hex_length;
+/// The longest query a link carries: the longest user ID, topic word and key ID.
+pub const query_size_max: u32 = "u=".len + 19 + "&t=".len + topic_size_max + "&k=".len + 3 + "&m=".len + mac_hex_length;
 /// The longest URL: the site's origin at its longest, the path, "?" and the query.
 pub const url_size_max: u32 = constants.sso_callback_url_size_max + path.len + 1 + query_size_max;
 
@@ -360,4 +360,18 @@ test "unsubscribe: topics read back from a row" {
     try testing.expectEqual(@as(?Topic, null), Topic.fromInt(0));
     try testing.expectEqual(@as(?Topic, null), Topic.fromInt(3));
     try testing.expectEqual(@as(?Topic, null), Topic.fromInt(-1));
+}
+
+test "unsubscribe: the longest user and topic fit the query" {
+    var keys: Keys = undefined;
+    try testKeys(&.{ 2, 1 }, &keys);
+    var out: [url_size_max]u8 = undefined;
+    var longest: Topic = .leadership;
+    for (std.enums.values(Topic)) |topic| {
+        if (@tagName(topic).len > @tagName(longest).len) longest = topic;
+    }
+    const origin = "https://" ++ @as([constants.sso_callback_url_size_max - "https://".len]u8, @splat('a'));
+    const url = writeUrl(&out, &keys, origin, std.math.maxInt(i64), longest);
+    try testing.expectEqual(@as(usize, url_size_max - (3 - 1)), url.len);
+    try testing.expectEqual(@as(u64, std.math.maxInt(i64)), parse(queryOf(url)).?.user);
 }

@@ -359,7 +359,6 @@ pub fn writeText(out: *[text_size_max]u8, origin: []const u8, person: *const Per
     comptime assert(text_head.len + 2 * constants.sso_callback_url_size_max + text_order.len + text_zone.len +
         account.timezone_size_max + 1 + text_lines.len + listed_max * line_size_max + fits.longest(text_more, struct { u32 }) +
         text_link.len + page_path.len + text_tail.len <= text_size_max);
-    assert(person.timezone.slice().len <= account.timezone_size_max);
     var writer: std.Io.Writer = .fixed(out);
     writer.print(text_head ++ "{s}" ++ text_order, .{origin}) catch unreachable;
     if (zone != null) {

@@ -156,8 +156,8 @@ pub const Client = struct {
             user, self.nonceText(),
         }) catch unreachable;
         self.first_bare_length = @intCast(bare.len);
-        const message = std.fmt.bufPrint(&self.out, gs2_header ++ "{s}", .{bare}) catch
-            unreachable; // As above.
+        comptime assert(gs2_header.len + "n=".len + credential_size_max + ",r=".len + nonce_text_size <= self.out.len);
+        const message = std.fmt.bufPrint(&self.out, gs2_header ++ "{s}", .{bare}) catch unreachable;
         self.state = .first_sent;
         assert(std.mem.endsWith(u8, message, self.nonceText()));
         return message;

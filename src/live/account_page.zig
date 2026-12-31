@@ -494,7 +494,7 @@ fn formatTime(out: *[time_size]u8, minute: u16) []const u8 {
     assert(minute < account.minutes_per_day);
     comptime assert(time_size == 5);
     tz.civil.writeClock(out, minute);
-    assert(out.len == time_size and out[2] == ':');
+    assert(out[0] <= '2' and out[3] <= '5');
     return out;
 }
 
@@ -866,4 +866,12 @@ test "account page: the longest page fits its bound" {
     const select_start = std.mem.find(u8, page, "<optgroup").?;
     const select_end = std.mem.find(u8, page, "</select>").?;
     try testing.expectEqual(@as(usize, zones_size_max), select_end - select_start);
+}
+
+test "account page: times and moments are written as before" {
+    var time: [time_size]u8 = undefined;
+    try testing.expectEqualStrings("23:59", formatTime(&time, 23 * 60 + 59));
+    try testing.expectEqualStrings("00:00", formatTime(&time, 0));
+    var moment: [moment_size]u8 = undefined;
+    try testing.expectEqualStrings("Thu 2026-12-31 04:05", formatMoment(&moment, 1_798_689_900));
 }

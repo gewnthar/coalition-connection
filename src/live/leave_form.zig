@@ -510,3 +510,8 @@ test "leave form: the section shows a running leave with End now, a coming one w
     const unshown = try renderTest(&buffer, &far, "", test_now);
     try testing.expect(std.mem.find(u8, unshown, "its dates can't be shown") != null);
 }
+
+test "leave form: a day is written as before" {
+    var text: [day_size]u8 = undefined;
+    try testing.expectEqualStrings("Mon 2026-12-21", formatDay(&text, tz.civil.daysFromCivil(.{ .year = 2026, .month = 12, .day = 21 })));
+}
