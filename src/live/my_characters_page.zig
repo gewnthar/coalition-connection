@@ -934,3 +934,17 @@ test "my characters: the longest ISK and age fit their buffers" {
     var age: [32]u8 = undefined;
     try testing.expectEqualStrings("106751991167300 days ago", ageText(&age, std.math.maxInt(i64)));
 }
+
+test "my characters: unallocated skill points stand beside the total, and none says nothing" {
+    var mine: Mine = undefined;
+    testMine(&mine, 90000001, "Ann", 1_800_000_000);
+    mine.total_sp = 5_000_000;
+    var buffer: [256]u8 = undefined;
+    var writer: html.Writer = .init(&buffer);
+    try writeSp(&writer, &mine);
+    try testing.expectEqualStrings("5,000,000", writer.written());
+    mine.unallocated_sp = 250_000;
+    writer = .init(&buffer);
+    try writeSp(&writer, &mine);
+    try testing.expectEqualStrings("5,000,000 (250,000 unallocated)", writer.written());
+}

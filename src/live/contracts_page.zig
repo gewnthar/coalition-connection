@@ -517,6 +517,21 @@ test "contracts page: rows escape players' text, and the parts page with the fil
     try testing.expect(std.mem.endsWith(u8, page, "</body>\n</html>\n"));
 }
 
+test "contracts page: a page that starts one row in leads back to the first" {
+    const job = &Static.job;
+    job.init(7, &.{ .start = 1 });
+    job.done = true;
+    testWho(&job.who[0], 90000001, "Ann", now_s);
+    job.who_count = 1;
+    testRow(&job.own[0], 5, "a", .outstanding);
+    job.own_count = 1;
+    job.own_total = 2;
+    const page = render(&Static.buffer, job, now_s);
+    try testing.expect(std.mem.find(u8, page, "<p>Rows 2 to 2 of 2.</p>") != null);
+    try testing.expect(std.mem.find(u8, page, "name=\"start\" value=\"0\"><input type=\"hidden\" name=\"corp_start\" value=\"0\"><button type=\"submit\">Earlier rows") != null);
+    try testing.expect(std.mem.find(u8, page, "Later rows") == null);
+}
+
 test "contracts page: both parts full of the longest names fit, and the projects page shows its meter" {
     const job = &Static.job;
     job.init(7, &.{});
@@ -550,6 +565,9 @@ test "contracts page: both parts full of the longest names fit, and the projects
             @memcpy(row.title[0..quotes.len], &quotes);
             testName(&row.owner, &quotes);
             testName(&row.issuer.name, &quotes);
+            row.assignee.id = 92;
+            testName(&row.assignee.name, &quotes);
+            testName(&row.acceptor.name, &quotes);
         }
     }
     const cut = render(&Static.buffer, job, now_s);
