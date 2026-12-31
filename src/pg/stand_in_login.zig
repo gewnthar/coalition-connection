@@ -619,9 +619,12 @@ pub fn listIndustryWho(self: anytype, store: *Users, out: *Output) Error!?*const
     assert(industry_who_types.len == 28);
     const owner_of = try self.boundId(0);
     const user = store.userRowConst(owner_of) orelse return null;
-    assert(user.id == owner_of);
-    for (&store.characters) |*row| {
-        if (row.id == 0 or row.user != owner_of) continue;
+    // In the statement's order: by label (none last), then name and ID, as bytes.
+    var last: ?*const Users.Character = null;
+    var sent: u32 = 0;
+    while (nextIndustryWho(store, owner_of, last)) |row| : (sent += 1) {
+        assert(sent < store.characters.len);
+        last = row;
         try out.begin('D');
         try out.int(i16, @intCast(industry_who_types.len));
         try out.int(i32, 8);
@@ -657,6 +660,32 @@ pub fn listIndustryWho(self: anytype, store: *Users, out: *Output) Error!?*const
         out.finish();
     }
     return null;
+}
+
+/// Whether `a` comes before `b` in the industry overview's order.
+fn industryBefore(a: *const Users.Character, b: *const Users.Character) bool {
+    assert(a.id > 0 and b.id > 0);
+    assert(a.id != b.id);
+    const left = a.labelSlice();
+    const right = b.labelSlice();
+    if ((left == null) != (right == null)) return right == null;
+    if (left != null and !std.mem.eql(u8, left.?, right.?)) return std.mem.order(u8, left.?, right.?) == .lt;
+    const by_name = std.mem.order(u8, a.nameSlice(), b.nameSlice());
+    if (by_name != .eq) return by_name == .lt;
+    return a.id < b.id;
+}
+
+/// The person's character that follows `last` in the overview's order, or the first.
+fn nextIndustryWho(store: *const Users, owner_of: i64, last: ?*const Users.Character) ?*const Users.Character {
+    assert(owner_of > 0);
+    var best: ?*const Users.Character = null;
+    for (&store.characters) |*row| {
+        if (row.id == 0 or row.user != owner_of) continue;
+        if (last) |before| if (row == before or !industryBefore(before, row)) continue;
+        if (best == null or industryBefore(row, best.?)) best = row;
+    }
+    assert(best == null or last == null or industryBefore(last.?, best.?));
+    return best;
 }
 
 /// The My characters list: person $1's characters, or only character $2 when it isn't 0,

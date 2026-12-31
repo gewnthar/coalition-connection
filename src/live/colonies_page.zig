@@ -270,7 +270,7 @@ fn writeColony(writer: *html.Writer, job: *const Job, lines: []const Line, now: 
     try writer.text(whoName(job, colony.character_id));
     try writer.text(fits.print(&digits, ", command center level {d}. As of ", .{colony.level}));
     try writer.text(mine_page.ageText(digits[0..32], @max(now - colony.last_update, 0)));
-    try writer.text(", when you last opened it in the game: ");
+    try writer.text(", when you last opened it in the game. State: ");
     try writer.text(colony_state.judge(lines, now).text());
     try writer.raw(colony_end);
     if (lines.len == 1) return;
@@ -409,7 +409,7 @@ test "planets page: a colony with its extractor, storage, contents and factories
             return std.mem.find(u8, text, part) != null;
         }
     }.f;
-    try testing.expect(has(page, "<h2>Jita, Plasma planet</h2>\n<p>Ann &lt;Pilot&gt;, command center level 4. As of 2 h ago, when you last opened it in the game: factories idle.</p>"));
+    try testing.expect(has(page, "<h2>Jita, Plasma planet</h2>\n<p>Ann &lt;Pilot&gt;, command center level 4. As of 2 h ago, when you last opened it in the game. State: factories idle.</p>"));
     try testing.expect(has(page, "<li>Extractor: Base Metals, 7,012 a cycle of 30 min; stops in 1 h 20 min</li>"));
     try testing.expect(has(page, "<li>Storage Facility: 1,234 of 12,000 m³ used</li>\n<li>Holds 3,000 Base Metals</li>"));
     try testing.expect(has(page, "<li>Making Reactive Metals: 3 factories, 1 idle</li>"));
@@ -422,7 +422,7 @@ test "planets page: a colony with its extractor, storage, contents and factories
     job.cut = true;
     const again = render(&static.buffer, job, &view);
     try testing.expect(has(again, "stopped 1 h 30 min ago"));
-    try testing.expect(has(again, "when you last opened it in the game: extractor stopped.</p>"));
+    try testing.expect(has(again, "when you last opened it in the game. State: extractor stopped.</p>"));
     try testing.expect(has(again, "Some lines were left out"));
 }
 

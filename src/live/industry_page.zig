@@ -167,7 +167,7 @@ const page_head = html.markup(
 );
 const notes = html.markup(
     \\<p>Jobs run for a corporation use the same slots, but they aren't counted here: reading them needs an in-game role, which comes with 0.3.</p>
-    \\<p>A colony's storage and factories are as of the last time you opened it in the game; an extractor's end is always right.</p>
+    \\<p>A colony's storage and factories are as of the last time you opened it in the game; its extractors' ends are as of the last read, which needs no visit.</p>
     \\
 );
 const none_yet = html.markup("<p>No characters yet.</p>\n");
@@ -208,7 +208,7 @@ const too_long = html.markup(
     \\
 ++ html.layout.nav ++
     \\<h1>Industry</h1>
-    \\<p>This page has more to show than it can hold. Shorter account labels may help.</p>
+    \\<p>This page has more to show than it can hold.</p>
     \\</body>
     \\</html>
     \\
@@ -299,6 +299,7 @@ fn writeTotals(writer: *html.Writer, job: *const Job, view: *const View) html.re
         try writer.text(mine_page.grouped(&number, available[at]));
     }
     try writer.raw(sentence_end);
+    if (!counted[@backingInt(Meter.planets)]) return;
     try writer.raw(restart_start);
     try writer.text(mine_page.grouped(&number, restart));
     try writer.raw(sentence_end);
@@ -324,7 +325,7 @@ fn writeRow(writer: *html.Writer, job: *const Job, who: *const Who, row: Row, no
         try writer.text(" more of an activity this page does not know");
     }
     try writer.raw(summary_end);
-    try writeJobs(writer, job, who, row, now, zone);
+    try writeJobs(writer, job, who, row, zone);
     try writeColonies(writer, job, who, now);
     try writer.raw(row_end);
 }
@@ -362,6 +363,11 @@ fn writeMeter(writer: *html.Writer, who: *const Who, row: Row, meter: Meter) htm
         try writer.text(mine_page.grouped(&number, row.done[at]));
         try writer.text(" done, not delivered");
     }
+    if (meter == .planets and row.restart > 0) {
+        try writer.text(", ");
+        try writer.text(mine_page.grouped(&number, row.restart));
+        try writer.text(" to restart");
+    }
     if (slots.next(meter, &who.levels)) |next| {
         try writer.text(", next: ");
         try writer.text(by_hand.slot_skills[next.skill].name);
@@ -370,7 +376,7 @@ fn writeMeter(writer: *html.Writer, who: *const Who, row: Row, meter: Meter) htm
 }
 
 /// The character's jobs by kind, the soonest end first, or why they are missing.
-fn writeJobs(writer: *html.Writer, job: *const Job, who: *const Who, row: Row, now: i64, zone: ?*const tz.Zone) html.render.Error!void {
+fn writeJobs(writer: *html.Writer, job: *const Job, who: *const Who, row: Row, zone: ?*const tz.Zone) html.render.Error!void {
     assert(writer.context == .text);
     assert(job.count <= ind.jobs_max);
     if (row.used[0] == null) return; // The summary says why.
@@ -388,7 +394,7 @@ fn writeJobs(writer: *html.Writer, job: *const Job, who: *const Who, row: Row, n
                 opened = true;
             }
             try writer.raw(item_start);
-            try writeJob(writer, line, class, now, zone);
+            try writeJob(writer, line, class, job.now, zone);
             try writer.raw(item_end);
         }
         if (opened) try writer.raw(list_end);
@@ -420,7 +426,7 @@ fn writeJob(writer: *html.Writer, line: *const ind.Line, class: slots.Class, now
     } else try writer.text(fits.print(&text, "Type {d}", .{line.item}));
     try writer.text(fits.print(&text, ", {d} runs, ", .{line.runs}));
     var time: [32]u8 = undefined;
-    if (line.status == .ready or line.ends <= now) {
+    if (ind.isDone(line, now)) {
         try writer.text("ended ");
         try writer.text(mine_page.timeText(&time, zone, line.ends));
         try writer.text(", done, not delivered");
@@ -497,7 +503,7 @@ fn testWho(who: *Who, id: u32, name: []const u8, read_at: ?i64) void {
 }
 
 fn testJob(job: *Job) void {
-    job.init(3);
+    job.init(3, 1_800_000_000);
     job.done = true;
     job.skills_ticked = true;
     job.jobs_ticked = true;
@@ -528,7 +534,9 @@ test "industry page: meters as used of available, jobs done, the next skill, and
     testLine(&job.lines[0], 7, 1, .ready, "Rifter", now - 60);
     testLine(&job.lines[1], 7, 8, .active, "", now + 3_600);
     testLine(&job.lines[2], 7, 42, .paused, "Odd", now + 7_200);
-    job.count = 3;
+    // A paused job past its old end isn't done: its end moves while it waits.
+    testLine(&job.lines[3], 7, 9, .paused, "Fullerides", now - 7_200);
+    job.count = 4;
     const view: View = .{ .now = now, .held = &static.held };
     const page = render(&static.buffer, job, &view);
     // More jobs than slots stands as it is; the meter element stops at its maximum.
@@ -539,6 +547,7 @@ test "industry page: meters as used of available, jobs done, the next skill, and
     try testing.expect(has(page, "<li>Rifter, 10 runs, ended 2027-01-15 07:59, done, not delivered</li>"));
     try testing.expect(has(page, "<li>Invention: Type 587, 10 runs, ends 2027-01-15 09:00</li>"));
     try testing.expect(has(page, "<p><strong>Other activities</strong></p>\n<ul>\n<li>Activity 42: Odd, 10 runs, ends 2027-01-15 10:00, paused</li>"));
+    try testing.expect(has(page, "<li>Fullerides, 10 runs, ends 2027-01-15 06:00, paused</li>"));
     try testing.expect(has(page, "<summary><strong>Ann &lt;Pilot&gt;</strong>"));
     try testing.expect(has(page, "<h2>No label</h2>"));
     try testing.expect(has(page, "Manufacturing 12 of 9, Science 1 of 5, Reactions 0 of 1"));
@@ -570,6 +579,7 @@ test "industry page: a part not ticked, not granted or not read says why, never 
     try testing.expect(has(page, "Manufacturing: skills needs a grant; jobs not ticked"));
     try testing.expect(has(page, "<h2>Alts</h2>"));
     try testing.expect(!has(page, "0 of"));
+    try testing.expect(!has(page, "restart"));
     try testing.expect(!has(page, "<meter"));
 }
 
@@ -596,7 +606,7 @@ test "industry page: colonies with their state, the restarts counted, and lines 
     job.cut = true;
     const view: View = .{ .now = now, .held = &static.held };
     const page = render(&static.buffer, job, &view);
-    try testing.expect(has(page, "Planets <meter min=\"0\" max=\"3\" value=\"1\"></meter> 1 of 3, next: Interplanetary Consolidation 3"));
+    try testing.expect(has(page, "Planets <meter min=\"0\" max=\"3\" value=\"1\"></meter> 1 of 3, 1 to restart, next: Interplanetary Consolidation 3"));
     try testing.expect(has(page, ": takes out Type 2268; makes Type 2268; extractor stopped</li>"));
     try testing.expect(has(page, "<p>Colonies that need a restart: 1.</p>"));
     try testing.expect(has(page, "Some jobs were left out"));

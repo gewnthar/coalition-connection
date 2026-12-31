@@ -42,7 +42,7 @@ INSERT INTO character_industry_jobs (character_id, job_id, activity, blueprint_t
 SELECT 90000000 + n, n * 100 + j,
     CASE WHEN j < 20 THEN 1 WHEN j < 50 THEN (ARRAY[3, 4, 5, 7, 8])[j % 5 + 1] WHEN j < 60 THEN 9 + 2 * (j % 2) WHEN j < 62 THEN 42 ELSE 1 END,
     691, CASE WHEN j % 4 = 0 THEN NULL ELSE 587 END, 1 + j, now() - interval '1 day',
-    CASE WHEN j IN (1, 2, 3) THEN now() - j * interval '1 minute' ELSE now() + (n * 64 + j) * interval '1 minute' END,
+    CASE WHEN j IN (1, 2, 3, 63) THEN now() - j * interval '1 minute' ELSE now() + (n * 64 + j) * interval '1 minute' END,
     CASE WHEN j IN (0, 20, 50, 60) THEN 4 WHEN j = 62 THEN 2 WHEN j = 63 THEN 3 ELSE 0 END
 FROM generate_series(1, 260) n, generate_series(0, 63) j;
 INSERT INTO character_planets (character_id, shown, latest, shown_at)
@@ -67,15 +67,15 @@ run() {
     # shellcheck disable=SC2086
     {
         grep '^PREPARE \(industry_who\|industry_jobs\|planets_lines\) ' "$sql"
-        printf 'SELECT id AS person FROM users ORDER BY id OFFSET %s - 1 LIMIT 1 \\gset\n%s\n' "$1" "$2"
+        printf 'SELECT id AS person, extract(epoch FROM now())::int8 AS now FROM users ORDER BY id OFFSET %s - 1 LIMIT 1 \\gset\n%s\n' "$1" "$2"
     } | $psql -X -q -tA -F ' ' -v ON_ERROR_STOP=1
 }
-run 1 'EXECUTE industry_who(:person);' > "$work/who.txt"
-run 1 'EXECUTE industry_jobs(:person);' > "$work/jobs.txt"
-run 2 'EXECUTE industry_who(:person);' > "$work/bob.txt"
+run 1 'EXECUTE industry_who(:person, :now);' > "$work/who.txt"
+run 1 'EXECUTE industry_jobs(:person, :now);' > "$work/jobs.txt"
+run 2 'EXECUTE industry_who(:person, :now);' > "$work/bob.txt"
 run 1 '\timing on
-EXECUTE industry_who(:person);
-EXECUTE industry_jobs(:person);
+EXECUTE industry_who(:person, :now);
+EXECUTE industry_jobs(:person, :now);
 EXECUTE planets_lines(:person);' > "$work/timing.txt"
 
 # Columns: id, name, label, scopes, timezone, two ticks, two esi_reads rows (3 each), the 7
@@ -83,7 +83,7 @@ EXECUTE planets_lines(:person);' > "$work/timing.txt"
 test "$(wc -l < "$work/who.txt")" -eq 256
 test "$(wc -l < "$work/bob.txt")" -eq 4
 # Character 90000004: held 21 (the paused one holds its slot, the delivered one not), 30,
-# 10 and 2; done 4, 1, 1 and 1.
+# 10 and 2; done 4 (not the paused one: its end moves while it waits), 1, 1 and 1.
 line=$(grep '^90000004 ' "$work/who.txt")
 echo "$line"
 counts=$(echo "$line" | awk '{ n = NF; print $(n-7), $(n-6), $(n-5), $(n-4), $(n-3), $(n-2), $(n-1), $n }')
@@ -92,8 +92,8 @@ test "$counts" = "21 30 10 2 4 1 1 1"
 head -1 "$work/who.txt" | grep -q 'Label 1'
 tail -1 "$work/who.txt" | grep -q '^90000099 Pilot 99  8192'
 test "$(wc -l < "$work/jobs.txt")" -eq 1001
-# The soonest end first: the jobs past their end lead.
-head -1 "$work/jobs.txt" | grep -q '^9000000[0-9]* 1 0 '
+# The soonest end first: the paused jobs, whose old ends passed longest ago, lead.
+head -1 "$work/jobs.txt" | grep -q '^900000[0-9]* 1 3 '
 if grep -q '^9000025[7-9]\|^90000260' "$work/jobs.txt"; then echo "FAILED: another person's jobs"; exit 1; fi
 grep '^Time: ' "$work/timing.txt"
 awk '/^Time: / { if ($2 + 0 > 500) bad = 1 } END { exit bad }' "$work/timing.txt"

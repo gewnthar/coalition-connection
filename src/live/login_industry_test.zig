@@ -38,6 +38,35 @@ test "login: the industry overview lists the person's characters and says why ea
     try testing.expectEqual(@as(u64, 2), f.login.counts.industry);
 }
 
+test "login: the industry overview groups by label once each, none last, as the statement orders them" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000003, user, "hashC", "Cid"));
+    try testing.expect(f.world.users.link(90000004, user, "hashD", "Dee"));
+    try testing.expect(f.world.users.link(90000005, user, "hashE", "Abe"));
+    // Linked as Alts, Main, Alts: the page still shows each label once.
+    for (&f.world.users.characters) |*row| {
+        const label: []const u8 = switch (row.id) {
+            90000003, 90000005 => "Alts",
+            90000004 => "Main",
+            else => continue,
+        };
+        @memcpy(row.label[0..label.len], label);
+        row.label_len = @intCast(label.len);
+    }
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, get("/industry")));
+    const page = body(&f);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, page, "<h2>Alts</h2>"));
+    const alts = std.mem.find(u8, page, "<h2>Alts</h2>").?;
+    const abe = std.mem.find(u8, page, "<strong>Abe</strong>").?;
+    const cid = std.mem.find(u8, page, "<strong>Cid</strong>").?;
+    const main = std.mem.find(u8, page, "<h2>Main</h2>").?;
+    const none = std.mem.find(u8, page, "<h2>No label</h2>").?;
+    try testing.expect(alts < abe and abe < cid and cid < main and main < none);
+}
+
 test "login: the industry overview with no session goes home, and takes only GET and HEAD" {
     var f: Fixture = undefined;
     try f.setUp();

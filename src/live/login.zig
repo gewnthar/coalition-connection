@@ -833,7 +833,6 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             return result;
         }
 
-        /// `count` entries of `T`, each set to its defaults in place, taken during startup.
         /// The planets, mercenary dens and industry pages' jobs, taken together at startup.
         const PageJobs = struct {
             colonies: []ColoniesHeld,
@@ -860,6 +859,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             }
         };
 
+        /// `count` entries of `T`, each set to its defaults in place, taken during startup.
         fn allocDefault(gpa: std.mem.Allocator, comptime T: type, count: u32) error{OutOfMemory}![]T {
             assert(count > 0);
             const items = try gpa.alloc(T, count);
@@ -1126,8 +1126,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
 
         /// Counts a request by its route, for the counts the status page shows.
         fn countRoute(self: *Self, route: Route) void {
-            assert(self.active > 0);
-            const before = self.counts;
+            assert(self.active > 0 and self.active <= self.waits.len);
+            assert(self.answered_count <= self.active);
             switch (route) {
                 .login => self.counts.logins += 1,
                 .callback => self.counts.callbacks += 1,
@@ -1155,7 +1155,6 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .planets => self.counts.planets += 1,
                 .notifications, .notifications_seen, .notifications_kinds, .notifications_hook => self.counts.notes += 1,
             }
-            assert(!std.meta.eql(before, self.counts));
         }
 
         /// Starts the wait for entry `index`'s request, which `match` routed, with its

@@ -5,7 +5,7 @@
 //!   full (a storage facility or launchpad whose contents take all of its capacity),
 //!   factories idle, an extractor that stops within 24 hours, and running. Storage and
 //!   factories are as of the last time EVE worked the colony out, when its pilot opened it
-//!   in the game; an extractor's end is always right.
+//!   in the game; extractors' ends are as of the last read, which needs no visit.
 //!
 //! Inputs:
 //!   One colony's lines, its own line first; the Unix time now.

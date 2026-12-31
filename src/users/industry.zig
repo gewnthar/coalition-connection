@@ -105,8 +105,19 @@ pub const Line = struct {
 const holding = std.fmt.comptimePrint("{d}, {d}, {d}", .{
     @backingInt(industry_jobs.Status.active), @backingInt(industry_jobs.Status.paused), @backingInt(industry_jobs.Status.ready),
 });
-/// A job holding its slot is done once ready or past its end.
-const done_where = std.fmt.comptimePrint("(j.status = {d} OR j.ends_at <= now())", .{@backingInt(industry_jobs.Status.ready)});
+/// A job holding its slot is done once ready, or active and past its end at $2: a paused
+/// job's end moves while it waits.
+const done_where = std.fmt.comptimePrint("(j.status = {d} OR (j.status = {d} AND j.ends_at <= to_timestamp($2)))", .{
+    @backingInt(industry_jobs.Status.ready), @backingInt(industry_jobs.Status.active),
+});
+
+/// Whether a job holding its slot is done at `now`, as `done_where` judges it.
+pub fn isDone(line: *const Line, now: i64) bool {
+    assert(line.status == .active or line.status == .paused or line.status == .ready);
+    const result = line.status == .ready or (line.status == .active and line.ends <= now);
+    assert(!result or line.status != .paused);
+    return result;
+}
 
 fn numberList(comptime numbers: []const u16) []const u8 {
     var text: []const u8 = "";
@@ -201,7 +212,7 @@ pub const WhoList = query.Statement(
         break :blk columns ++ joins ++ std.fmt.comptimePrint(" WHERE c.user_id = $1 " ++
             "ORDER BY c.label COLLATE \"C\" NULLS LAST, c.name COLLATE \"C\", c.character_id LIMIT {d}", .{who_max + 1});
     },
-    &.{.int8},
+    &.{ .int8, .int8 },
     &who_columns,
 );
 
@@ -212,20 +223,22 @@ pub const Jobs = query.Statement(
     std.fmt.comptimePrint("SELECT j.character_id, j.activity, j.status, coalesce(j.product_type_id, j.blueprint_type_id), " ++
         "(SELECT n.name FROM sde_types n WHERE n.id = coalesce(j.product_type_id, j.blueprint_type_id)), j.runs::int8, " ++
         "extract(epoch FROM j.ends_at)::int8 FROM characters c JOIN character_industry_jobs j ON j.character_id = c.character_id " ++
-        "WHERE c.user_id = $1 AND j.status IN (" ++ holding ++ ") ORDER BY j.ends_at, j.character_id, j.job_id LIMIT {d}", .{jobs_max + 1}),
-    &.{.int8},
+        "WHERE c.user_id = $1 AND j.status IN (" ++ holding ++ ") AND $2 > 0 ORDER BY j.ends_at, j.character_id, j.job_id LIMIT {d}", .{jobs_max + 1}),
+    &.{ .int8, .int8 },
     &line_columns,
 );
 
 comptime {
     assert(WhoList.column_types.len == who_columns.len and Jobs.column_types.len == line_columns.len);
-    assert(WhoList.parameter_types.len == 1 and Jobs.parameter_types.len == 1);
+    assert(WhoList.parameter_types.len == 2 and Jobs.parameter_types.len == 2);
 }
 
 pub const Phase = enum(u8) { who, jobs, planets };
 
 pub const Job = struct {
     user: users.UserId,
+    /// Unix seconds against which jobs are done: the counts' and the page's one clock.
+    now: i64,
     phase: Phase = .who,
     query: query.Query = undefined,
     who: [who_max]Who = undefined,
@@ -246,9 +259,10 @@ pub const Job = struct {
     failure: ?Error = null,
 
     /// Sets up the job in place: it is too large to copy.
-    pub fn init(job: *Job, user: users.UserId) void {
+    pub fn init(job: *Job, user: users.UserId, now: i64) void {
         assert(user > 0 and user <= std.math.maxInt(i64));
-        job.* = .{ .user = user };
+        assert(now > 0 and now <= time_max);
+        job.* = .{ .user = user, .now = now };
         assert(job.count == 0 and job.who_count == 0);
     }
 
@@ -260,9 +274,9 @@ pub const Job = struct {
     }
 
     fn userParameters(job: *const Job) WhoList.Parameters {
-        assert(job.user > 0);
+        assert(job.user > 0 and job.now > 0);
         assert(WhoList.parameter_types.len == Jobs.parameter_types.len);
-        return .{.{ .int8 = @intCast(job.user) }};
+        return .{ .{ .int8 = @intCast(job.user) }, .{ .int8 = job.now } };
     }
 
     fn start(context: *anyopaque, writer: *wire.Writer) error{ExchangeFailed}!void {
@@ -377,7 +391,7 @@ pub const Job = struct {
         try decodeEveName(&out.item_name, try row.field());
         out.runs = @intCast(try countOf(try row.field(), industry_jobs.runs_max));
         if (out.runs == 0) return error.ValueInvalid;
-        out.ends = try intOf(i64, try row.field());
+        out.ends = (try optionalTime(try row.field())) orelse return error.ValueInvalid;
         // A job belongs to one of the person's characters, and comes in order of its end.
         for (job.who[0..job.who_count]) |*who| {
             if (who.id == out.character_id) break;
@@ -417,8 +431,8 @@ fn decodeCounts(who: *Who, row: *query.Row) Error!void {
 fn decodeStored(row: *query.Row) Error!parts.Stored {
     assert(row.taken >= who_head);
     assert(row.taken + 3 <= row.columns);
-    const read_at = try optionalInt(try row.field());
-    const expires = try optionalInt(try row.field());
+    const read_at = try optionalTime(try row.field());
+    const expires = try optionalTime(try row.field());
     const refused = try boolOf(try row.field());
     // A part read has its Expires; one never read has neither.
     if ((read_at == null) != (expires == null)) return error.ValueInvalid;
@@ -439,6 +453,17 @@ fn decodeEveName(name: *EveName, field: ?[]const u8) Error!void {
 fn intOf(comptime T: type, field: ?[]const u8) Error!T {
     const bytes = field orelse return error.ValueInvalid;
     return query.decodeInt(T, bytes) catch return error.ValueInvalid;
+}
+
+/// The last second of the year 9999: past any time the tables hold.
+const time_max: i64 = 253_402_300_799;
+
+/// A time in Unix seconds from 1970 to `time_max`, or null.
+fn optionalTime(field: ?[]const u8) Error!?i64 {
+    const value = (try optionalInt(field)) orelse return null;
+    if (value < 0 or value > time_max) return error.ValueInvalid;
+    assert(value <= time_max);
+    return value;
 }
 
 fn optionalInt(field: ?[]const u8) Error!?i64 {
@@ -479,7 +504,8 @@ test "industry: the statements filter on the person and read skills and jobs thr
     try testing.expect(std.mem.find(u8, WhoList.text, "j.activity NOT IN (1, 3, 4, 5, 7, 8, 9, 11)") != null);
     try testing.expect(std.mem.find(u8, WhoList.text, "x.route IN (1, 21)") != null);
     try testing.expect(std.mem.find(u8, WhoList.text, "f.feature IN (1, 7)") != null);
-    try testing.expect(std.mem.find(u8, Jobs.text, "WHERE c.user_id = $1 AND j.status IN (0, 3, 4) ORDER BY j.ends_at") != null);
+    try testing.expect(std.mem.find(u8, Jobs.text, "WHERE c.user_id = $1 AND j.status IN (0, 3, 4) AND $2 > 0 ORDER BY j.ends_at") != null);
+    try testing.expect(std.mem.find(u8, WhoList.text, "(j.status = 4 OR (j.status = 0 AND j.ends_at <= to_timestamp($2)))") != null);
     try testing.expect(std.mem.find(u8, Jobs.text, "LIMIT 1001") != null);
 }
 
@@ -526,7 +552,7 @@ test "industry: a character's row takes levels and counts, and refuses ones past
         var out: mine_type.TestRow = .{};
     };
     const job = &static.job;
-    job.init(3);
+    job.init(3, 1_800_000_000);
     const seven = int8(7);
     const zero = int8(0);
     const one = int8(1);
@@ -572,7 +598,7 @@ test "industry: a job takes its line only for one of the person's characters, in
         var out: mine_type.TestRow = .{};
     };
     const job = &static.job;
-    job.init(3);
+    job.init(3, 1_800_000_000);
     job.phase = .jobs;
     job.who_count = 1;
     job.who[0].id = 7;

@@ -71,7 +71,7 @@ pub fn startReading(self: anytype, index: u32, now: u64) void {
     } else return self.finish(index, .unavailable);
     const held = &self.industry[slot];
     // The person is the session's user, never a field of the request.
-    held.job.init(wait.user);
+    held.job.init(wait.user, self.unixNow(now));
     const tag = self.nextTag(index);
     storage.submitTimed(tag, held.job.exchange(), now, list_timeout_ns) catch |err| switch (err) {
         error.QueueFull => {
