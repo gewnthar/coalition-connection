@@ -137,9 +137,11 @@ pub fn seenSql(comptime mode: u8) []const u8 {
             "EXISTS (SELECT 1 FROM contact_addresses c WHERE c.user_id = u.id AND c.leadership " ++
             "AND c.confirmed_version IS NOT NULL) AS emailable, " ++
             "(SELECT max(o.seen_at) FROM character_online o JOIN characters a ON a.character_id = o.character_id " ++
-            "WHERE a.user_id = u.id) AS game, ti.since_at, ti.hour_end, ti.two_hours_end FROM users u " ++
+            "WHERE a.user_id = u.id) AS game, (SELECT ti.since_at FROM user_time_in_game ti WHERE ti.user_id = u.id) AS since_at, " ++
+            "(SELECT ti.hour_end FROM user_time_in_game ti WHERE ti.user_id = u.id) AS hour_end, " ++
+            "(SELECT ti.two_hours_end FROM user_time_in_game ti WHERE ti.user_id = u.id) AS two_hours_end FROM users u " ++
             "JOIN characters m ON m.user_id = u.id AND m.character_id = u.main_character_id " ++
-            "LEFT JOIN eve_names n ON n.id = m.corporation_id LEFT JOIN user_time_in_game ti ON ti.user_id = u.id), " ++
+            "LEFT JOIN eve_names n ON n.id = m.corporation_id), " ++
             "seen AS (SELECT *, CASE WHEN shared THEN game END AS shown, " ++
             "CASE WHEN shared THEN since_at END AS since, CASE WHEN shared THEN hour_end END AS hour, " ++
             "CASE WHEN shared THEN two_hours_end END AS two, " ++
@@ -944,7 +946,7 @@ test "inactivity: what counts as seen: any login, an hour or two in game" {
     }
     try testing.expect(std.mem.find(u8, ListInactive.text, "CASE $4::int2 WHEN 1 THEN CASE WHEN shared THEN coalesce(hour_end, since_at) END") != null);
     try testing.expect(std.mem.find(u8, ListInactive.text, "WHEN 2 THEN CASE WHEN shared THEN coalesce(two_hours_end, since_at) END") != null);
-    try testing.expect(std.mem.find(u8, ListInactive.text, "LEFT JOIN user_time_in_game ti ON ti.user_id = u.id") != null);
+    try testing.expect(std.mem.find(u8, ListInactive.text, "(SELECT ti.hour_end FROM user_time_in_game ti WHERE ti.user_id = u.id) AS hour_end") != null);
     // By an hour: the stretch's end, or when recording began; never the login.
     const old = test_now - 40 * day;
     var job: Job = .init(test_now, .{ .seen = .hour });
