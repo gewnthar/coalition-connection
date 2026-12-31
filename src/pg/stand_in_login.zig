@@ -128,12 +128,9 @@ pub fn login(self: anytype, out: *Output) Error!void {
             "label" ++ column ++ text ++ "coalesce" ++ column ++ int8 ++ "features" ++ column ++ int8,
         .read_setup => comptime describe(setup_types),
         .read_account => "\x00\x02timezone" ++ column ++ text ++ "availability" ++ column ++ text,
-        .save_account, .save_leave => "\x00\x01id" ++ column ++ int8,
-        .read_leave => "\x00\x03leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++
-            "leave_note" ++ column ++ text,
-        .append_audit => "\x00\x01id" ++ column ++ int8,
-        .list_leaves => "\x00\x06name" ++ column ++ text ++ "count" ++ column ++ int8 ++ "leave_start" ++ column ++ int8 ++
-            "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text ++ "total" ++ column ++ int8,
+        .save_account, .save_leave, .append_audit => "\x00\x01id" ++ column ++ int8,
+        .read_leave => "\x00\x03leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text,
+        .list_leaves => "\x00\x06name" ++ column ++ text ++ "count" ++ column ++ int8 ++ "leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text ++ "total" ++ column ++ int8,
         .list_inactive => comptime describe(inactive_types),
         .list_availability => "\x00\x05timezone" ++ column ++ text ++ "availability" ++ column ++ text ++ "name" ++ column ++ text ++ "leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8,
         .my_characters => comptime describe(my_list_types),
@@ -141,6 +138,8 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .inventory_who, .planets_who, .dens_who => comptime describe(inventory_who_types),
         .inventory_rows => comptime describe(inventory_row_types),
         .planets_lines => comptime describe(planets_line_types),
+        .industry_who => comptime describe(industry_who_types),
+        .industry_jobs => comptime describe(industry_job_types),
         .dens_lines => comptime describe(dens_line_types),
         .notes_read => comptime describe(notes_read_types),
         else => "\x00\x01user_id" ++ column ++ int8,
@@ -154,8 +153,9 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .list_characters => try listCharacters(self, store, out),
         .my_characters => try listMine(self, store, out),
         .inventory_who, .planets_who, .dens_who => try listInventoryWho(self, store, out, whoFeature(kind)),
-        // The stand-in keeps nothing read: no skills or queue, inventory rows or colonies.
-        .my_detail, .inventory_rows, .planets_lines, .dens_lines => null,
+        .industry_who => try listIndustryWho(self, store, out),
+        // The stand-in keeps nothing read: no skills or queue, inventory rows, colonies or jobs.
+        .my_detail, .inventory_rows, .planets_lines, .dens_lines, .industry_jobs => null,
         .notes_read => try readNotes(self, store, out),
         .alerts_choose => try chooseAlerts(self, store, out),
         .alerts_seen => null, // The stand-in keeps no alerts: no mark names one of theirs.
@@ -526,6 +526,10 @@ pub const dens_line_types = "288888t2882828882";
 /// The column types of the planets page's lines (src/users/planets.zig); its characters'
 /// are the inventory page's.
 pub const planets_line_types = "2882828888t888888";
+/// The column types of the industry overview's characters and jobs (src/users/industry.zig,
+/// whose tests check these against them).
+pub const industry_who_types = "8tt8tbb88b88b222222288888888";
+pub const industry_job_types = "8228t88";
 /// The column types of the setup checklist's read (src/users/setup.zig, whose tests check
 /// these against it).
 pub const setup_types = "tbb8t88";
@@ -603,6 +607,53 @@ pub fn listInventoryWho(self: anytype, store: *Users, out: *Output, feature: u6)
         try out.bytes(&.{0});
         try out.int(i32, -1);
         try out.int(i32, -1);
+        out.finish();
+    }
+    return null;
+}
+
+/// The industry overview's characters: person $1's, each with its name, label, token's
+/// scopes and the person's two ticks, and nothing read: no levels and no jobs.
+pub fn listIndustryWho(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    assert(industry_who_types.len == 28);
+    const owner_of = try self.boundId(0);
+    const user = store.userRowConst(owner_of) orelse return null;
+    assert(user.id == owner_of);
+    for (&store.characters) |*row| {
+        if (row.id == 0 or row.user != owner_of) continue;
+        try out.begin('D');
+        try out.int(i16, @intCast(industry_who_types.len));
+        try out.int(i32, 8);
+        try out.int(i64, row.id);
+        try out.int(i32, row.name_len);
+        try out.bytes(row.nameSlice());
+        if (row.labelSlice()) |label| {
+            try out.int(i32, @intCast(label.len));
+            try out.bytes(label);
+        } else try out.int(i32, -1);
+        if (store.tokenRowConst(row.id)) |held| {
+            try out.int(i32, 8);
+            try out.int(i64, held.scopes);
+        } else try out.int(i32, -1);
+        try out.int(i32, -1); // No timezone.
+        for ([_]u6{ my_feature_id, industry_feature_id }) |feature| {
+            try out.int(i32, 1);
+            try out.bytes(&.{@intFromBool((user.features & (@as(i64, 1) << feature)) != 0)});
+        }
+        // The skills' and the jobs' esi_reads rows, then the levels: none.
+        for (0..2) |_| {
+            try out.int(i32, -1);
+            try out.int(i32, -1);
+            try out.int(i32, 1);
+            try out.bytes(&.{0});
+        }
+        for (0..7) |_| try out.int(i32, -1);
+        // The counts: no jobs.
+        for (0..8) |_| {
+            try out.int(i32, 8);
+            try out.int(i64, 0);
+        }
         out.finish();
     }
     return null;

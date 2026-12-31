@@ -226,6 +226,15 @@ pub const login_dens_max: u32 = 2;
 /// src/live/login_dens.zig checks it at compile time.
 pub const login_dens_size_max: u32 = 352 * 1024;
 
+/// Industry overview jobs the login routes hold at once (src/live/login_industry.zig): one
+/// per page being read from Postgres or written out. Reason: as the planets page's.
+pub const login_industry_max: u32 = 2;
+
+/// The login routes' copy of one industry overview job: 256 characters, 1,000 jobs and the
+/// planets page's job, with every name at its longest. Reason: they come to under 640 KiB;
+/// src/live/login_industry.zig checks it at compile time.
+pub const login_industry_size_max: u32 = 640 * 1024;
+
 /// Build page jobs the login routes hold at once (src/live/login_build.zig): one per page
 /// being read from Postgres or written out. Reason: as Inventory's, a page holds one only for
 /// its few statements and the writing of its answer; one past them is answered 503.
@@ -901,6 +910,12 @@ pub const projects_kept_days: u32 = 40;
 /// reactions) at once, 33 in all; 64 leave room for finished ones that wait to be
 /// delivered, and more is refused by name.
 pub const industry_jobs_max: u32 = 64;
+
+/// Jobs the industry overview lists (src/live/industry_page.zig), the soonest end first.
+/// Reason: a pilot's slots count every job whatever this says; listed, 1,000 jobs of some
+/// 200 bytes of page each come to 200 KiB, which leaves room in the page's 576 KiB for 256
+/// characters' rows and 1,000 colony lines.
+pub const industry_overview_jobs_max: u32 = 1_000;
 
 /// Seconds between two industry job alerts for one character, at the least. Reason: a row
 /// of short jobs ending one after another sends one alert, not one each.
@@ -1914,6 +1929,11 @@ pub const memory_table = [_]MemoryRow{
         .size = login_dens_size_max,
     },
     .{
+        .name = "Login routes' copy of an industry overview job, one per job held",
+        .count = login_industry_max,
+        .size = login_industry_size_max,
+    },
+    .{
         .name = "Login routes' copy of a Build page job, one per job held",
         .count = login_builds_max,
         .size = login_build_size_max,
@@ -2159,7 +2179,7 @@ comptime {
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
     assert(login_lists_max > 0 and login_choices_max > 0 and login_accounts_max > 0 and login_groups_max > 0);
     assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max + admin_views_max + login_groups_max +
-        login_contacts_max + login_mines_max + login_inventories_max + login_colonies_max + login_dens_max + login_builds_max + login_notes_max + login_setups_max + 1 <= postgres_jobs_max);
+        login_contacts_max + login_mines_max + login_inventories_max + login_colonies_max + login_dens_max + login_industry_max + login_builds_max + login_notes_max + login_setups_max + 1 <= postgres_jobs_max);
     assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
@@ -2417,6 +2437,7 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, login_inventories_max) * login_inventory_size_max +
         @as(u64, login_colonies_max) * login_colonies_size_max +
         @as(u64, login_dens_max) * login_dens_size_max +
+        @as(u64, login_industry_max) * login_industry_size_max +
         @as(u64, login_builds_max) * login_build_size_max +
         2 * @as(u64, industry_book_size_max) +
         industry_planner_size_max +
@@ -2434,6 +2455,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 43), rows);
+    try std.testing.expectEqual(@as(u32, 44), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

@@ -70,7 +70,7 @@ const attribute_name_size_max: u32 = 32;
 /// Attribute names taken besides aria-* and data-*: none runs script, loads a URL or
 /// styles the page.
 const attribute_names_allowed = [_][]const u8{
-    "class", "id", "title", "alt", "lang", "dir", "role", "value", "placeholder", "for",
+    "class", "id", "title", "alt", "lang", "dir", "role", "value", "max", "placeholder", "for",
 };
 
 /// What each byte is written as: its entity, or an empty string when written as it is.
@@ -85,6 +85,7 @@ const entities: [256][]const u8 = table: {
 };
 
 comptime {
+    @setEvalBranchQuota(2_000);
     var longest: u32 = 0;
     for (entities) |replacement| longest = @max(longest, replacement.len);
     assert(longest == escape_expansion_max);
