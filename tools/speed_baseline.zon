@@ -6,6 +6,8 @@
 // purpose. These are from GitHub's runner, after the people list paged by name and My
 // characters planned less. The industry row is scaled from a sandbox run by how much
 // slower GitHub's runner was there for My characters, until a run on the runner replaces it.
+// The contracts row copies the industry row, the slowest page with a job of its size, until
+// a run on the runner replaces it.
 .{ .pages = .{
     .{ .name = "home", .requests_per_second = 1833, .p50_us = 3967, .p99_us = 5631 },
     .{ .name = "account", .requests_per_second = 1698, .p50_us = 5631, .p99_us = 6911 },
@@ -16,5 +18,6 @@
     .{ .name = "inventory", .requests_per_second = 479, .p50_us = 6143, .p99_us = 7935 },
     .{ .name = "inventory-search", .requests_per_second = 454, .p50_us = 6911, .p99_us = 8703 },
     .{ .name = "industry", .requests_per_second = 150, .p50_us = 7935, .p99_us = 10751 },
+    .{ .name = "contracts", .requests_per_second = 150, .p50_us = 7935, .p99_us = 10751 },
     .{ .name = "held-4000", .requests_per_second = 200, .p50_us = 3583, .p99_us = 5375 },
 } }
