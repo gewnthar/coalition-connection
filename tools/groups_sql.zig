@@ -30,6 +30,8 @@ const checked = .{
     .{ "structures_keep", app.esi.structures_store.Keep },
     .{ "inventory_who", inventory.WhoList },
     .{ "inventory_rows", inventory.Rows },
+    .{ "time_store_online", app.esi.character_store.StoreOnline },
+    .{ "time_online_claim", app.esi.online.Claim },
     .{ "alerts_claim", watch.Claim },
     .{ "planet_alerts_claim", app.alerts.planets_watch.Claim },
     .{ "contract_alerts_claim", app.alerts.contracts_watch.ClaimOwn },

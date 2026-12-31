@@ -1,4 +1,4 @@
-//! The scheduled sweeps of background reads: the daily one of last times in game (roadmap
+//! The scheduled sweeps of background reads: the one of last times in game (roadmap
 //! core 69) and the alerts' one of skill queues (core 72).
 //!
 //! Job:

@@ -62,6 +62,7 @@ const contracts_mod = @import("contracts_walk.zig");
 const projects_mod = @import("projects_walk.zig");
 const dens_mod = @import("dens_walk.zig");
 const industry_jobs = @import("industry_jobs.zig");
+const time_in_game = @import("time_in_game.zig");
 
 pub const running_max = constants.character_reads_running_max;
 pub const waiting_max = constants.character_reads_waiting_max;
@@ -237,7 +238,7 @@ pub const Job = union(enum) {
     ship: struct { meta: Meta, ship: *const parts.Ship },
     wallet: struct { meta: Meta, cents: i64 },
     attributes: struct { meta: Meta, read: parts.Attributes },
-    online: struct { meta: Meta, seen: ?i64 },
+    online: struct { meta: Meta, seen: ?i64, session: ?time_in_game.Session, due_s: u32 },
     jobs: struct { meta: Meta, list: []const industry_jobs.Job },
     unchanged: struct { character_id: u32, part: Part, expires: i64 },
     refused: struct { character_id: u32, user_id: u64, part: Part },
@@ -370,6 +371,19 @@ comptime {
 /// Whether the job in `slot` may still read one of My characters' parts: it isn't planned
 /// yet, or such a part at or after the one it is on is due. Parts go in order, so once it
 /// is on a later part the earlier ones are done.
+/// What an online answer stores: its one time, its session (none when the answer can't
+/// give one: each such error is a session unknown, and the time is kept still), and when
+/// the character is due again.
+fn onlineResult(meta: Meta, answer: parts.Online, wall: i64) Job {
+    assert(wall >= 0);
+    assert(meta.character_id >= 1);
+    const session: ?time_in_game.Session = time_in_game.sessionOf(answer, wall) catch |err| switch (err) {
+        error.LoginMissing, error.LoginAhead, error.LogoutMissing, error.LogoutBeforeLogin => null,
+    };
+    const due_s = if (answer.online) time_in_game.online_due_s else time_in_game.offline_due_s;
+    return .{ .online = .{ .meta = meta, .seen = answer.seenAt(wall), .session = session, .due_s = due_s } };
+}
+
 fn readsMine(slot: *const Slot) bool {
     assert(@as(u32, slot.due) >> parts.all.len == 0);
     if (slot.phase == .free) return false;
@@ -905,7 +919,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 },
                 .wallet => return .{ .wallet = .{ .meta = meta, .cents = try parts.parseWallet(body) } },
                 .attributes => return .{ .attributes = .{ .meta = meta, .read = try parts.parseAttributes(body) } },
-                .online => return .{ .online = .{ .meta = meta, .seen = (try parts.parseOnline(body)).seenAt(wall) } },
+                .online => return onlineResult(meta, try parts.parseOnline(body), wall),
                 .industry_jobs => {
                     slot.data = .{ .jobs = undefined };
                     // Any refusal is the answer's syntax to the caller, which keeps what was

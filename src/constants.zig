@@ -679,10 +679,11 @@ pub const character_read_fast_gap_s: u32 = 60;
 pub const character_read_slow_gap_s: u32 = 300;
 
 /// Seconds between two reads of a character's last time in game, at the soonest. Reason:
-/// the sweep reads it once a day; 20 hours lets a day's read come a little early.
-pub const character_online_gap_s: u32 = 20 * 3600;
+/// the sweep reads it every half hour while online and every hour while offline
+/// (src/esi/time_in_game.zig); 25 minutes lets a read come a little early.
+pub const character_online_gap_s: u32 = 25 * 60;
 
-/// Read jobs the daily sweep of last times in game may run at once (src/esi/online_sweep.zig).
+/// Read jobs the sweep of last times in game may run at once (src/esi/online_sweep.zig).
 /// Reason: at most 4 of the 16, so a pilot's own page always finds room.
 pub const online_sweep_jobs_max: u8 = 4;
 

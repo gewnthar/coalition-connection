@@ -51,6 +51,7 @@ pub const industry = @import("industry.zig");
 pub const industry_store = @import("industry_store.zig");
 pub const industry_sweep = @import("industry_sweep.zig");
 pub const online = @import("online.zig");
+pub const time_in_game = @import("time_in_game.zig");
 pub const inventory = @import("inventory.zig");
 pub const inventory_store = @import("inventory_store.zig");
 pub const inventory_walk = @import("inventory_walk.zig");
