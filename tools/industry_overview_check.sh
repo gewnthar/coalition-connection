@@ -103,8 +103,8 @@ test "$(wc -l < "$work/jobs.txt")" -eq 1001
 # The Build page's slots: the same counts held by key, and jobs not read without a read.
 test "$(wc -l < "$work/slots.txt")" -eq 256
 test "$(wc -l < "$work/bob_slots.txt")" -eq 4
-grep -qx '90000004 21 30 10 f' "$work/slots.txt"
-grep -qx '90000005 21 30 10 t' "$work/slots.txt"
+grep -qx '90000004 21 30 10 t f' "$work/slots.txt"
+grep -qx '90000005 21 30 10 t t' "$work/slots.txt"
 # The soonest end first: the paused jobs, whose old ends passed longest ago, lead.
 head -1 "$work/jobs.txt" | grep -q '^900000[0-9]* 1 3 '
 if grep -q '^9000025[7-9]\|^90000260' "$work/jobs.txt"; then echo "FAILED: another person's jobs"; exit 1; fi

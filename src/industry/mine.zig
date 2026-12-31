@@ -195,14 +195,14 @@ pub const Names = query.Statement(
 );
 
 /// Person $1's characters' jobs holding a manufacturing, science and reaction slot, read
-/// through the jobs' key, and whether the person ticked industry jobs and the character's
-/// jobs were read.
+/// through the jobs' key, whether the person ticked industry jobs, and whether the
+/// character's jobs were read.
 pub const Slots = query.Statement(
     blk: {
         @setEvalBranchQuota(20_000);
         break :blk std.fmt.comptimePrint("SELECT c.character_id, coalesce(ij.m, 0), coalesce(ij.s, 0), coalesce(ij.r, 0), " ++
-            "EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = c.user_id AND f.feature = {[feature]d}) " ++
-            "AND EXISTS (SELECT 1 FROM esi_reads x WHERE x.route = {[route]d} AND x.subject = c.character_id " ++
+            "EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = c.user_id AND f.feature = {[feature]d}), " ++
+            "EXISTS (SELECT 1 FROM esi_reads x WHERE x.route = {[route]d} AND x.subject = c.character_id " ++
             "AND x.page = 0 AND x.read_at IS NOT NULL) FROM characters c LEFT JOIN LATERAL (SELECT " ++
             "count(*) FILTER (WHERE {[m]s}) AS m, count(*) FILTER (WHERE {[s]s}) AS s, count(*) FILTER (WHERE {[r]s}) AS r " ++
             "FROM character_industry_jobs j WHERE j.character_id = c.character_id AND j.status IN ({[holding]s})) ij ON true " ++
@@ -216,7 +216,7 @@ pub const Slots = query.Statement(
         });
     },
     &.{.int8},
-    &.{ .int8, .int8, .int8, .int8, .bool },
+    &.{ .int8, .int8, .int8, .int8, .bool, .bool },
 );
 
 pub const Phase = enum(u8) { who, best, held, activities, skills, names, slots, system, owned, stock };
@@ -258,6 +258,8 @@ pub const SkillName = struct {
 /// whether they were read.
 pub const SlotUse = struct {
     held: [3]u16,
+    /// The person ticked industry jobs.
+    ticked: bool,
     read: bool,
 };
 
@@ -407,7 +409,7 @@ pub const Job = struct {
     /// Sets up the job in place: it is too large to copy. `ask` must stay put with it.
     pub fn init(job: *Job, user: users.UserId, ask: *const Ask) void {
         assert(user > 0 and user <= std.math.maxInt(i64));
-        assert(ask.material_count <= inputs_max and ask.skill_count <= skills_max);
+        assert(ask.material_count <= inputs_max and ask.skill_count <= skill_union_max);
         job.* = .{ .user = user, .ask = ask };
         @memcpy(job.skills[0..ask.skill_count], ask.skillSlice());
         job.skill_count = ask.skill_count;
@@ -522,7 +524,7 @@ pub const Job = struct {
                 job.query = try query.startExtended(writer, Names, &.{.{ .text = job.listOf(job.skillSlice()) }});
             },
             .slots => {
-                for (job.slot_use[0..job.who_count]) |*use| use.* = .{ .held = @splat(0), .read = false };
+                for (job.slot_use[0..job.who_count]) |*use| use.* = .{ .held = @splat(0), .ticked = false, .read = false };
                 job.query = try query.startExtended(writer, Slots, &.{user});
             },
             .system => job.query = try query.startExtended(writer, System, &.{.{ .text = job.ask.system[0..job.ask.system_len] }}),
@@ -651,6 +653,7 @@ pub const Job = struct {
             if (count < 0 or count > std.math.maxInt(u16)) return error.ValueInvalid;
             held.* = @intCast(count);
         }
+        use.ticked = try boolOf(try row.field());
         use.read = try boolOf(try row.field());
         assert(row.taken == Slots.column_types.len);
     }
@@ -1061,7 +1064,7 @@ test "build job: the blueprint's other activities come before the skills, whose 
     testRow(&backend, &.{ &int8(21791), "Minmatar Encryption Methods" });
     backend.end("SELECT 2\x00");
     backend.head(&oids(Slots));
-    testRow(&backend, &.{ &int8(90000002), &int8(3), &int8(0), &int8(12), &[_]u8{1} });
+    testRow(&backend, &.{ &int8(90000002), &int8(3), &int8(0), &int8(12), &[_]u8{1}, &[_]u8{1} });
     backend.end("SELECT 1\x00");
     try testing.expect(try backend.feed(exchange.context, exchange.receive, &run.writer) == .done);
     const job = &run.job;
@@ -1084,7 +1087,7 @@ test "build job: the blueprint's other activities come before the skills, whose 
     try testing.expect(job.activityOf(.material) == null);
     // More jobs than slots is kept as it is; a character without a row reads none and unread.
     try testing.expectEqual([3]u16{ 3, 0, 12 }, job.slot_use[1].held);
-    try testing.expect(job.slot_use[1].read and !job.slot_use[0].read);
+    try testing.expect(job.slot_use[1].read and job.slot_use[1].ticked and !job.slot_use[0].read and !job.slot_use[0].ticked);
     try testing.expectEqual([3]u16{ 0, 0, 0 }, job.slot_use[0].held);
 }
 
@@ -1154,4 +1157,10 @@ test "build job: skills past the limit are cut, and the chain's leave room for t
     ask.addSkill(1);
     try testing.expect(ask.skills_cut);
     try testing.expectEqual(@as(u32, 1000), ask.skills[0]);
+    // A job takes a full list, cut flag and all.
+    const run = &static.run;
+    run.* = .{ .ask = ask };
+    _ = try run.begin();
+    try testing.expectEqual(@as(u16, skill_union_max), run.job.skill_count);
+    try testing.expect(run.job.skills_cut);
 }

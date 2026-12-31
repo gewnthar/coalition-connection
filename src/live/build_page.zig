@@ -201,7 +201,7 @@ fn write(buffer: []u8, ask: *const Ask, view: *const View) Error![]const u8 {
     try writer.raw(search_end);
     if (view.book) |book| {
         if (ask.product == 0) {
-            try writeFound(&writer, book, ask, view.job);
+            try writeFound(&writer, book, ask, view);
         } else if (view.snapshot) |snapshot| {
             try writeThing(&writer, book, snapshot, ask, view);
         } else try writer.raw(unknown_thing);
@@ -210,7 +210,8 @@ fn write(buffer: []u8, ask: *const Ask, view: *const View) Error![]const u8 {
     return writer.written();
 }
 
-fn writeFound(writer: *Writer, book: *const Book, ask: *const Ask, job: ?*const mine.Job) Error!void {
+fn writeFound(writer: *Writer, book: *const Book, ask: *const Ask, view: *const View) Error!void {
+    const job = view.job;
     assert(ask.product == 0);
     assert(job == null or job.?.done);
     assert(book.recipe_count <= book_type.recipes_max);
@@ -223,7 +224,9 @@ fn writeFound(writer: *Writer, book: *const Book, ask: *const Ask, job: ?*const 
     if (result.count == 0) return writer.raw(none_found);
     // How many can make each thing, once the person's characters and skills are read.
     const counted = if (job) |read| read.who_count > 0 and read.mine_ticked else false;
-    if (job != null and !counted) try writer.raw(tick_mine_found);
+    if (job != null and !counted) {
+        if (job.?.who_count == 0) try sentence(writer, "You have no characters yet.") else try writer.raw(tick_mine_found);
+    }
     try writer.raw(list_start);
     for (found[0..result.count]) |product| {
         try writer.raw(item_start);
@@ -236,6 +239,7 @@ fn writeFound(writer: *Writer, book: *const Book, ask: *const Ask, job: ?*const 
     }
     try writer.raw(list_end);
     if (counted and job.?.skills_cut) try sentence(writer, "Some skills couldn't be checked: there were too many. A count may be low.");
+    if (counted and view.chain_cut) try sentence(writer, "The game's data changed since your skills were read: a count may be low.");
     if (result.more) try writer.raw(more_found);
 }
 
@@ -298,7 +302,7 @@ fn writeWorkedOut(writer: *Writer, book: *const Book, snapshot: *const Snapshot,
     try writeEfficiency(writer, snapshot, job, &plan);
     try writeMaterials(writer, book, snapshot, job, &plan);
     try writeFee(writer, recipe, ask, job, &plan);
-    const invention = if (plan.runs > 0) try who_page.writeInvention(writer, book, job, plan.runs) else 0;
+    const invention = if (plan.runs > 0) try who_page.writeInvention(writer, book, job, plan.runs, plan.cost_all) else 0;
     try who_page.writeWorth(writer, book, snapshot, &plan, invention);
     try who_page.writeTable(writer, snapshot, job);
     try writeHauling(writer, book, snapshot, ask, &plan);

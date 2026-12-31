@@ -3,8 +3,8 @@
 //!
 //!   The table: one row for each character, one column for each activity the thing's
 //!   blueprint has (make or react, copy, material research, time research, invent). A cell
-//!   says yes, or names each missing skill with the level held and the level needed, the
-//!   first three of them. Whoever misses the fewest skill levels comes first; a tie keeps
+//!   says yes, or names each missing skill with the level held and the level needed.
+//!   Whoever misses the fewest skill levels comes first; a tie keeps
 //!   the characters' order by name. Beside each name stand its free slots of each kind a
 //!   column needs, from its jobs holding a slot and its slot skills (src/industry/slots.zig).
 //!
@@ -46,8 +46,6 @@ const Plan = plan_type.Plan;
 
 /// The most columns: make or react, and the blueprint's four other activities.
 pub const columns_max: u32 = 5;
-/// The most missing skills a cell names; past them it says how many more.
-pub const missing_shown_max: u32 = 3;
 const who_max = mine.who_max;
 
 comptime {
@@ -122,6 +120,8 @@ pub fn orderOf(columns: []const Column, job: *const mine.Job, out: *[who_max]u16
 }
 
 fn lessMissing(missing: *const [who_max]u32, a: u16, b: u16) bool {
+    assert(a < who_max and b < who_max);
+    assert(a != b);
     return missing[a] < missing[b];
 }
 
@@ -175,6 +175,7 @@ fn writeFree(writer: *Writer, columns: []const Column, job: *const mine.Job, who
     assert(who < job.who_count);
     if (!job.ask.slots) return;
     const use = &job.slot_use[who];
+    if (!use.ticked) return writer.text(" (tick Industry jobs to see free slots)");
     if (!use.read) return writer.text(" (jobs not read yet)");
     var levels: slots.Levels = undefined;
     for (by_hand.slot_skills, 0..) |skill, at| levels[at] = job.levelOf(who, skill.id) orelse 0;
@@ -202,19 +203,14 @@ fn writeFree(writer: *Writer, columns: []const Column, job: *const mine.Job, who
     try writer.text(" free)");
 }
 
-/// "yes", or each missing skill with the level held and needed, the first three.
+/// "yes", or each missing skill with the level held and needed.
 fn writeCell(writer: *Writer, skills: []const Skill, job: *const mine.Job, who: u32) Error!void {
     assert(who < job.who_count);
     assert(skills.len <= mine.skills_max);
     var shown: u32 = 0;
-    var more: u32 = 0;
     for (skills) |skill| {
         const held = job.levelOf(who, skill.type_id);
         if (held != null and held.? >= skill.level) continue;
-        if (shown == missing_shown_max) {
-            more += 1;
-            continue;
-        }
         if (shown > 0) try writer.text(", ");
         try writeSkillName(writer, job, skill.type_id);
         var buffer: [32]u8 = undefined;
@@ -223,10 +219,8 @@ fn writeCell(writer: *Writer, skills: []const Skill, job: *const mine.Job, who: 
         } else try writer.text(fits.print(&buffer, " {d}, not checked", .{skill.level}));
         shown += 1;
     }
-    if (shown == 0) return writer.text("yes");
-    var buffer: [32]u8 = undefined;
-    if (more > 0) try writer.text(fits.print(&buffer, ", and {d} more", .{more}));
-    assert(shown <= missing_shown_max);
+    if (shown == 0) try writer.text("yes");
+    assert(shown <= skills.len);
 }
 
 pub fn writeSkillName(writer: *Writer, job: *const mine.Job, skill: u32) Error!void {
@@ -248,7 +242,9 @@ pub fn chancePpm(base_ppm: u32, science: u8, encryption: u8) u32 {
     // 1 + s/30 + e/40 = (120 + 4s + 3e) / 120.
     const scaled = @as(u64, base_ppm) * (120 + 4 * @as(u64, science) + 3 * @as(u64, encryption)) / 120;
     const result: u32 = @intCast(@min(scaled, 1_000_000));
-    assert(result >= base_ppm or base_ppm == 0);
+    assert(result <= 1_000_000);
+    // Every skill at its highest raises the chance by at most 175/120.
+    assert(@as(u64, result) * 120 <= @as(u64, base_ppm) * 175);
     return result;
 }
 
@@ -290,7 +286,7 @@ pub fn bestChance(activity: *const mine.Activity, job: *const mine.Job) ?Best {
         const ppm = chanceOf(activity, job, @intCast(at)) orelse continue;
         if (best == null or ppm > best.?.ppm) best = .{ .who = @intCast(at), .ppm = ppm };
     }
-    assert(best == null or best.?.ppm >= activity.chance_ppm);
+    assert(best == null or best.?.who < job.who_count);
     return best;
 }
 
@@ -323,12 +319,13 @@ pub fn inventedFor(book: *const Book, activity: *const mine.Activity, runs: u32,
 fn ceilDiv(a: anytype, b: anytype) @TypeOf(a) {
     assert(b > 0);
     const result = a / b + @intFromBool(a % b != 0);
-    assert(result * b >= a);
+    assert(result <= a);
+    assert(result >= a / b);
     return result;
 }
 
 /// The invention's part of the page; returns the datacores' cost it adds, if known.
-pub fn writeInvention(writer: *Writer, book: *const Book, job: *const mine.Job, runs: u32) Error!?u64 {
+pub fn writeInvention(writer: *Writer, book: *const Book, job: *const mine.Job, runs: u32, cost_all: u64) Error!?u64 {
     assert(runs >= 1);
     assert(writer.context == .text);
     const activity = job.activityOf(.invented_from) orelse return 0;
@@ -366,7 +363,9 @@ pub fn writeInvention(writer: *Writer, book: *const Book, job: *const mine.Job, 
     if (invented.cost) |cents| {
         try writer.text(". The datacores cost about ");
         try page.writeIsk(writer, cents);
-        try writer.text(" at EVE's average prices, added to the worth below. Decryptors are left out.");
+        try writer.text(" at EVE's average prices; with them, all of it costs ");
+        try page.writeIsk(writer, cost_all +| cents);
+        try writer.text(". The worth below takes them off. Decryptors are left out.");
     } else try writer.text(". A datacore has no price, so their cost isn't known. Decryptors are left out.");
     try writer.raw(p_end);
     return invented.cost;
@@ -408,7 +407,7 @@ pub fn worthOf(book: *const Book, snapshot: *const Snapshot, plan: *const Plan, 
     const seconds = @as(i128, snapshot.recipe.time) * plan.runs;
     // A recipe of no time has no hourly worth to speak of; it reads as the whole run.
     const hourly = if (seconds == 0) run else @divTrunc(run * 3600, seconds);
-    assert(seconds >= 0);
+    assert(seconds == 0 or @abs(hourly) <= @abs(run) * 3600);
     return .{ .run = run, .hourly = hourly };
 }
 
@@ -431,8 +430,9 @@ pub fn writeWorth(writer: *Writer, book: *const Book, snapshot: *const Snapshot,
 fn writeSignedIsk(writer: *Writer, cents: i128) Error!void {
     assert(writer.context == .text);
     const size = @abs(cents);
-    if (size > std.math.maxInt(u64)) return writer.text("more than fits in 64 bits");
+    assert(size <= @as(u128, std.math.maxInt(i128)) + 1);
     if (cents < 0) try writer.text("-");
+    if (size > std.math.maxInt(u64)) return writer.text("more than fits in 64 bits");
     try page.writeIsk(writer, @intCast(size));
 }
 
@@ -506,6 +506,8 @@ pub fn writeChainWho(writer: *Writer, book: *const Book, job: *const mine.Job, m
     try writer.raw(list_start);
     for (made) |type_id| {
         const recipe = book.recipeOf(type_id) orelse continue;
+        // Planet work's skills are no recipe's: it isn't counted, rather than counted as free.
+        if (recipe.activity == .planet) continue;
         const skills = book.skillsOf(recipe);
         try writer.raw(item_start);
         try page.writeName(writer, book, type_id);
@@ -571,7 +573,7 @@ const Fixture = struct {
             character.* = .{ .id = @intCast(90000001 + at), .name = undefined, .name_len = @intCast(name.len), .shown = true };
             @memcpy(character.name[0..name.len], name);
             fixture.job.levels[at] = @splat(0);
-            fixture.job.slot_use[at] = .{ .held = @splat(0), .read = true };
+            fixture.job.slot_use[at] = .{ .held = @splat(0), .ticked = true, .read = true };
         }
         for (fixture.job.names[0..fixture.job.skill_count], fixture.job.skillSlice()) |*name, skill| {
             const text: []const u8 = switch (skill) {
@@ -668,13 +670,13 @@ test "who page: the best chance names its character; one lacking a skill can't i
     try testing.expectEqual(@as(?u32, 407_500), chanceOf(activity, &fixture.job, 2));
     try testing.expectEqual(Best{ .who = 1, .ppm = 410_000 }, bestChance(activity, &fixture.job).?);
     var writer: Writer = .init(&fixture.buffer);
-    const cost = try writeInvention(&writer, &fixture.book, &fixture.job, 25);
+    const cost = try writeInvention(&writer, &fixture.book, &fixture.job, 25, 100);
     try testing.expectEqual(@as(?u64, 219_513), cost);
     const text = writer.written();
     try testing.expect(has(text, "at a base chance of 30.00%, each success a copy of 10 runs."));
     try testing.expect(has(text, "Bob has the best chance, 41.00%."));
     try testing.expect(has(text, "25 runs need 3 copies: about 7.32 tries on average, each taking 2 Datacore - Mechanical Engineering, 2 Datacore - Minmatar Starship Engineering."));
-    try testing.expect(has(text, "The datacores cost about 2,195.13 ISK"));
+    try testing.expect(has(text, "The datacores cost about 2,195.13 ISK at EVE&#39;s average prices; with them, all of it costs 2,196.13 ISK."));
 }
 
 test "who page: worth for the run and per hour, negative too, and none with a price missing" {
@@ -722,7 +724,7 @@ test "who page: the table, whoever misses least first, with free slots and missi
     try testing.expect(has(text, "<th>Character</th><th>Make</th><th>Copy</th><th>Invent</th>"));
     try testing.expect(has(text, "<tr><td>Cat (0 manufacturing, 1 science free)</td><td>yes</td><td>yes</td><td>yes</td></tr>"));
     try testing.expect(has(text, "<tr><td>Bob (1 manufacturing, 1 science free)</td><td>Industry 0 of 1</td><td>Industry 0 of 1</td><td>yes</td></tr>"));
-    try testing.expect(has(text, "<tr><td>Ann (jobs not read yet)</td><td>Industry 0 of 1</td><td>Industry 0 of 1</td><td>Skill 3402 0 of 1, Skill 3403 0 of 2, Skill 3404 0 of 3, and 1 more</td></tr>"));
+    try testing.expect(has(text, "<tr><td>Ann (jobs not read yet)</td><td>Industry 0 of 1</td><td>Industry 0 of 1</td><td>Skill 3402 0 of 1, Skill 3403 0 of 2, Skill 3404 0 of 3, Minmatar Starship Engineering 0 of 1</td></tr>"));
     const cat = std.mem.find(u8, text, "Cat (").?;
     const bob = std.mem.find(u8, text, "Bob (").?;
     try testing.expect(cat < bob and bob < std.mem.find(u8, text, "Ann (").?);

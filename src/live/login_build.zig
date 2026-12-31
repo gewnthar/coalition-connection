@@ -97,11 +97,12 @@ pub fn startReading(self: anytype, index: u32, now: u64) void {
     // An empty search, or a thing nothing makes: written from the book and the address
     // alone, with no slot and no Postgres.
     if (recipe == null and found_count == 0) return self.finish(index, .build_page);
-    const storage = self.storage orelse return self.finish(index, .unavailable);
-    if (storage.stopping) return self.finish(index, .unavailable);
+    const searching = recipe == null;
+    const storage = self.storage orelse return unread(self, index, searching);
+    if (storage.stopping) return unread(self, index, searching);
     const slot = for (self.builds, 0..) |*held, at| {
         if (held.free()) break at;
-    } else return self.finish(index, .unavailable);
+    } else return unread(self, index, searching);
     const held = &self.builds[slot];
     held.ask = wait.build_ask;
     if (recipe) |known| {
@@ -114,13 +115,22 @@ pub fn startReading(self: anytype, index: u32, now: u64) void {
     storage.submitTimed(tag, held.job.exchange(), now, list_timeout_ns) catch |err| switch (err) {
         error.QueueFull => {
             freeBuild(self, slot);
-            return self.finish(index, .unavailable);
+            return unread(self, index, searching);
         },
     };
     held.tag = tag;
     wait.step = .reading_build;
     wait.tag = tag;
     assert((tag & index_mask) == index);
+}
+
+/// Without the person's job: a search is written from the book alone, without its counts;
+/// a thing's page is answered 503, since a retry may work.
+fn unread(self: anytype, index: u32, searching: bool) void {
+    assert(self.waits[index].route == .build);
+    assert(self.waits[index].build == null);
+    if (searching) return self.finish(index, .build_page);
+    self.finish(index, .unavailable);
 }
 
 /// What a search finds, when it is one the page runs: nothing for no search.
@@ -193,8 +203,9 @@ pub fn onRead(self: anytype, slot: usize, now: u64) void {
     wait.tag = 0;
     // Postgres down, slow or refusing: a retry may work.
     if (!ended_well) {
+        const searching = held.search;
         freeBuild(self, slot);
-        return self.finish(index, .unavailable);
+        return unread(self, index, searching);
     }
     held.owned = true;
     wait.build = @intCast(slot);
@@ -239,7 +250,8 @@ pub fn buildPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     const held = &self.builds[slot];
     assert(held.owned and held.tag == null and held.ran);
     if (held.search) {
-        const found: page.View = .{ .book = bookOf(self), .snapshot = null, .job = &held.job };
+        // A fill since the job may find things whose skills it didn't read.
+        const found: page.View = .{ .book = bookOf(self), .snapshot = null, .job = &held.job, .chain_cut = bookOf(self).?.stamp != held.book_stamp };
         return page.render(self.characters_buffer, &held.ask, &found);
     }
     const view: page.View = .{
