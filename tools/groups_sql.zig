@@ -74,6 +74,7 @@ const checked = .{
     .{ "planets_lines", app.users.planets.Lines },
     .{ "industry_who", app.users.industry.WhoList },
     .{ "industry_jobs", app.users.industry.Jobs },
+    .{ "today_needs", app.users.today.Needs },
     .{ "dens_who", app.users.dens.WhoList },
     .{ "dens_lines", app.users.dens.Lines },
     .{ "contracts_page_who", app.users.contracts.WhoContracts },

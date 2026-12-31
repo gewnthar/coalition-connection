@@ -199,6 +199,7 @@ const plain = blk: {
         entry("src/users/planets.zig Lines", "users.planets.Lines", u.planets.Lines),
         entry("src/users/industry.zig WhoList", "users.industry.WhoList", u.industry.WhoList),
         entry("src/users/industry.zig Jobs", "users.industry.Jobs", u.industry.Jobs),
+        entry("src/users/today.zig Needs", "users.today.Needs", u.today.Needs),
         entry("src/users/training.zig AddPlan", "users.training.AddPlan", u.training.AddPlan),
         entry("src/users/training.zig RemovePlan", "users.training.RemovePlan", u.training.RemovePlan),
         entry("src/users/training.zig Plan", "users.training.Plan", u.training.Plan),

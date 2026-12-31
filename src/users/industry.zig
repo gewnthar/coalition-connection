@@ -110,7 +110,7 @@ pub const holding = std.fmt.comptimePrint("{d}, {d}, {d}", .{
 });
 /// A job holding its slot is done once ready, or active and past its end at $2: a paused
 /// job's end moves while it waits.
-const done_where = std.fmt.comptimePrint("(j.status = {d} OR (j.status = {d} AND j.ends_at <= to_timestamp($2)))", .{
+pub const done_where = std.fmt.comptimePrint("(j.status = {d} OR (j.status = {d} AND j.ends_at <= to_timestamp($2)))", .{
     @backingInt(industry_jobs.Status.ready), @backingInt(industry_jobs.Status.active),
 });
 
@@ -180,7 +180,7 @@ fn countsLateral() []const u8 {
 
 /// One part's esi_reads row as three aggregates of the one lateral read: each route has at
 /// most one row for page 0, so `max` is that row's value.
-fn storedAggregates(comptime part: parts.Part, comptime prefix: []const u8) []const u8 {
+pub fn storedAggregates(comptime part: parts.Part, comptime prefix: []const u8) []const u8 {
     const when = std.fmt.comptimePrint(" FILTER (WHERE x.route = {d})", .{@backingInt(part.routeOf())});
     return "extract(epoch FROM max(x.read_at)" ++ when ++ ")::int8 AS " ++ prefix ++ "_read, " ++
         "extract(epoch FROM max(x.expires_at)" ++ when ++ ")::int8 AS " ++ prefix ++ "_expires, " ++
@@ -194,8 +194,8 @@ const reads_lateral = std.fmt.comptimePrint(" LEFT JOIN LATERAL (SELECT {s}, {s}
     @backingInt(parts.Part.skills.routeOf()), @backingInt(parts.Part.industry_jobs.routeOf()),
 });
 
-const who_head = 7;
-const who_columns = blk: {
+pub const who_head = 7;
+pub const who_columns = blk: {
     var types: [who_head + 6 + by_hand.slot_skills.len + 2 * classes_count + 1]query.Type = undefined;
     types[0..who_head].* = .{ .int8, .text, .text, .int8, .text, .bool, .bool };
     types[who_head..][0..6].* = .{ .int8, .int8, .bool, .int8, .int8, .bool };
@@ -204,27 +204,35 @@ const who_columns = blk: {
     break :blk types;
 };
 
+/// `WhoList`'s columns, after its SELECT: the today list (src/users/today.zig) reads
+/// the same ones, so both judge a character from one read.
+pub const who_select = blk: {
+    @setEvalBranchQuota(40_000);
+    var columns: []const u8 = "c.character_id, c.name, c.label, tok.scopes, u.timezone, uf.reads, uf.jobs, " ++
+        "rr.s_read, rr.s_expires, rr.s_refused, rr.j_read, rr.j_expires, rr.j_refused";
+    for (0..by_hand.slot_skills.len) |at| columns = columns ++ std.fmt.comptimePrint(", sk.l{d}", .{at});
+    for (0..classes_count) |at| columns = columns ++ std.fmt.comptimePrint(", coalesce(ij.h{d}, 0)", .{at});
+    for (0..classes_count) |at| columns = columns ++ std.fmt.comptimePrint(", coalesce(ij.d{d}, 0)", .{at});
+    break :blk columns ++ ", tp.left";
+};
+
+/// `WhoList`'s relations: the person's characters, their ticks, tokens, reads, slot
+/// skills, jobs and plans, each through its key.
+pub const who_from = blk: {
+    @setEvalBranchQuota(40_000);
+    break :blk " FROM characters c JOIN users u ON u.id = c.user_id " ++
+        std.fmt.comptimePrint("CROSS JOIN LATERAL (SELECT bool_or(f.feature = {[reads]d}) IS TRUE AS reads, " ++
+            "bool_or(f.feature = {[jobs]d}) IS TRUE AS jobs FROM user_features f WHERE f.user_id = u.id " ++
+            "AND f.feature IN ({[reads]d}, {[jobs]d})) uf ", .{ .reads = character_store.feature_id, .jobs = jobs_store.feature_id }) ++
+        "LEFT JOIN esi_tokens tok ON tok.character_id = c.character_id" ++ reads_lateral ++ levelsLateral() ++ countsLateral() ++ plan_lateral;
+};
+
+/// `WhoList`'s filter and order: person $1's characters, by label (none last) and name.
+pub const who_where = std.fmt.comptimePrint(" WHERE c.user_id = $1 " ++
+    "ORDER BY c.label COLLATE \"C\" NULLS LAST, c.name COLLATE \"C\", c.character_id LIMIT {d}", .{who_max + 1});
+
 /// Person $1's characters, by label (none last) and name, with what their slots need.
-pub const WhoList = query.Statement(
-    blk: {
-        @setEvalBranchQuota(40_000);
-        var columns: []const u8 = "SELECT c.character_id, c.name, c.label, tok.scopes, u.timezone, uf.reads, uf.jobs, " ++
-            "rr.s_read, rr.s_expires, rr.s_refused, rr.j_read, rr.j_expires, rr.j_refused";
-        for (0..by_hand.slot_skills.len) |at| columns = columns ++ std.fmt.comptimePrint(", sk.l{d}", .{at});
-        for (0..classes_count) |at| columns = columns ++ std.fmt.comptimePrint(", coalesce(ij.h{d}, 0)", .{at});
-        for (0..classes_count) |at| columns = columns ++ std.fmt.comptimePrint(", coalesce(ij.d{d}, 0)", .{at});
-        columns = columns ++ ", tp.left";
-        const joins = " FROM characters c JOIN users u ON u.id = c.user_id " ++
-            std.fmt.comptimePrint("CROSS JOIN LATERAL (SELECT bool_or(f.feature = {[reads]d}) IS TRUE AS reads, " ++
-                "bool_or(f.feature = {[jobs]d}) IS TRUE AS jobs FROM user_features f WHERE f.user_id = u.id " ++
-                "AND f.feature IN ({[reads]d}, {[jobs]d})) uf ", .{ .reads = character_store.feature_id, .jobs = jobs_store.feature_id }) ++
-            "LEFT JOIN esi_tokens tok ON tok.character_id = c.character_id" ++ reads_lateral ++ levelsLateral() ++ countsLateral() ++ plan_lateral;
-        break :blk columns ++ joins ++ std.fmt.comptimePrint(" WHERE c.user_id = $1 " ++
-            "ORDER BY c.label COLLATE \"C\" NULLS LAST, c.name COLLATE \"C\", c.character_id LIMIT {d}", .{who_max + 1});
-    },
-    &.{ .int8, .int8 },
-    &who_columns,
-);
+pub const WhoList = query.Statement("SELECT " ++ who_select ++ who_from ++ who_where, &.{ .int8, .int8 }, &who_columns);
 
 const line_columns = [_]query.Type{ .int8, .int2, .int2, .int8, .text, .int8, .int8 };
 
@@ -358,26 +366,13 @@ pub const Job = struct {
         assert(job.phase == .who);
         assert(job.who_count <= who_max);
         if (job.who_count == who_max) return error.RowsTooMany;
-        const who = &job.who[job.who_count];
-        who.id = try idOf(try row.field());
-        const name = try users.decodeName(try row.field());
-        @memcpy(who.name[0..name.len], name);
-        who.name_len = @intCast(name.len);
-        who.label = (try label.decodeStored(try row.field())) orelse .{};
-        const held = try row.field();
-        who.scopes = if (held) |bytes| try users.decodeScopes(bytes) else null;
-        const timezone = try account.decodeTimezone(try row.field());
-        const skills_ticked = try boolOf(try row.field());
-        const jobs_ticked = try boolOf(try row.field());
+        var head: WhoHead = .{};
+        try decodeWho(&job.who[job.who_count], &head, row);
         // The statement reads the ticks and the timezone once for every row.
-        if (job.who_count > 0 and (skills_ticked != job.skills_ticked or jobs_ticked != job.jobs_ticked or
-            !std.mem.eql(u8, timezone.slice(), job.timezone.slice()))) return error.ValueInvalid;
-        job.skills_ticked = skills_ticked;
-        job.jobs_ticked = jobs_ticked;
-        job.timezone = timezone;
-        who.skills = try decodeStored(row);
-        who.jobs = try decodeStored(row);
-        try decodeCounts(who, row);
+        if (job.who_count > 0 and !head.same(job.skills_ticked, job.jobs_ticked, &job.timezone)) return error.ValueInvalid;
+        job.skills_ticked = head.skills_ticked;
+        job.jobs_ticked = head.jobs_ticked;
+        job.timezone = head.timezone;
         job.who_count += 1;
         assert(row.taken == who_columns.len);
     }
@@ -420,8 +415,43 @@ pub const Job = struct {
 };
 
 /// The levels and the counts, each checked against what a character can hold.
+/// What every row of `WhoList` repeats: the person's two ticks and timezone.
+pub const WhoHead = struct {
+    skills_ticked: bool = false,
+    jobs_ticked: bool = false,
+    timezone: account.Timezone = .{},
+
+    /// Whether this row's are the ones read before.
+    pub fn same(head: *const WhoHead, skills_ticked: bool, jobs_ticked: bool, timezone: *const account.Timezone) bool {
+        assert(head.timezone.len <= head.timezone.bytes.len);
+        assert(timezone.len <= timezone.bytes.len);
+        return head.skills_ticked == skills_ticked and head.jobs_ticked == jobs_ticked and
+            std.mem.eql(u8, head.timezone.slice(), timezone.slice());
+    }
+};
+
+/// Decodes `WhoList`'s columns, from the row's next field on, into `who` and `head`.
+pub fn decodeWho(who: *Who, head: *WhoHead, row: *query.Row) Error!void {
+    const first = row.taken;
+    assert(first + who_columns.len <= row.columns);
+    who.id = try idOf(try row.field());
+    const name = try users.decodeName(try row.field());
+    @memcpy(who.name[0..name.len], name);
+    who.name_len = @intCast(name.len);
+    who.label = (try label.decodeStored(try row.field())) orelse .{};
+    const held = try row.field();
+    who.scopes = if (held) |bytes| try users.decodeScopes(bytes) else null;
+    head.timezone = try account.decodeTimezone(try row.field());
+    head.skills_ticked = try boolOf(try row.field());
+    head.jobs_ticked = try boolOf(try row.field());
+    who.skills = try decodeStored(row);
+    who.jobs = try decodeStored(row);
+    try decodeCounts(who, row);
+    assert(row.taken == first + who_columns.len);
+}
+
 fn decodeCounts(who: *Who, row: *query.Row) Error!void {
-    assert(row.taken == who_head + 6);
+    assert(row.taken >= who_head + 6);
     for (&who.levels) |*level| {
         const field = try row.field();
         level.* = if (field) |bytes| @intCast(try countOf(bytes, slots.level_max)) else 0;
@@ -436,11 +466,11 @@ fn decodeCounts(who: *Who, row: *query.Row) Error!void {
     // No more jobs than one read keeps.
     if (total > jobs_store.jobs_max) return error.ValueInvalid;
     who.plan_left = @intCast(try countOf(try row.field(), training.levels_max));
-    assert(row.taken == who_columns.len);
+    assert(row.taken >= who_columns.len);
 }
 
-fn decodeStored(row: *query.Row) Error!parts.Stored {
-    assert(row.taken >= who_head);
+pub fn decodeStored(row: *query.Row) Error!parts.Stored {
+    assert(row.taken >= 3);
     assert(row.taken + 3 <= row.columns);
     const read_at = try optionalTime(try row.field());
     const expires = try optionalTime(try row.field());
@@ -470,20 +500,20 @@ fn intOf(comptime T: type, field: ?[]const u8) Error!T {
 const time_max: i64 = 253_402_300_799;
 
 /// A time in Unix seconds from 1970 to `time_max`, or null.
-fn optionalTime(field: ?[]const u8) Error!?i64 {
+pub fn optionalTime(field: ?[]const u8) Error!?i64 {
     const value = (try optionalInt(field)) orelse return null;
     if (value < 0 or value > time_max) return error.ValueInvalid;
     assert(value <= time_max);
     return value;
 }
 
-fn optionalInt(field: ?[]const u8) Error!?i64 {
+pub fn optionalInt(field: ?[]const u8) Error!?i64 {
     const bytes = field orelse return null;
     return query.decodeInt(i64, bytes) catch return error.ValueInvalid;
 }
 
 /// A count from 0 to `max`, as int2 or int8.
-fn countOf(field: ?[]const u8, max: u64) Error!u64 {
+pub fn countOf(field: ?[]const u8, max: u64) Error!u64 {
     const bytes = field orelse return error.ValueInvalid;
     const value: i64 = if (bytes.len == 2) try intOf(i16, bytes) else try intOf(i64, bytes);
     if (value < 0 or value > max) return error.ValueInvalid;
@@ -491,14 +521,14 @@ fn countOf(field: ?[]const u8, max: u64) Error!u64 {
     return @intCast(value);
 }
 
-fn idOf(field: ?[]const u8) Error!u32 {
+pub fn idOf(field: ?[]const u8) Error!u32 {
     const value = try intOf(i64, field);
     if (value < 1 or value > id_max) return error.ValueInvalid;
     assert(field.?.len == 8);
     return @intCast(value);
 }
 
-fn boolOf(field: ?[]const u8) Error!bool {
+pub fn boolOf(field: ?[]const u8) Error!bool {
     const bytes = field orelse return error.ValueInvalid;
     return query.decodeBool(bytes) catch return error.ValueInvalid;
 }

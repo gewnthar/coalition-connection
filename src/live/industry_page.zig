@@ -50,9 +50,11 @@ pub const View = struct {
 };
 
 /// A part's status for a character, in the order My characters checks its reasons.
-fn partStatus(who: *const Who, part: parts.Part, ticked: bool, stored: parts.Stored, held: bool, now: i64) Status {
+/// A part's status for a character, in My characters' order of reasons: the skills, the
+/// jobs, or (for the today list) the skill queue, all read with the same token.
+pub fn partStatus(who: *const Who, part: parts.Part, ticked: bool, stored: parts.Stored, held: bool, now: i64) Status {
     assert(who.id > 0);
-    assert(part == .skills or part == .industry_jobs);
+    assert(part == .skills or part == .industry_jobs or part == .skillqueue);
     if (!ticked) return .not_ticked;
     const granted = who.scopes orelse return .needs_grant;
     if (!parts.wanted(part, true, granted & scopes.known)) return .needs_grant;

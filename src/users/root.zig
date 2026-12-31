@@ -85,6 +85,8 @@ pub const corp_sight = @import("corp_sight.zig");
 pub const colony_state = @import("colony_state.zig");
 /// What the industry overview shows: the job that reads a person's slots, jobs and colonies.
 pub const industry = @import("industry.zig");
+/// What needs the pilot now: the front page's one read across their characters.
+pub const today = @import("today.zig");
 /// Training plans: migration 36's table, the statements that add, remove and read a plan,
 /// and the order and times worked out from it.
 pub const training = @import("training.zig");
@@ -610,6 +612,7 @@ test {
     _ = corp_sight;
     _ = colony_state;
     _ = industry;
+    _ = today;
     _ = training;
     _ = notifications;
     _ = choose;
