@@ -35,20 +35,26 @@ pub const path = "/contracts";
 pub const projects_path = "/projects";
 /// Bytes kept free after the rows for the rest of the page.
 const tail_reserve: u32 = 4 * 1024;
+/// Bytes one row may take at most: a title and four names of the longest, every byte
+/// escaped six times over, with the row's markup. A row is begun only with this much room
+/// besides the tail, so a page of names full of quotes is cut, never lost.
+const row_reserve: u32 = 5 * (200 * 6) + 1024;
+const rows_cut = html.markup("<p>Some rows were left out: they don't fit one page. Narrow the filter to see them.</p>\n");
 
-/// The character's status for the page, in the order My characters checks its reasons.
+/// The character's status for the page, in the order My characters checks its reasons: a
+/// list another member's read keeps shows nothing through a character that may not see it.
 pub fn status(who: *const Who, kind: ct.Kind, now: i64) Status {
     assert(who.id > 0);
     assert(who.name_len > 0);
     if (!who.ticked) return .not_ticked;
-    if (who.shown_at) |at| return .{ .age = @max(now - at, 0) };
     const scope = switch (kind) {
         .contracts => contracts_store.character_scope,
         .projects => projects_store.scope,
     };
     const granted = who.scopes orelse return .needs_grant;
-    if (granted & scope == 0) return .needs_grant;
+    if (granted & scope != scope) return .needs_grant;
     if (who.stored.refused) return .refused;
+    if (who.shown_at) |at| return .{ .age = @max(now - at, 0) };
     return .not_read_yet;
 }
 
@@ -271,8 +277,16 @@ fn writePart(writer: *html.Writer, job: *const Job, rows: []const Row, total: u6
         try writer.raw(table_start);
         try writer.text(if (corp) "Corporation" else "Character");
         try writer.raw(table_columns);
-        for (rows) |*row| try writeRow(writer, row, now);
+        var cut = false;
+        for (rows) |*row| {
+            if (writer.len + row_reserve + tail_reserve >= writer.buffer.len) {
+                cut = true;
+                break;
+            }
+            try writeRow(writer, row, now);
+        }
         try writer.raw(table_end);
+        if (cut) try writer.raw(rows_cut);
         var number: [40]u8 = undefined;
         try writer.raw(shown_start);
         try writer.text(mine_page.grouped(&number, start + 1));
@@ -459,9 +473,12 @@ test "contracts page: each reason is told in My characters' order, and a whole r
     try testing.expectEqual(Status.not_ticked, status(&who, .contracts, now_s));
     who.ticked = true;
     try testing.expectEqual(Status{ .age = 60 }, status(&who, .contracts, now_s));
-    who.shown_at = null;
-    who.stored.refused = true;
+    // A list another member keeps still says why this character can't see it.
     who.scopes = contracts_store.character_scope;
+    try testing.expectEqual(Status.needs_grant, status(&who, .projects, now_s));
+    who.stored.refused = true;
+    try testing.expectEqual(Status.refused, status(&who, .contracts, now_s));
+    who.shown_at = null;
     // A token without the projects scope needs a grant before a refusal counts.
     try testing.expectEqual(Status.needs_grant, status(&who, .projects, now_s));
     try testing.expectEqual(Status.refused, status(&who, .contracts, now_s));
@@ -525,6 +542,20 @@ test "contracts page: both parts full of the longest names fit, and the projects
     const page = render(&Static.buffer, job, now_s);
     try testing.expectEqual(@as(usize, 2 * ct.rows_max), std.mem.count(u8, page, long));
     try testing.expect(std.mem.endsWith(u8, page, "</body>\n</html>\n"));
+    try testing.expect(std.mem.find(u8, page, "Some rows were left out") == null);
+    // Names of quotes, each escaped six times over: the rows that don't fit are cut.
+    const quotes: [200]u8 = @splat('"');
+    for ([_]*[ct.rows_max]Row{ &job.own, &job.corp }) |rows| {
+        for (rows) |*row| {
+            @memcpy(row.title[0..quotes.len], &quotes);
+            testName(&row.owner, &quotes);
+            testName(&row.issuer.name, &quotes);
+        }
+    }
+    const cut = render(&Static.buffer, job, now_s);
+    try testing.expect(std.mem.find(u8, cut, "Some rows were left out") != null);
+    try testing.expect(std.mem.find(u8, cut, "<h2>Corporation contracts</h2>") != null);
+    try testing.expect(std.mem.endsWith(u8, cut, "</body>\n</html>\n"));
     job.init(7, &.{ .kind = .projects });
     job.done = true;
     testWho(&job.who[0], 90000001, "Ann", now_s);

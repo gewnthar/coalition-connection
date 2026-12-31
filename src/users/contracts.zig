@@ -295,7 +295,7 @@ pub const Job = struct {
         assert(user > 0 and user <= std.math.maxInt(i64));
         assert(ask.character <= id_max and ask.start <= start_max and ask.corp_start <= start_max);
         job.* = .{ .user = user, .ask = ask.* };
-        assert(job.own_count == 0 and job.project_count == 0);
+        assert(job.ask.kind == ask.kind and job.ask.start == ask.start);
     }
 
     /// The job to submit. `job` must stay put until the driver ends it.

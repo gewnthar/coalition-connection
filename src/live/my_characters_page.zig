@@ -174,7 +174,7 @@ const age_end = html.markup("</small>");
 const row_end = html.markup("</tr>\n");
 const totals_start = html.markup("</tbody>\n</table>\n<p>Characters: ");
 const totals_sp = html.markup(". Skill points: ");
-const totals_unallocated = html.markup(", of which unallocated: ");
+const totals_unallocated = html.markup(", and unallocated: ");
 const detail_sp_start = html.markup("<p>Skill points: ");
 const detail_sp_end = html.markup(".</p>\n");
 const totals_isk = html.markup(". Wallets: ");
@@ -822,7 +822,7 @@ test "my characters page: 256 characters fit the page, with their totals" {
     const view: View = .{ .now = 1_800_000_000, .busy = true, .held = &static.held };
     // The buffer the login writes the page into.
     const page = renderList(static.buffer[0..page_buffer_size], job, &view);
-    try testing.expect(std.mem.endsWith(u8, page, "Characters: 256. Skill points: 25,600,000,000, of which unallocated: 256,000,000. Wallets: 256,000,000,000.00 ISK.</p>\n</body>\n</html>\n"));
+    try testing.expect(std.mem.endsWith(u8, page, "Characters: 256. Skill points: 25,600,000,000, and unallocated: 256,000,000. Wallets: 256,000,000,000.00 ISK.</p>\n</body>\n</html>\n"));
     try testing.expect(std.mem.find(u8, page, "http-equiv=\"refresh\" content=\"5\"") != null);
     try testing.expectEqual(@as(usize, rows_max), std.mem.count(u8, page, "<a href=\"/my-characters/9"));
     // Five per row: docked at a station, the place names the station alone.

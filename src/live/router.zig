@@ -70,15 +70,18 @@ const theme_headers = [_]Header{
 /// A year, in seconds: how long the choice of theme is kept.
 const theme_kept_s: u32 = 365 * 86_400;
 
-fn themeSetHeaders(comptime theme: layout.Theme) [3]Header {
+fn themeSetHeaders(comptime theme: layout.Theme) [4]Header {
+    comptime assert(theme_kept_s >= 86_400);
+    comptime assert(std.mem.startsWith(u8, layout.theme_cookie, "__Host-"));
     return .{
         .{ .name = "Location", .value = "/account" },
         .{ .name = "Set-Cookie", .value = std.fmt.comptimePrint("{s}={t}; Path=/; Max-Age={d}; Secure; HttpOnly; SameSite=Lax", .{ layout.theme_cookie, theme, theme_kept_s }) },
         .{ .name = "Cache-Control", .value = "no-store" },
+        .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
     };
 }
 
-const theme_set_headers = [_][3]Header{ themeSetHeaders(.dark), themeSetHeaders(.light), themeSetHeaders(.device) };
+const theme_set_headers = [_][4]Header{ themeSetHeaders(.dark), themeSetHeaders(.light), themeSetHeaders(.device) };
 const theme_set_body = "Saved. Back to /account.\n";
 
 /// The methods "/" and the stylesheet answer, as the Allow field of a 405 names them.
@@ -137,7 +140,7 @@ fn themeRoute(request: *const Request, styled: bool) Response {
     const theme = themeAsked(request.target) orelse
         return .{ .status = .bad_request, .headers = &page_headers, .body = layout.bad_request, .omit_body = head };
     const headers = &theme_set_headers[@backingInt(theme)];
-    assert(std.mem.endsWith(u8, headers[1].value[0 .. layout.theme_cookie.len + 1 + @tagName(theme).len], @tagName(theme)));
+    assert(headers.len + 1 <= constants.http_response_headers_max);
     return .{ .status = .see_other, .headers = headers, .body = theme_set_body, .omit_body = head };
 }
 
