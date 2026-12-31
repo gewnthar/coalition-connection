@@ -258,7 +258,7 @@ pub const Lists = struct {
 };
 
 const everyone = "a leadership page that lists everyone, a page at a time, in an order no one index holds";
-const unseen = "unseen counts from the later of two times in two tables, so no one index orders the people by it";
+const unseen = "unseen counts from the later of two times, or from a stretch in game, across several tables, so no one index orders the people by it";
 const availability = "the availability page shows every person's hours and main at once, to leadership only";
 const key_check = "runs once at start, to check that every key a stored row is sealed under is configured";
 
@@ -284,9 +284,11 @@ pub const lists = Lists{
         .{ .name = "admin.availability.ListAvailability", .table = "characters", .reason = availability },
         .{ .name = "admin.checkin.Candidates", .table = "users", .reason = unseen },
         .{ .name = "admin.checkin.Candidates", .table = "user_features", .reason = unseen },
+        .{ .name = "admin.checkin.Candidates", .table = "user_time_in_game", .reason = unseen },
         .{ .name = "admin.inactivity.ListInactive", .table = "users", .reason = unseen },
         .{ .name = "admin.inactivity.ListInactive", .table = "user_features", .reason = unseen },
         .{ .name = "admin.inactivity.ListInactive", .table = "contact_addresses", .reason = unseen },
+        .{ .name = "admin.inactivity.ListInactive", .table = "user_time_in_game", .reason = unseen },
         .{ .name = "admin.group_reads.ReadGroup", .table = "users", .reason = "a group can hold most people: hashing them once beats a lookup a member" },
         .{ .name = "admin.group_reads.ListRequests", .table = "group_requests", .reason = everyone },
         .{ .name = "admin.group_reads.ListRequests", .table = "users", .reason = everyone },

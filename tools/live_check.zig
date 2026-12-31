@@ -25,7 +25,9 @@
 //!   7. Mercenary dens, ticked in step one: the first read only noted, and a den
 //!      reinforced is told once, with when its reinforcement ends;
 //!   8. a character leaves its corporation;
-//!   9. the ticks go one by one, and the tables that held what was read are empty.
+//!   9. Last time in game, ticked in step one: the session the read saw, of an hour, is
+//!      the person's last hour in game, on their account page, and none of two hours yet;
+//!  10. the ticks go one by one, and the tables that held what was read are empty.
 //! At the end the stand-in must have refused nothing it didn't mean to; tools/live_check.sh
 //! then checks the server is alive and stops with exit 0, its log holds only the warnings
 //! tools/live_check_warnings.txt lists, and Postgres logged no error.
@@ -62,7 +64,8 @@ const steps = [_]Step{
     .{ .name = "six: an industry job done, told once", .run = stepIndustry },
     .{ .name = "seven: a mercenary den reinforced, told once", .run = stepDens },
     .{ .name = "eight: a character leaves its corporation", .run = stepLeaves },
-    .{ .name = "nine: the ticks go one by one", .run = stepUnticks },
+    .{ .name = "nine: an hour in game, on the account page", .run = stepTimeInGame },
+    .{ .name = "ten: the ticks go one by one", .run = stepUnticks },
 };
 
 pub fn main(init: std.process.Init.Minimal) u8 {
@@ -533,13 +536,13 @@ const Check = struct {
         // A part is read again only once its gap since the last read passed too
         // (src/esi/character_parts.zig): the last reads move back, the skill queue's no
         // further than its judge's hour of freshness allows, and last time in game's past its
-        // 20 hours. Routes by number (src/esi/route.zig): 2 the skill queue, 8 online. Not
+        // 25 minutes. Routes by number (src/esi/route.zig): 2 the skill queue, 8 online. Not
         // every round, so the reads stay within ESI's rate limits, as a pilot's would. Industry
         // jobs (21) keep their read times: a job counts as done only at a read made after its
         // end (src/alerts/industry_watch.zig), and their gap is ESI's five minutes anyway.
-        _ = try check.sql("UPDATE esi_reads SET read_at = now() - CASE route WHEN 2 THEN interval '301 seconds' WHEN 8 THEN interval '21 hours' " ++
+        _ = try check.sql("UPDATE esi_reads SET read_at = now() - CASE route WHEN 2 THEN interval '301 seconds' WHEN 8 THEN interval '26 minutes' " ++
             "ELSE interval '61 minutes' END WHERE route <> 21 AND read_at > now() - CASE route WHEN 2 THEN interval '301 seconds' " ++
-            "WHEN 8 THEN interval '21 hours' ELSE interval '61 minutes' END;" ++
+            "WHEN 8 THEN interval '26 minutes' ELSE interval '61 minutes' END;" ++
             "UPDATE characters SET affiliation_due_at = now() - interval '1 second' WHERE affiliation_due_at > now();");
     }
 
@@ -1106,6 +1109,28 @@ fn stepLeaves(check: *Check) !void {
     try expectTold(check, &one, &.{}, .settle);
 }
 
+/// The stand-in's online answer is a session of exactly an hour, offline since: once read,
+/// it is the person's last hour in game, and there is none of two hours yet. The account
+/// page shows both, as leadership sees them.
+fn stepTimeInGame(check: *Check) !void {
+    assert(check.one.session_len > 0);
+    try check.waitFor("an hour in game kept", hourKept);
+    const two = try check.sql("SELECT count(*) FROM user_time_in_game WHERE two_hours_end IS NOT NULL");
+    if (!std.mem.eql(u8, two, "0")) return error.TwoHoursUnearned;
+    const body = (try check.page(&check.one, "GET", "/account", "")).body;
+    const hour_at = std.mem.find(u8, body, "<li>Last hour in game: <strong>") orelse return error.HourMissing;
+    if (std.mem.startsWith(u8, body[hour_at + "<li>Last hour in game: <strong>".len ..], "none")) return error.HourMissing;
+    if (std.mem.find(u8, body, "<li>Last two hours in game: <strong>none since ") == null) return error.TwoHoursMissing;
+    if (std.mem.find(u8, body, "not activity") == null) return error.WordsMissing;
+}
+
+fn hourKept(check: *Check) !bool {
+    assert(check.started > 0);
+    const out = try check.sql("SELECT count(*) FROM user_time_in_game WHERE hour_end IS NOT NULL AND hour_end = stretch_end " ++
+        "AND stretch_end - stretch_start = interval '1 hour'");
+    return !std.mem.eql(u8, out, "0");
+}
+
 fn movedSeen(check: *Check) !bool {
     assert(check.started > 0);
     const out = try check.sql("SELECT corporation_id FROM characters WHERE character_id = 2112000002");
@@ -1123,6 +1148,7 @@ const read_tables = [_][]const u8{
     "project_alert_states", "character_industry_jobs", "industry_alert_jobs",      "industry_alert_marks",
     "industry_alert_words", "character_dens",          "character_den_operations", "character_den_reads",
     "den_alert_dens",       "den_alert_operations",    "den_alert_marks",          "character_attributes",
+    "user_time_in_game",
 };
 
 fn stepUnticks(check: *Check) !void {
