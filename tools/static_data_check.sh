@@ -198,6 +198,13 @@ SELECT format('group %s, which src/industry/by_hand.zig names, is gone from the 
     ('Titan'), ('Supercarrier')
 ) AS g (n) WHERE NOT EXISTS (SELECT 1 FROM sde_groups WHERE name = g.n)
 UNION ALL
+-- The skills that add industry slots and planets, which src/industry/by_hand.zig names by ID.
+SELECT format('skill %s (%s), which src/industry/by_hand.zig names, isn''t that type in the export', s.n, s.id) FROM (VALUES
+    (3387, 'Mass Production'), (24625, 'Advanced Mass Production'), (3406, 'Laboratory Operation'),
+    (24624, 'Advanced Laboratory Operation'), (45748, 'Mass Reactions'), (45749, 'Advanced Mass Reactions'),
+    (2495, 'Interplanetary Consolidation')
+) AS s (id, n) WHERE NOT EXISTS (SELECT 1 FROM sde_types WHERE id = s.id AND name = s.n)
+UNION ALL
 -- The raw materials src/industry/by_hand.zig gives the kinds of planet, by their English
 -- names: each is a type, each is taken by a schematic, and every raw material a schematic
 -- takes (an input no schematic makes) is one of them.

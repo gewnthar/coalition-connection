@@ -1099,6 +1099,7 @@ test {
     _ = @import("dens_page.zig");
     _ = @import("login_industry.zig");
     _ = @import("industry_page.zig");
+    _ = @import("login_industry_test.zig");
     _ = @import("login_dens_test.zig");
     _ = @import("inventory_page.zig");
     _ = @import("login_notifications.zig");

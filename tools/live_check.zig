@@ -654,7 +654,7 @@ fn everyListRead(check: *Check) !bool {
     if (nowSeconds() >= check.pages_opened + reads_hurry_s) {
         check.pages_opened = nowSeconds();
         inline for (.{ &check.one, &check.two }) |person| {
-            inline for (.{ "/my-characters", "/inventory", "/planets" }) |target| _ = try check.page(person, "GET", target, "");
+            inline for (.{ "/my-characters", "/inventory", "/planets", "/industry" }) |target| _ = try check.page(person, "GET", target, "");
         }
     }
     const response = try check.standIn("GET", "/_control/stats", "");
@@ -1013,6 +1013,7 @@ fn stepIndustry(check: *Check) !void {
     const told = [_][]const u8{"*: " ++ job_done};
     try expectTold(check, &told, &.{}, .settle);
     try check.waitFor("My characters says the job is done", jobDoneShown);
+    try check.waitFor("the industry overview lists the job, done, in its slot", overviewShown);
 }
 
 /// Every industry jobs watch judged a read, the one job is kept, and nothing was told.
@@ -1030,6 +1031,16 @@ const job_done = std.fmt.comptimePrint("1 industry job is done: Type 587, {d} ru
 fn jobDoneShown(check: *Check) !bool {
     assert(check.one.session_len > 0);
     return std.mem.find(u8, (try check.page(&check.one, "GET", "/my-characters", "")).body, "1 done") != null;
+}
+
+/// The job done but not delivered, listed and still holding its manufacturing slot.
+const overview_job = std.fmt.comptimePrint("<li>Type 587, {d} runs, ended ", .{live.job_runs});
+
+fn overviewShown(check: *Check) !bool {
+    assert(check.one.session_len > 0);
+    const page = (try check.page(&check.one, "GET", "/industry", "")).body;
+    assert(page.len > 0);
+    return std.mem.find(u8, page, overview_job) != null and std.mem.find(u8, page, " 1 of 1, 1 done, not delivered") != null;
 }
 
 /// Mercenary dens were ticked in step one with everything else, and each character's den

@@ -5,7 +5,7 @@
 //!   tax at an NPC station and the most a structure may charge; the SCC surcharge; and the
 //!   groups whose ships need a particular shipyard, by the group's English name.
 //!   The raw materials each kind of planet has, by their English names.
-//!   tools/static_data_check.sh fails when one of those groups or raw materials is gone
+//!   tools/static_data_check.sh fails when one of those groups, raw materials or slot skills is gone
 //!   from the export.
 //!
 //! Units: savings and rates in basis points (1/100 of a percent), so 1% is 100.
