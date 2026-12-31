@@ -489,6 +489,12 @@ test "build chain page: what I own buys the rest, and the shopping list sums it"
     try testing.expect(has(text, "<h4>Step 1</h4>"));
     try testing.expect(has(text, "<tr><td>Build Rifter</td><td>1</td><td>1</td><td>0</td><td>1h 40m</td><td>at least "));
     try testing.expect(has(text, "Without a solar system the cost index part of each fee is left out."));
+    // Multibuy's lines: a name, a tab and an amount; what is held in full is only in the first.
+    try testing.expect(has(text, "for EVE&#39;s Multibuy<br><textarea readonly rows=\"6\" cols=\"40\">Tritanium\t28800\nPyerite\t5400\n"));
+    const missing = std.mem.find(u8, text, "What is missing, for").?;
+    try testing.expect(std.mem.startsWith(u8, text[std.mem.findPos(u8, text, missing, "\">").? + 2 ..], "Pyerite\t5400\n"));
+    try testing.expect(!has(text[missing..], "Tritanium\t"));
+    try testing.expect(has(text, "<h4>Who can make each part</h4>\n<p>You have no characters yet.</p>"));
 }
 
 test "build chain page: a part made on planets links to its chain there, made or bought" {

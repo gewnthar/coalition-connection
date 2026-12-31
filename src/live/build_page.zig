@@ -695,6 +695,27 @@ test "build page: a search lists things by name, and refuses what is too short" 
     try testing.expect(has(page, "isn't loaded yet"));
 }
 
+test "build page: a search finds a blueprint by its name and says how many can make each" {
+    const fixture = &static.fixture;
+    fixture.* = .{};
+    try fixture.setUp("/build?q=blueprint");
+    var page = fixture.page(false);
+    try testing.expect(has(page, "<li><a href=\"/build/587\">Rifter &lt;b&gt;</a>, from Rifter Blueprint (Frigate)</li>"));
+    try testing.expect(has(page, "Tick My characters on"));
+    fixture.mine_ask.addSkill(3380);
+    fixture.job.init(1, &fixture.mine_ask);
+    fixture.job.done = true;
+    fixture.job.who_count = 2;
+    fixture.job.mine_ticked = true;
+    fixture.job.levels[0][0] = 1;
+    fixture.job.levels[1][0] = 0;
+    page = fixture.page(false);
+    try testing.expect(has(page, "(Frigate): 1 of your 2 characters can make it</li>"));
+    try testing.expect(!has(page, "Tick My characters on"));
+    fixture.job.levels[1][0] = 5;
+    try testing.expect(has(fixture.page(false), ": 2 of your 2 characters can make it"));
+}
+
 test "build page: a page that doesn't fit says so" {
     const fixture = &static.fixture;
     fixture.* = .{};

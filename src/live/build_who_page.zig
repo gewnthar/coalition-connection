@@ -522,3 +522,238 @@ pub fn writeChainWho(writer: *Writer, book: *const Book, job: *const mine.Job, m
     try writer.raw(p_end);
     if (job.skills_cut or nobody.cut) try page.sentence(writer, "Some skills couldn't be checked: there were too many.");
 }
+
+// ---- Tests -------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+const Fixture = struct {
+    book: Book = .{},
+    snapshot: Snapshot = undefined,
+    ask: mine.Ask = .{},
+    job: mine.Job = undefined,
+    buffer: [256 * 1024]u8 = undefined,
+
+    /// The Rifter, its blueprint's copying and invention, and the Jaguar's invention from
+    /// it; Ann, Bob and Cat, with the skills each test gives them.
+    fn setUp(fixture: *Fixture, who: u32) !void {
+        assert(who >= 1 and who <= who_max);
+        fixture.book.clear();
+        _ = try fixture.book.addRecipe(&book_type.rifter_row);
+        const items = [_]book_type.Item{
+            book_type.testItem(587, 25, "Rifter", null, 50_000_000, 40_000_000),
+            book_type.testItem(20172, 333, "Datacore - Mechanical Engineering", null, 10_000, null),
+            book_type.testItem(20424, 333, "Datacore - Minmatar Starship Engineering", null, 5_000, null),
+        };
+        for (&items) |*item| try fixture.book.addItem(item);
+        fixture.snapshot.take(&fixture.book, fixture.book.recipeOf(587).?);
+        fixture.ask = .{ .blueprint = 691, .activities = true, .names = true, .slots = true };
+        for (fixture.snapshot.skillSlice()) |skill| fixture.ask.addSkill(skill.type_id);
+        for (by_hand.slot_skills) |skill| fixture.ask.addSkill(skill.id);
+        for ([_]u32{ 3402, 11445, 11452, 21791, 3403, 3404 }) |skill| fixture.ask.addSkill(skill);
+        fixture.job.init(1, &fixture.ask);
+        fixture.job.done = true;
+        fixture.job.mine_ticked = true;
+        fixture.job.who_count = who;
+        const names = [_][]const u8{ "Ann", "Bob", "Cat" };
+        for (0..who) |at| {
+            const character = &fixture.job.who[at];
+            const name = if (at < names.len) names[at] else "Alt";
+            character.* = .{ .id = @intCast(90000001 + at), .name = undefined, .name_len = @intCast(name.len), .shown = true };
+            @memcpy(character.name[0..name.len], name);
+            fixture.job.levels[at] = @splat(0);
+            fixture.job.slot_use[at] = .{ .held = @splat(0), .read = true };
+        }
+        for (fixture.job.names[0..fixture.job.skill_count], fixture.job.skillSlice()) |*name, skill| {
+            const text: []const u8 = switch (skill) {
+                3380 => "Industry",
+                21791 => "Minmatar Encryption Methods",
+                11445 => "Minmatar Starship Engineering",
+                11452 => "Mechanical Engineering",
+                else => "",
+            };
+            name.len = @intCast(text.len);
+            @memcpy(name.bytes[0..text.len], text);
+        }
+        fixture.addActivity(.copying, 691, 0, 0, &.{}, &.{.{ .type_id = 3380, .level = 1 }});
+        fixture.addActivity(.invention, 691, 0, 0, &.{}, &.{ .{ .type_id = 3402, .level = 1 }, .{ .type_id = 3403, .level = 2 }, .{ .type_id = 3404, .level = 3 }, .{ .type_id = 11445, .level = 1 } });
+        const datacores = [_]book_type.Input{ .{ .type_id = 20172, .quantity = 2 }, .{ .type_id = 20424, .quantity = 2 } };
+        fixture.addActivity(.invented_from, 681, 300_000, 10, &datacores, &.{ .{ .type_id = 11445, .level = 1 }, .{ .type_id = 11452, .level = 1 }, .{ .type_id = 21791, .level = 1 } });
+    }
+
+    fn addActivity(fixture: *Fixture, kind: mine.Kind, source: u32, ppm: u32, runs: u32, materials: []const book_type.Input, skills: []const Skill) void {
+        const activity = &fixture.job.activities[fixture.job.activity_count];
+        activity.* = .{ .kind = kind, .source = source, .chance_ppm = ppm, .runs = runs, .materials = undefined, .materials_len = @intCast(materials.len), .skills = undefined, .skills_len = @intCast(skills.len) };
+        @memcpy(activity.materials[0..materials.len], materials);
+        @memcpy(activity.skills[0..skills.len], skills);
+        fixture.job.activity_count += 1;
+    }
+
+    fn set(fixture: *Fixture, who: u32, skill: u32, level: u8) void {
+        const index = std.sort.binarySearch(u32, fixture.job.skillSlice(), skill, orderU32).?;
+        fixture.job.levels[who][index] = level;
+    }
+
+    fn table(fixture: *Fixture) ![]const u8 {
+        var writer: Writer = .init(&fixture.buffer);
+        try writeTable(&writer, &fixture.snapshot, &fixture.job);
+        return writer.written();
+    }
+};
+
+fn orderU32(key: u32, item: u32) std.math.Order {
+    return std.math.order(key, item);
+}
+
+const static = struct {
+    var fixture: Fixture = .{};
+};
+
+fn has(text: []const u8, needle: []const u8) bool {
+    return std.mem.find(u8, text, needle) != null;
+}
+
+test "who page: the invention chance, worked by hand" {
+    // A Jaguar: 30% base, both sciences and encryption at 4: 0.3 × (1 + 8/30 + 4/40) = 41%.
+    try testing.expectEqual(@as(u32, 410_000), chancePpm(300_000, 8, 4));
+    // A cruiser: 26% base, all at 5: 0.26 × (1 + 10/30 + 5/40) = 37.9166...%.
+    try testing.expectEqual(@as(u32, 379_166), chancePpm(260_000, 10, 5));
+    try testing.expectEqual(@as(u32, 300_000), chancePpm(300_000, 0, 0));
+    try testing.expectEqual(@as(u32, 1_000_000), chancePpm(1_000_000, 10, 5));
+    var buffer: [16]u8 = undefined;
+    try testing.expectEqualStrings("41.00", ppmText(&buffer, 410_000));
+    try testing.expectEqualStrings("37.92", ppmText(&buffer, 379_166));
+    try testing.expectEqualStrings("100.00", ppmText(&buffer, 1_000_000));
+}
+
+test "who page: tries and datacores for the copies the runs need, and none without a price" {
+    const fixture = &static.fixture;
+    fixture.* = .{};
+    try fixture.setUp(3);
+    const activity = fixture.job.activityOf(.invented_from).?;
+    // 25 runs need 3 copies of 10; at 41%, 3 / 0.41 = 7.317... tries, up to 7.32.
+    var invented = inventedFor(&fixture.book, activity, 25, 410_000);
+    try testing.expectEqual(@as(u64, 3), invented.copies);
+    try testing.expectEqual(@as(u64, 732), invented.tries_hundredths);
+    // Each try takes 2 × 100 ISK + 2 × 50 ISK: 300 ISK × 7.317... = 2,195.13 ISK.
+    try testing.expectEqual(@as(?u64, 219_513), invented.cost);
+    invented = inventedFor(&fixture.book, activity, 10, 1_000_000);
+    try testing.expectEqual(@as(u64, 100), invented.tries_hundredths);
+    try testing.expectEqual(@as(?u64, 30_000), invented.cost);
+    fixture.job.activities[2].materials[0].type_id = 20173;
+    invented = inventedFor(&fixture.book, activity, 10, 1_000_000);
+    try testing.expectEqual(@as(?u64, null), invented.cost);
+}
+
+test "who page: the best chance names its character; one lacking a skill can't invent" {
+    const fixture = &static.fixture;
+    fixture.* = .{};
+    try fixture.setUp(3);
+    const activity = fixture.job.activityOf(.invented_from).?;
+    try testing.expectEqual(@as(?Best, null), bestChance(activity, &fixture.job));
+    for ([_]u32{ 11445, 11452, 21791 }) |skill| fixture.set(1, skill, 4);
+    for ([_]u32{ 11445, 11452 }) |skill| fixture.set(2, skill, 5);
+    try testing.expectEqual(@as(?u32, null), chanceOf(activity, &fixture.job, 2));
+    fixture.set(2, 21791, 1);
+    // Cat: 0.3 × (1 + 10/30 + 1/40) = 40.75%; Bob: 41%.
+    try testing.expectEqual(@as(?u32, 407_500), chanceOf(activity, &fixture.job, 2));
+    try testing.expectEqual(Best{ .who = 1, .ppm = 410_000 }, bestChance(activity, &fixture.job).?);
+    var writer: Writer = .init(&fixture.buffer);
+    const cost = try writeInvention(&writer, &fixture.book, &fixture.job, 25);
+    try testing.expectEqual(@as(?u64, 219_513), cost);
+    const text = writer.written();
+    try testing.expect(has(text, "at a base chance of 30.00%, each success a copy of 10 runs."));
+    try testing.expect(has(text, "Bob has the best chance, 41.00%."));
+    try testing.expect(has(text, "25 runs need 3 copies: about 7.32 tries on average, each taking 2 Datacore - Mechanical Engineering, 2 Datacore - Minmatar Starship Engineering."));
+    try testing.expect(has(text, "The datacores cost about 2,195.13 ISK"));
+}
+
+test "who page: worth for the run and per hour, negative too, and none with a price missing" {
+    const fixture = &static.fixture;
+    fixture.* = .{};
+    try fixture.setUp(1);
+    var plan: Plan = .{ .runs = 2, .made = 2, .cost_all = 1_000, .fee = 500 };
+    // 2 × 500,000 ISK less 10 + 5 + 2,195.13 ISK, over 2 × 6,000 s.
+    var worth = worthOf(&fixture.book, &fixture.snapshot, &plan, 219_513).?;
+    try testing.expectEqual(@as(i128, 99_778_987), worth.run);
+    try testing.expectEqual(@as(i128, 29_933_696), worth.hourly);
+    plan.cost_all = 200_000_000;
+    worth = worthOf(&fixture.book, &fixture.snapshot, &plan, 0).?;
+    try testing.expectEqual(@as(i128, -100_000_500), worth.run);
+    var writer: Writer = .init(&fixture.buffer);
+    try writeWorth(&writer, &fixture.book, &fixture.snapshot, &plan, 0);
+    try testing.expect(has(writer.written(), "-1,000,005.00 ISK for the run, -300,001.50 ISK an hour"));
+    try testing.expectEqual(@as(?Worth, null), worthOf(&fixture.book, &fixture.snapshot, &plan, null));
+    plan.unpriced = true;
+    try testing.expectEqual(@as(?Worth, null), worthOf(&fixture.book, &fixture.snapshot, &plan, 0));
+    plan.unpriced = false;
+    plan.fee_unpriced = true;
+    try testing.expectEqual(@as(?Worth, null), worthOf(&fixture.book, &fixture.snapshot, &plan, 0));
+}
+
+test "who page: the table, whoever misses least first, with free slots and missing skills" {
+    const fixture = &static.fixture;
+    fixture.* = .{};
+    try fixture.setUp(3);
+    // Ann misses everything; Bob only Industry's level; Cat nothing.
+    fixture.set(1, 3380, 0);
+    fixture.set(1, 3402, 1);
+    fixture.set(1, 3403, 2);
+    fixture.set(1, 3404, 3);
+    fixture.set(1, 11445, 1);
+    for ([_]u32{ 3380, 3402, 11445 }) |skill| fixture.set(2, skill, 5);
+    fixture.set(2, 3403, 2);
+    fixture.set(2, 3404, 3);
+    // Cat: Mass Production 4 and Laboratory Operation 1; 7 manufacturing jobs, more than allowed.
+    fixture.set(2, by_hand.slot_skills[0].id, 4);
+    fixture.set(2, by_hand.slot_skills[2].id, 1);
+    fixture.job.slot_use[2].held = .{ 7, 1, 0 };
+    fixture.job.slot_use[0].read = false;
+    const text = try fixture.table();
+    try testing.expect(has(text, "<th>Character</th><th>Make</th><th>Copy</th><th>Invent</th>"));
+    try testing.expect(has(text, "<tr><td>Cat (0 manufacturing, 1 science free)</td><td>yes</td><td>yes</td><td>yes</td></tr>"));
+    try testing.expect(has(text, "<tr><td>Bob (1 manufacturing, 1 science free)</td><td>Industry 0 of 1</td><td>Industry 0 of 1</td><td>yes</td></tr>"));
+    try testing.expect(has(text, "<tr><td>Ann (jobs not read yet)</td><td>Industry 0 of 1</td><td>Industry 0 of 1</td><td>Skill 3402 0 of 1, Skill 3403 0 of 2, Skill 3404 0 of 3, and 1 more</td></tr>"));
+    const cat = std.mem.find(u8, text, "Cat (").?;
+    const bob = std.mem.find(u8, text, "Bob (").?;
+    try testing.expect(cat < bob and bob < std.mem.find(u8, text, "Ann (").?);
+    // A skill that wasn't read is named as not checked.
+    fixture.job.activities[0].skills[0].type_id = 9999;
+    try testing.expect(has(try fixture.table(), "<td>Skill 9999 1, not checked</td>"));
+    fixture.job.mine_ticked = false;
+    try testing.expect(has(try fixture.table(), "Tick My characters"));
+    fixture.job.who_count = 0;
+    try testing.expect(has(try fixture.table(), "You have no characters yet."));
+}
+
+test "who page: the whole chain, how many can make each part, and the skills nobody has" {
+    const fixture = &static.fixture;
+    fixture.* = .{};
+    try fixture.setUp(3);
+    fixture.set(1, 3380, 1);
+    var writer: Writer = .init(&fixture.buffer);
+    try writeChainWho(&writer, &fixture.book, &fixture.job, &.{587});
+    try testing.expect(has(writer.written(), "<li>Rifter: 1 of 3</li>"));
+    try testing.expect(has(writer.written(), "Each part can be made by one of your characters."));
+    fixture.set(1, 3380, 0);
+    writer = .init(&fixture.buffer);
+    try writeChainWho(&writer, &fixture.book, &fixture.job, &.{ 587, 587 });
+    try testing.expect(has(writer.written(), "<li>Rifter: 0 of 3</li>"));
+    // Named twice by the parts, the skill is listed once.
+    try testing.expect(has(writer.written(), "Skills none of your characters has yet: Industry 1.</p>"));
+    var nobody: Nobody = .{};
+    nobody.add(.{ .type_id = 3380, .level = 1 });
+    nobody.add(.{ .type_id = 3380, .level = 4 });
+    nobody.add(.{ .type_id = 3381, .level = 2 });
+    try testing.expectEqual(@as(u16, 2), nobody.count);
+    try testing.expectEqual(@as(u8, 4), nobody.skills[0].level);
+}
+
+test "who page: the most characters, each missing the most a cell names, fits the page" {
+    const fixture = &static.fixture;
+    fixture.* = .{};
+    try fixture.setUp(who_max);
+    const text = try fixture.table();
+    try testing.expectEqual(@as(usize, who_max), std.mem.count(u8, text, "<tr><td>") - 0);
+    try testing.expect(text.len < 192 * 1024);
+}

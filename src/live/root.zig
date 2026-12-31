@@ -58,6 +58,7 @@ pub const build_address = @import("build_address.zig");
 pub const build_plan = @import("build_plan.zig");
 pub const build_page = @import("build_page.zig");
 pub const build_chain_page = @import("build_chain_page.zig");
+pub const build_who_page = @import("build_who_page.zig");
 pub const planets_address = @import("planets_address.zig");
 pub const planets_page = @import("planets_page.zig");
 /// The notifications page: its words and forms.
@@ -97,6 +98,7 @@ test {
     _ = build_plan;
     _ = build_page;
     _ = build_chain_page;
+    _ = build_who_page;
     _ = planets_address;
     _ = planets_page;
     _ = outgoing;

@@ -1032,3 +1032,126 @@ test "build job: without Inventory ticked the chain's holdings aren't read" {
     try testing.expect(try backend.feed(exchange.context, exchange.receive, &run.writer) == .done);
     try testing.expectEqual(Phase.who, run.job.phase);
 }
+
+test "build job: the blueprint's other activities come before the skills, whose list then holds theirs" {
+    const run = &static.run;
+    run.* = .{};
+    run.ask.blueprint = 691;
+    run.ask.activities = true;
+    run.ask.names = true;
+    run.ask.slots = true;
+    run.ask.addSkill(3380);
+    run.ask.addSkill(3387);
+    const exchange = try run.begin();
+    var backend: Backend = .{};
+    whoRows(&backend);
+    backend.head(&oids(Best));
+    backend.end("SELECT 0\x00");
+    backend.head(&oids(Activities));
+    testRow(&backend, &.{ &int2(0), &int8(691), &int8(0), &int8(0), "", "3380:1" });
+    testRow(&backend, &.{ &int2(3), &int8(691), &int8(0), &int8(0), "20172:2,20424:2", "11445:1,21791:1" });
+    testRow(&backend, &.{ &int2(4), &int8(681), &int8(300_000), &int8(10), "20410:8", "3402:2" });
+    backend.end("SELECT 3\x00");
+    backend.head(&oids(Skills));
+    testRow(&backend, &.{ &int8(90000001), &int8(21791), &int2(4) });
+    testRow(&backend, &.{ &int8(90000002), &int8(3380), &int2(5) });
+    backend.end("SELECT 2\x00");
+    backend.head(&oids(Names));
+    testRow(&backend, &.{ &int8(3380), "Industry" });
+    testRow(&backend, &.{ &int8(21791), "Minmatar Encryption Methods" });
+    backend.end("SELECT 2\x00");
+    backend.head(&oids(Slots));
+    testRow(&backend, &.{ &int8(90000002), &int8(3), &int8(0), &int8(12), &[_]u8{1} });
+    backend.end("SELECT 1\x00");
+    try testing.expect(try backend.feed(exchange.context, exchange.receive, &run.writer) == .done);
+    const job = &run.job;
+    try testing.expect(job.failure == null and !job.skills_cut);
+    // 3380 and 3387 asked; 11445, 21791 and 3402 added, each once, sorted.
+    try testing.expectEqualSlices(u32, &.{ 3380, 3387, 3402, 11445, 21791 }, job.skillSlice());
+    try testing.expect(std.mem.find(u8, run.writer.written(), "3380,3387,3402,11445,21791") != null);
+    try testing.expectEqual(@as(?u8, 4), job.levelOf(0, 21791));
+    try testing.expectEqual(@as(?u8, 0), job.levelOf(0, 3380));
+    try testing.expectEqual(@as(?u8, 5), job.levelOf(1, 3380));
+    try testing.expectEqual(@as(?u8, null), job.levelOf(1, 9999));
+    try testing.expectEqualStrings("Minmatar Encryption Methods", job.nameOf(21791));
+    try testing.expectEqualStrings("", job.nameOf(3387));
+    const invented = job.activityOf(.invented_from).?;
+    try testing.expectEqual(@as(u32, 681), invented.source);
+    try testing.expectEqual(@as(u32, 300_000), invented.chance_ppm);
+    try testing.expectEqual(@as(u32, 10), invented.runs);
+    try testing.expectEqual(@as(u32, 8), invented.materialSlice()[0].quantity);
+    try testing.expectEqual(@as(usize, 2), job.activityOf(.invention).?.materialSlice().len);
+    try testing.expect(job.activityOf(.material) == null);
+    // More jobs than slots is kept as it is; a character without a row reads none and unread.
+    try testing.expectEqual([3]u16{ 3, 0, 12 }, job.slot_use[1].held);
+    try testing.expect(job.slot_use[1].read and !job.slot_use[0].read);
+    try testing.expectEqual([3]u16{ 0, 0, 0 }, job.slot_use[0].held);
+}
+
+test "build job: an activity out of order, of another blueprint, or with a bad chance or list fails the job" {
+    const run = &static.run;
+    const Case = struct { first: i16, second: i16, source: i64, chance: i64, runs: i64, skills: []const u8 };
+    const cases = [_]Case{
+        .{ .first = 1, .second = 1, .source = 691, .chance = 0, .runs = 0, .skills = "" },
+        .{ .first = 2, .second = 1, .source = 691, .chance = 0, .runs = 0, .skills = "" },
+        .{ .first = 0, .second = 1, .source = 692, .chance = 0, .runs = 0, .skills = "" },
+        .{ .first = 0, .second = 1, .source = 691, .chance = 5, .runs = 0, .skills = "" },
+        .{ .first = 0, .second = 4, .source = 681, .chance = 0, .runs = 1, .skills = "" },
+        .{ .first = 0, .second = 4, .source = 681, .chance = 1_000_001, .runs = 1, .skills = "" },
+        .{ .first = 0, .second = 4, .source = 681, .chance = 1, .runs = 0, .skills = "" },
+        .{ .first = 0, .second = 5, .source = 691, .chance = 0, .runs = 0, .skills = "" },
+        .{ .first = 0, .second = 1, .source = 691, .chance = 0, .runs = 0, .skills = "3380:6" },
+        .{ .first = 0, .second = 1, .source = 691, .chance = 0, .runs = 0, .skills = "3380:0" },
+        .{ .first = 0, .second = 1, .source = 691, .chance = 0, .runs = 0, .skills = "3380" },
+    };
+    for (cases) |case| {
+        run.* = .{};
+        run.ask.blueprint = 691;
+        run.ask.activities = true;
+        const exchange = try run.begin();
+        var backend: Backend = .{};
+        whoRows(&backend);
+        backend.head(&oids(Best));
+        backend.end("SELECT 0\x00");
+        backend.head(&oids(Activities));
+        testRow(&backend, &.{ &int2(case.first), &int8(691), &int8(0), &int8(0), "", "" });
+        testRow(&backend, &.{ &int2(case.second), &int8(case.source), &int8(case.chance), &int8(case.runs), "", case.skills });
+        try testing.expectError(error.ExchangeFailed, backend.feed(exchange.context, exchange.receive, &run.writer));
+        try testing.expectEqual(error.ValueInvalid, run.job.failure.?);
+    }
+    // A name of a skill not asked, or named twice, fails the job too.
+    for ([_]i64{ 3381, 3380 }) |second| {
+        run.* = .{};
+        run.ask.names = true;
+        run.ask.addSkill(3380);
+        const exchange = try run.begin();
+        var backend: Backend = .{};
+        whoRows(&backend);
+        backend.head(&oids(Skills));
+        backend.end("SELECT 0\x00");
+        backend.head(&oids(Names));
+        testRow(&backend, &.{ &int8(3380), "Industry" });
+        testRow(&backend, &.{ &int8(second), "Industry" });
+        try testing.expectError(error.ExchangeFailed, backend.feed(exchange.context, exchange.receive, &run.writer));
+        try testing.expectEqual(error.ValueInvalid, run.job.failure.?);
+    }
+}
+
+test "build job: skills past the limit are cut, and the chain's leave room for the activities'" {
+    var ask: Ask = .{};
+    for (0..chain_skills_max + 10) |n| ask.addChainSkill(@intCast(1000 + 2 * n));
+    try testing.expectEqual(@as(u16, chain_skills_max), ask.skill_count);
+    try testing.expect(ask.skills_cut);
+    // One already there is no cut.
+    ask.skills_cut = false;
+    ask.addChainSkill(1000);
+    try testing.expect(!ask.skills_cut);
+    // The activities' skills still fit, in their places.
+    for (0..activities_max * skills_max) |n| ask.addSkill(@intCast(1001 + 2 * n));
+    try testing.expectEqual(@as(u16, skill_union_max), ask.skill_count);
+    try testing.expect(!ask.skills_cut);
+    try testing.expect(std.sort.isSorted(u32, ask.skillSlice(), {}, std.sort.asc(u32)));
+    ask.addSkill(1);
+    try testing.expect(ask.skills_cut);
+    try testing.expectEqual(@as(u32, 1000), ask.skills[0]);
+}
