@@ -241,6 +241,8 @@ pub fn charactersPage(self: anytype, wait: *const Wait, count: *u32) []const u8 
     count.* = 2;
     const buffer = self.characters_buffer[0..characters_page_size_max];
     // The page's fixed parts and every row at its longest fit (`characters_page_size_max`).
+    comptime assert(characters_page_size_max <= login.pages_buffer_size);
+    assert(self.characters_buffer.len == login.pages_buffer_size);
     const written = renderCharacters(buffer, listing.job.listed(), listing.job.features, wait.descending) catch unreachable;
     assert(written.len > 0 and written.ptr == self.characters_buffer.ptr);
     return written;

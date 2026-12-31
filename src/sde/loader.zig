@@ -354,7 +354,11 @@ pub fn Loader(comptime Out: type, comptime Store: type) type {
             // A redirect's answer may come after `stop`: it isn't followed.
             if (self.stopped) return self.fail("the server is stopping", now);
             var writer: std.Io.Writer = .fixed(&self.request);
-            // `request_size_max` holds the fixed text, a path and an ETag at their longest.
+            // The fixed text, the host, the agent, a path and an ETag at their longest.
+            comptime assert(("GET  HTTP/1.1\r\nHost: \r\nUser-Agent: \r\nAccept-Encoding: gzip\r\n" ++
+                "If-None-Match: \r\nConnection: close\r\n\r\n").len + index.host.len + constants.esi_user_agent.len +
+                index.path_size_max + index.token_size_max <= self.request.len);
+            assert(self.base.slice().len <= index.path_size_max and (if (etag) |text| text.len else 0) <= index.token_size_max);
             writer.print("GET {s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: {s}\r\nAccept-Encoding: gzip\r\n", .{
                 self.base.slice(), index.host, constants.esi_user_agent,
             }) catch unreachable;

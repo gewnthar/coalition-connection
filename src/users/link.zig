@@ -43,6 +43,7 @@
 //! connection takes the job.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const users = @import("root.zig");
 const wire = @import("../pg/wire.zig");
@@ -74,7 +75,7 @@ pub const Error = users.Error || query.Error || token_store.RowError || error{
 };
 
 /// "character <id>: " and every feature's name, or "no whole feature".
-const detail_size_max: u32 = "character : ".len + 19 + @max(features.names_text_size_max, no_feature.len);
+const detail_size_max: u32 = "character : ".len + fits.decimalMax(u64) + @max(features.names_text_size_max, no_feature.len);
 const no_feature = "no whole feature";
 
 pub const Phase = enum(u8) { finding, unlinking, creating, linking, naming, storing, done };
@@ -325,7 +326,8 @@ pub const Link = struct {
         assert(self.character.id > 0);
         var writer: std.Io.Writer = .fixed(&self.detail);
         const whole = features.covered(features.known, self.character.scopes);
-        // The detail's size counts the longest ID and every name (`detail_size_max`).
+        // The longest ID and every name fit.
+        comptime assert(fits.longest("character {d}: ", struct { u64 }) + @max(features.names_text_size_max, no_feature.len) <= detail_size_max);
         writer.print("character {d}: ", .{self.character.id}) catch unreachable;
         var names: [features.names_text_size_max]u8 = undefined;
         const text = if (whole == 0) no_feature else features.namesText(whole, &names) catch unreachable;

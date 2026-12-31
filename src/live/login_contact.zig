@@ -395,6 +395,9 @@ pub fn contactPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     self.headers[2] = .{ .name = "Referrer-Policy", .value = "strict-origin" };
     count.* = 3;
     const buffer = self.characters_buffer;
+    comptime assert(@max(contact_page.confirm_page_size_max, contact_page.notice_page_size_max,
+        contact_page.unsubscribe_page_size_max) <= login.pages_buffer_size);
+    assert(buffer.len == login.pages_buffer_size);
     const written = switch (wait.answer) {
         .privacy_page => contact_page.renderPrivacy(),
         .confirm_page => confirm: {

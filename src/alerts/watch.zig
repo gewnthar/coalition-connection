@@ -373,7 +373,7 @@ pub fn choicesParameters(user: u64, set: kinds.Set, emailed: ?kinds.Set, discord
     if (user == 0 or user > std.math.maxInt(i64)) return error.UserIdInvalid;
     const by_email: i64 = if (emailed) |chosen| @intCast(chosen) else -1;
     const parameters: SetChoices.Parameters = .{ .{ .int8 = @intCast(user) }, .{ .int8 = @intCast(set) }, .{ .int8 = by_email }, .{ .int8 = @intCast(discord) } };
-    assert((kinds.setOf(parameters[1].?.int8) catch unreachable) == set);
+    assert(if (kinds.setOf(parameters[1].?.int8)) |written| written == set else |_| false);
     return parameters;
 }
 

@@ -151,9 +151,10 @@ pub const Client = struct {
         assert(self.state == .initial);
         if (user.len > credential_size_max) return error.UserInvalid;
         if (!printable(user, ",=")) return error.UserInvalid;
+        comptime assert("n=".len + credential_size_max + ",r=".len + nonce_text_size <= self.first_bare.len);
         const bare = std.fmt.bufPrint(&self.first_bare, "n={s},r={s}", .{
             user, self.nonceText(),
-        }) catch unreachable; // The comptime block bounds client-first.
+        }) catch unreachable;
         self.first_bare_length = @intCast(bare.len);
         const message = std.fmt.bufPrint(&self.out, gs2_header ++ "{s}", .{bare}) catch
             unreachable; // As above.
@@ -174,9 +175,11 @@ pub const Client = struct {
         defer std.crypto.secureZero(u8, &salted);
         std.crypto.pwhash.pbkdf2(&salted, password, salt[0..salt_size], challenge.iterations, HmacSha256) catch
             return error.IterationsInvalid;
+        comptime assert("c=".len + channel_binding.len + ",r=".len + server_nonce_size_max <= self.out.len);
+        assert(challenge.nonce.len <= server_nonce_size_max);
         const without_proof = std.fmt.bufPrint(&self.out, "c=" ++ channel_binding ++ ",r={s}", .{
             challenge.nonce,
-        }) catch unreachable; // The comptime block bounds client-final.
+        }) catch unreachable;
         var keys = deriveKeys(&salted, .{ self.first_bare[0..self.first_bare_length], server_first, without_proof });
         defer std.crypto.secureZero(u8, &keys.proof);
         self.server_signature = keys.server_signature;

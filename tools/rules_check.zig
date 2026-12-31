@@ -65,7 +65,18 @@ pub const exempt = [_]Exempt{
 };
 
 /// An app function whose `catch unreachable` has no comptime proof, and why it can't fail.
-pub const unreachable_exempt = [_]Exempt{};
+pub const unreachable_exempt = [_]Exempt{
+    .{ .path = "src/io/real.zig", .name = "queue", .reason = "fewer than slots_count are in flight, asserted above, so the ring has an entry" },
+    .{ .path = "src/live/login_callback.zig", .name = "redirectEve", .reason = "urlFor refuses only scopes it doesn't know, and checkRedirect checked every one at start" },
+    .{ .path = "src/live/planets_page.zig", .name = "lineOf", .reason = "writeChain worked the same line out once already" },
+    .{ .path = "src/main.zig", .name = "submitPhase", .reason = "the only job, asserted above: the queue refuses only when every job is open" },
+    .{ .path = "src/main.zig", .name = "checkSchema", .reason = "the only job, asserted above: the queue refuses only when every job is open" },
+    .{ .path = "src/main.zig", .name = "checkTokens", .reason = "the only job, asserted above: the queue refuses only when every job is open" },
+    .{ .path = "src/pg/driver.zig", .name = "dispatch", .reason = "the slot is idle, asserted above, the one state acquireSlot takes" },
+    .{ .path = "src/pg/startup.zig", .name = "feed", .reason = "a test harness: the tests frame their own bytes" },
+    .{ .path = "src/sde/store.zig", .name = "copyBatch", .reason = "the index checked the release before the batch was read" },
+    .{ .path = "src/valkey/driver.zig", .name = "dispatch", .reason = "the slot is idle, asserted above, the one state acquireSlot takes" },
+};
 
 const directories = [_][]const u8{ "src", "fuzz", "sim", "tools" };
 const files_max: u32 = 2048;

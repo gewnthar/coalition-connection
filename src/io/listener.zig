@@ -363,7 +363,8 @@ fn takeLock(dir: linux.fd_t, socket_path: [:0]const u8, owner: linux.uid_t) Open
     assert(socket_path[0] == '/');
     // The full path, for the log lines.
     var bytes: [path_max + lock_suffix.len + 1]u8 = undefined;
-    // The buffer holds the longest path, the suffix and the NUL, so this can't overflow.
+    // The buffer holds the longest path, the suffix and the NUL.
+    comptime assert(path_max + lock_suffix.len + 1 <= bytes.len);
     const lock_path = std.fmt.bufPrintSentinel(&bytes, "{s}" ++ lock_suffix, .{socket_path}, 0) catch unreachable;
     assert(lock_path.len == socket_path.len + lock_suffix.len);
     // The name inside `dir`: everything after the socket path's last slash, and the suffix.
@@ -1076,7 +1077,8 @@ const TestDir = struct {
     fn file(self: *const TestDir, buffer: *[path_max + 1]u8, name: []const u8) [:0]const u8 {
         assert(name.len > 0);
         assert(self.len + 1 + name.len <= path_max);
-        // The assertion above proves the path and its NUL fit the buffer.
+        // With the assertion above: the path and its NUL fit the buffer.
+        comptime assert(path_max + 1 <= buffer.len);
         return std.fmt.bufPrintSentinel(buffer, "{s}/{s}", .{ self.path(), name }, 0) catch unreachable;
     }
 

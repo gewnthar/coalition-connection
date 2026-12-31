@@ -234,6 +234,8 @@ pub fn accountPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     // The checklist's slot is held until the page is written (login_setup.zig).
     const checklist = login_setup.checklistOf(self, wait.setup_slot.?);
     const email_on = self.settings.mail_daily_max > 0;
+    comptime assert(account_page.page_size_max <= login.pages_buffer_size);
+    assert(self.characters_buffer.len == login.pages_buffer_size);
     const written = account_page.render(self.characters_buffer, checklist, email_on, &wait.account, set, shown, wait.unix_now) catch unreachable;
     assert(written.len > 0 and written.ptr == self.characters_buffer.ptr);
     if (shown != null) self.secret_len = @intCast(written.len);

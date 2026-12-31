@@ -2162,7 +2162,8 @@ const RealRun = struct {
     /// Removes the lock file the listener leaves beside its socket, then the directory.
     fn removeDir(run: *RealRun) void {
         var lock: [72:0]u8 = undefined;
-        // The path and the suffix fit the buffer, so the print can't run out of room.
+        // The longest path and the suffix fit the buffer.
+        comptime assert(@typeInfo(@FieldType(RealRun, "path")).array.len + ".lock".len <= lock.len);
         assert(std.mem.sliceTo(&run.path, 0).len + ".lock".len < lock.len);
         const lock_path = std.fmt.bufPrintSentinel(&lock, "{s}.lock", .{std.mem.sliceTo(&run.path, 0)}, 0) catch unreachable;
         assert(std.mem.endsWith(u8, lock_path, ".lock"));

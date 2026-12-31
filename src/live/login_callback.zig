@@ -394,8 +394,12 @@ pub fn writeExchange(self: anytype, wait: *const Wait, buffer: *[request_size]u8
     assert(wait.code_len > 0 and wait.code_len <= code_size_max);
     assert(self.basic_len > "Basic ".len);
     const body_len = form_code.len + wait.code_len + form_verifier.len + login_wait.token_len;
+    // Every part at its longest, the body's length with as many digits as its longest has.
+    const body_max = form_code.len + code_size_max + form_verifier.len + login_wait.token_len;
+    comptime assert(exchange_head.len + token_endpoint.basic_size_max + exchange_fields.len + std.fmt.count("{d}", .{body_max}) +
+        "\r\n\r\n".len + body_max <= request_size);
+    assert(body_len <= body_max and self.basic_len <= token_endpoint.basic_size_max);
     var stream: std.Io.Writer = .fixed(buffer);
-    // Every part is bounded, and their sum fits (`exchange_size_max`).
     stream.print("{s}{s}{s}{d}\r\n\r\n{s}{s}{s}{s}", .{
         exchange_head, self.basic[0..self.basic_len], exchange_fields,
         body_len,      form_code,                     wait.code[0..wait.code_len],
@@ -584,6 +588,7 @@ pub fn page(self: anytype, wait: *const Wait, count: *u32) []const u8 {
         null;
     // The page's fixed parts and the longest name, escaped, fit (`page_size_max`).
     const alerts_new: u8 = if (name != null) wait.alerts_new else 0;
+    comptime assert(page_size_max <= @typeInfo(@FieldType(@TypeOf(self.*), "page_buffer")).array.len);
     const written = renderPage(&self.page_buffer, name, missing, alerts_new, admin_link) catch unreachable;
     assert(written.len > 0 and written.ptr == &self.page_buffer);
     return written;

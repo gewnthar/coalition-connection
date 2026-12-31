@@ -462,6 +462,10 @@ pub const List = struct {
     pub fn add(list: *List, index: u32, value: ?i64) void {
         assert(list.len <= list_size_max);
         assert(value == null or (value.? >= 0 and value.? <= 9_999_999_999));
+        // One entry, a comma and the longest value, takes no more than each skill's room,
+        // and the list has that room left: it holds at most `skills_max` entries.
+        comptime assert(1 + std.fmt.count("{d}", .{9_999_999_999}) <= list_size_max / parts.skills_max);
+        assert(list_size_max - list.len >= list_size_max / parts.skills_max);
         var writer: std.Io.Writer = .fixed(list.bytes[list.len..]);
         if (index > 0) writer.writeByte(',') catch unreachable;
         if (value) |number| writer.print("{d}", .{number}) catch unreachable;

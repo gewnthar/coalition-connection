@@ -23,6 +23,7 @@
 //!   industry_prices_max, industry_systems_max, industry_batch_rows_max.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const json = @import("../sso/json.zig");
@@ -304,7 +305,7 @@ pub const StorePrices = query.Statement(storeSql("eve_prices", "type_id", "avera
 pub const StoreSystems = query.Statement(storeSql("eve_cost_indexes", "system_id", "manufacturing", "reaction", .systems), store_types, counts_types);
 
 /// The longest f64 in Zig's scientific form.
-const float_size_max: u32 = 24;
+const float_size_max: u32 = fits.float64_scientific_max;
 /// The longest text of one column of a batch.
 pub const column_size_max: u32 = (float_size_max + 1) * batch_rows_max;
 
@@ -319,8 +320,9 @@ pub fn writeColumns(rows: []const Row, ids: *[column_size_max]u8, firsts: *[colu
     var w_ids: std.Io.Writer = .fixed(ids);
     var w_first: std.Io.Writer = .fixed(firsts);
     var w_second: std.Io.Writer = .fixed(seconds);
+    // Each column holds every row at its longest, with a separator: an ID or a value.
+    comptime assert(batch_rows_max * (1 + @max(fits.decimalMax(@FieldType(Row, "id")), fits.float64_scientific_max)) <= column_size_max);
     for (rows, 0..) |row, n| {
-        // Each column holds every row at its longest (`column_size_max`).
         if (n > 0) {
             w_ids.writeByte(separator) catch unreachable;
             w_first.writeByte(separator) catch unreachable;

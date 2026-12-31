@@ -26,6 +26,7 @@
 //!   characters_per_user_max, sde_activity_materials_max, sde_activity_skills_max.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const users = @import("../users/root.zig");
 const wire = @import("../pg/wire.zig");
@@ -351,8 +352,8 @@ pub const Job = struct {
     fn listOf(job: *Job, ids: []const u32) []const u8 {
         assert(ids.len <= chain_max);
         var w: std.Io.Writer = .fixed(&job.list);
+        comptime assert(chain_max * (1 + fits.decimalMax(u32)) <= job.list.len);
         for (ids, 0..) |id, at| {
-            // Ten digits and a comma each fit by the buffer's size.
             w.print("{s}{d}", .{ if (at == 0) "" else ",", id }) catch unreachable;
         }
         job.list_len = @intCast(w.end);

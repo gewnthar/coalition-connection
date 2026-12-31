@@ -526,6 +526,9 @@ pub fn reach(planner: *Planner, book: *const Book, product: u32, types: *[parts_
     assert(book.recipe_count <= book_type.recipes_max);
     planner.reset();
     var found: Reached = .{};
+    // An empty planner has room for the product; each input after it is added only below
+    // `parts_max`, the one refusal `add` makes.
+    comptime assert(1 <= parts_max);
     _ = planner.add(product, recipe_none, .bought, .raw) catch unreachable;
     var head: u32 = 0;
     while (head < planner.count) : (head += 1) {

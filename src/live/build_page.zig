@@ -162,6 +162,8 @@ pub fn writeTime(writer: *Writer, seconds: u64) Error!void {
     assert(writer.context == .text);
     assert(writer.written().len > 0);
     var buffer: [48]u8 = undefined;
+    // Days as a u64, then hours, minutes and seconds, each below 60, with their spaces.
+    comptime assert(fits.longest("{d}{c}", struct { u64, u8 }) + 3 * fits.longest(" {d}{c}", struct { u6, u8 }) <= buffer.len);
     var w: std.Io.Writer = .fixed(&buffer);
     const parts = [_]struct { size: u64, unit: u8 }{ .{ .size = 86_400, .unit = 'd' }, .{ .size = 3_600, .unit = 'h' }, .{ .size = 60, .unit = 'm' }, .{ .size = 1, .unit = 's' } };
     var left = seconds;

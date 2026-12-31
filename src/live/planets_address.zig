@@ -9,6 +9,7 @@
 //!   too long, not UTF-8 or badly escaped is refused, which leaves none.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const by_hand = @import("../industry/by_hand.zig");
@@ -21,6 +22,13 @@ const PlanetType = by_hand.PlanetType;
 
 /// The longest query `write` makes: a thing, a day's amount and every kind.
 pub const address_size_max: u32 = 192;
+
+/// Every planet type's "&have=" pair.
+const have_size_max: u32 = sum: {
+    var total: u32 = 0;
+    for (std.enums.values(PlanetType)) |planet| total += "&have=".len + @tagName(planet).len;
+    break :sum total;
+};
 
 comptime {
     assert(address_size_max >= "p=2147483647&n=1000000".len + 8 * "&have=temperate".len);
@@ -89,6 +97,7 @@ fn parseField(ask: *Ask, name: []const u8, value: []const u8) void {
 pub fn write(buffer: *[address_size_max]u8, ask: *const Ask, product: u32, kinds: u8) []const u8 {
     assert(product <= book.id_max);
     assert(ask.daily >= 1 and ask.daily <= planets.daily_max);
+    comptime assert(fits.longest("p={d}&n={d}", struct { u32, u32 }) + have_size_max <= address_size_max);
     var w: std.Io.Writer = .fixed(buffer);
     if (product != 0) w.print("p={d}&", .{product}) catch unreachable;
     w.print("n={d}", .{ask.daily}) catch unreachable;

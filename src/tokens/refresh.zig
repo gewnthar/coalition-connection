@@ -324,8 +324,12 @@ fn writeRequest(settings: *const Settings, token: []const u8, buffer: *[request_
     assert(settings.basic_len > "Basic ".len and settings.basic_len <= endpoint.basic_size_max);
     var encoded_len: u32 = 0;
     for (token) |byte| encoded_len += if (endpoint.isUnreserved(byte)) 1 else 3;
+    // Every part at its longest: the body's length with as many digits as its longest has,
+    // and every byte of the token percent-encoded.
+    comptime assert(endpoint.head.len + endpoint.basic_size_max + endpoint.fields.len +
+        std.fmt.count("{d}\r\n\r\n", .{encoded_size_max}) + encoded_size_max <= request_size);
+    assert(form_refresh.len + encoded_len <= encoded_size_max);
     var stream: std.Io.Writer = .fixed(buffer);
-    // Every part is bounded, and their sum fits (`request_size`).
     stream.print("{s}{s}{s}{d}\r\n\r\n{s}", .{
         endpoint.head,                  settings.basic[0..settings.basic_len], endpoint.fields,
         form_refresh.len + encoded_len, form_refresh,
