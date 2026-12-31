@@ -20,6 +20,7 @@ const cost = @import("../industry/cost.zig");
 const mine = @import("../industry/mine.zig");
 const address = @import("build_address.zig");
 const plan_type = @import("build_plan.zig");
+const training_page = @import("training_page.zig");
 const chain_page = @import("build_chain_page.zig");
 const who_page = @import("build_who_page.zig");
 const planner_type = @import("../industry/planner.zig");
@@ -286,6 +287,8 @@ fn writeThing(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask
     try writeWorkedOut(writer, book, snapshot, ask, job);
     if (view.planner) |planner| try chain_page.write(writer, book, ask, job, planner, view.chain_cut);
     try writer.raw(form_end);
+    // The training plan's forms stand outside this one: their fields, above, name them.
+    try writer.raw(training_page.goal_forms);
 }
 
 fn writeWorkedOut(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask: *const Ask, job: *const mine.Job) Error!void {
@@ -659,6 +662,9 @@ test "build page: the Rifter with what is held, whose blueprint, and who can bui
     try testing.expect(has(page, "<tr><td>Cat Dee</td><td>yes</td></tr>"));
     try testing.expect(has(page, "<tr><td>Ann Bee</td><td>Spaceship Command 0 of 1</td></tr>"));
     try testing.expect(std.mem.find(u8, page, "Cat Dee</td>").? < std.mem.find(u8, page, "Ann Bee</td>").?);
+    // The training plan's buttons stand inside the page's form and belong to their own.
+    try testing.expect(has(page, " form=\"plan-thing\">") and has(page, "<form id=\"plan-thing\""));
+    try testing.expect(!html.layout.formsNest(page));
     // A price is missing (Mexallon), so the worth gives no number.
     try testing.expect(has(page, "What it is worth isn&#39;t worked out: a price is missing."));
     try testing.expect(has(page, "What is made: 2,500.00 m³, 3 trips."));

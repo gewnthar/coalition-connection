@@ -337,13 +337,13 @@ test "postgres driver: the server's role check waits for its version and refuses
 
 test "postgres driver: a schema one step behind, as structures' names left it, runs only the last-seen step" {
     const Migrator = migrate.Migrator(&migrate.schema);
-    // The newest step wakes a character's alert watches when it grants again, on top of 34,
-    // which added the people list's indexes.
+    // The newest step adds training plans, on top of 35, which wakes a character's alert
+    // watches when it grants again.
     const newest = migrate.schema[migrate.schema.len - 1];
-    try testing.expectEqual(@as(u32, 35), newest.version);
-    try testing.expectEqualStrings(@import("../alerts/watch.zig").regrant_sql, newest.sql);
+    try testing.expectEqual(@as(u32, 36), newest.version);
+    try testing.expect(std.mem.endsWith(u8, newest.sql, @import("../users/training.zig").schema_sql));
     const before = migrate.schema[migrate.schema.len - 2].sql;
-    try testing.expectEqualStrings(@import("../admin/user_reads.zig").people_index_sql, before);
+    try testing.expectEqualStrings(@import("../alerts/watch.zig").regrant_sql, before);
     var f: Fixture = undefined;
     try f.setUp(1);
     defer f.tearDown();

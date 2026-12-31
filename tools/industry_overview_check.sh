@@ -87,14 +87,16 @@ EXECUTE planets_lines(:person);
 EXECUTE build_slots(:person);' > "$work/timing.txt"
 
 # Columns: id, name, label, scopes, timezone, two ticks, two esi_reads rows (3 each), the 7
-# levels, then held and done per class (manufacturing, science, reactions, unknown).
+# levels, then held and done per class (manufacturing, science, reactions, unknown), then
+# the training plan's levels left (none here).
 test "$(wc -l < "$work/who.txt")" -eq 256
 test "$(wc -l < "$work/bob.txt")" -eq 4
 # Character 90000004: held 21 (the paused one holds its slot, the delivered one not), 30,
 # 10 and 2; done 4 (not the paused one: its end moves while it waits), 1, 1 and 1.
 line=$(grep '^90000004 ' "$work/who.txt")
 echo "$line"
-counts=$(echo "$line" | awk '{ n = NF; print $(n-7), $(n-6), $(n-5), $(n-4), $(n-3), $(n-2), $(n-1), $n }')
+counts=$(echo "$line" | awk '{ n = NF - 1; print $(n-7), $(n-6), $(n-5), $(n-4), $(n-3), $(n-2), $(n-1), $n }')
+test "$(echo "$line" | awk '{ print $NF }')" = "0"
 test "$counts" = "21 30 10 2 4 1 1 1"
 # Labels first, none last, each group by name.
 head -1 "$work/who.txt" | grep -q 'Label 1'

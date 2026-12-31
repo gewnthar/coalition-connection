@@ -93,6 +93,11 @@ const checked = .{
     .{ "build_activities", app.industry.mine.Activities },
     .{ "build_names", app.industry.mine.Names },
     .{ "build_slots", app.industry.mine.Slots },
+    .{ "training_add", app.users.training.AddPlan },
+    .{ "training_remove", app.users.training.RemovePlan },
+    .{ "training_plan", app.users.training.Plan },
+    .{ "attributes_store", app.esi.attributes_store.StoreAttributes },
+    .{ "skills_upsert", app.sde.store.UpsertSkills },
 };
 
 pub fn main() void {

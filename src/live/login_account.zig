@@ -100,7 +100,7 @@ pub fn startAccounting(self: anytype, index: u32, now: u64) void {
         },
         // `onUserLookup` starts accounting only for the three routes above.
         .login, .callback, .home, .logout, .characters, .choose_main, .remove_character, .label_character, .admin, .admin_form, .groups, .group_change => unreachable,
-        .choose_features, .remove_access => unreachable,
+        .choose_features, .remove_access, .plan_add, .plan_remove => unreachable,
         .set_contact, .remove_contact, .confirm_page, .confirm_contact, .privacy, .set_choices, .unsubscribe => unreachable,
         .my_characters, .inventory, .colonies, .dens, .industry, .build, .planets, .notifications, .notifications_seen, .notifications_kinds, .notifications_hook => unreachable,
     };

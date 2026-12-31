@@ -58,6 +58,7 @@ pub const entries = [_]Entry{
     .{ .route = .den, .scope = dens_scope, .fields = &dens.detail_spec_fields },
     .{ .route = .den_operations, .scope = operations_scope, .fields = &dens.operations_spec_fields },
     .{ .route = .den_operation, .scope = operations_scope, .fields = &dens.operation_spec_fields },
+    .{ .route = .attributes, .scope = "esi-skills.read_skills.v1", .fields = &character_parts.attributes_spec_fields },
 };
 
 const planets_scope = "esi-planets.manage_planets.v1";

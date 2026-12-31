@@ -1,7 +1,7 @@
 //! Fuzz target for the parsers of a pilot's own characters (`cc.esi.character_parts`).
 //!
 //! Each iteration draws one part's answer from a model: skills, a skill queue, a location,
-//! a ship or a wallet, with members in any order, unknown members between them and space
+//! a ship, a wallet or attributes, with members in any order, unknown members between them and space
 //! anywhere JSON allows. Written clean, the parser must give back exactly the model. Then
 //! the same answer is broken one way: a named fault (a level of 6, a skill or position
 //! given twice, a required member dropped, a wallet with an exponent or a leading zero)
@@ -20,7 +20,7 @@ const parts = cc.esi.character_parts;
 
 pub const Error = error{ Mismatch, LimitMissed };
 
-const Kind = enum(u8) { skills, queue, location, ship, wallet, online };
+const Kind = enum(u8) { skills, queue, location, ship, wallet, online, attributes };
 const Fault = enum(u8) { level, repeated, dropped, exponent, leading_zero };
 
 /// Entries drawn per answer. Reason: the limits themselves are unit-tested; short answers
@@ -30,7 +30,7 @@ const body_size_max: u32 = 8 * 1024;
 
 const Counts = struct {
     iterations: u32 = 0,
-    clean: [6]u32 = @splat(0),
+    clean: [std.enums.values(Kind).len]u32 = @splat(0),
     faults: [5]u32 = @splat(0),
     broken: u32 = 0,
 };
@@ -336,6 +336,40 @@ fn checkWallet(random: std.Random, body: *Body, counts: *Counts, fault: ?Fault) 
     counts.clean[@backingInt(Kind.wallet)] += 1;
 }
 
+/// The five attributes in any order among unknown members (remaps and dates); a dropped or
+/// repeated one is refused, as is one outside 1 to `attribute_max`.
+fn checkAttributes(random: std.Random, body: *Body, counts: *Counts, fault: ?Fault) Error!void {
+    var want: [5]u8 = undefined;
+    for (&want) |*value| value.* = random.intRangeAtMost(u8, 1, parts.attribute_max);
+    var text: [6][4]u8 = undefined;
+    var names: [6][]const u8 = undefined;
+    var values: [6][]const u8 = undefined;
+    var len: usize = 0;
+    for (parts.attributes_spec_fields, want, 0..) |name, value, at| {
+        if (fault == .dropped and at == 0) continue;
+        names[len] = name;
+        values[len] = std.fmt.bufPrint(&text[at], "{d}", .{if (fault == .level and at == 1) parts.attribute_max + 1 else value}) catch return error.Mismatch;
+        len += 1;
+    }
+    if (fault == .repeated) {
+        names[len] = parts.attributes_spec_fields[4];
+        values[len] = "7";
+        len += 1;
+    }
+    object(random, body.start(), names[0..len], values[0..len]) catch return error.Mismatch;
+    const result = parts.parseAttributes(body.writer.buffered());
+    if (fault) |kind| {
+        const expected: parts.ParseError = if (kind == .level) error.NumberInvalid else error.FieldInvalid;
+        if (result != expected) return error.Mismatch;
+        counts.faults[@backingInt(kind)] += 1;
+        return;
+    }
+    const got = result catch return error.Mismatch;
+    const read = [5]u8{ got.charisma, got.intelligence, got.memory, got.perception, got.willpower };
+    if (!std.mem.eql(u8, &read, &want)) return error.Mismatch;
+    counts.clean[@backingInt(Kind.attributes)] += 1;
+}
+
 /// Parses `bytes` as `kind`; any error is fine, and a result must be inside every bound.
 fn checkBroken(kind: Kind, bytes: []const u8, outs: *Outs) Error!void {
     switch (kind) {
@@ -360,6 +394,11 @@ fn checkBroken(kind: Kind, bytes: []const u8, outs: *Outs) Error!void {
         .online => if (parts.parseOnline(bytes)) |online| {
             if (online.seenAt(100)) |seen| if (seen > 100 or seen < 0) return error.Mismatch;
         } else |_| {},
+        .attributes => if (parts.parseAttributes(bytes)) |read| {
+            for ([_]u8{ read.charisma, read.intelligence, read.memory, read.perception, read.willpower }) |value| {
+                if (value < 1 or value > parts.attribute_max) return error.Mismatch;
+            }
+        } else |_| {},
     }
 }
 
@@ -371,6 +410,7 @@ fn step(random: std.Random, body: *Body, model: *Models, outs: *Outs, counts: *C
         .ship => null,
         .wallet => if (random.boolean()) .exponent else .leading_zero,
         .online => if (random.boolean()) .dropped else .repeated,
+        .attributes => @fromBackingInt(@intCast(random.uintAtMost(u8, 2))),
     };
     switch (kind) {
         .skills => try checkSkills(random, body, model, outs, counts, fault),
@@ -379,6 +419,7 @@ fn step(random: std.Random, body: *Body, model: *Models, outs: *Outs, counts: *C
         .ship => try checkShip(random, body, outs, counts),
         .wallet => try checkWallet(random, body, counts, fault),
         .online => try checkOnline(random, body, counts, fault),
+        .attributes => try checkAttributes(random, body, counts, fault),
     }
     // The same answer, cut or with one byte changed.
     const len: u32 = @intCast(body.writer.end);

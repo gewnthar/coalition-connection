@@ -36,6 +36,7 @@ const contracts_walk = @import("contracts_walk.zig");
 const projects_store = @import("projects_store.zig");
 const projects_walk = @import("projects_walk.zig");
 const industry_jobs_store = @import("industry_jobs_store.zig");
+const attributes_store = @import("attributes_store.zig");
 const dens_store = @import("dens_store.zig");
 const dens_walk = @import("dens_walk.zig");
 
@@ -184,6 +185,7 @@ fn startQuery(exchange: *Exchange, writer: *wire.Writer) Error!query.Query {
         .location => |l| return query.startExtended(writer, store.StoreLocation, &store.locationParameters(l.meta.character_id, l.meta.user_id, l.meta.etag, l.meta.expires, l.location)),
         .ship => |s| return query.startExtended(writer, store.StoreShip, &store.shipParameters(s.meta.character_id, s.meta.user_id, s.meta.etag, s.meta.expires, s.ship)),
         .wallet => |w| return query.startExtended(writer, store.StoreWallet, &store.walletParameters(w.meta.character_id, w.meta.user_id, w.meta.etag, w.meta.expires, w.cents)),
+        .attributes => |a| return query.startExtended(writer, attributes_store.StoreAttributes, &attributes_store.attributesParameters(a.meta.character_id, a.meta.user_id, a.meta.etag, a.meta.expires, a.read)),
         .online => |o| return query.startExtended(writer, store.StoreOnline, &store.onlineParameters(o.meta.character_id, o.meta.user_id, o.meta.etag, o.meta.expires, o.seen)),
         .jobs => |j| return query.startExtended(writer, industry_jobs_store.StoreJobs, &industry_jobs_store.jobsParameters(j.meta.character_id, j.meta.user_id, j.meta.etag, j.meta.expires, j.list, &exchange.job_texts)),
         .unchanged => |u| return query.startExtended(writer, store.Unchanged, &store.unchangedParameters(u.character_id, u.part, u.expires)),
@@ -443,7 +445,7 @@ const Run = struct {
 
 /// A RowDescription of binary columns of `types`.
 fn describe(backend: *Backend, types: []const query.Type) void {
-    var body: [2 + 64 * 19]u8 = undefined;
+    var body: [2 + 64 * 20]u8 = undefined;
     assert(types.len <= 64);
     std.mem.writeInt(i16, body[0..2], @intCast(types.len), .big);
     var at: u32 = 2;

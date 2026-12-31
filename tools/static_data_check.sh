@@ -23,7 +23,7 @@ valkey=${VALKEY_CLI:-valkey-cli}
 port=${POSTGRES_PORT:-5432}
 bundle=${CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
 # Every table src/sde/tables.zig reads, by the export's names, sorted.
-expected="blueprints categories groups mapSolarSystems planetSchematics types"
+expected="blueprints categories groups mapSolarSystems planetSchematics typeDogma types"
 # Made up for the test, never used anywhere else: letters and digits, as the app requires.
 postgres_password=madeUpStaticPostgresPassword0123456789
 owner_password=madeUpStaticOwnerPassword0123456789abcd
@@ -134,8 +134,17 @@ SELECT format('%s has %s rows, fewer than %s', name, found, least) FROM (VALUES
     ('categories', (SELECT count(*) FROM sde_categories), 42),
     ('planetSchematics', (SELECT count(*) FROM sde_schematics), 61),
     ('mapSolarSystems', (SELECT count(*) FROM sde_systems), 7600),
-    ('blueprints', (SELECT count(*) FROM sde_blueprints), 4600)
+    ('blueprints', (SELECT count(*) FROM sde_blueprints), 4600),
+    ('typeDogma', (SELECT count(*) FROM sde_skills), 400)
 ) AS t (name, found, least) WHERE found < least
+UNION ALL
+SELECT 'skill 3380 isn''t Industry, rank 1, needing no skill' WHERE NOT EXISTS (
+    SELECT 1 FROM sde_skills k JOIN sde_types t ON t.id = k.id WHERE k.id = 3380 AND t.name = 'Industry' AND k.rank = 1
+        AND k.requires = '[]')
+UNION ALL
+SELECT 'skill 3387, Mass Production, doesn''t need Industry; 24625 doesn''t need Mass Production' WHERE NOT EXISTS (
+    SELECT 1 FROM sde_skills WHERE id = 3387 AND requires @> '[{"type_id": 3380}]') OR NOT EXISTS (
+    SELECT 1 FROM sde_skills WHERE id = 24625 AND requires @> '[{"type_id": 3387}]')
 UNION ALL
 SELECT 'type 587 isn''t the Rifter, a published frigate of 2,500 m³ packaged' WHERE NOT EXISTS (
     SELECT 1 FROM sde_types WHERE id = 587 AND name = 'Rifter' AND group_id = 25 AND published AND volume > 0
@@ -275,6 +284,7 @@ SELECT format('| %s | %s | %s |', name, found, nameless) FROM (
     UNION ALL SELECT 'planetSchematics', count(*), count(*) FILTER (WHERE name IS NULL) FROM sde_schematics
     UNION ALL SELECT 'mapSolarSystems', count(*), count(*) FILTER (WHERE name IS NULL) FROM sde_systems
     UNION ALL SELECT 'blueprints', count(*), 0 FROM sde_blueprints
+    UNION ALL SELECT 'typeDogma (skills)', count(*), 0 FROM sde_skills
     UNION ALL SELECT 'ESI prices', count(*), 0 FROM eve_prices
     UNION ALL SELECT 'ESI cost indexes', count(*), 0 FROM eve_cost_indexes
 ) AS t;

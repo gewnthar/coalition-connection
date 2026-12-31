@@ -67,6 +67,13 @@ INSERT INTO character_queue (character_id, position, skill_id, level, starts_at,
 SELECT 90000000 + c, p, 3400 + p, 1 + p % 5, now() + p * interval '1 day', now() + (p + 1) * interval '1 day'
 FROM generate_series(3, 75000, 3) AS c, generate_series(0, 9) AS p;
 
+-- Attributes for every third character, and a training plan of 30 levels for every
+-- ninth.
+INSERT INTO character_attributes (character_id, charisma, intelligence, memory, perception, willpower)
+SELECT 90000000 + c, 17, 27, 21, 20, 19 FROM generate_series(3, 75000, 3) AS c;
+INSERT INTO training_plans (character_id, skill_id, level, goal_type_id, goal_kind)
+SELECT 90000000 + c, 3350 + l / 5, 1 + l % 5, 587, 1 FROM generate_series(9, 75000, 9) AS c, generate_series(0, 29) AS l;
+
 INSERT INTO character_state (character_id, total_sp, unallocated_sp, system_id, station_id, ship_type_id,
     ship_name, wallet_cents)
 SELECT 90000000 + c, 50000000 + c, c % 1000, 30000000 + c % 5000, 60000000 + c % 400, 580 + c % 100,
@@ -155,6 +162,11 @@ SELECT n, 30, jsonb_build_object('manufacturing', jsonb_build_object('time', 600
     'products', jsonb_build_array(jsonb_build_object('type_id', 1 + n % 50000, 'quantity', 1)),
     'skills', '[{"type_id":3380,"level":1}]'::jsonb)), '1'
 FROM generate_series(1, 5200) AS n;
+-- Skills' dogma: 500 skills, each needing the one before at level 3.
+INSERT INTO sde_skills (id, rank, primary_attribute, secondary_attribute, requires, release)
+SELECT 3300 + n, 1 + n % 16, 165, 166, CASE WHEN n = 1 THEN '[]'::jsonb
+    ELSE jsonb_build_array(jsonb_build_object('type_id', 3299 + n, 'level', 3)) END, '1'
+FROM generate_series(1, 500) AS n;
 INSERT INTO sde_schematics (id, name, cycle_time, types, release)
 SELECT n, 'Schematic ' || n, 3600, '[{"type_id":1,"quantity":40,"input":true}]', '1' FROM generate_series(1, 70) AS n;
 INSERT INTO sde_systems (id, name, security, release)

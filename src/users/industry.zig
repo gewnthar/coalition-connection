@@ -47,6 +47,7 @@ const jobs_store = @import("../esi/industry_jobs_store.zig");
 const industry_jobs = @import("../esi/industry_jobs.zig");
 const slots = @import("../industry/slots.zig");
 const by_hand = @import("../industry/by_hand.zig");
+const training = @import("training.zig");
 const pl = @import("planets.zig");
 const mine_type = @import("my_characters.zig");
 
@@ -79,6 +80,8 @@ pub const Who = struct {
     /// Per class of slot: jobs holding one, and of those, done but not delivered.
     held: [classes_count]u16,
     done: [classes_count]u16,
+    /// Levels of its training plan not trained yet (src/users/training.zig).
+    plan_left: u16 = 0,
 
     pub fn nameSlice(who: *const Who) []const u8 {
         assert(who.name_len > 0 and who.name_len <= users.name_size_max);
@@ -156,6 +159,12 @@ fn levelsLateral() []const u8 {
 }
 
 /// Per class, the jobs holding a slot and the done ones, read through the jobs' key.
+/// A character's training plan levels above what it has trained, read through the plan's
+/// key.
+const plan_lateral = " CROSS JOIN LATERAL (SELECT count(*) AS left FROM training_plans p LEFT JOIN character_skills cs " ++
+    "ON cs.character_id = p.character_id AND cs.skill_id = p.skill_id WHERE p.character_id = c.character_id " ++
+    "AND p.level > coalesce(cs.trained_level, 0)) tp";
+
 fn countsLateral() []const u8 {
     var columns: []const u8 = "";
     for (slots.classes, 0..) |class, at| {
@@ -187,7 +196,7 @@ const reads_lateral = std.fmt.comptimePrint(" LEFT JOIN LATERAL (SELECT {s}, {s}
 
 const who_head = 7;
 const who_columns = blk: {
-    var types: [who_head + 6 + by_hand.slot_skills.len + 2 * classes_count]query.Type = undefined;
+    var types: [who_head + 6 + by_hand.slot_skills.len + 2 * classes_count + 1]query.Type = undefined;
     types[0..who_head].* = .{ .int8, .text, .text, .int8, .text, .bool, .bool };
     types[who_head..][0..6].* = .{ .int8, .int8, .bool, .int8, .int8, .bool };
     for (types[who_head + 6 ..][0..by_hand.slot_skills.len]) |*kind| kind.* = .int2;
@@ -204,11 +213,12 @@ pub const WhoList = query.Statement(
         for (0..by_hand.slot_skills.len) |at| columns = columns ++ std.fmt.comptimePrint(", sk.l{d}", .{at});
         for (0..classes_count) |at| columns = columns ++ std.fmt.comptimePrint(", coalesce(ij.h{d}, 0)", .{at});
         for (0..classes_count) |at| columns = columns ++ std.fmt.comptimePrint(", coalesce(ij.d{d}, 0)", .{at});
+        columns = columns ++ ", tp.left";
         const joins = " FROM characters c JOIN users u ON u.id = c.user_id " ++
             std.fmt.comptimePrint("CROSS JOIN LATERAL (SELECT bool_or(f.feature = {[reads]d}) IS TRUE AS reads, " ++
                 "bool_or(f.feature = {[jobs]d}) IS TRUE AS jobs FROM user_features f WHERE f.user_id = u.id " ++
                 "AND f.feature IN ({[reads]d}, {[jobs]d})) uf ", .{ .reads = character_store.feature_id, .jobs = jobs_store.feature_id }) ++
-            "LEFT JOIN esi_tokens tok ON tok.character_id = c.character_id" ++ reads_lateral ++ levelsLateral() ++ countsLateral();
+            "LEFT JOIN esi_tokens tok ON tok.character_id = c.character_id" ++ reads_lateral ++ levelsLateral() ++ countsLateral() ++ plan_lateral;
         break :blk columns ++ joins ++ std.fmt.comptimePrint(" WHERE c.user_id = $1 " ++
             "ORDER BY c.label COLLATE \"C\" NULLS LAST, c.name COLLATE \"C\", c.character_id LIMIT {d}", .{who_max + 1});
     },
@@ -425,6 +435,7 @@ fn decodeCounts(who: *Who, row: *query.Row) Error!void {
     }
     // No more jobs than one read keeps.
     if (total > jobs_store.jobs_max) return error.ValueInvalid;
+    who.plan_left = @intCast(try countOf(try row.field(), training.levels_max));
     assert(row.taken == who_columns.len);
 }
 
@@ -562,7 +573,7 @@ test "industry: a character's row takes levels and counts, and refuses ones past
     var fields = [_]?[]const u8{
         &seven, "Pilot", "Main", null, null, "\x01", "\x00", &one, &two,  "\x00", null,  null, "\x00",
         &four,  null,    null,   null, null, null,   null,   &two, &zero, &zero,  &zero, &one, &zero,
-        &zero,  &zero,
+        &zero,  &zero,   &two,
     };
     comptime assert(fields.len == who_columns.len);
     var row = testRow(&static.out, &fields);
@@ -573,6 +584,7 @@ test "industry: a character's row takes levels and counts, and refuses ones past
     try testing.expectEqual(@as(u8, 4), who.levels[0]);
     try testing.expectEqual(@as(u8, 0), who.levels[1]);
     try testing.expectEqual(@as(u16, 2), who.held[0]);
+    try testing.expectEqual(@as(u16, 2), who.plan_left);
     try testing.expectEqual(@as(u16, 1), who.done[0]);
     try testing.expect(job.skills_ticked and !job.jobs_ticked);
     try testing.expectEqual(@as(?i64, 1), who.skills.read_at);

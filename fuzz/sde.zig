@@ -30,7 +30,7 @@ const Table = tables.Table;
 
 pub const Error = error{ Mismatch, LimitMissed };
 
-const Fault = enum(u8) { no_key, long_name, many_types, negative, many_materials };
+const Fault = enum(u8) { no_key, long_name, many_types, negative, many_materials, bad_dogma };
 
 const line_size_max: u32 = 8192;
 /// Items a drawn activity's list holds at most. Reason: the bounds are unit-tested; short
@@ -136,6 +136,7 @@ fn drawModel(random: std.Random, table: Table, model: *records.Row) void {
             .packaged_volume => model.packaged_volume = @floatFromInt(random.uintLessThan(u32, 100_000)),
             .max_production_limit => model.max_production_limit = 1 + random.uintLessThan(u32, 1_000_000),
             .activities => drawActivities(random, model),
+            .dogma_attributes => drawDogma(random, model),
             .schematic_types => {
                 model.types_len = random.uintLessThan(u32, records.schematic_types_max + 1);
                 for (model.types[0..model.types_len], 0..) |*item, at| {
@@ -145,6 +146,49 @@ fn drawModel(random: std.Random, table: Table, model: *records.Row) void {
         }
     }
     assert(model.id > 0);
+}
+
+/// A skill (a rank, two attributes, up to six needed skills) or, one time in four, a type
+/// with no rank, whose record reads as the placeholder.
+fn drawDogma(random: std.Random, model: *records.Row) void {
+    assert(model.rank == 0);
+    if (random.uintLessThan(u8, 4) == 0) return;
+    model.rank = 1 + random.uintLessThan(u8, tables.rank_max);
+    model.primary_attribute = @intCast(tables.attribute_first + random.uintAtMost(u32, tables.attribute_last - tables.attribute_first));
+    model.secondary_attribute = @intCast(tables.attribute_first + random.uintAtMost(u32, tables.attribute_last - tables.attribute_first));
+    model.requires_len = random.uintAtMost(u8, tables.requires_max);
+    for (model.requires[0..model.requires_len]) |*skill| {
+        skill.* = .{ .type_id = 1 + random.uintLessThan(u32, records.id_max), .level = 1 + random.uintLessThan(u8, 5) };
+    }
+    assert(model.rank <= tables.rank_max);
+}
+
+/// The model's dogma as the export writes it: each value a float, the attributes in a
+/// random order among one the reader skips.
+fn writeDogma(random: std.Random, w: *std.Io.Writer, model: *const records.Row) std.Io.Writer.Error!void {
+    assert(model.requires_len <= tables.requires_max);
+    assert(model.rank > 0 or model.requires_len == 0);
+    var pairs: [3 + 2 * tables.requires_max + 1][2]u32 = undefined;
+    var count: u32 = 0;
+    pairs[count] = .{ 9, 1 };
+    count += 1;
+    if (model.rank > 0) {
+        pairs[count] = .{ tables.attribute_rank, model.rank };
+        pairs[count + 1] = .{ tables.attribute_primary, model.primary_attribute };
+        pairs[count + 2] = .{ tables.attribute_secondary, model.secondary_attribute };
+        count += 3;
+    }
+    for (model.requires[0..model.requires_len], 0..) |skill, at| {
+        pairs[count] = .{ tables.attribute_required_skills[at], skill.type_id };
+        pairs[count + 1] = .{ tables.attribute_required_levels[at], skill.level };
+        count += 2;
+    }
+    random.shuffle([2]u32, pairs[0..count]);
+    try w.writeByte('[');
+    for (pairs[0..count], 0..) |pair, at| {
+        try w.print("{s}{{\"attributeID\":{d},\"value\":{d}.0}}", .{ if (at == 0) "" else ",", pair[0], pair[1] });
+    }
+    try w.writeByte(']');
 }
 
 fn drawActivities(random: std.Random, model: *records.Row) void {
@@ -256,6 +300,10 @@ fn writeRecord(random: std.Random, w: *std.Io.Writer, table: Table, model: *cons
         for (0..records.materials_max + 1) |n| try w.print("{s}{{\"typeID\":{d},\"quantity\":1}}", .{ if (n == 0) "" else ",", n + 1 });
         try w.writeAll("]}}");
     }
+    if (fault == .bad_dogma) {
+        try member(random, w, &first, "dogmaAttributes");
+        try w.writeAll("[{\"attributeID\":275,\"value\":2.0},{\"attributeID\":180}]");
+    }
     if (fault == .many_types) {
         try member(random, w, &first, "types");
         try writeTypes(random, w, model, records.schematic_types_max + 1);
@@ -282,6 +330,7 @@ fn writeFields(random: std.Random, w: *std.Io.Writer, table: Table, model: *cons
             .packaged_volume => model.packaged_volume != null,
             .max_production_limit => model.max_production_limit > 0,
             .activities => true,
+            .dogma_attributes => model.rank > 0 or random.boolean(),
         };
         if (!set) continue;
         try member(random, w, first, pick(random, field.names()));
@@ -298,14 +347,20 @@ fn writeFields(random: std.Random, w: *std.Io.Writer, table: Table, model: *cons
             .packaged_volume => try w.print("{d}", .{model.packaged_volume.?}),
             .max_production_limit => try w.print("{d}", .{model.max_production_limit}),
             .activities => try writeActivities(random, w, model),
+            .dogma_attributes => try writeDogma(random, w, model),
         }
     }
 }
 
-fn same(a: *const records.Row, b: *const records.Row) bool {
+fn same(table: Table, a: *const records.Row, b: *const records.Row) bool {
     assert(a.types_len <= records.schematic_types_max);
     assert(b.types_len <= records.schematic_types_max);
-    if (a.id != b.id or a.group != b.group or a.category != b.category or a.published != b.published) return false;
+    // Only a skill's dogma is kept: any other type reads as the placeholder.
+    const id = if (table == .type_dogma and b.rank == 0) 0 else b.id;
+    if (a.id != id or a.rank != b.rank or a.primary_attribute != b.primary_attribute) return false;
+    if (a.secondary_attribute != b.secondary_attribute or a.requires_len != b.requires_len) return false;
+    for (a.requiresSlice(), b.requiresSlice()) |x, y| if (!std.meta.eql(x, y)) return false;
+    if (a.group != b.group or a.group != b.group or a.category != b.category or a.published != b.published) return false;
     if (a.volume != b.volume or a.capacity != b.capacity or a.cycle_time != b.cycle_time or a.security != b.security) return false;
     if (!std.mem.eql(u8, a.nameSlice(), b.nameSlice()) or a.types_len != b.types_len) return false;
     for (a.types[0..a.types_len], b.types[0..b.types_len]) |x, y| if (!std.meta.eql(x, y)) return false;
@@ -330,6 +385,9 @@ fn sameActivity(a: *const records.BlueprintActivity, b: *const records.Blueprint
 }
 
 fn withinBounds(row: *const records.Row) bool {
+    if (row.rank > tables.rank_max or row.requires_len > tables.requires_max) return false;
+    if (row.rank > 0 and (row.primary_attribute < tables.attribute_first or row.secondary_attribute > tables.attribute_last)) return false;
+    for (row.requiresSlice()) |skill| if (skill.level < 1 or skill.level > 5 or skill.type_id == 0) return false;
     return row.keyed and row.id <= records.id_max and row.name_len <= records.name_size_max and
         row.types_len <= records.schematic_types_max and activitiesWithin(row);
 }
@@ -355,7 +413,7 @@ fn stepRecord(random: std.Random, state: *State, counts: *Counts) Error!void {
     const line = writer.buffered();
     var seen: records.Seen = .empty;
     records.parse(table, line, &state.row, &seen) catch return error.Mismatch;
-    if (!same(&state.row, &state.model)) return error.Mismatch;
+    if (!same(table, &state.row, &state.model)) return error.Mismatch;
     counts.kept += 1;
     try stepFault(random, state, counts, table);
     // A cut or a changed byte: an error, or a row inside every bound.
@@ -374,6 +432,7 @@ fn stepFault(random: std.Random, state: *State, counts: *Counts, table: Table) E
         .types => if (random.boolean()) .negative else .no_key,
         .planet_schematics => if (random.boolean()) .many_types else .long_name,
         .blueprints => if (random.boolean()) .many_materials else .no_key,
+        .type_dogma => if (random.boolean()) .bad_dogma else .no_key,
         else => if (random.boolean()) .no_key else .long_name,
     };
     const expected: records.Error = switch (fault) {
@@ -382,6 +441,7 @@ fn stepFault(random: std.Random, state: *State, counts: *Counts, table: Table) E
         .many_types => error.TypesTooMany,
         .negative => error.FieldInvalid,
         .many_materials => error.MaterialsTooMany,
+        .bad_dogma => error.FieldInvalid,
     };
     var writer: std.Io.Writer = .fixed(&state.broken);
     writeRecord(random, &writer, table, &state.model, fault) catch return error.Mismatch;

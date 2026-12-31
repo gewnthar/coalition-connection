@@ -74,7 +74,7 @@ pub fn write(writer: *Writer, book: *const Book, ask: *const Ask, job: *const mi
     try writeSummary(writer, ask, job, planner, cut);
     try writeShopping(writer, book, ask, job, planner, &sums);
     try writeMultibuy(writer, book, planner);
-    try writeChainWho(writer, book, job, planner);
+    try writeChainWho(writer, book, job, planner, ask.product);
     for (hauls[0..planner.steps], 1..) |*haul, step| try writeStep(writer, book, ask, planner, @intCast(step), haul);
     try writeHiddenSwitches(writer, ask, planner);
     try writer.raw(chain_end);
@@ -254,7 +254,7 @@ fn writeMultibuy(writer: *Writer, book: *const Book, planner: *const Planner) Er
 }
 
 /// Who can make each part the chain makes.
-fn writeChainWho(writer: *Writer, book: *const Book, job: *const mine.Job, planner: *const Planner) Error!void {
+fn writeChainWho(writer: *Writer, book: *const Book, job: *const mine.Job, planner: *const Planner, product: u32) Error!void {
     assert(planner.order_count == planner.count);
     assert(planner.count <= planner_type.parts_max);
     var made: [planner_type.parts_max]u32 = undefined;
@@ -265,7 +265,7 @@ fn writeChainWho(writer: *Writer, book: *const Book, job: *const mine.Job, plann
         made[count] = part.type_id;
         count += 1;
     }
-    try who_page.writeChainWho(writer, book, job, made[0..count]);
+    try who_page.writeChainWho(writer, book, job, made[0..count], product);
 }
 
 fn writeShoppingRow(writer: *Writer, book: *const Book, ask: *const Ask, job: *const mine.Job, part: *const Part) Error!void {
@@ -554,7 +554,9 @@ test "build chain page: the whole page holds the chain inside its form" {
     const text = page.render(&fixture.buffer, &fixture.ask, &view);
     const form_open = std.mem.find(u8, text, "action=\"/build/587\"").?;
     const chain = std.mem.find(u8, text, "<h3>The whole chain</h3>").?;
-    const form_closed = std.mem.findLast(u8, text, "</form>").?;
+    // The search's form, then the page's, then the training plan's two, empty: none inside another.
+    try testing.expect(!html.layout.formsNest(text));
+    const form_closed = form_open + std.mem.find(u8, text[form_open..], "</form>").?;
     try testing.expect(form_open < chain and chain < form_closed);
     try testing.expect(std.mem.find(u8, text[form_open..chain], "</form>") == null);
     try testing.expect(has(text, "value=\"buy\""));

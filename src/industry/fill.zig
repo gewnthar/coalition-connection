@@ -79,7 +79,9 @@ fn cents(comptime column: []const u8) []const u8 {
 
 pub const Items = query.Statement(
     "WITH " ++ recipes_cte ++ ", ids AS (SELECT product AS id FROM r UNION SELECT source FROM r WHERE activity <> 2 UNION " ++
-        "SELECT (m->>'type_id')::int8 FROM r, jsonb_array_elements(r.materials) AS m) " ++
+        "SELECT (m->>'type_id')::int8 FROM r, jsonb_array_elements(r.materials) AS m UNION " ++
+        // Datacores: only inventing takes them, and the Build page names and prices them.
+        "SELECT (m->>'type_id')::int8 FROM sde_blueprints b, jsonb_array_elements(b.activities->'invention'->'materials') AS m) " ++
         "SELECT t.id::int8, t.name, t.group_id::int8, g.name, " ++
         "CASE WHEN t.packaged_volume < 1e12 THEN round(t.packaged_volume * 1000000)::int8 END, " ++
         cents("pr.average_price") ++ ", " ++ cents("pr.adjusted_price") ++ " " ++
@@ -279,6 +281,8 @@ fn optionalAmount(field: ?[]const u8) Error!?u64 {
 
 test "industry fill: a recipe's blueprint is an item too, so the page can name it" {
     try std.testing.expect(std.mem.find(u8, Items.text, "SELECT product AS id FROM r UNION SELECT source FROM r WHERE activity <> 2 UNION") != null);
+    // Datacores are named and priced too: only inventing takes them.
+    try std.testing.expect(std.mem.find(u8, Items.text, "b.activities->'invention'->'materials'") != null);
     // A schematic's number is no type's: planet recipes (activity 2) are left out.
     try std.testing.expect(std.mem.find(u8, recipes_cte, "2::int2") != null);
 }

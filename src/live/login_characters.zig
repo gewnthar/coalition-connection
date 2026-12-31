@@ -60,6 +60,14 @@
 //!   label when the character is the user's (400 when it isn't, changing nothing), and an
 //!   empty one clears it; the browser goes to the characters page (303). Nothing is
 //!   renamed.
+//!
+//!   `/training/add` and `/training/remove` are the same once more, posted from a thing's
+//!   Build page, the industry overview or a character's plan (roadmap core 88): 400 unless
+//!   the body names a character, and for an add a goal's kind, its thing and its skills
+//!   (users/training.zig), for a remove a skill and a level. After the session's lookup
+//!   the job changes the plan when the character is the user's and, for an add, the plan
+//!   has room (400 otherwise, changing nothing); the browser goes to the character's My
+//!   characters page (303), which shows the plan.
 
 const std = @import("std");
 const fits = @import("../fits.zig");
@@ -73,6 +81,7 @@ const form = @import("form.zig");
 const users = @import("../users/root.zig");
 const html = @import("../html/root.zig");
 const features = @import("../users/features.zig");
+const training = @import("../users/training.zig");
 const scopes = @import("../sso/scopes.zig");
 const choices_max = constants.login_choices_max;
 const list_timeout_ns = constants.postgres_query_timeout_ns;
@@ -135,14 +144,57 @@ pub fn startChoice(self: anytype, index: u32, request: *const http_request.Reque
         const encoded = (form.value(body, "label") catch null) orelse return self.settle(wait, .refused);
         wait.label = users.label.fromForm(encoded) catch return self.settle(wait, .refused);
     }
+    if (wait.route == .plan_add or wait.route == .plan_remove) {
+        planForm(wait, body) catch return self.settle(wait, .refused);
+    }
     self.startUserLookup(index, request, now);
     assert(wait.step == .looking_up or wait.step == .answered);
 }
 
-/// Whether `route` is one of the characters page's forms, which `startChoice` takes.
+/// Whether `route` is one of the characters page's forms, or a training plan's, which
+/// `startChoice` takes.
 fn isChoice(route: login.Route) bool {
     return route == .choose_main or route == .remove_character or route == .label_character or
-        route == .choose_features or route == .remove_access;
+        route == .choose_features or route == .remove_access or route == .plan_add or route == .plan_remove;
+}
+
+/// A training plan form's fields, read into the wait: for an add,
+/// `type=<thing, 0 for slots>` and `goal=<kind 1 to 6>_<skill>-<level>.…` (the button's
+/// value, src/live/training_page.zig); for a remove, `skill` and `level`. Then the page the
+/// browser goes to after. The character is read already.
+pub fn planForm(wait: *login.Wait, body: []const u8) training.Error!void {
+    assert(wait.route == .plan_add or wait.route == .plan_remove);
+    assert(wait.chosen > 0);
+    if (wait.chosen > training.id_max) return error.ValueInvalid;
+    if (wait.route == .plan_add) {
+        var decoded: [constants.http_request_size_max]u8 = undefined;
+        const goal = form.decode(try planField(body, "goal"), &decoded) catch return error.ValueInvalid;
+        if (goal.len < 3 or goal[1] != '_') return error.ValueInvalid;
+        const kind = try training.digitsOf(goal[0..1], training.kind_max);
+        if (kind == 0) return error.ValueInvalid;
+        wait.plan_ask = .{ .kind = @fromBackingInt(@intCast(kind)) };
+        wait.plan_ask.type_id = try training.digitsOf(try planField(body, "type"), training.id_max);
+        if ((wait.plan_ask.kind == .slots) != (wait.plan_ask.type_id == 0)) return error.ValueInvalid;
+        try training.parseSeeds(goal[2..], &wait.plan_ask);
+    } else {
+        const skill = try training.digitsOf(try planField(body, "skill"), training.id_max);
+        const level = try training.digitsOf(try planField(body, "level"), 5);
+        if (skill == 0 or level == 0) return error.ValueInvalid;
+        wait.plan_seed = .{ .skill = skill, .level = @intCast(level) };
+    }
+    var writer: std.Io.Writer = .fixed(&wait.plan_location);
+    // "/my-characters/" and at most ten digits fill the buffer exactly.
+    comptime assert(std.fmt.count("/my-characters/{d}", .{std.math.maxInt(u32)}) <= @sizeOf(@TypeOf(wait.plan_location)));
+    writer.print("/my-characters/{d}", .{wait.chosen}) catch unreachable;
+    wait.plan_location_len = @intCast(writer.end);
+    assert(wait.plan_location_len > "/my-characters/".len);
+}
+
+/// One field of a training plan form, raw: missing or named twice is refused.
+fn planField(body: []const u8, comptime name: []const u8) training.Error![]const u8 {
+    assert(body.len <= constants.http_request_size_max);
+    assert(name.len > 0);
+    return (form.value(body, name) catch return error.ValueInvalid) orelse error.ValueInvalid;
 }
 
 /// The features form's body as a set: every field is "feature=<number>" naming a feature
@@ -182,11 +234,13 @@ pub fn startChoosing(self: anytype, index: u32, now: u64) void {
         if (choice.tag == null) break at;
     } else return self.finish(index, .unavailable);
     const choice = &self.choices[slot];
-    choice.job = switch (wait.route) {
+    // A plan's goal is set up in place: it is too large to copy.
+    if (wait.route == .plan_add) choice.job.initPlanAdd(wait.user, @intCast(wait.chosen), &wait.plan_ask) else choice.job = switch (wait.route) {
         .choose_main => .init(.make_main, wait.user, wait.chosen),
         .remove_character => .init(.remove, wait.user, wait.chosen),
         .label_character => .initLabel(wait.user, wait.chosen, &wait.label),
         .remove_access => .init(.remove_access, wait.user, wait.chosen),
+        .plan_remove => .initPlanRemove(wait.user, @intCast(wait.chosen), wait.plan_seed),
         .choose_features => .initFeatures(wait.user, wait.features),
         else => unreachable, // onUserLookup starts a choice only for these.
     };
@@ -224,6 +278,8 @@ pub fn onChosen(self: anytype, slot: usize, now: u64) void {
     assert((job.action == .set_features) == (wait.route == .choose_features));
     assert((job.action == .remove) == (wait.route == .remove_character));
     assert((job.action == .set_label) == (wait.route == .label_character));
+    // A training plan's form goes to the plan, on its character's page.
+    if (job.action == .plan_add or job.action == .plan_remove) return self.finish(index, .see_plan);
     // A removal or a label leaves the main, and so the session's name, as it was.
     if (job.action != .make_main) return self.finish(index, .see_characters);
     const name = job.nameSlice();

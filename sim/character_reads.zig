@@ -113,6 +113,7 @@ const all_scopes: u16 = scopes.known & ~@as(u16, @intCast(parts.Part.contracts.s
     parts.Part.corp_projects.scope() | parts.Part.industry_jobs.scope() | parts.Part.dens.scope()));
 /// Last time in game's index among the parts.
 const online_part: u32 = @backingInt(parts.Part.online);
+const attributes_part: u32 = @backingInt(parts.Part.attributes);
 /// Inventory's index among the parts: the last.
 const inventory_part: u32 = @backingInt(parts.Part.inventory);
 /// Planets' index among the parts: before inventory.
@@ -729,6 +730,7 @@ fn bodyOf(part: u32, version: u32, out: []u8) []const u8 {
         1 => std.fmt.bufPrint(out, "[{{\"queue_position\":0,\"skill_id\":3300,\"finished_level\":{d},\"start_date\":\"2026-12-24T03:57:00Z\",\"finish_date\":\"2027-01-0{d}T00:00:00Z\"}},{{\"queue_position\":1,\"skill_id\":3301,\"finished_level\":1}}]", .{ version % 6, 1 + version % 9 }),
         2 => std.fmt.bufPrint(out, "{{\"solar_system_id\":{d}}}", .{30000000 + version}),
         3 => std.fmt.bufPrint(out, "{{\"ship_type_id\":{d},\"ship_name\":\"S{d}\"}}", .{ 600 + version, version }),
+        attributes_part => std.fmt.bufPrint(out, "{{\"charisma\":{d},\"intelligence\":27,\"memory\":21,\"perception\":20,\"willpower\":19,\"bonus_remaps\":1}}", .{1 + version % 40}),
         online_part => std.fmt.bufPrint(out, "{{\"online\":{s},\"last_logout\":\"2026-12-2{d}T12:30:00Z\"}}", .{ if (version % 2 == 0) "true" else "false", version % 10 }),
         else => std.fmt.bufPrint(out, "{d}.{d:0>2}", .{ version, version % 100 }),
     } catch unreachable;
@@ -942,7 +944,7 @@ fn apply(w: *World, job: reads.Job) u32 {
             return 1;
         },
         .refused => |r| return applyRefused(w, r.character_id, r.user_id, @backingInt(r.part)),
-        inline .skills, .queue, .location, .ship, .wallet, .online => |stored, tag| {
+        inline .skills, .queue, .location, .ship, .wallet, .attributes, .online => |stored, tag| {
             const meta = stored.meta;
             const index = meta.character_id - id_base;
             const p: u32 = @backingInt(@field(parts.Part, if (tag == .queue) "skillqueue" else @tagName(tag)));

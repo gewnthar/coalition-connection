@@ -1122,7 +1122,7 @@ const read_tables = [_][]const u8{
     "alerts",               "projects",                "project_lists",            "project_watch_lists",
     "project_alert_states", "character_industry_jobs", "industry_alert_jobs",      "industry_alert_marks",
     "industry_alert_words", "character_dens",          "character_den_operations", "character_den_reads",
-    "den_alert_dens",       "den_alert_operations",    "den_alert_marks",
+    "den_alert_dens",       "den_alert_operations",    "den_alert_marks",          "character_attributes",
 };
 
 fn stepUnticks(check: *Check) !void {

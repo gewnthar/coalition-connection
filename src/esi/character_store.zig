@@ -607,7 +607,8 @@ test "character store: each store locks its guard and vouches in the same statem
     try testing.expect(contains(StoreQueue.text, "position <> ALL (string_to_array($4, ',')::int2[])"));
     try testing.expect(contains(Plan.text, "LEFT JOIN esi_reads r4 ON r4.route = 5 AND r4.subject = c.character_id"));
     try testing.expect(contains(Plan.text, "coalesce(bit_or(1::int8 << f.feature), 0) FROM user_features f WHERE f.user_id = c.user_id)"));
-    try testing.expect(contains(Plan.text, "LEFT JOIN esi_reads r5 ON r5.route = 8 AND r5.subject = c.character_id"));
+    try testing.expect(contains(Plan.text, "LEFT JOIN esi_reads r5 ON r5.route = 26 AND r5.subject = c.character_id"));
+    try testing.expect(contains(Plan.text, "LEFT JOIN esi_reads r6 ON r6.route = 8 AND r6.subject = c.character_id"));
     try testing.expect(contains(Unchanged.text, "refused_at IS NULL"));
 }
 

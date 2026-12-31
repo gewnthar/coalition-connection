@@ -64,6 +64,7 @@ pub const dens = @import("dens.zig");
 pub const dens_store = @import("dens_store.zig");
 pub const dens_walk = @import("dens_walk.zig");
 pub const industry_jobs_store = @import("industry_jobs_store.zig");
+pub const attributes_store = @import("attributes_store.zig");
 pub const contracts_store = @import("contracts_store.zig");
 pub const contracts_walk = @import("contracts_walk.zig");
 pub const planets_store = @import("planets_store.zig");
@@ -112,6 +113,7 @@ test {
     _ = dens_store;
     _ = dens_walk;
     _ = industry_jobs_store;
+    _ = attributes_store;
     _ = contracts_store;
     _ = contracts_walk;
     _ = planets_store;

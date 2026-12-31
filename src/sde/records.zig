@@ -113,6 +113,20 @@ pub const Row = struct {
     /// The first activity in the record the app doesn't know, kept to be logged.
     unknown_activity: [tables.member_name_size_max]u8 = undefined,
     unknown_activity_len: u32 = 0,
+    /// A skill's training rank, 1 to `tables.rank_max`; 0 for a type that isn't a skill.
+    rank: u8 = 0,
+    /// A skill's primary and secondary attribute, `tables.attribute_first` to `_last`.
+    primary_attribute: u16 = 0,
+    secondary_attribute: u16 = 0,
+    /// The skills a skill needs, each with its level, in the game's order.
+    requires: [tables.requires_max]Skill = undefined,
+    requires_len: u8 = 0,
+
+    pub fn requiresSlice(row: *const Row) []const Skill {
+        assert(row.requires_len <= tables.requires_max);
+        assert(row.rank <= tables.rank_max);
+        return row.requires[0..row.requires_len];
+    }
 
     pub fn nameSlice(row: *const Row) []const u8 {
         assert(row.name_len <= name_size_max);
@@ -153,6 +167,9 @@ pub fn parse(table: Table, line: []const u8, row: *Row, seen: *Seen) Error!void 
     if (!row.keyed) return error.KeyInvalid;
     // A type with no packaged size is hauled at its own size, when it has one.
     if (table == .types and row.packaged_volume == null and seen_volume) row.packaged_volume = row.volume;
+    // Only skills' dogma is kept: a type without a rank reads as the placeholder, which
+    // whoever keeps rows drops.
+    if (table == .type_dogma and row.rank == 0) row.id = 0;
     assert(row.id <= id_max);
     assert(row.name_len <= name_size_max);
 }
@@ -169,8 +186,9 @@ fn member(table: Table, reader: *json.Reader, text: []const u8, row: *Row, seen:
     }
     for (table.fields()) |field| {
         if (!tables.among(field.names(), text)) continue;
-        // A blueprint's activities twice would merge two records' worth into one row.
-        if (field == .activities and seen.contains(.activities)) return error.FieldInvalid;
+        // A blueprint's activities or a type's dogma twice would merge two records' worth
+        // into one row.
+        if ((field == .activities or field == .dogma_attributes) and seen.contains(field)) return error.FieldInvalid;
         try readField(field, reader, row);
         seen.insert(field);
         return;
@@ -199,7 +217,109 @@ fn readField(field: Field, reader: *json.Reader, row: *Row) Error!void {
         .packaged_volume => row.packaged_volume = try readMeasure(reader),
         .max_production_limit => row.max_production_limit = readIdOrZero(reader) catch return error.FieldInvalid,
         .activities => try readActivities(reader, row),
+        .dogma_attributes => try readDogma(reader, row),
     }
+}
+
+/// The values a skill is read by, as `readDogma` collects them, by attribute.
+const Dogma = struct {
+    rank: ?f64 = null,
+    primary: ?f64 = null,
+    secondary: ?f64 = null,
+    skills: [tables.requires_max]?f64 = @splat(null),
+    levels: [tables.requires_max]?f64 = @splat(null),
+
+    fn note(dogma: *Dogma, attribute: u32, value: f64) void {
+        assert(std.math.isFinite(value));
+        assert(attribute <= id_max);
+        if (attribute == tables.attribute_rank) dogma.rank = value;
+        if (attribute == tables.attribute_primary) dogma.primary = value;
+        if (attribute == tables.attribute_secondary) dogma.secondary = value;
+        for (tables.attribute_required_skills, tables.attribute_required_levels, 0..) |skill, level, at| {
+            if (attribute == skill) dogma.skills[at] = value;
+            if (attribute == level) dogma.levels[at] = value;
+        }
+    }
+};
+
+/// A type's `dogmaAttributes`: an array of objects, each an attribute's ID and value. A
+/// type with a rank and both attributes in range is a skill, and keeps the needed skills
+/// whose ID and level are in range; any other type keeps nothing. Only a list that isn't
+/// one, or an attribute without its ID or value, is refused.
+fn readDogma(reader: *json.Reader, row: *Row) Error!void {
+    assert(reader.at > 0);
+    assert(row.rank == 0 and row.requires_len == 0);
+    reader.arrayBegin() catch return error.FieldInvalid;
+    var dogma: Dogma = .{};
+    var first = true;
+    const items_max = reader.text.len / 2 + 1;
+    var items: u32 = 0;
+    while (items < items_max) : (items += 1) {
+        if (!(reader.element(first) catch return error.Syntax)) break;
+        first = false;
+        try readDogmaAttribute(reader, &dogma);
+    } else return error.Syntax;
+    // A type is kept as a skill only with a rank and both attributes in range: CCP's export
+    // gives a few other types a rank too, which aren't skills and are left out.
+    const rank = wholeOrNull(dogma.rank orelse return, 1, tables.rank_max) orelse return;
+    const primary = wholeOrNull(dogma.primary orelse return, tables.attribute_first, tables.attribute_last) orelse return;
+    const secondary = wholeOrNull(dogma.secondary orelse return, tables.attribute_first, tables.attribute_last) orelse return;
+    row.rank = @intCast(rank);
+    row.primary_attribute = @intCast(primary);
+    row.secondary_attribute = @intCast(secondary);
+    for (dogma.skills, dogma.levels) |skill, level| {
+        // A slot the game leaves empty has neither, or a zero: it names no skill.
+        const id = wholeOrNull(skill orelse continue, 1, id_max) orelse continue;
+        const needed = wholeOrNull(level orelse continue, 1, 5) orelse continue;
+        row.requires[row.requires_len] = .{ .type_id = id, .level = @intCast(needed) };
+        row.requires_len += 1;
+    }
+    assert(row.rank >= 1 and row.requires_len <= tables.requires_max);
+}
+
+/// `value` as a whole number from `low` to `high`, or null for anything else.
+fn wholeOrNull(value: f64, low: u32, high: u32) ?u32 {
+    assert(low <= high);
+    assert(high <= id_max);
+    return wholeIn(value, low, high) catch null;
+}
+
+/// One `{"attributeID": n, "value": x}`; other members are skipped.
+fn readDogmaAttribute(reader: *json.Reader, dogma: *Dogma) Error!void {
+    assert(reader.at > 0);
+    if (!reader.atObject()) return error.FieldInvalid;
+    reader.objectBegin() catch return error.Syntax;
+    var name: [tables.member_name_size_max]u8 = undefined;
+    var attribute: ?u32 = null;
+    var value: ?f64 = null;
+    var first = true;
+    const members_max = reader.text.len / 4 + 1;
+    var members: u32 = 0;
+    while (members < members_max) : (members += 1) {
+        const len = (reader.member(first, &name) catch return error.Syntax) orelse break;
+        first = false;
+        const text = name[0..@min(len, name.len)];
+        if (len <= name.len and tables.among(tables.dogma_attribute_id, text)) {
+            attribute = readId(reader) catch return error.FieldInvalid;
+        } else if (len <= name.len and tables.among(tables.dogma_value, text)) {
+            value = reader.float() catch return error.FieldInvalid;
+        } else {
+            reader.skip() catch return error.Syntax;
+        }
+    } else return error.Syntax;
+    const id = attribute orelse return error.FieldInvalid;
+    const number = value orelse return error.FieldInvalid;
+    if (!std.math.isFinite(number)) return error.FieldInvalid;
+    dogma.note(id, number);
+}
+
+/// `value` as a whole number from `low` to `high`; anything else is refused.
+fn wholeIn(value: f64, low: u32, high: u32) Error!u32 {
+    assert(low <= high);
+    assert(high <= id_max);
+    if (!(value >= @as(f64, @floatFromInt(low)) and value <= @as(f64, @floatFromInt(high)))) return error.FieldInvalid;
+    if (@floor(value) != value) return error.FieldInvalid;
+    return @intFromFloat(value);
 }
 
 /// A blueprint's activities: an object keyed by activity. One the app doesn't know is
@@ -560,6 +680,7 @@ test "records: CCP's own records give every field the app reads" {
         \\{"typeID":3645,"isInput":true,"quantity":40},{"typeID":9838,"isInput":false,"quantity":5}]}
         },
         .{ .table = .blueprints, .id = 691, .name = "", .line = blueprint_691 },
+        .{ .table = .type_dogma, .id = 24625, .name = "", .line = dogma_24625 },
     };
     comptime assert(cases.len == tables.count);
     var row: Row = .{};
@@ -582,6 +703,7 @@ test "records: CCP's own records give every field the app reads" {
                 try testing.expectEqual(SchematicType{ .type_id = 9838, .quantity = 5, .input = false }, row.types[2]);
             },
             .blueprints => try testing.expectEqual(@as(u32, 30), row.max_production_limit),
+            .type_dogma => try testing.expectEqual(@as(u8, 8), row.rank),
         }
     }
 }
@@ -768,4 +890,93 @@ test "records: a schematic at the types bound is kept and one past it refused" {
     writer.end = at;
     try writer.writeAll(",{\"_key\":99,\"quantity\":1}]}");
     try expectRefused(.planet_schematics, writer.buffered(), error.TypesTooMany);
+}
+
+/// A skill's record in the form of CCP's typeDogma: the values are the test's own, among an
+/// attribute the reader skips (280) and the effects it never reads.
+pub const dogma_24625 =
+    \\{"_key":24625,"dogmaAttributes":[{"attributeID":180,"value":165.0},{"attributeID":181,"value":166.0},{"attributeID":182,"value":3387.0},{"attributeID":183,"value":3380.0},{"attributeID":275,"value":8.0},{"attributeID":277,"value":4.0},{"attributeID":278,"value":5.0},{"attributeID":280,"value":0.0}],"dogmaEffects":[{"effectID":132,"isDefault":false}]}
+;
+
+test "records: a skill's dogma keeps its rank, attributes and needed skills" {
+    var row: Row = .{};
+    var seen: Seen = .empty;
+    try parse(.type_dogma, dogma_24625, &row, &seen);
+    try testing.expectEqual(@as(u32, 24625), row.id);
+    try testing.expectEqual(@as(u8, 8), row.rank);
+    try testing.expectEqual(@as(u16, 165), row.primary_attribute);
+    try testing.expectEqual(@as(u16, 166), row.secondary_attribute);
+    const needs = row.requiresSlice();
+    try testing.expectEqual(@as(usize, 2), needs.len);
+    try testing.expectEqual(Skill{ .type_id = 3387, .level = 4 }, needs[0]);
+    try testing.expectEqual(Skill{ .type_id = 3380, .level = 5 }, needs[1]);
+    try testing.expect(seen.contains(.dogma_attributes));
+}
+
+test "records: a type without a rank keeps no dogma and reads as the placeholder" {
+    var row: Row = .{};
+    var seen: Seen = .empty;
+    try parse(.type_dogma, "{\"_key\":587,\"dogmaAttributes\":[{\"attributeID\":182,\"value\":3327.0},{\"attributeID\":277,\"value\":1.0}]}", &row, &seen);
+    try testing.expectEqual(@as(u32, 0), row.id);
+    try testing.expectEqual(@as(u8, 0), row.requires_len);
+    try parse(.type_dogma, "{\"_key\":588}", &row, &seen);
+    try testing.expectEqual(@as(u32, 0), row.id);
+}
+
+test "records: a type whose dogma isn't a skill's is left out, and a needed skill out of range skipped" {
+    const dropped = [_][]const u8{
+        // Rank 17, past the game's highest.
+        "{\"_key\":1,\"dogmaAttributes\":[{\"attributeID\":275,\"value\":17.0},{\"attributeID\":180,\"value\":165.0},{\"attributeID\":181,\"value\":166.0}]}",
+        // A rank that isn't whole.
+        "{\"_key\":1,\"dogmaAttributes\":[{\"attributeID\":275,\"value\":1.5},{\"attributeID\":180,\"value\":165.0},{\"attributeID\":181,\"value\":166.0}]}",
+        // No secondary attribute.
+        "{\"_key\":1,\"dogmaAttributes\":[{\"attributeID\":275,\"value\":1.0},{\"attributeID\":180,\"value\":165.0}]}",
+        // An attribute that isn't one of the five.
+        "{\"_key\":1,\"dogmaAttributes\":[{\"attributeID\":275,\"value\":1.0},{\"attributeID\":180,\"value\":169.0},{\"attributeID\":181,\"value\":166.0}]}",
+    };
+    for (dropped) |line| {
+        var row: Row = .{};
+        var seen: Seen = .empty;
+        try parse(.type_dogma, line, &row, &seen);
+        try testing.expectEqual(@as(u32, 0), row.id);
+    }
+    // A needed skill without its level, at level 6, or of ID 0 is skipped; the rest stay.
+    var row: Row = .{};
+    var seen: Seen = .empty;
+    try parse(.type_dogma, "{\"_key\":1,\"dogmaAttributes\":[{\"attributeID\":275,\"value\":1.0},{\"attributeID\":180,\"value\":165.0},{\"attributeID\":181,\"value\":166.0}," ++
+        "{\"attributeID\":182,\"value\":3380.0},{\"attributeID\":183,\"value\":3381.0},{\"attributeID\":278,\"value\":6.0}," ++
+        "{\"attributeID\":184,\"value\":0.0},{\"attributeID\":279,\"value\":0.0},{\"attributeID\":1285,\"value\":3387.0},{\"attributeID\":1286,\"value\":4.0}]}", &row, &seen);
+    try testing.expectEqual(@as(u32, 1), row.id);
+    try testing.expectEqual(@as(u8, 1), row.requires_len);
+    try testing.expectEqual(Skill{ .type_id = 3387, .level = 4 }, row.requires[0]);
+}
+
+test "records: each badly formed dogma gives FieldInvalid" {
+    const bad = [_][]const u8{
+        // An attribute without its value.
+        "{\"_key\":1,\"dogmaAttributes\":[{\"attributeID\":275}]}",
+        "{\"_key\":1,\"dogmaAttributes\":{}}",
+        // The list twice.
+        "{\"_key\":1,\"dogmaAttributes\":[],\"dogmaAttributes\":[]}",
+    };
+    for (bad) |line| {
+        var row: Row = .{};
+        var seen: Seen = .empty;
+        try testing.expectError(error.FieldInvalid, parse(.type_dogma, line, &row, &seen));
+    }
+}
+
+test "records: a skill at the rank bounds and with all six needed skills is kept" {
+    var row: Row = .{};
+    var seen: Seen = .empty;
+    try parse(.type_dogma, "{\"_key\":9,\"dogmaAttributes\":[{\"attributeID\":275,\"value\":16.0},{\"attributeID\":180,\"value\":164.0},{\"attributeID\":181,\"value\":168.0}," ++
+        "{\"attributeID\":182,\"value\":1.0},{\"attributeID\":277,\"value\":1.0},{\"attributeID\":183,\"value\":2.0},{\"attributeID\":278,\"value\":2.0}," ++
+        "{\"attributeID\":184,\"value\":3.0},{\"attributeID\":279,\"value\":3.0},{\"attributeID\":1285,\"value\":4.0},{\"attributeID\":1286,\"value\":4.0}," ++
+        "{\"attributeID\":1289,\"value\":5.0},{\"attributeID\":1287,\"value\":5.0},{\"attributeID\":1290,\"value\":2147483647.0},{\"attributeID\":1288,\"value\":5.0}]}", &row, &seen);
+    try testing.expectEqual(@as(u8, 16), row.rank);
+    try testing.expectEqual(@as(u8, 6), row.requires_len);
+    try testing.expectEqual(Skill{ .type_id = 2147483647, .level = 5 }, row.requires[5]);
+    try parse(.type_dogma, "{\"_key\":9,\"dogmaAttributes\":[{\"attributeID\":275,\"value\":1.0},{\"attributeID\":180,\"value\":164.0},{\"attributeID\":181,\"value\":168.0}]}", &row, &seen);
+    try testing.expectEqual(@as(u8, 1), row.rank);
+    try testing.expectEqual(@as(u8, 0), row.requires_len);
 }

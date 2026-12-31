@@ -80,6 +80,9 @@ pub const dens = @import("dens.zig");
 pub const colony_state = @import("colony_state.zig");
 /// What the industry overview shows: the job that reads a person's slots, jobs and colonies.
 pub const industry = @import("industry.zig");
+/// Training plans: migration 36's table, the statements that add, remove and read a plan,
+/// and the order and times worked out from it.
+pub const training = @import("training.zig");
 pub const notifications = @import("notifications.zig");
 /// The pilot's leave of absence: its stored form and the job that reads or saves it.
 pub const leave = @import("leave.zig");
@@ -599,6 +602,7 @@ test {
     _ = dens;
     _ = colony_state;
     _ = industry;
+    _ = training;
     _ = notifications;
     _ = choose;
     _ = label;

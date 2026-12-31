@@ -33,6 +33,7 @@ const assert = std.debug.assert;
 const users = @import("root.zig");
 const label = @import("label.zig");
 const account = @import("account.zig");
+const training = @import("training.zig");
 const scopes = @import("../sso/scopes.zig");
 const wire = @import("../pg/wire.zig");
 const query = @import("../pg/query.zig");
@@ -255,7 +256,7 @@ comptime {
     assert(List.column_types.len == head_columns + part_columns * parts.mine.len + industry_columns);
 }
 
-pub const Phase = enum(u8) { listing, detailing };
+pub const Phase = enum(u8) { listing, detailing, planning };
 
 pub const Job = struct {
     user: users.UserId,
@@ -269,6 +270,11 @@ pub const Job = struct {
     skills_len: u32 = 0,
     queue: [queue_max]Queued = undefined,
     queue_len: u32 = 0,
+    /// The detail page's training plan (training.zig), as read: unordered.
+    plan: [training.levels_max]training.Item = undefined,
+    plan_len: u32 = 0,
+    /// The character's attributes, when the plan has a level and they were read.
+    attributes: ?parts.Attributes = null,
     ticked: bool = false,
     timezone: account.Timezone = .{},
     done: bool = false,
@@ -318,7 +324,11 @@ pub const Job = struct {
             .pending => return .pending,
             .row => |row| {
                 var fields = row;
-                const taken = if (job.phase == .listing) job.takeRow(&fields) else job.takeDetail(&fields);
+                const taken = switch (job.phase) {
+                    .listing => job.takeRow(&fields),
+                    .detailing => job.takeDetail(&fields),
+                    .planning => job.takePlan(&fields),
+                };
                 taken catch |err| return job.fail(err);
                 return .pending;
             },
@@ -333,6 +343,12 @@ pub const Job = struct {
                 if (job.phase == .listing and job.character != 0 and job.count == 1) {
                     job.phase = .detailing;
                     job.query = query.startExtended(writer, Detail, &job.parameters()) catch |err| return job.fail(err);
+                    return .pending;
+                }
+                // Then its training plan.
+                if (job.phase == .detailing) {
+                    job.phase = .planning;
+                    job.query = query.startExtended(writer, training.Plan, &job.parameters()) catch |err| return job.fail(err);
                     return .pending;
                 }
                 job.done = true;
@@ -390,6 +406,26 @@ pub const Job = struct {
             },
             else => return error.KindInvalid,
         }
+    }
+
+    pub fn takePlan(job: *Job, row: *query.Row) Error!void {
+        assert(job.phase == .planning);
+        assert(job.plan_len <= training.levels_max);
+        if (job.plan_len == training.levels_max) return error.RowsTooMany;
+        var attributes: ?parts.Attributes = null;
+        try training.decodeItem(&job.plan[job.plan_len], &attributes, row);
+        // The statement reads the attributes once for every row.
+        if (job.plan_len > 0 and !std.meta.eql(attributes, job.attributes)) return error.ValueInvalid;
+        job.attributes = attributes;
+        job.plan_len += 1;
+        assert(job.plan_len <= training.levels_max);
+    }
+
+    /// The plan as read, unordered.
+    pub fn planSlice(job: *const Job) []const training.Item {
+        assert(job.done and job.failure == null);
+        assert(job.plan_len <= training.levels_max);
+        return job.plan[0..job.plan_len];
     }
 
     fn fail(job: *Job, err: Error) error{ExchangeFailed} {

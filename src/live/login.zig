@@ -197,6 +197,12 @@ pub const remove_path = "/characters/remove";
 pub const label_path = "/characters/label";
 pub const features_path = "/characters/features";
 pub const access_path = "/characters/access";
+/// Where a thing's page and the industry overview post a goal to add to a training plan,
+/// and the plan's buttons a level to take out of it.
+pub const plan_add_path = "/training/add";
+pub const plan_remove_path = "/training/remove";
+/// "/my-characters/" and a character's ID at its longest.
+const plan_location_size_max: u32 = "/my-characters/".len + 10;
 /// The page with the user's timezone and availability.
 pub const account_path = "/account";
 /// Where the account page's form posts.
@@ -272,6 +278,10 @@ pub const Route = enum(u8) {
     label_character,
     choose_features,
     remove_access,
+    /// POST: a goal's skills go into a character's training plan.
+    plan_add,
+    /// POST: a level, and what needs it, leaves a character's training plan.
+    plan_remove,
     account,
     save_account,
     save_leave,
@@ -392,6 +402,8 @@ pub const Answer = enum(u8) {
     see_home,
     /// 303 to the characters page: the main is chosen, the character removed or labelled.
     see_characters,
+    /// 303 to the character's My characters page: its training plan changed.
+    see_plan,
     /// 200: the account page, from the settings the wait holds.
     account_page,
     /// 303 to the account page: the settings are saved.
@@ -470,6 +482,13 @@ pub const Wait = struct {
     chosen: u64 = 0,
     /// A label: the label it sets, checked; empty clears it.
     label: users.label.Label = .{},
+    /// A training plan's add: the goal it adds, checked. Its remove: the level it takes out.
+    plan_ask: users.training.Ask = .{},
+    plan_seed: users.training.Seed = .{ .skill = 0, .level = 0 },
+    /// A training plan's form: where it goes next, "/my-characters/<id>".
+    plan_location: [plan_location_size_max]u8 = undefined,
+    plan_location_len: u8 = 0,
+
     /// The account page: the settings read back; a save: the settings it saves.
     account: account_type.Settings = .{},
     /// The account page: Unix seconds when its settings were read, for this week's table.
@@ -658,6 +677,8 @@ pub const Counts = struct {
     labels: u64 = 0,
     /// Posts of the features form and of Remove access.
     features: u64 = 0,
+    /// Posts to a training plan: adds and removes.
+    plans: u64 = 0,
     accounts: u64 = 0,
     saves: u64 = 0,
     leaves: u64 = 0,
@@ -1093,6 +1114,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (std.mem.eql(u8, path, label_path)) return .label_character;
             if (std.mem.eql(u8, path, features_path)) return .choose_features;
             if (std.mem.eql(u8, path, access_path)) return .remove_access;
+            if (std.mem.eql(u8, path, plan_add_path)) return .plan_add;
+            if (std.mem.eql(u8, path, plan_remove_path)) return .plan_remove;
             if (std.mem.eql(u8, path, account_path)) return .account;
             if (std.mem.eql(u8, path, save_account_path)) return .save_account;
             if (std.mem.eql(u8, path, save_leave_path)) return .save_leave;
@@ -1138,6 +1161,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .remove_character => self.counts.removals += 1,
                 .label_character => self.counts.labels += 1,
                 .choose_features, .remove_access => self.counts.features += 1,
+                .plan_add, .plan_remove => self.counts.plans += 1,
                 .account => self.counts.accounts += 1,
                 .save_account => self.counts.saves += 1,
                 .save_leave => self.counts.leaves += 1,
@@ -1178,7 +1202,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .home => login_callback.startHome(self, index, request, now),
                 .logout => login_callback.startLogout(self, index, request, now),
                 .characters => login_characters.startCharacters(self, index, request, now),
-                .choose_main, .remove_character, .label_character, .choose_features, .remove_access => login_characters.startChoice(self, index, request, body, now),
+                .choose_main, .remove_character, .label_character, .choose_features, .remove_access, .plan_add, .plan_remove => login_characters.startChoice(self, index, request, body, now),
                 .account => self.startUserLookup(index, request, now),
                 .save_account => login_account.startSaveAccount(self, index, request, body, now),
                 .save_leave => login_account.startSaveLeave(self, index, request, body, now),
@@ -1291,7 +1315,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             switch (answer) {
                 .refused, .not_allowed, .forbidden, .missing => self.counts.refused += 1,
                 .unavailable => self.counts.unavailable += 1,
-                .redirect_eve, .page, .redirect_out, .characters_page, .see_home, .see_characters => {},
+                .redirect_eve, .page, .redirect_out, .characters_page, .see_home, .see_characters, .see_plan => {},
                 .account_page, .see_account, .admin_page, .see_login, .see_admin, .admin_notice => {},
                 .groups_page, .see_groups, .groups_notice => {},
                 .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page, .mine_page, .inventory_page, .colonies_page, .dens_page, .industry_page, .build_page, .planets_page => {},
@@ -1508,6 +1532,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.route == .characters or wait.route == .choose_main or
                 wait.route == .remove_character or wait.route == .label_character or
                 wait.route == .choose_features or wait.route == .remove_access or
+                wait.route == .plan_add or wait.route == .plan_remove or
                 wait.route == .account or wait.route == .save_account or wait.route == .save_leave or
                 wait.route == .admin or wait.route == .admin_form or wait.route == .groups or wait.route == .group_change or
                 wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact or
@@ -1694,6 +1719,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 },
                 .see_groups => self.seePath(&count, groups_path),
                 .see_characters => self.seePath(&count, characters_path),
+                .see_plan => self.seePath(&count, planLocation(wait)),
                 .see_home => self.seeOther(wait, &count, home_path),
                 .see_notifications => self.seePath(&count, login_notifications.path),
                 .see_notifications_refused => self.seeOther(wait, &count, login_notifications.refused_path),
@@ -1921,6 +1947,13 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
 
 /// The answer for a request with no session behind it: the admin space sends the browser
 /// to log in, the other pages home.
+/// Where a training plan's form sends the browser: its character's page.
+fn planLocation(wait: *const Wait) []const u8 {
+    assert(wait.plan_location_len > 0 and wait.plan_location_len <= plan_location_size_max);
+    assert(wait.route == .plan_add or wait.route == .plan_remove);
+    return wait.plan_location[0..wait.plan_location_len];
+}
+
 fn noSession(route: Route) Answer {
     assert(route != .login and route != .callback and route != .logout);
     // The home page shows itself without a session; it never asks.
@@ -1945,7 +1978,7 @@ fn methodAllowed(route: Route, method: http_request.Method) bool {
         .login, .callback => method == .get,
         .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters, .inventory, .colonies, .dens, .industry, .build, .planets, .notifications => method == .get or method == .head,
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => method == .post,
-        .choose_features, .remove_access => method == .post,
+        .choose_features, .remove_access, .plan_add, .plan_remove => method == .post,
         .set_contact, .remove_contact, .confirm_contact, .set_choices, .notifications_seen, .notifications_kinds, .notifications_hook => method == .post,
         .unsubscribe => method == .get or method == .head or method == .post,
     };
@@ -1980,7 +2013,7 @@ fn allowedMethods(route: Route) []const u8 {
         .login, .callback => "GET",
         .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters, .inventory, .colonies, .dens, .industry, .build, .planets, .notifications => "GET, HEAD",
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => "POST",
-        .choose_features, .remove_access => "POST",
+        .choose_features, .remove_access, .plan_add, .plan_remove => "POST",
         .set_contact, .remove_contact, .confirm_contact, .set_choices, .notifications_seen, .notifications_kinds, .notifications_hook => "POST",
         // The page opens on GET; mail apps post to the same link (RFC 8058).
         .unsubscribe => "GET, HEAD, POST",
@@ -1988,7 +2021,7 @@ fn allowedMethods(route: Route) []const u8 {
     // The form routes take only POST; every other route takes GET and never POST.
     const posted = route == .logout or route == .choose_main or route == .remove_character or
         route == .label_character or route == .save_account or route == .save_leave or route == .admin_form or
-        route == .choose_features or route == .remove_access or
+        route == .choose_features or route == .remove_access or route == .plan_add or route == .plan_remove or
         route == .group_change or route == .set_contact or route == .remove_contact or route == .confirm_contact or
         route == .set_choices or route == .notifications_seen or route == .notifications_kinds or route == .notifications_hook;
     assert(route == .unsubscribe or listsMethod(methods, .get) != posted);
