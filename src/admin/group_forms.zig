@@ -25,6 +25,7 @@
 //! Limits: the group texts' (src/access/groups.zig) and the lists' pages (group_reads.zig).
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const users = @import("../users/root.zig");
@@ -284,10 +285,11 @@ pub const Location = union(enum) {
     requests,
 
     /// Bytes of the longest: "/admin/group?id=" and an int8's digits.
-    pub const size_max: u32 = "/admin/group?id=".len + 19;
+    pub const size_max: u32 = "/admin/group?id=".len + fits.decimalMax(u64);
 
     /// The path, written into `buffer`.
     pub fn write(location: Location, buffer: *[size_max]u8) []const u8 {
+        comptime assert(fits.longest("/admin/group?id={d}", struct { u64 }) <= size_max);
         const written = switch (location) {
             .groups => std.fmt.bufPrint(buffer, "/admin/groups", .{}),
             .group => |id| std.fmt.bufPrint(buffer, "/admin/group?id={d}", .{id}),

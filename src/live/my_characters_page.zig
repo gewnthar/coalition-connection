@@ -233,6 +233,9 @@ pub fn isk(out: *[64]u8, cents: i128) []const u8 {
     var whole: [40]u8 = undefined;
     const text = grouped(&whole, magnitude / 100);
     const sign: []const u8 = if (cents < 0) "-" else "";
+    // A sign, the grouped whole at its longest and the cents.
+    comptime assert(1 + whole.len + fits.longest(".{d:0>2} ISK", struct { u8 }) <= out.len);
+    assert(text.len <= whole.len);
     const written = std.fmt.bufPrint(out, "{s}{s}.{d:0>2} ISK", .{ sign, text, @as(u8, @intCast(magnitude % 100)) }) catch unreachable;
     assert(written.len >= "0.00 ISK".len);
     return written;
@@ -248,6 +251,7 @@ pub fn timeText(out: *[32]u8, zone: ?*const tz.Zone, time: i64) []const u8 {
 /// How long ago, roughly: "just now", "4 min ago", "3 h ago", "2 days ago".
 pub fn ageText(out: *[32]u8, seconds: i64) []const u8 {
     assert(seconds >= 0);
+    comptime assert(fits.longest("{d} days ago", struct { i64 }) <= out.len);
     const written = if (seconds < 60)
         std.fmt.bufPrint(out, "just now", .{})
     else if (seconds < 3600)

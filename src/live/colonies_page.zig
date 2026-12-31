@@ -155,6 +155,7 @@ pub fn whenText(out: *[48]u8, at: i64, now: i64) []const u8 {
         fits.print(&buffer, "{d} h {d} min", .{ @as(u5, @intCast(hours)), @as(u6, @intCast(minutes)) })
     else
         fits.print(&buffer, "{d} min", .{minutes});
+    comptime assert("in ".len + buffer.len <= out.len and buffer.len + " ago".len <= out.len);
     const result = if (ahead)
         std.fmt.bufPrint(out, "in {s}", .{length}) catch unreachable
     else

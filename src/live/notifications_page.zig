@@ -224,9 +224,11 @@ fn writeAlert(writer: *html.Writer, alert: *const Alert, seen_id: i64, zone: ?*c
     assert(kinds.eventFits(alert.kind, @backingInt(alert.event)));
     // The words go in as text, escaped: a planet's carry a system's name.
     var words: [kinds.words_size_max]u8 = undefined;
+    // Words from storage of at most `about_words_size_max` bytes, and a time of at most 32.
+    comptime assert(kinds.wordsSize(kinds.about_words_size_max) <= words.len and time.len <= 32);
     var said: std.Io.Writer = .fixed(&words);
     const about = if (alert.about) |at| mine_page.timeText(&time, zone, at) else null;
-    kinds.writeWords(&said, alert.kind, alert.event, about, alert.planetSlice());
+    kinds.writeWords(&said, alert.kind, alert.event, about, alert.planetSlice()) catch unreachable;
     try writer.text(said.buffered());
     if (alert.id > seen_id) try writer.raw(new_mark) else try writer.raw(row_end);
 }

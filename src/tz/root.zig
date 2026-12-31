@@ -28,6 +28,9 @@ pub fn load(name: []const u8, zone: *Zone) LoadError!void {
 
 /// Writes `time` (UTC seconds) as "YYYY-MM-DD HH:MM" in `zone`, or in UTC when there is
 /// none or the zone can't place it; a time outside the calendar's range is clamped.
+/// Bytes of a `minuteText`: "YYYY-MM-DD HH:MM".
+pub const minute_text_size: u32 = 16;
+
 pub fn minuteText(out: *[32]u8, zone: ?*const Zone, time: i64) []const u8 {
     const clamped = std.math.clamp(time, civil.time_min + civil.seconds_per_day, civil.time_max - civil.seconds_per_day);
     const offset: i64 = if (zone) |z| (if (convert.localType(z, clamped)) |local| local.utoff else |_| 0) else 0;
@@ -36,10 +39,11 @@ pub fn minuteText(out: *[32]u8, zone: ?*const Zone, time: i64) []const u8 {
     const date = civil.civilFromDays(days);
     const second = local - days * civil.seconds_per_day;
     assert(second >= 0 and second < civil.seconds_per_day);
-    const written = std.fmt.bufPrint(out, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
-        @as(u32, @intCast(date.year)), date.month, date.day, @as(u32, @intCast(@divFloor(second, 3600))), @as(u32, @intCast(@divFloor(@mod(second, 3600), 60))),
-    }) catch unreachable;
-    assert(written.len == 16);
+    civil.writeDate(out[0..10], date);
+    out[10] = ' ';
+    civil.writeClock(out[11..16], @intCast(@divFloor(second, 60)));
+    const written = out[0..16];
+    assert(written[4] == '-' and written[13] == ':');
     return written;
 }
 

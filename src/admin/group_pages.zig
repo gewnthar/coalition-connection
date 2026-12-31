@@ -139,6 +139,7 @@ fn groupRow(writer: *html.Writer, row: *const reads.GroupRow) html.render.Error!
     // Leaders past the names read, or with no main to name them by, are counted.
     if (row.leaders > named) {
         const more = row.leaders - named;
+        comptime assert(fits.longest("{d} with no main", struct { @TypeOf(more) }) <= text.len);
         const counted = if (named == 0)
             std.fmt.bufPrint(&text, "{d} with no main", .{more})
         else

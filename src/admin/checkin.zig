@@ -516,8 +516,11 @@ comptime {
 pub fn writeText(out: *[text_size_max]u8, origin: []const u8, candidate: *const Candidate, now: i64) []const u8 {
     assert(std.mem.startsWith(u8, origin, "https://"));
     assert(origin.len <= constants.sso_callback_url_size_max);
+    // Each part at its longest: the origin three times, the main, and the days as an i64.
+    comptime assert(text_head.len + 3 * constants.sso_callback_url_size_max + text_about.len + users.name_size_max +
+        @max(fits.longest(text_days, struct { i64 }), text_never.len) + text_login.len + login_path.len + text_leave.len +
+        account_path.len + text_tail.len <= text_size_max);
     var writer: std.Io.Writer = .fixed(out);
-    // Each part is sized above, so none can run past `out`.
     writer.print(text_head ++ "{s}" ++ text_about ++ "{s}", .{ origin, candidate.nameSlice() }) catch unreachable;
     if (candidate.seen) |time| {
         const days = @divFloor(@max(now - time, 0), seconds_per_day);

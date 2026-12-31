@@ -28,6 +28,22 @@ pub fn print(buffer: anytype, comptime format: []const u8, args: anytype) []u8 {
     return written;
 }
 
+/// Writes `value` as exactly as many decimal digits as `out`, a pointer to an array, holds,
+/// with leading zeros. Nothing can fail: `value` must have no more digits than that.
+pub fn digits(out: anytype, value: u64) void {
+    const length = comptime arrayLength(@TypeOf(out));
+    comptime assert(length > 0 and length <= 19);
+    assert(value < std.math.pow(u64, 10, length));
+    var left = value;
+    var index: u32 = length;
+    while (index > 0) {
+        index -= 1;
+        out[index] = '0' + @as(u8, @intCast(left % 10));
+        left /= 10;
+    }
+    assert(left == 0);
+}
+
 /// The most bytes `{d}` writes for a value of the integer type `T`.
 pub fn decimalMax(comptime T: type) u32 {
     return comptime blk: {
@@ -153,9 +169,9 @@ test "longest counts literals, widths, arrays and escaped braces" {
 }
 
 test "the longest value of each type fits exactly" {
-    var digits: [20]u8 = undefined;
-    try std.testing.expectEqualStrings("-9223372036854775808", print(&digits, "{d}", .{@as(i64, std.math.minInt(i64))}));
-    try std.testing.expectEqualStrings("18446744073709551615", print(&digits, "{d}", .{@as(u64, std.math.maxInt(u64))}));
+    var number: [20]u8 = undefined;
+    try std.testing.expectEqualStrings("-9223372036854775808", print(&number, "{d}", .{@as(i64, std.math.minInt(i64))}));
+    try std.testing.expectEqualStrings("18446744073709551615", print(&number, "{d}", .{@as(u64, std.math.maxInt(u64))}));
     var time: [5]u8 = undefined;
     try std.testing.expectEqualStrings("07:01", print(&time, "{d:0>2}:{d:0>2}", .{ @as(u6, 7), @as(u1, 1) }));
     var floats: [float64_scientific_max]u8 = undefined;
@@ -164,6 +180,17 @@ test "the longest value of each type fits exactly" {
     var small: [float32_scientific_max]u8 = undefined;
     const singles = [_]f32{ -std.math.floatMin(f32), -std.math.floatTrueMin(f32), -std.math.floatMax(f32), -0.1, -1.0 / 3.0 };
     for (singles) |single| try std.testing.expect(print(&small, "{e}", .{single}).len <= float32_scientific_max);
+}
+
+test "digits pads with zeros and fills the array" {
+    var four: [4]u8 = undefined;
+    digits(&four, 7);
+    try std.testing.expectEqualStrings("0007", &four);
+    digits(&four, 9999);
+    try std.testing.expectEqualStrings("9999", &four);
+    var nineteen: [19]u8 = undefined;
+    digits(&nineteen, 9_999_999_999_999_999_999);
+    try std.testing.expectEqualStrings("9999999999999999999", &nineteen);
 }
 
 test "print returns the buffer's start" {

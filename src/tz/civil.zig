@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const fits = @import("../fits.zig");
 
 pub const seconds_per_day: i64 = 86_400;
 pub const year_min: i32 = 1800;
@@ -91,6 +92,26 @@ pub fn weekday(days: i64) u8 {
 
 const testing = std.testing;
 
+
+/// "YYYY-MM-DD" for `date`, whose year has at most four digits.
+pub fn writeDate(out: *[10]u8, date: Date) void {
+    assert(date.year >= 0 and date.year <= 9999);
+    assert(date.month >= 1 and date.month <= 12 and date.day >= 1 and date.day <= 31);
+    out.* = "0000-00-00".*;
+    fits.digits(out[0..4], @intCast(date.year));
+    fits.digits(out[5..7], date.month);
+    fits.digits(out[8..10], date.day);
+}
+
+/// "HH:MM" for `minute` of the day.
+pub fn writeClock(out: *[5]u8, minute: u32) void {
+    assert(minute < 24 * 60);
+    out.* = "00:00".*;
+    fits.digits(out[0..2], minute / 60);
+    fits.digits(out[3..5], minute % 60);
+    assert(out[2] == ':');
+}
+
 test "civil: known dates" {
     try testing.expectEqual(@as(i64, 0), daysFromCivil(.{ .year = 1970, .month = 1, .day = 1 }));
     try testing.expectEqual(@as(i64, 11_017), daysFromCivil(.{ .year = 2000, .month = 3, .day = 1 }));
@@ -132,4 +153,17 @@ test "civil: every day from 1798 to 2201 round-trips and counts up by one" {
         }
         previous = date;
     }
+}
+
+test "writeDate and writeClock pad every part" {
+    var date: [10]u8 = undefined;
+    writeDate(&date, .{ .year = 1800, .month = 1, .day = 2 });
+    try std.testing.expectEqualStrings("1800-01-02", &date);
+    writeDate(&date, .{ .year = 9999, .month = 12, .day = 31 });
+    try std.testing.expectEqualStrings("9999-12-31", &date);
+    var clock: [5]u8 = undefined;
+    writeClock(&clock, 0);
+    try std.testing.expectEqualStrings("00:00", &clock);
+    writeClock(&clock, 24 * 60 - 1);
+    try std.testing.expectEqualStrings("23:59", &clock);
 }

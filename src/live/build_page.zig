@@ -344,8 +344,8 @@ fn writeChoices(writer: *Writer, recipe: *const book_type.Recipe, ask: *const As
 /// Basis points as a percent with two decimals, as the address takes it back.
 pub fn percentText(buffer: *[16]u8, bp: u32) []const u8 {
     assert(bp <= by_hand.whole_bp);
-    assert(buffer.len >= 8);
-    return std.fmt.bufPrint(buffer, "{d}.{d:0>2}", .{ bp / 100, bp % 100 }) catch unreachable;
+    comptime assert(by_hand.whole_bp / 100 <= std.math.maxInt(u7));
+    return fits.print(buffer, "{d}.{d:0>2}", .{ @as(u7, @intCast(bp / 100)), @as(u7, @intCast(bp % 100)) });
 }
 
 fn writeWhere(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask: *const Ask, job: *const mine.Job, plan: *const Plan) Error!void {

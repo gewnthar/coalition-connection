@@ -42,6 +42,7 @@
 //! alert_mail_stale_s, alert_mail_unmark_max.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const query = @import("../pg/query.zig");
@@ -335,7 +336,7 @@ const text_tail = "\n";
 pub const page_path = "/notifications";
 
 /// The longest line: a time, the longest name, and the longest words with their time.
-const line_size_max: u32 = 16 + text_between.len + users.name_size_max + text_colon.len + kinds.words_size_max + 1;
+const line_size_max: u32 = tz.minute_text_size + text_between.len + users.name_size_max + text_colon.len + kinds.words_size_max + 1;
 /// The longest text before its unsubscribe link.
 pub const text_size_max: u32 = text_head.len + constants.sso_callback_url_size_max + text_order.len + text_zone.len +
     account.timezone_size_max + 1 + text_lines.len + listed_max * line_size_max + text_more.len + 10 + text_link.len +
@@ -353,14 +354,19 @@ comptime {
 pub fn writeText(out: *[text_size_max]u8, origin: []const u8, person: *const Person, zone: ?*const tz.Zone, listed: []const Listed) []const u8 {
     assert(std.mem.startsWith(u8, origin, "https://") and origin.len <= constants.sso_callback_url_size_max);
     assert(listed.len > 0 and listed.len <= listed_max and listed.len <= person.marked);
+    // Each part at its longest: the origin twice, the zone's name, every line and the count
+    // of the rest as a u32.
+    comptime assert(text_head.len + 2 * constants.sso_callback_url_size_max + text_order.len + text_zone.len +
+        account.timezone_size_max + 1 + text_lines.len + listed_max * line_size_max + fits.longest(text_more, struct { u32 }) +
+        text_link.len + page_path.len + text_tail.len <= text_size_max);
+    assert(person.timezone.slice().len <= account.timezone_size_max);
     var writer: std.Io.Writer = .fixed(out);
-    // Each part is sized above, so none can run past `out`.
     writer.print(text_head ++ "{s}" ++ text_order, .{origin}) catch unreachable;
     if (zone != null) {
         writer.print(text_zone ++ "{s}.", .{person.timezone.slice()}) catch unreachable;
     } else writer.writeAll(text_utc) catch unreachable;
     writer.writeAll(text_lines) catch unreachable;
-    for (listed) |*alert| writeLine(&writer, alert, zone);
+    for (listed) |*alert| writeLine(&writer, alert, zone) catch unreachable;
     if (person.marked > listed.len) writer.print(text_more, .{person.marked - listed.len}) catch unreachable;
     writer.print(text_link ++ "{s}" ++ page_path ++ text_tail, .{origin}) catch unreachable;
     const written = writer.buffered();
@@ -369,16 +375,16 @@ pub fn writeText(out: *[text_size_max]u8, origin: []const u8, person: *const Per
 }
 
 /// One alert's line: when it was made, the character, and what happened.
-fn writeLine(writer: *std.Io.Writer, alert: *const Listed, zone: ?*const tz.Zone) void {
+fn writeLine(writer: *std.Io.Writer, alert: *const Listed, zone: ?*const tz.Zone) std.Io.Writer.Error!void {
     // Every kind `decodeListed` lets through has its words here.
     comptime assert(kinds.all.len == 7);
     assert(kinds.eventFits(alert.kind, @backingInt(alert.event)));
     const start = writer.end;
     var time: [32]u8 = undefined;
-    writer.print("{s}" ++ text_between ++ "{s}" ++ text_colon, .{ tz.minuteText(&time, zone, alert.made), alert.nameSlice() }) catch unreachable;
+    try writer.print("{s}" ++ text_between ++ "{s}" ++ text_colon, .{ tz.minuteText(&time, zone, alert.made), alert.nameSlice() });
     const about = if (alert.about) |at| tz.minuteText(&time, zone, at) else null;
-    kinds.writeWords(writer, alert.kind, alert.event, about, alert.planetSlice());
-    writer.writeAll("\n") catch unreachable;
+    try kinds.writeWords(writer, alert.kind, alert.event, about, alert.planetSlice());
+    try writer.writeAll("\n");
     assert(writer.end - start <= line_size_max);
 }
 

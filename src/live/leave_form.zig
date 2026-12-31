@@ -317,13 +317,14 @@ fn dayShown(day: i64) bool {
 /// "Mon 2026-12-21" for local day `day`.
 fn formatDay(out: *[day_size]u8, day: i64) []const u8 {
     assert(dayShown(day));
-    const names = [7][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    const names = [7]*const [3:0]u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
     const date = tz.civil.civilFromDays(day);
-    const written = std.mem.print(out, "{s} {d:0>4}-{d:0>2}-{d:0>2}", .{
-        names[tz.civil.weekday(day)], @as(u32, @intCast(date.year)), date.month, date.day,
-    }) catch unreachable;
-    assert(written.len == day_size);
-    return written;
+    comptime assert(day_size == 3 + 1 + 10);
+    @memcpy(out[0..3], names[tz.civil.weekday(day)]);
+    out[3] = ' ';
+    tz.civil.writeDate(out[4..14], date);
+    assert(out[7] == '-' and out[10] == '-');
+    return out;
 }
 
 const testing = std.testing;

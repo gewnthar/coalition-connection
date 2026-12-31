@@ -8,7 +8,8 @@
 //! and fails when there are more than `one_assertion_max`.
 //!
 //! In app code, every `catch unreachable` needs a proof before it in the same function: a
-//! `comptime assert(...)` that the longest possible output fits. Where the input comes from
+//! `comptime assert(...)` that the longest possible output fits, a comparison such as
+//! `comptime assert(longest <= buffer.len)`. Where the input comes from
 //! storage or the network there is no such proof: return a named error instead. A
 //! `catch unreachable` outside any function runs at compile time and is its own proof.
 //!
@@ -499,7 +500,7 @@ pub const Checker = struct {
         var token = function.body_first;
         while (token < function.body_last) : (token += 1) {
             if (checker.innermostFunction(function.file, token) != index) continue;
-            if (tree.tokenTag(token) == .keyword_comptime and isAssertion(tree, token + 1)) proven = true;
+            if (tree.tokenTag(token) == .keyword_comptime and isBound(tree, token + 1)) proven = true;
             if (tree.tokenTag(token) != .keyword_catch or tree.tokenTag(token + 1) != .keyword_unreachable) continue;
             if (!proven) return checker.lineOf(function.file, token);
         }
@@ -796,6 +797,32 @@ fn countAssertions(tree: *const Ast, first: Ast.TokenIndex, last: Ast.TokenIndex
     }
     assert(count <= last - first);
     return count;
+}
+
+/// Whether `token` starts an assertion of a bound: its argument compares with `<`, `<=`,
+/// `>` or `>=`.
+fn isBound(tree: *const Ast, token: Ast.TokenIndex) bool {
+    assert(token > 0 and token < tree.tokens.len);
+    if (!isAssertion(tree, token)) return false;
+    var open = token;
+    // isAssertion found the paren within `std.debug.assert(`.
+    while (tree.tokenTag(open) != .l_paren) : (open += 1) assert(open < token + 5);
+    var depth: u32 = 0;
+    var compared = false;
+    var at = open;
+    while (at < tree.tokens.len) : (at += 1) {
+        switch (tree.tokenTag(at)) {
+            .l_paren => depth += 1,
+            .r_paren => {
+                depth -= 1;
+                if (depth == 0) break;
+            },
+            .angle_bracket_left, .angle_bracket_left_equal, .angle_bracket_right, .angle_bracket_right_equal => compared = true,
+            else => {},
+        }
+    }
+    assert(at > open);
+    return compared;
 }
 
 /// Whether `token` starts a call of an assertion: `assert(`, `assertFits(` or

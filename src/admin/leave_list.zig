@@ -311,7 +311,7 @@ fn renderRow(writer: *html.Writer, row: *const Row) html.render.Error!void {
     try writer.raw(row_end);
 }
 
-const weekday_names = [7][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+const weekday_names = [7]*const [3:0]u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
 
 /// "Sun 2026-12-20 23:00" for UTC second `time`, which a leave keeps within four-digit years.
 pub fn formatMoment(out: *[moment_size]u8, time: i64) []const u8 {
@@ -319,12 +319,14 @@ pub fn formatMoment(out: *[moment_size]u8, time: i64) []const u8 {
     const days = @divFloor(time, seconds_per_day);
     const date = tz.civil.civilFromDays(days);
     const minute: u16 = @intCast(@divFloor(time - days * seconds_per_day, 60));
-    const written = std.fmt.bufPrint(out, "{s} {d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
-        weekday_names[tz.civil.weekday(days)], @as(u32, @intCast(date.year)), date.month, date.day,
-        minute / 60,                           minute % 60,
-    }) catch unreachable;
-    assert(written.len == moment_size);
-    return written;
+    comptime assert(moment_size == 3 + 1 + 10 + 1 + 5);
+    @memcpy(out[0..3], weekday_names[tz.civil.weekday(days)]);
+    out[3] = ' ';
+    tz.civil.writeDate(out[4..14], date);
+    out[14] = ' ';
+    tz.civil.writeClock(out[15..20], minute);
+    assert(out[7] == '-' and out[17] == ':');
+    return out;
 }
 
 // ---- Tests -------------------------------------------------------------------------------

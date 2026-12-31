@@ -476,6 +476,7 @@ pub fn writeBlueprint(writer: *html.Writer, row: *const Row) html.render.Error!v
     const runs = row.runs orelse return;
     assert(runs >= -1);
     var text: [96]u8 = undefined;
+    comptime assert(fits.longest("Copy, {d} runs left, ME {d}, TE {d}", struct { @TypeOf(runs), @TypeOf(row.material_efficiency), @TypeOf(row.time_efficiency) }) <= text.len);
     const kind = if (runs == -1)
         std.fmt.bufPrint(&text, "Original, ME {d}, TE {d}", .{ row.material_efficiency, row.time_efficiency })
     else

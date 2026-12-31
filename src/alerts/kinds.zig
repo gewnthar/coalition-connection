@@ -251,41 +251,41 @@ pub const extractor_stopped = "An extractor has stopped";
 pub const extractor_on = " on ";
 /// Writes what an alert of `kind` says: by `stopped` its event, its time `about` if it has
 /// one, and for a planet's alert the planet's words, as they are (escape them first where
-/// that is needed). Every line fits `words_size_max`.
-pub fn writeWords(writer: *std.Io.Writer, kind: u6, event: Event, about: ?[]const u8, planet: []const u8) void {
+/// that is needed). Every line fits `wordsSize` of the words' length: the caller proves the room.
+pub fn writeWords(writer: *std.Io.Writer, kind: u6, event: Event, about: ?[]const u8, planet: []const u8) std.Io.Writer.Error!void {
     assert(eventFits(kind, @backingInt(event)));
     assert((planet.len > 0) == hasWords(kind));
     const start = writer.end;
     const stopped = event == .stopped;
     if (kind == mercenary_dens) {
-        writer.writeAll(denPrefix(event)) catch unreachable;
+        try writer.writeAll(denPrefix(event));
         if (event == .den_reinforced or event == .den_operation) {
-            writer.print("{s}" ++ contract_at_end, .{about orelse queue_ending_unknown}) catch unreachable;
+            try writer.print("{s}" ++ contract_at_end, .{about orelse queue_ending_unknown});
         }
-        writer.writeAll(planet) catch unreachable;
+        try writer.writeAll(planet);
     } else if (kind == industry_jobs_done) {
         // The words from storage say it all: how many, which, and how many more.
-        writer.writeAll(planet) catch unreachable;
+        try writer.writeAll(planet);
     } else if (kind == projects_corp) {
-        writer.writeAll(projectPrefix(event)) catch unreachable;
-        if (event == .project_ending) writer.print("{s}" ++ contract_at_end, .{about orelse queue_ending_unknown}) catch unreachable;
-        writer.writeAll(planet) catch unreachable;
+        try writer.writeAll(projectPrefix(event));
+        if (event == .project_ending) try writer.print("{s}" ++ contract_at_end, .{about orelse queue_ending_unknown});
+        try writer.writeAll(planet);
     } else if (isContracts(kind)) {
-        writer.writeAll(contractPrefix(event)) catch unreachable;
+        try writer.writeAll(contractPrefix(event));
         if (event == .expiring or event == .courier_due) {
-            writer.print("{s}" ++ contract_at_end, .{about orelse queue_ending_unknown}) catch unreachable;
+            try writer.print("{s}" ++ contract_at_end, .{about orelse queue_ending_unknown});
         }
-        writer.writeAll(planet) catch unreachable;
+        try writer.writeAll(planet);
     } else if (kind == skill_queues) {
         if (stopped) {
-            writer.writeAll(queue_stopped) catch unreachable;
-            if (about) |at| writer.print(queue_stopped_at ++ "{s}" ++ queue_stopped_at_end, .{at}) catch unreachable;
-        } else writer.print(queue_ending ++ "{s}", .{about orelse queue_ending_unknown}) catch unreachable;
+            try writer.writeAll(queue_stopped);
+            if (about) |at| try writer.print(queue_stopped_at ++ "{s}" ++ queue_stopped_at_end, .{at});
+        } else try writer.print(queue_ending ++ "{s}", .{about orelse queue_ending_unknown});
     } else if (stopped) {
-        writer.print(extractor_stopped ++ extractor_on ++ "{s}", .{planet}) catch unreachable;
-        if (about) |at| writer.print(queue_stopped_at ++ "{s}" ++ queue_stopped_at_end, .{at}) catch unreachable;
+        try writer.print(extractor_stopped ++ extractor_on ++ "{s}", .{planet});
+        if (about) |at| try writer.print(queue_stopped_at ++ "{s}" ++ queue_stopped_at_end, .{at});
     } else {
-        writer.print(extractor_ending ++ "{s}" ++ extractor_on ++ "{s}", .{ about orelse queue_ending_unknown, planet }) catch unreachable;
+        try writer.print(extractor_ending ++ "{s}" ++ extractor_on ++ "{s}", .{ about orelse queue_ending_unknown, planet });
     }
     assert(writer.end - start <= wordsSize(@max(about_words_size_max, @as(u32, @intCast(planet.len)))));
 }
@@ -591,7 +591,7 @@ test "kinds: a project alert says its event, an ending one its time, and only ev
     const words = [_][]const u8{ "Mine, 50,000 to do, 12,500,000 ISK", "Mine, 26,000 of 50,000", "Mine", "closed at 31,000 of 50,000: Mine", "Mine, 31,000 of 50,000" };
     for (cases, words) |case, said| {
         var writer: std.Io.Writer = .fixed(&buffer);
-        writeWords(&writer, projects_corp, case.event, case.about, said);
+        try writeWords(&writer, projects_corp, case.event, case.about, said);
         try testing.expectEqualStrings(case.expected, writer.buffered());
     }
     try testing.expect(eventFits(projects_corp, 10) and eventFits(projects_corp, 14));
@@ -602,7 +602,7 @@ test "kinds: a project alert says its event, an ending one its time, and only ev
 test "kinds: an industry jobs alert says its words from storage, and only event 15 fits" {
     var buffer: [words_size_max]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    writeWords(&writer, industry_jobs_done, .jobs_done, "2026-12-30 10:00", "3 industry jobs are done: Rifter, 10 runs, and 2 more");
+    try writeWords(&writer, industry_jobs_done, .jobs_done, "2026-12-30 10:00", "3 industry jobs are done: Rifter, 10 runs, and 2 more");
     try testing.expectEqualStrings("3 industry jobs are done: Rifter, 10 runs, and 2 more", writer.buffered());
     try testing.expect(eventFits(industry_jobs_done, 15) and !eventFits(industry_jobs_done, 14) and !eventFits(industry_jobs_done, 1));
     try testing.expect(!eventFits(projects_corp, 15) and hasWords(industry_jobs_done) and !isContracts(industry_jobs_done));
@@ -617,13 +617,13 @@ test "kinds: an industry jobs alert says its words from storage, and only event 
 test "kinds: a den alert says its event, a reinforcement's or operation's time, and only events 16 to 19 fit" {
     var buffer: [words_size_max]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    writeWords(&writer, mercenary_dens, .den_reinforced, "2026-12-31 18:00", "the den on planet 40009081");
+    try writeWords(&writer, mercenary_dens, .den_reinforced, "2026-12-31 18:00", "the den on planet 40009081");
     try testing.expectEqualStrings("Mercenary den reinforced until 2026-12-31 18:00: the den on planet 40009081", writer.buffered());
     writer = .fixed(&buffer);
-    writeWords(&writer, mercenary_dens, .den_gone, null, "the den on planet 40009081");
+    try writeWords(&writer, mercenary_dens, .den_gone, null, "the den on planet 40009081");
     try testing.expectEqualStrings("Mercenary den gone: the den on planet 40009081", writer.buffered());
     writer = .fixed(&buffer);
-    writeWords(&writer, mercenary_dens, .den_operation, null, "a den");
+    try writeWords(&writer, mercenary_dens, .den_operation, null, "a den");
     try testing.expectEqualStrings("New mercenary operation, expires an unknown time: a den", writer.buffered());
     try testing.expect(eventFits(mercenary_dens, 16) and eventFits(mercenary_dens, 19));
     try testing.expect(!eventFits(mercenary_dens, 15) and !eventFits(mercenary_dens, 20) and !eventFits(industry_jobs_done, 16));

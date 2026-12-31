@@ -142,6 +142,7 @@ fn pager(writer: *html.Writer, query: *const reads.UsersQuery, page: *const read
     if (page.rows.len == 0) return;
     var text: [pager_text_size_max]u8 = undefined;
     try writer.raw(pager_start);
+    comptime assert(fits.longest("More than {d} in all.", struct { @TypeOf(total) }) <= text.len);
     const counted = if (query.search.len > 0)
         std.fmt.bufPrint(&text, "{d} found.", .{total})
     else if (total > reads.users_counted_max)
