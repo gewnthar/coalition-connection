@@ -36,6 +36,7 @@
 //! admin_inactive_rows_max.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const users = @import("../users/root.zig");
@@ -638,18 +639,18 @@ pub fn render(buffer: []u8, job: *const Job) html.render.Error![]const u8 {
     inline for (counts) |entry| {
         const number = job.counted(entry.outcome);
         // Sized at compile time for the most rows a page holds.
-        if (number > 0 or entry.outcome == .sent) try renderLine(&writer, std.fmt.bufPrint(&line, entry.words, .{number}) catch unreachable);
+        if (number > 0 or entry.outcome == .sent) try renderLine(&writer, fits.print(&line, entry.words, .{number}));
     }
     if (job.stopped) |outcome| {
         try renderLine(&writer, stoppedWords(outcome));
         // The one it stopped at, and every one after it.
         const left = job.count - job.next;
-        if (left > 0) try renderLine(&writer, std.fmt.bufPrint(&line, "Not sent: {d}.", .{left}) catch unreachable);
+        if (left > 0) try renderLine(&writer, fits.print(&line, "Not sent: {d}.", .{left}));
     }
     try writer.raw(back_start);
-    try writer.attribute("value", std.fmt.bufPrint(&line, "{d}", .{job.asked.view.days}) catch unreachable);
+    try writer.attribute("value", fits.print(&line, "{d}", .{job.asked.view.days}));
     try writer.raw(back_page);
-    try writer.attribute("value", std.fmt.bufPrint(&line, "{d}", .{job.asked.view.page}) catch unreachable);
+    try writer.attribute("value", fits.print(&line, "{d}", .{job.asked.view.page}));
     try writer.raw(back_end);
     const written = writer.written();
     assert(written.len <= page_size_max);

@@ -21,6 +21,7 @@
 //!   An `Index`, with each table found or not, or a named error.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const json = @import("../sso/json.zig");
@@ -200,7 +201,7 @@ fn readToken(reader: *json.Reader, token: *Token) error{ Syntax, Invalid }!void 
         len = full;
     } else {
         const value = try reader.integer();
-        len = (std.fmt.bufPrint(&buffer, "{d}", .{value}) catch unreachable).len;
+        len = (fits.print(&buffer, "{d}", .{value})).len;
     }
     try token.set(buffer[0..len]);
     assert(token.len == len);

@@ -25,6 +25,7 @@
 //!   projects_progress_max, contracts_isk_max.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const json = @import("../sso/json.zig");
@@ -239,7 +240,7 @@ fn parseCursor(reader: *json.Reader, cursor: *Cursor) ParseError!void {
         } else {
             const value = reader.integer() catch return error.AnswerSyntax;
             if (value < 0) return error.CursorInvalid;
-            const written = std.fmt.bufPrint(&cursor.bytes, "{d}", .{value}) catch unreachable;
+            const written = fits.print(&cursor.bytes, "{d}", .{value});
             cursor.len = @intCast(written.len);
         }
     }

@@ -31,6 +31,7 @@
 //! dens_list_gap_s.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const query = @import("../pg/query.zig");
@@ -297,7 +298,7 @@ pub const Texts = struct {
     fn number(texts: *Texts, list: u8, index: u32, value: u64) void {
         assert(value >= 1 and value <= route.item_id_max);
         var digits: [20]u8 = undefined;
-        const text = std.fmt.bufPrint(&digits, "{d}", .{value}) catch unreachable;
+        const text = fits.print(&digits, "{d}", .{value});
         assert(text.len >= 1);
         texts.add(list, index, text);
     }

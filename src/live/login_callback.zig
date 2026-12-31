@@ -35,6 +35,7 @@
 //!   other lookup.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const http_request = @import("http_request.zig");
@@ -704,9 +705,9 @@ fn renderPage(buffer: *[page_size_max]u8, name: ?[]const u8, setup: ?Setup, aler
         if (setup) |counts| {
             var digits: [setup_digits_max]u8 = undefined;
             try writer.raw(page_setup_start);
-            try writer.text(std.fmt.bufPrint(&digits, "{d}", .{counts.done}) catch unreachable);
+            try writer.text(fits.print(&digits, "{d}", .{counts.done}));
             try writer.raw(page_setup_of);
-            try writer.text(std.fmt.bufPrint(&digits, "{d}", .{counts.total}) catch unreachable);
+            try writer.text(fits.print(&digits, "{d}", .{counts.total}));
             try writer.raw(page_setup_end);
         }
         try writer.raw(page_links);
@@ -730,7 +731,7 @@ fn writeNew(writer: *html.Writer, alerts_new: u8) html.render.Error!void {
     if (alerts_new > setup_type.alerts_new_max) return writer.raw(page_notes_many);
     var digits: [setup_digits_max]u8 = undefined;
     try writer.raw(page_notes_new);
-    try writer.text(std.fmt.bufPrint(&digits, "{d}", .{alerts_new}) catch unreachable);
+    try writer.text(fits.print(&digits, "{d}", .{alerts_new}));
     try writer.raw(page_notes_new_end);
 }
 

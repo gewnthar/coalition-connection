@@ -29,6 +29,7 @@
 //! places_max.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const users = @import("../users/root.zig");
@@ -46,7 +47,7 @@ pub const change_path = "/groups/change";
 const rows_max = list.rows_max;
 const escape = html.render.escape_expansion_max;
 /// Digits of an int8 above zero.
-const id_digits_max: u32 = 19;
+const id_digits_max: u32 = fits.decimalMax(i64);
 const value_attribute = " value=\"\"".len;
 
 // ---- Forms -------------------------------------------------------------------------------
@@ -248,7 +249,7 @@ const pager_end = html.markup("</p>\n");
 const pager_button = html.markup(" <form method=\"get\" action=\"" ++ path ++ "\"><button type=\"submit\" name=\"page\"");
 const pager_earlier = html.markup(">Earlier groups</button></form>");
 const pager_later = html.markup(">Later groups</button></form>");
-const pager_text_size_max: u32 = 64;
+const pager_text_size_max: u32 = fits.longest("Showing {d} to {d} of {d}.", struct { u64, u64, u64 });
 const pager_size_max: u32 = pager_start.trusted_bytes.len + pager_text_size_max + pager_end.trusted_bytes.len +
     2 * (pager_button.trusted_bytes.len + value_attribute + 10 + pager_earlier.trusted_bytes.len);
 
@@ -329,9 +330,9 @@ fn leadRow(writer: *html.Writer, row: *const list.LeadRow) html.render.Error!voi
     try writer.text(row.note.slice());
     try writer.raw(cell_next);
     try writer.raw(form_start);
-    try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{row.group}) catch unreachable);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{row.group}));
     try writer.raw(form_user);
-    try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{row.user}) catch unreachable);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{row.user}));
     try writer.raw(decide_end);
     try writer.raw(row_end);
 }
@@ -344,7 +345,7 @@ fn leadEnd(writer: *html.Writer, shown: usize, total: u64) html.render.Error!voi
     if (shown == total) return;
     var text: [lead_more_size_max]u8 = undefined;
     try writer.raw(lead_more_start);
-    try writer.text(std.fmt.bufPrint(&text, "{d} more wait; the oldest are shown.", .{total - shown}) catch unreachable);
+    try writer.text(fits.print(&text, "{d} more wait; the oldest are shown.", .{total - shown}));
     try writer.raw(lead_more_end);
 }
 
@@ -362,7 +363,7 @@ fn ownRow(writer: *html.Writer, row: *const list.OwnRow, part: list.Part) html.r
         try writer.raw(cell_next);
     }
     try writer.raw(form_start);
-    try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{row.group}) catch unreachable);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{row.group}));
     if (part == .member) try writer.raw(leave_end) else try writer.raw(cancel_end);
     try writer.raw(row_end);
 }
@@ -379,7 +380,7 @@ fn openRow(writer: *html.Writer, row: *const list.OpenRow) html.render.Error!voi
     try writer.text(row.description.slice());
     try writer.raw(cell_next);
     try writer.raw(form_start);
-    try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{row.group}) catch unreachable);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{row.group}));
     if (row.kind == .open) try writer.raw(join_end) else try writer.raw(ask_end);
     try writer.raw(row_end);
 }
@@ -393,15 +394,15 @@ fn pager(writer: *html.Writer, page: u32, count: u32, total: u64) html.render.Er
     assert(first + count <= total);
     var text: [pager_text_size_max]u8 = undefined;
     try writer.raw(pager_start);
-    try writer.text(std.fmt.bufPrint(&text, "Showing {d} to {d} of {d}.", .{ first + 1, first + count, total }) catch unreachable);
+    try writer.text(fits.print(&text, "Showing {d} to {d} of {d}.", .{ first + 1, first + count, total }));
     if (page > 0) {
         try writer.raw(pager_button);
-        try writer.attribute("value", std.fmt.bufPrint(&text, "{d}", .{page - 1}) catch unreachable);
+        try writer.attribute("value", fits.print(&text, "{d}", .{page - 1}));
         try writer.raw(pager_earlier);
     }
     if (first + count < total) {
         try writer.raw(pager_button);
-        try writer.attribute("value", std.fmt.bufPrint(&text, "{d}", .{page + 1}) catch unreachable);
+        try writer.attribute("value", fits.print(&text, "{d}", .{page + 1}));
         try writer.raw(pager_later);
     }
     try writer.raw(pager_end);

@@ -13,6 +13,7 @@
 //!   not ticked, what it would add.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const html = @import("../html/root.zig");
 const by_hand = @import("../industry/by_hand.zig");
@@ -132,11 +133,11 @@ fn write(buffer: []u8, ask: *const Ask, view: *const View) Error![]const u8 {
     try writer.raw(page_head);
     try writer.attribute("value", ask.searchSlice());
     try writer.raw(daily_start);
-    try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{ask.daily}) catch unreachable);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{ask.daily}));
     try writer.raw(daily_end);
     if (ask.product != 0) {
         try writer.raw(hidden_product);
-        try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{ask.product}) catch unreachable);
+        try writer.attribute("value", fits.print(&digits, "{d}", .{ask.product}));
         try writer.raw(hidden_end);
     }
     if (view.book) |book| {
@@ -413,9 +414,9 @@ fn writeKindsOf(writer: *Writer, kinds: u8) Error!void {
 fn writeHundredths(writer: *Writer, value: u64) Error!void {
     assert(writer.context == .text);
     try build_page.writeCount(writer, value / 100);
-    var buffer: [3]u8 = undefined;
-    const decimals = std.fmt.bufPrint(&buffer, ".{d:0>2}", .{value % 100}) catch unreachable;
-    assert(decimals.len == buffer.len);
+    var buffer: [4]u8 = undefined;
+    const decimals = fits.print(&buffer, ".{d:0>2}", .{@as(u7, @intCast(value % 100))});
+    assert(decimals.len == 3);
     try writer.text(decimals);
 }
 

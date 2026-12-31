@@ -11,6 +11,7 @@
 //!   materials (build_chain_page.zig), in the same form.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const html = @import("../html/root.zig");
 const by_hand = @import("../industry/by_hand.zig");
@@ -110,14 +111,14 @@ pub fn writeName(writer: *Writer, book: *const Book, type_id: u32) Error!void {
     const name = book.nameOf(type_id);
     if (name.len > 0) return writer.text(name);
     var buffer: [24]u8 = undefined;
-    try writer.text(std.fmt.bufPrint(&buffer, "Type {d}", .{type_id}) catch unreachable);
+    try writer.text(fits.print(&buffer, "Type {d}", .{type_id}));
 }
 
 /// `value` with a comma every three digits.
 pub fn writeCount(writer: *Writer, value: u64) Error!void {
     assert(writer.context == .text);
     var digits: [20]u8 = undefined;
-    const plain = std.fmt.bufPrint(&digits, "{d}", .{value}) catch unreachable;
+    const plain = fits.print(&digits, "{d}", .{value});
     var out: [27]u8 = undefined;
     var len: u32 = 0;
     for (plain, 0..) |digit, at| {
@@ -136,9 +137,9 @@ pub fn writeCount(writer: *Writer, value: u64) Error!void {
 fn writeHundredths(writer: *Writer, value: u64) Error!void {
     assert(writer.context == .text);
     try writeCount(writer, value / 100);
-    var buffer: [3]u8 = undefined;
-    const decimals = std.fmt.bufPrint(&buffer, ".{d:0>2}", .{value % 100}) catch unreachable;
-    assert(decimals.len == buffer.len);
+    var buffer: [4]u8 = undefined;
+    const decimals = fits.print(&buffer, ".{d:0>2}", .{@as(u7, @intCast(value % 100))});
+    assert(decimals.len == 3);
     try writer.text(decimals);
 }
 
@@ -318,9 +319,9 @@ fn writeChoices(writer: *Writer, recipe: *const book_type.Recipe, ask: *const As
     var buffer: [16]u8 = undefined;
     try writer.numberedForm("/build/", recipe.product);
     try writer.raw(choices_quantity);
-    try writer.attribute("value", std.fmt.bufPrint(&buffer, "{d}", .{ask.quantity}) catch unreachable);
+    try writer.attribute("value", fits.print(&buffer, "{d}", .{ask.quantity}));
     try writer.raw(choices_efficiency);
-    try writer.attribute("value", if (ask.efficiency) |typed| std.fmt.bufPrint(&buffer, "{d}", .{typed}) catch unreachable else "");
+    try writer.attribute("value", if (ask.efficiency) |typed| fits.print(&buffer, "{d}", .{typed}) else "");
     try writer.raw(choices_where);
     for (std.enums.values(by_hand.Structure)) |structure| {
         try writer.raw(option_start);
@@ -336,7 +337,7 @@ fn writeChoices(writer: *Writer, recipe: *const book_type.Recipe, ask: *const As
     try writer.raw(choices_system);
     try writer.attribute("value", ask.systemSlice());
     try writer.raw(choices_cargo);
-    try writer.attribute("value", if (ask.cargo_m3 > 0) std.fmt.bufPrint(&buffer, "{d}", .{ask.cargo_m3}) catch unreachable else "");
+    try writer.attribute("value", if (ask.cargo_m3 > 0) fits.print(&buffer, "{d}", .{ask.cargo_m3}) else "");
     try writer.raw(choices_end);
 }
 
@@ -369,9 +370,12 @@ fn writeWhere(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask
     const system = job.system orelse return sentence(writer, "No solar system has that name.");
     try writer.raw(p_start);
     try writer.text(system.nameSlice());
-    var buffer: [16]u8 = undefined;
+    var buffer: [24]u8 = undefined;
     const tenths: u8 = @intCast(@abs(system.security));
-    try writer.text(std.fmt.bufPrint(&buffer, ": security {s}{d}.{d}.", .{ if (system.security < 0) "-" else "", tenths / 10, tenths % 10 }) catch unreachable);
+    try writer.text(if (system.security < 0)
+        fits.print(&buffer, ": security -{d}.{d}.", .{ tenths / 10, tenths % 10 })
+    else
+        fits.print(&buffer, ": security {d}.{d}.", .{ tenths / 10, tenths % 10 }));
     const limit: ?i32 = switch (needs) {
         .reactor => by_hand.reaction_security_max,
         .capital_shipyard, .supercapital_shipyard => by_hand.capital_security_max,
@@ -397,7 +401,7 @@ fn writeEfficiency(writer: *Writer, snapshot: *const Snapshot, job: *const mine.
     if (plan.from == .not_applicable) return;
     var buffer: [48]u8 = undefined;
     try writer.raw(p_start);
-    try writer.text(std.fmt.bufPrint(&buffer, "Material efficiency {d}: ", .{plan.efficiency}) catch unreachable);
+    try writer.text(fits.print(&buffer, "Material efficiency {d}: ", .{plan.efficiency}));
     switch (plan.from) {
         .typed => try writer.text("as typed."),
         .none_owned => try writer.text(if (job.inventory_ticked) "you own no blueprint for it." else "tick Inventory to use your own blueprints."),
@@ -409,7 +413,7 @@ fn writeEfficiency(writer: *Writer, snapshot: *const Snapshot, job: *const mine.
             if (best.runs < 0) {
                 try writer.text("'s original.");
             } else {
-                try writer.text(std.fmt.bufPrint(&buffer, "'s copy with {d} runs left.", .{best.runs}) catch unreachable);
+                try writer.text(fits.print(&buffer, "'s copy with {d} runs left.", .{best.runs}));
             }
         },
         .not_applicable => unreachable,
@@ -432,7 +436,7 @@ fn writeMaterials(writer: *Writer, book: *const Book, snapshot: *const Snapshot,
     try writer.text("Materials");
     try writer.raw(h3_end);
     var runs: [48]u8 = undefined;
-    try sentence(writer, std.fmt.bufPrint(&runs, "{d} runs make {d}.", .{ plan.runs, plan.made }) catch unreachable);
+    try sentence(writer, fits.print(&runs, "{d} runs make {d}.", .{ plan.runs, plan.made }));
     if (!job.inventory_ticked) try writer.raw(tick_inventory);
     try writer.raw(table_start);
     for (plan.lines[0..plan.count]) |*line| {
@@ -536,7 +540,7 @@ fn writeHauling(writer: *Writer, book: *const Book, snapshot: *const Snapshot, a
         try writer.text(volume.label);
         try writeVolume(writer, volume.micro);
         if (ask.cargo_m3 > 0) {
-            try writer.text(std.fmt.bufPrint(&buffer, ", {d} trips.", .{cost.trips(volume.micro, ask.cargo_m3)}) catch unreachable);
+            try writer.text(fits.print(&buffer, ", {d} trips.", .{cost.trips(volume.micro, ask.cargo_m3)}));
         } else try writer.text(".");
         try writer.raw(p_end);
     }

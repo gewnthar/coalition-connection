@@ -23,6 +23,7 @@
 //! Limits: `page_size_max`, the longest page, from the reads' rows_max.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const users = @import("../users/root.zig");
 const rules = @import("../access/groups.zig");
@@ -34,13 +35,13 @@ const leave_list = @import("leave_list.zig");
 const rows_max = reads.rows_max;
 const escape = html.render.escape_expansion_max;
 /// Digits of an int8 above zero.
-const id_digits_max: u32 = 19;
+const id_digits_max: u32 = fits.decimalMax(i64);
 /// Bytes of the longest pager: "Showing N to M of T." and an older and a newer button,
 /// each at its longest, a group's with its hidden ID.
 const pager_size_max: u32 = pager_start.trusted_bytes.len + pager_text_size_max + pager_end.trusted_bytes.len +
     2 * (pager_group.trusted_bytes.len + value_attribute + id_digits_max + pager_group_page.trusted_bytes.len +
         value_attribute + 10 + pager_older.trusted_bytes.len);
-const pager_text_size_max: u32 = 64;
+const pager_text_size_max: u32 = fits.longest("Showing {d} to {d} of {d}.", struct { u64, u64, u64 });
 
 comptime {
     assert(std.fmt.count("Showing {d} to {d} of {d}.", .{ reads.requests_total_max, reads.requests_total_max, reads.requests_total_max }) <= pager_text_size_max);
@@ -120,7 +121,7 @@ fn groupRow(writer: *html.Writer, row: *const reads.GroupRow) html.render.Error!
     assert(row.name.len > 0);
     var text: [64]u8 = undefined;
     try writer.raw(groups_row_start);
-    try writer.attribute("value", std.fmt.bufPrint(&text, "{d}", .{row.id}) catch unreachable);
+    try writer.attribute("value", fits.print(&text, "{d}", .{row.id}));
     try writer.raw(groups_row_name);
     try writer.text(row.name.slice());
     try writer.raw(groups_row_kind);
@@ -145,9 +146,9 @@ fn groupRow(writer: *html.Writer, row: *const reads.GroupRow) html.render.Error!
         try writer.text(counted catch unreachable);
     }
     try writer.raw(cell_next);
-    try writer.text(std.fmt.bufPrint(&text, "{d}", .{row.members}) catch unreachable);
+    try writer.text(fits.print(&text, "{d}", .{row.members}));
     try writer.raw(cell_next);
-    try writer.text(std.fmt.bufPrint(&text, "{d}", .{row.waiting}) catch unreachable);
+    try writer.text(fits.print(&text, "{d}", .{row.waiting}));
     try writer.raw(row_end);
 }
 
@@ -210,7 +211,7 @@ pub fn renderGroup(buffer: []u8, job: *const reads.GroupJob, view: forms.View) h
     assert(view.group > 0 and view.page <= reads.members_page_max);
     var writer: html.Writer = .init(buffer);
     var digits: [id_digits_max]u8 = undefined;
-    const group = std.fmt.bufPrint(&digits, "{d}", .{view.group}) catch unreachable;
+    const group = fits.print(&digits, "{d}", .{view.group});
     try writer.raw(group_start);
     try writer.text(job.head.name.slice());
     try writer.raw(group_title_end);
@@ -249,7 +250,7 @@ fn memberRow(writer: *html.Writer, row: *const reads.MemberRow, group: []const u
     try writer.raw(member_form_start);
     try writer.attribute("value", group);
     try writer.raw(member_form_user);
-    try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{row.user}) catch unreachable);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{row.user}));
     if (row.leader) try writer.raw(member_unlead) else try writer.raw(member_lead);
     try writer.raw(member_form_end);
     try writer.raw(row_end);
@@ -316,7 +317,7 @@ fn requestRow(writer: *html.Writer, row: *const reads.RequestRow) html.render.Er
     var text: [64]u8 = undefined;
     var moment: [20]u8 = undefined;
     try writer.raw(groups_row_start);
-    try writer.attribute("value", std.fmt.bufPrint(&text, "{d}", .{row.group}) catch unreachable);
+    try writer.attribute("value", fits.print(&text, "{d}", .{row.group}));
     try writer.raw(groups_row_name);
     try writer.text(row.group_name.slice());
     try writer.raw(groups_row_kind);
@@ -326,9 +327,9 @@ fn requestRow(writer: *html.Writer, row: *const reads.RequestRow) html.render.Er
     try writer.raw(cell_next);
     try writer.text(row.note.slice());
     try writer.raw(request_form_start);
-    try writer.attribute("value", std.fmt.bufPrint(&text, "{d}", .{row.group}) catch unreachable);
+    try writer.attribute("value", fits.print(&text, "{d}", .{row.group}));
     try writer.raw(member_form_user);
-    try writer.attribute("value", std.fmt.bufPrint(&text, "{d}", .{row.user}) catch unreachable);
+    try writer.attribute("value", fits.print(&text, "{d}", .{row.user}));
     try writer.raw(request_form_end);
     try writer.raw(row_end);
 }
@@ -362,7 +363,7 @@ fn pager(writer: *html.Writer, list: List, page: u32, count: u32, total: u64) ht
     if (count == 0) return;
     var text: [pager_text_size_max]u8 = undefined;
     try writer.raw(pager_start);
-    try writer.text(std.fmt.bufPrint(&text, "Showing {d} to {d} of {d}.", .{ first + 1, first + count, total }) catch unreachable);
+    try writer.text(fits.print(&text, "Showing {d} to {d} of {d}.", .{ first + 1, first + count, total }));
     if (page > 0) {
         try pagerButton(writer, list, page - 1);
         try writer.raw(pager_older);
@@ -384,11 +385,11 @@ fn pagerButton(writer: *html.Writer, list: List, page: u32) html.render.Error!vo
         .requests => try writer.raw(pager_requests),
         .group => |id| {
             try writer.raw(pager_group);
-            try writer.attribute("value", std.fmt.bufPrint(&text, "{d}", .{id}) catch unreachable);
+            try writer.attribute("value", fits.print(&text, "{d}", .{id}));
             try writer.raw(pager_group_page);
         },
     }
-    try writer.attribute("value", std.fmt.bufPrint(&text, "{d}", .{page}) catch unreachable);
+    try writer.attribute("value", fits.print(&text, "{d}", .{page}));
 }
 
 const notice_start = html.markup(head("Nothing changed") ++ "<h1>Nothing changed</h1>\n<p>");
@@ -416,7 +417,7 @@ pub fn renderNotice(buffer: []u8, notice: forms.Notice, back: forms.Location) ht
         .requests => try writer.raw(notice_back_requests),
         .group => |id| {
             try writer.raw(notice_back_group);
-            try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{id}) catch unreachable);
+            try writer.attribute("value", fits.print(&digits, "{d}", .{id}));
             try writer.raw(notice_back_group_end);
         },
     }

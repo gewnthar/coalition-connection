@@ -16,6 +16,7 @@
 //! Limits: `section_size_max`.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const html = @import("../html/root.zig");
 const features = @import("../users/features.zig");
@@ -62,7 +63,7 @@ const feature_names: [features.all.len]html.Markup = names: {
 };
 
 /// Digits of a count at its longest: 256 characters.
-const count_digits_max: u32 = 3;
+const count_digits_max: u32 = fits.decimalMax(u16);
 
 /// The longest line for one feature: the lacking one, with every name escaped at its longest.
 const feature_line_max: u32 = feature_missing.trusted_bytes.len + features.name_size_max +
@@ -122,16 +123,16 @@ fn renderFeature(writer: *html.Writer, checklist: *const Checklist, index: usize
         try writer.raw(feature_done);
         try writer.raw(name);
         try writer.raw(feature_all);
-        try writer.text(std.fmt.bufPrint(&digits, "{d}", .{checklist.characters}) catch unreachable);
+        try writer.text(fits.print(&digits, "{d}", .{checklist.characters}));
         return writer.raw(feature_all_end);
     }
     try writer.raw(feature_missing);
     try writer.raw(name);
     if (checklist.characters == 0) return writer.raw(feature_none);
     try writer.raw(feature_some);
-    try writer.text(std.fmt.bufPrint(&digits, "{d}", .{count.with}) catch unreachable);
+    try writer.text(fits.print(&digits, "{d}", .{count.with}));
     try writer.raw(feature_of);
-    try writer.text(std.fmt.bufPrint(&digits, "{d}", .{checklist.characters}) catch unreachable);
+    try writer.text(fits.print(&digits, "{d}", .{checklist.characters}));
     try writer.raw(feature_grant);
     assert(count.shown > 0 and count.shown <= names_shown_max);
     for (count.names[0..count.shown], 0..) |*shown, at| {
@@ -140,7 +141,7 @@ fn renderFeature(writer: *html.Writer, checklist: *const Checklist, index: usize
     }
     if (count.unnamed() > 0) {
         try writer.raw(more_start);
-        try writer.text(std.fmt.bufPrint(&digits, "{d}", .{count.unnamed()}) catch unreachable);
+        try writer.text(fits.print(&digits, "{d}", .{count.unnamed()}));
         try writer.raw(more_end);
     }
     try writer.raw(feature_end);

@@ -24,6 +24,7 @@
 //! Limits (src/constants.zig): admin_leave_days_ahead, admin_leave_rows_max.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const users = @import("../users/root.zig");
@@ -283,7 +284,7 @@ pub fn render(buffer: []u8, job: *const Job) html.render.Error![]const u8 {
     if (job.total > rows.len) {
         var text: [more_size_max]u8 = undefined;
         try writer.raw(more_start);
-        try writer.text(std.fmt.bufPrint(&text, "Showing the first {d} of {d}.", .{ rows.len, job.total }) catch unreachable);
+        try writer.text(fits.print(&text, "Showing the first {d} of {d}.", .{ rows.len, job.total }));
         try writer.raw(more_end);
     }
     try writer.raw(page_end);
@@ -300,7 +301,7 @@ fn renderRow(writer: *html.Writer, row: *const Row) html.render.Error!void {
     try writer.raw(row_start);
     try writer.text(row.nameSlice());
     try writer.raw(cell_next);
-    try writer.text(std.fmt.bufPrint(&text, "{d}", .{row.characters}) catch unreachable);
+    try writer.text(fits.print(&text, "{d}", .{row.characters}));
     try writer.raw(cell_next);
     try writer.text(formatMoment(&text, row.leave.start));
     try writer.raw(cell_next);

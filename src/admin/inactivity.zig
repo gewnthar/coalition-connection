@@ -24,6 +24,7 @@
 //! Limits (src/constants.zig): admin_inactive_rows_max.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const users = @import("../users/root.zig");
@@ -405,7 +406,7 @@ const leave_until = " to ";
 
 const moment_size = leave_list.moment_size;
 /// Bytes of the longest "Showing N to M of T." and of a number in a button's value.
-const more_size_max: u32 = 64;
+const more_size_max: u32 = @max(64, fits.longest("Showing {d} to {d} of {d}.", struct { u64, u64, u64 }));
 const digits_max: u32 = 10;
 
 /// One check-in button's form, with all three values at their longest, and its words.
@@ -444,7 +445,7 @@ pub fn render(buffer: []u8, job: *const Job, mail_on: bool) html.render.Error![]
     var digits: [more_size_max]u8 = undefined;
     try writer.raw(page_start);
     for (days_choices) |days| {
-        const text = std.fmt.bufPrint(&digits, "{d}", .{days}) catch unreachable;
+        const text = fits.print(&digits, "{d}", .{days});
         if (days == job.view.days) {
             try writer.raw(filter_current_start);
             try writer.text(text);
@@ -516,12 +517,12 @@ fn renderCheckin(writer: *html.Writer, view: View, user: ?u64) html.render.Error
     assert(user == null or user.? > 0);
     var text: [20]u8 = undefined;
     try writer.raw(checkin_start);
-    try writer.attribute("value", std.fmt.bufPrint(&text, "{d}", .{view.days}) catch unreachable);
+    try writer.attribute("value", fits.print(&text, "{d}", .{view.days}));
     try writer.raw(go_page);
-    try writer.attribute("value", std.fmt.bufPrint(&text, "{d}", .{view.page}) catch unreachable);
+    try writer.attribute("value", fits.print(&text, "{d}", .{view.page}));
     if (user) |id| {
         try writer.raw(checkin_user);
-        try writer.attribute("value", std.fmt.bufPrint(&text, "{d}", .{id}) catch unreachable);
+        try writer.attribute("value", fits.print(&text, "{d}", .{id}));
     }
     try writer.raw(go_button);
     try writer.text(if (user == null) checkin_all else checkin_one);
@@ -536,7 +537,7 @@ fn renderPager(writer: *html.Writer, job: *const Job) html.render.Error!void {
     if (job.count > 0) {
         const first = job.view.page * rows_max + 1;
         try writer.raw(text_start);
-        try writer.text(std.fmt.bufPrint(&text, "Showing {d} to {d} of {d}.", .{ first, first + job.count - 1, job.total }) catch unreachable);
+        try writer.text(fits.print(&text, "Showing {d} to {d} of {d}.", .{ first, first + job.count - 1, job.total }));
         try writer.raw(text_end);
     }
     const older = job.count == rows_max and job.view.page * rows_max + job.count < job.total and job.view.page < page_max;
@@ -554,10 +555,10 @@ fn renderGo(writer: *html.Writer, days: u16, page: ?u32, words: []const u8) html
     assert(days > 0 and words.len > 0);
     var text: [digits_max]u8 = undefined;
     try writer.raw(go_start);
-    try writer.attribute("value", std.fmt.bufPrint(&text, "{d}", .{days}) catch unreachable);
+    try writer.attribute("value", fits.print(&text, "{d}", .{days}));
     if (page) |number| {
         try writer.raw(go_page);
-        try writer.attribute("value", std.fmt.bufPrint(&text, "{d}", .{number}) catch unreachable);
+        try writer.attribute("value", fits.print(&text, "{d}", .{number}));
     }
     try writer.raw(go_button);
     try writer.text(words);

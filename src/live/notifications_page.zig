@@ -18,6 +18,7 @@
 //!   it. Opening the page changes nothing. Character names are escaped as any other text.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const constants = @import("../constants.zig");
 const assert = std.debug.assert;
 const html = @import("../html/root.zig");
@@ -196,7 +197,7 @@ fn write(buffer: []u8, job: *const Job, zone: ?*const tz.Zone, mail_on: bool, re
         // The newest shown, which the button marks up to: never one that came since.
         var digits: [24]u8 = undefined;
         try writer.raw(seen_start);
-        try writer.attribute("value", std.fmt.bufPrint(&digits, "{d}", .{alerts[0].id}) catch unreachable);
+        try writer.attribute("value", fits.print(&digits, "{d}", .{alerts[0].id}));
         try writer.raw(seen_end);
         try writer.raw(table_start);
         for (alerts) |*alert| try writeAlert(&writer, alert, job.seen_id, zone);

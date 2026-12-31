@@ -16,6 +16,7 @@
 //!   type: ESI's published spec has no route that names planets.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const html = @import("../html/root.zig");
 const scopes = @import("../sso/scopes.zig");
@@ -133,7 +134,7 @@ fn writePlanet(writer: *html.Writer, line: *const Line) html.render.Error!void {
     var digits: [24]u8 = undefined;
     if (line.item_name.len > 0) {
         try writer.text(line.item_name.slice());
-    } else try writer.text(std.fmt.bufPrint(&digits, "System {d}", .{line.system_id}) catch unreachable);
+    } else try writer.text(fits.print(&digits, "System {d}", .{line.system_id}));
     try writer.text(", ");
     try writer.text(line.planet_type.label());
     try writer.text(" planet");
@@ -149,11 +150,11 @@ pub fn whenText(out: *[48]u8, at: i64, now: i64) []const u8 {
     const minutes = (span % 3_600) / 60;
     var buffer: [32]u8 = undefined;
     const length = if (days > 0)
-        std.fmt.bufPrint(&buffer, "{d} d {d} h", .{ days, hours }) catch unreachable
+        fits.print(&buffer, "{d} d {d} h", .{ days, @as(u5, @intCast(hours)) })
     else if (hours > 0)
-        std.fmt.bufPrint(&buffer, "{d} h {d} min", .{ hours, minutes }) catch unreachable
+        fits.print(&buffer, "{d} h {d} min", .{ @as(u5, @intCast(hours)), @as(u6, @intCast(minutes)) })
     else
-        std.fmt.bufPrint(&buffer, "{d} min", .{minutes}) catch unreachable;
+        fits.print(&buffer, "{d} min", .{minutes});
     const result = if (ahead)
         std.fmt.bufPrint(out, "in {s}", .{length}) catch unreachable
     else
@@ -275,7 +276,7 @@ fn writeColony(writer: *html.Writer, job: *const Job, lines: []const Line, now: 
     try writePlanet(writer, colony);
     try writer.raw(colony_middle);
     try writer.text(whoName(job, colony.character_id));
-    try writer.text(std.fmt.bufPrint(&digits, ", command center level {d}. As of ", .{colony.level}) catch unreachable);
+    try writer.text(fits.print(&digits, ", command center level {d}. As of ", .{colony.level}));
     try writer.text(mine_page.ageText(digits[0..32], @max(now - colony.last_update, 0)));
     try writer.text(", when you last opened it in the game");
     try writer.raw(colony_end);
@@ -295,7 +296,7 @@ fn writeItemName(writer: *html.Writer, line: *const Line) html.render.Error!void
     var digits: [24]u8 = undefined;
     if (line.item_name.len > 0) {
         try writer.text(line.item_name.slice());
-    } else try writer.text(std.fmt.bufPrint(&digits, "Type {d}", .{line.item}) catch unreachable);
+    } else try writer.text(fits.print(&digits, "Type {d}", .{line.item}));
 }
 
 fn writeLine(writer: *html.Writer, line: *const Line, now: i64) html.render.Error!void {

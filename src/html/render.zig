@@ -33,6 +33,7 @@
 //! Limits: the buffer's own length; no constants of its own.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 
 /// Where the page stands between writes.
@@ -302,7 +303,7 @@ pub const Writer = struct {
         }
         assert(self.context == .text);
         var digits: [20]u8 = undefined;
-        const number_text = std.fmt.bufPrint(&digits, "{d}", .{number}) catch unreachable;
+        const number_text = fits.print(&digits, "{d}", .{number});
         const head = "<a href=\"" ++ prefix;
         const length = head.len + number_text.len + 2;
         const start = self.len;
@@ -323,7 +324,7 @@ pub const Writer = struct {
         }
         assert(self.context == .text);
         var digits: [20]u8 = undefined;
-        const number_text = std.fmt.bufPrint(&digits, "{d}", .{number}) catch unreachable;
+        const number_text = fits.print(&digits, "{d}", .{number});
         const head = "<form method=\"get\" action=\"" ++ prefix;
         const length = head.len + number_text.len + 2;
         const start = self.len;

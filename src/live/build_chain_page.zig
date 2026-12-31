@@ -11,6 +11,7 @@
 //!   they have to be built in; and the m³ to haul for the step, with its trips.
 
 const std = @import("std");
+const fits = @import("../fits.zig");
 const assert = std.debug.assert;
 const html = @import("../html/root.zig");
 const by_hand = @import("../industry/by_hand.zig");
@@ -84,8 +85,8 @@ fn writeRefused(writer: *Writer, book: *const Book, ask: *const Ask, err: planne
     try writer.raw(p_start);
     try writer.text("The whole chain can't be worked out: ");
     try writer.text(switch (err) {
-        error.ItemsTooMany => std.fmt.bufPrint(&buffer, "it names more than {d} different items, ", .{planner_type.parts_max}) catch unreachable,
-        error.StepsTooMany => std.fmt.bufPrint(&buffer, "it takes more than {d} steps, ", .{planner_type.steps_max}) catch unreachable,
+        error.ItemsTooMany => fits.print(&buffer, "it names more than {d} different items, ", .{planner_type.parts_max}),
+        error.StepsTooMany => fits.print(&buffer, "it takes more than {d} steps, ", .{planner_type.steps_max}),
         error.AmountTooLarge => "an amount doesn't fit in 64 bits, ",
         error.ProductUnknown => "nothing in the game's data makes it, ",
     });
@@ -118,7 +119,7 @@ fn writeHiddenSwitch(writer: *Writer, type_id: u32) Error!void {
     assert(writer.context == .text);
     var buffer: [12]u8 = undefined;
     try writer.raw(hidden_switch);
-    try writer.attribute("value", std.fmt.bufPrint(&buffer, "{d}", .{type_id}) catch unreachable);
+    try writer.attribute("value", fits.print(&buffer, "{d}", .{type_id}));
     try writer.raw(hidden_end);
 }
 
@@ -161,7 +162,7 @@ fn writeChoices(writer: *Writer, ask: *const Ask) Error!void {
     try writer.attribute("value", address.mode_names[@backingInt(ask.mode)]);
     try writer.raw(chain_unowned);
     var buffer: [4]u8 = undefined;
-    try writer.attribute("value", std.fmt.bufPrint(&buffer, "{d}", .{ask.efficiency_unowned}) catch unreachable);
+    try writer.attribute("value", fits.print(&buffer, "{d}", .{ask.efficiency_unowned}));
     try writer.raw(chain_held);
     try writer.raw(option_use);
     if (ask.use_held) try writer.raw(selected);
@@ -176,7 +177,11 @@ fn writeSummary(writer: *Writer, ask: *const Ask, job: *const mine.Job, planner:
     assert(planner.steps >= 1);
     assert(writer.context == .text);
     var buffer: [64]u8 = undefined;
-    try page.sentence(writer, std.fmt.bufPrint(&buffer, "{d} step{s}, {d} different items.", .{ planner.steps, if (planner.steps == 1) "" else "s", planner.count }) catch unreachable);
+    const summary = if (planner.steps == 1)
+        fits.print(&buffer, "{d} step, {d} different items.", .{ planner.steps, planner.count })
+    else
+        fits.print(&buffer, "{d} steps, {d} different items.", .{ planner.steps, planner.count });
+    try page.sentence(writer, summary);
     if (ask.switched_count == address.switched_max) try page.sentence(writer, "The address holds at most 64 changed parts: pick another button to change more.");
     if (!job.inventory_ticked) try page.sentence(writer, "Tick Inventory to use what your characters hold.");
     if (cut) try page.sentence(writer, "The chain may name more items, or the game's data changed, since what you hold and own was read: some of it may be left out.");
@@ -244,7 +249,7 @@ fn writeHaul(writer: *Writer, ask: *const Ask, micro: u64) Error!void {
     try page.writeVolume(writer, micro);
     if (ask.cargo_m3 == 0) return;
     var buffer: [32]u8 = undefined;
-    try writer.text(std.fmt.bufPrint(&buffer, ", {d} trips", .{cost.trips(micro, ask.cargo_m3)}) catch unreachable);
+    try writer.text(fits.print(&buffer, ", {d} trips", .{cost.trips(micro, ask.cargo_m3)}));
 }
 
 /// The box that turns a part around, or why it has none.
@@ -263,7 +268,7 @@ fn writeChange(writer: *Writer, ask: *const Ask, part: *const Part) Error!void {
     const by_button_made = now_made != switched;
     try writer.raw(box_start);
     var buffer: [12]u8 = undefined;
-    try writer.attribute("value", std.fmt.bufPrint(&buffer, "{d}", .{part.type_id}) catch unreachable);
+    try writer.attribute("value", fits.print(&buffer, "{d}", .{part.type_id}));
     if (switched) try writer.raw(box_checked);
     try writer.raw(box_end);
     try writer.text(if (by_button_made) "buy it" else "make it");
@@ -276,7 +281,7 @@ fn writeStep(writer: *Writer, book: *const Book, ask: *const Ask, planner: *cons
     assert(writer.context == .text);
     var buffer: [32]u8 = undefined;
     try writer.raw(h4_start);
-    try writer.text(std.fmt.bufPrint(&buffer, "Step {d}", .{step}) catch unreachable);
+    try writer.text(fits.print(&buffer, "Step {d}", .{step}));
     try writer.raw(h4_end);
     try writer.raw(step_start);
     for (planner.partsInOrder()) |index| {
@@ -300,7 +305,7 @@ fn writePlanetLink(writer: *Writer, book: *const Book, type_id: u32) Error!void 
     if (recipe.activity != .planet) return;
     var buffer: [24]u8 = undefined;
     try writer.text(" (");
-    try writer.queryLink(planets_address.path, std.fmt.bufPrint(&buffer, "p={d}", .{type_id}) catch unreachable);
+    try writer.queryLink(planets_address.path, fits.print(&buffer, "p={d}", .{type_id}));
     try writer.text("its chain on planets");
     try writer.raw(link_end);
     try writer.text(")");
