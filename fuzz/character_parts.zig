@@ -292,7 +292,7 @@ fn checkOnline(random: std.Random, body: *Body, counts: *Counts, fault: ?Fault) 
 }
 
 /// Time in game's session from a parsed answer (src/esi/time_in_game.zig): never ahead of
-/// the clock, from the login, and to the clock while online; or the named error its
+/// the clock, from the login, and to ESI's cache time before the clock while online; or the named error its
 /// times call for, the login ahead of the clock told first.
 fn checkSession(online: parts.Online, now: i64) Error!void {
     const tig = cc.esi.time_in_game;
@@ -304,7 +304,7 @@ fn checkSession(online: parts.Online, now: i64) Error!void {
         return if (err == error.LogoutBeforeLogin and logout < login) {} else error.Mismatch;
     };
     if (session.start != online.last_login.? or session.end > now or session.start > session.end) return error.Mismatch;
-    if (online.online and session.end != now) return error.Mismatch;
+    if (online.online and session.end != @max(session.start, now - tig.online_cache_s)) return error.Mismatch;
 }
 
 fn checkShip(random: std.Random, body: *Body, outs: *Outs, counts: *Counts) Error!void {

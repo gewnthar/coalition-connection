@@ -971,6 +971,7 @@ test "inactivity: what counts as seen: any login, an hour or two in game" {
     // Only the buttons for any login and two hours change it.
     try testing.expectEqual(forms - 2, std.mem.count(u8, page, "name=\"seen\" value=\"hour\""));
     try testing.expect(forms > 6);
+    try testing.expect(!html.layout.formsNest(page));
 }
 
 test "inactivity: the stand-in's columns and rows a page are the statement's" {

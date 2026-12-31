@@ -932,6 +932,7 @@ test "account page: the person sees what leadership sees about them" {
     const shared: Settings = .{ .seen = .{ .shared = true, .in_game = now - day, .last_login = now - 2 * day, .since = now - 9 * day, .hour_end = now - 3 * day } };
     const page = try render(&buffer, &.{}, false, &shared, null, null, now);
     try testing.expect(std.mem.find(u8, page, "<h2>What leadership sees</h2>") != null);
+    try testing.expect(!html.layout.formsNest(page));
     try testing.expect(std.mem.find(u8, page, "it is not activity") != null);
     try testing.expect(std.mem.find(u8, page, "<li>Last time in game: <strong>Mon 2026-12-21 12:00</strong></li>\n") != null);
     try testing.expect(std.mem.find(u8, page, "<li>Last sign-in here: <strong>Sun 2026-12-20 12:00</strong></li>\n") != null);
