@@ -75,6 +75,22 @@ test "$(state "$ann")" = "$((t + 9000)) $((t + 9060)) $((t + 6400)) $((t - 1800)
 # A read with no session keeps the state.
 store 90000002 "$ann" NULL NULL 3600 > /dev/null
 test "$(state "$ann")" = "$((t + 9000)) $((t + 9060)) $((t + 6400)) $((t - 1800))"
+# The inactivity list by an hour in game, 40 days on with 30 days unseen: Ann's stretch
+# of an hour counts, and her login doesn't; by two hours, her older one. Bob, with no
+# stretch, counts from when recording began (today), so he is listed first, with none.
+q "UPDATE users SET main_character_id = 90000001, last_login_at = to_timestamp($((t + 30 * 86400))) WHERE id = $ann" > /dev/null
+q "UPDATE users SET main_character_id = 90000003, last_login_at = to_timestamp($t) WHERE id = $bob" > /dev/null
+list() {
+    # shellcheck disable=SC2086
+    { grep '^PREPARE time_inactive \|^PREPARE time_checkin_candidates ' "$sql"; printf '%s\n' "$1"; } | $psql -X -q -tA -F ' ' -v ON_ERROR_STOP=1
+}
+later=$((t + 40 * 86400))
+test "$(list "EXECUTE time_inactive($later, 2592000, 0, 1);" | cut -d ' ' -f 1,13,14 | tr '\n' ';')" = "Bob  ;Ann $((t + 6400)) $((t - 1800));"
+test "$(list "EXECUTE time_inactive($later, 2592000, 0, 2);" | cut -d ' ' -f 1 | tr '\n' ';')" = "Bob;Ann;"
+# By any login, Ann's login is within the days and Bob's isn't.
+test "$(list "EXECUTE time_inactive($later, 2592000, 0, 0);" | cut -d ' ' -f 1)" = "Bob"
+test -z "$(list "EXECUTE time_checkin_candidates($later, 2592000, 0, 0, 1);")"
+
 # Bob is untouched, and Ann's character stores nothing for him.
 test "$(state "$bob")" = "-1 -1 -1 -1"
 test -z "$(store 90000001 "$bob" $t $((t + 9000)) 3600)"

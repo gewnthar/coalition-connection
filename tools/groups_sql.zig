@@ -32,6 +32,8 @@ const checked = .{
     .{ "inventory_rows", inventory.Rows },
     .{ "time_store_online", app.esi.character_store.StoreOnline },
     .{ "time_online_claim", app.esi.online.Claim },
+    .{ "time_inactive", app.admin.inactivity.ListInactive },
+    .{ "time_checkin_candidates", app.admin.checkin.Candidates },
     .{ "alerts_claim", watch.Claim },
     .{ "planet_alerts_claim", app.alerts.planets_watch.Claim },
     .{ "contract_alerts_claim", app.alerts.contracts_watch.ClaimOwn },

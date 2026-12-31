@@ -478,9 +478,9 @@ test "login: who hasn't been seen writes its entry with the filter, then lists t
     f.world.users.userRow(fay).?.last_login = vectors.now - 29 * day;
     try testing.expectEqual(http_response.Status.ok, try f.ask(0, inactiveGet("")));
     const page = body(&f);
-    const eve = "<tr><td>Eve Gee</td><td></td><td>not since this was recorded</td><td>not shared</td><td></td><td>none</td></tr>\n";
-    const cee_row = "<tr><td>Cee Dee</td><td></td><td>Wed 2025-10-22 05:46</td><td>not shared</td><td></td><td>none</td></tr>\n";
-    const dee_row = "<tr><td>Dee Eff</td><td></td><td>Wed 2025-11-05 05:46</td><td>not since this was recorded</td><td>Fri 2025-12-05 05:46 to Tue 2025-12-09 05:46</td><td>none</td></tr>\n";
+    const eve = "<tr><td>Eve Gee</td><td></td><td>not since this was recorded</td><td>not shared</td><td>not shared</td><td>not shared</td><td></td><td>none</td></tr>\n";
+    const cee_row = "<tr><td>Cee Dee</td><td></td><td>Wed 2025-10-22 05:46</td><td>not shared</td><td>not shared</td><td>not shared</td><td></td><td>none</td></tr>\n";
+    const dee_row = "<tr><td>Dee Eff</td><td></td><td>Wed 2025-11-05 05:46</td><td>not since this was recorded</td><td>not since this was recorded</td><td>not since this was recorded</td><td>Fri 2025-12-05 05:46 to Tue 2025-12-09 05:46</td><td>none</td></tr>\n";
     try testing.expect(std.mem.find(u8, page, eve ++ cee_row ++ dee_row ++ "</table>\n") != null);
     try testing.expect(std.mem.find(u8, page, "Fay Hu") == null);
     try testing.expect(std.mem.find(u8, page, "Ann Bee") == null);

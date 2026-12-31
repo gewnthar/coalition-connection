@@ -158,8 +158,9 @@ const confirmed_fields = "c.confirmed_version, c.confirmed_key_id, c.confirmed_n
 
 /// Who on the page of the list from row `$3`, unseen since before `$1 - $2`, can get a
 /// check-in at `$1`, by the rules `checkin_admit` checks again: all of them, or only user
-/// `$4` when it isn't 0. Each one's ID, main, when last seen (NULL for never), and their
-/// confirmed address, sealed; in the list's order.
+/// `$4` when it isn't 0, with what `$5` counts as seen (inactivity.zig's `Seen`). Each
+/// one's ID, main, when last seen (NULL for never), and their confirmed address, sealed;
+/// in the list's order.
 pub const Candidates = query.Statement(std.fmt.comptimePrint(
     "WITH asked AS (SELECT $4::int8 AS who), {[seen]s}, " ++
         "listed AS (SELECT * FROM seen {[unseen]s} {[order]s} LIMIT {[rows]d} OFFSET $3) " ++
@@ -170,14 +171,14 @@ pub const Candidates = query.Statement(std.fmt.comptimePrint(
         "AND (asked.who = 0 OR l.id = asked.who) " ++
         "ORDER BY l.last NULLS FIRST, l.main COLLATE \"C\", l.id",
     .{
-        .seen = inactivity.seen_sql,
+        .seen = inactivity.seenSql(5),
         .unseen = inactivity.unseen_sql,
         .order = inactivity.order_sql,
         .rows = rows_max,
         .sealed = confirmed_fields,
         .days = checkin_days,
     },
-), &.{ .int8, .int8, .int8, .int8 }, &.{ .int8, .text, .int8, .int2, .int2, .bytea, .bytea, .bytea });
+), &.{ .int8, .int8, .int8, .int8, .int2 }, &.{ .int8, .text, .int8, .int2, .int2, .bytea, .bytea, .bytea });
 
 /// One check-in queued for user `$1` by leader `$9`, sealed in `$3` to `$8` under the
 /// install's daily cap `$2` (queue.zig's `insertParameters`, then the leader), once
@@ -374,6 +375,7 @@ pub const Job = struct {
                     .{ .int8 = @as(i64, self.asked.view.days) * seconds_per_day },
                     .{ .int8 = @as(i64, self.asked.view.page) * rows_max },
                     .{ .int8 = @intCast(self.asked.user) },
+                    .{ .int2 = @backingInt(self.asked.view.seen) },
                 };
                 self.query = query.startExtended(writer, Candidates, &parameters) catch |err| return self.fail(err);
             },
@@ -599,6 +601,7 @@ const line_end = html.markup("</p>\n");
 /// Back to the page of the list the form came from: a GET form with its filter and page.
 const back_start = html.markup("<p><form method=\"get\" action=\"" ++ inactivity.list_path ++ "\"><input type=\"hidden\" name=\"days\"");
 const back_page = html.markup("><input type=\"hidden\" name=\"page\"");
+const back_seen = html.markup("><input type=\"hidden\" name=\"seen\"");
 const back_end = html.markup("><button type=\"submit\">Back to the list</button></form></p>\n</body>\n</html>\n");
 
 /// The words for each count, and for what stopped the rest.
@@ -624,7 +627,7 @@ fn stoppedWords(outcome: Outcome) []const u8 {
 
 const line_size_max: u32 = 96;
 pub const page_size_max: u32 = page_start.trusted_bytes.len + (counts.len + 3) * (line_start.trusted_bytes.len + line_size_max + line_end.trusted_bytes.len) +
-    back_start.trusted_bytes.len + back_page.trusted_bytes.len + 2 * (" value=\"\"".len + 10) + back_end.trusted_bytes.len;
+    back_start.trusted_bytes.len + back_page.trusted_bytes.len + back_seen.trusted_bytes.len + 3 * (" value=\"\"".len + 10) + back_end.trusted_bytes.len;
 
 comptime {
     for (counts) |entry| assert(std.fmt.count(entry.words, .{rows_max}) <= line_size_max);
@@ -652,6 +655,8 @@ pub fn render(buffer: []u8, job: *const Job) html.render.Error![]const u8 {
     }
     try writer.raw(back_start);
     try writer.attribute("value", fits.print(&line, "{d}", .{job.asked.view.days}));
+    try writer.raw(back_seen);
+    try writer.attribute("value", job.asked.view.seen.word());
     try writer.raw(back_page);
     try writer.attribute("value", fits.print(&line, "{d}", .{job.asked.view.page}));
     try writer.raw(back_end);
@@ -860,7 +865,7 @@ test "checkin: the page counts each outcome and says what stopped the rest" {
     try testing.expect(std.mem.find(u8, page, "<p>Sent: 2.</p>\n<p>On leave: 1.</p>\n<p>Sent a check-in in the last 14 days: 1.</p>\n") != null);
     try testing.expect(std.mem.find(u8, page, "<p>Stopped: you sent 100 check-ins today, the most a day.</p>\n<p>Not sent: 2.</p>\n") != null);
     try testing.expect(std.mem.find(u8, page, "Can&#39;t be emailed") == null);
-    try testing.expect(std.mem.find(u8, page, "name=\"days\" value=\"60\"><input type=\"hidden\" name=\"page\" value=\"2\"><button type=\"submit\">Back to the list</button>") != null);
+    try testing.expect(std.mem.find(u8, page, "name=\"days\" value=\"60\"><input type=\"hidden\" name=\"seen\" value=\"login\"><input type=\"hidden\" name=\"page\" value=\"2\"><button type=\"submit\">Back to the list</button>") != null);
     var empty: Job = .init(9, test_now, .{ .view = .{} }, 300);
     empty.done = true;
     empty.startQueueing();

@@ -563,7 +563,7 @@ pub const industry_job_types = "8228t88";
 pub const setup_types = "tbb8t88";
 /// The column types of who hasn't been seen (src/admin/inactivity.zig, whose stand-in test
 /// checks these against it).
-pub const inactive_types = "tt8b888888b";
+pub const inactive_types = "tt8b888888b888";
 /// The feature whose tick lets every part be read (src/esi/character_store.zig).
 pub const my_feature_id: u6 = 1;
 /// The feature whose tick lets industry jobs be read (src/esi/industry_jobs_store.zig).

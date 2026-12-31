@@ -178,6 +178,8 @@ const new_end = "(CASE WHEN " ++ joins ++ " THEN greatest(t.stretch_end, EXCLUDE
     " THEN EXCLUDED.stretch_end ELSE t.stretch_end END)";
 
 fn keptEnd(comptime column: []const u8, comptime seconds: i64) []const u8 {
+    comptime assert(seconds == hour_s or seconds == two_hours_s);
+    comptime assert(std.mem.endsWith(u8, column, "_end"));
     return std.fmt.comptimePrint("{[c]s} = greatest(t.{[c]s}, EXCLUDED.{[c]s}, CASE WHEN {[e]s} - {[s]s} >= interval '{[n]d} seconds' THEN {[e]s} END)", .{
         .c = column,
         .e = new_end,

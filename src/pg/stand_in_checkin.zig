@@ -36,13 +36,13 @@ pub const CheckinBound = struct {
     mail: Users.SealedMail = .{},
 };
 
-/// Keeps a check-in statement's Bind values: four int8 for the read; for a check-in the
-/// queue's eight and the leader.
+/// Keeps a check-in statement's Bind values: four int8 and what counts as seen (an int2,
+/// 0 to 2) for the read; for a check-in the queue's eight and the leader.
 pub fn bindCheckin(self: anytype, body: []const u8) Error!void {
     var values: [9]?[]const u8 = @splat(null);
     const count = try bindValues(body, &values);
     const read = self.extended == .checkin_candidates;
-    if (count != @as(u32, if (read) 4 else 9)) return error.Malformed;
+    if (count != @as(u32, if (read) 5 else 9)) return error.Malformed;
     for (values[0..count]) |value| if (value == null) return error.Malformed;
     assert(read or self.extended == .checkin_queue);
     // Filled in place: the email it holds is too large to copy.
@@ -57,6 +57,9 @@ pub fn bindCheckin(self: anytype, body: []const u8) Error!void {
         bound.offset = ints[2];
         bound.user = ints[3];
         if (bound.now <= 0 or bound.seconds <= 0 or bound.offset < 0 or bound.user < 0) return error.Malformed;
+        // No time in game is recorded here, so every choice of what counts reads the same.
+        const seen = values[4].?;
+        if (seen.len != 2 or seen[0] != 0 or seen[1] > 2) return error.Malformed;
     } else {
         const lengths = [_]usize{ 4, 2, 2, 2, 24, 16 };
         for (lengths, values[1..7]) |length, value| if (value.?.len != length) return error.Malformed;
