@@ -617,6 +617,11 @@ pub fn testWhoRow(out: *TestRow, id: i64, name: []const u8, shown_at: ?i64, fail
 /// A row of 3 stacks of type 34 in a crate at a station, or a copy in a job when
 /// `blueprint`.
 pub fn testRow(out: *TestRow, character: i64, blueprint: bool, total: i64) void {
+    testPricedRow(out, character, blueprint, total, if (blueprint) null else 500);
+}
+
+/// As `testRow`, with the unit price in cents given.
+fn testPricedRow(out: *TestRow, character: i64, blueprint: bool, total: i64, cents: ?i64) void {
     assert(character >= 0 and character <= id_max);
     assert(total >= 0);
     out.* = .{};
@@ -648,12 +653,11 @@ pub fn testRow(out: *TestRow, character: i64, blueprint: bool, total: i64) void 
     if (blueprint) {
         out.int(i64, 587);
         out.text("Rifter");
-        out.null_();
     } else {
         out.int(i64, 0);
         out.null_();
-        out.int(i64, 500);
     }
+    if (cents) |value| out.int(i64, value) else out.null_();
     out.int(i64, total);
     assert(out.columns == row_columns.len);
 }
@@ -713,6 +717,24 @@ test "inventory: bad values are named, and a row of another character than asked
     row = buffer.row();
     try testing.expectError(error.ValueInvalid, job.takeWho(&row));
     try testing.expectEqual(@as(u32, 0), job.who_count);
+}
+
+test "inventory: a copy with a price, or a price past the cap, is refused" {
+    var ask: Ask = .{};
+    var job: Job = undefined;
+    job.init(7, &ask, true);
+    job.phase = .rows;
+    var buffer: TestRow = undefined;
+    testPricedRow(&buffer, 90000001, true, 1, 100);
+    var row = buffer.row();
+    try testing.expectError(error.ValueInvalid, job.takeRow(&row));
+    testPricedRow(&buffer, 90000001, false, 1, sums.unit_cents_max + 1);
+    row = buffer.row();
+    try testing.expectError(error.ValueInvalid, job.takeRow(&row));
+    testPricedRow(&buffer, 90000001, false, 1, sums.unit_cents_max);
+    row = buffer.row();
+    try job.takeRow(&row);
+    try testing.expectEqual(@as(?i128, @as(i128, 1200) * sums.unit_cents_max), job.rows[0].worth());
 }
 
 test "inventory: a station row without its ID, or a name for a place that has none, is refused" {
