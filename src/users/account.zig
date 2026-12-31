@@ -328,10 +328,12 @@ pub const schema_sql = std.fmt.comptimePrint(
 /// The timezone and availability of user `$1`; no row when Postgres holds no such user.
 pub const ReadAccount = query.Statement(std.fmt.comptimePrint(
     "SELECT u.timezone, u.availability, extract(epoch FROM u.last_login_at)::int8, extract(epoch FROM u.last_checkin_at)::int8, " ++
-        "EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = u.id AND f.feature = {d}), " ++
-        "(SELECT extract(epoch FROM max(o.seen_at))::int8 FROM characters c JOIN character_online o ON o.character_id = c.character_id " ++
-        "WHERE c.user_id = u.id), extract(epoch FROM ti.since_at)::int8, extract(epoch FROM ti.hour_end)::int8, " ++
-        "extract(epoch FROM ti.two_hours_end)::int8 FROM users u LEFT JOIN user_time_in_game ti ON ti.user_id = u.id WHERE u.id = $1",
+        "s.shared, CASE WHEN s.shared THEN (SELECT extract(epoch FROM max(o.seen_at))::int8 FROM characters c " ++
+        "JOIN character_online o ON o.character_id = c.character_id WHERE c.user_id = u.id) END, " ++
+        "CASE WHEN s.shared THEN extract(epoch FROM ti.since_at)::int8 END, CASE WHEN s.shared THEN extract(epoch FROM ti.hour_end)::int8 END, " ++
+        "CASE WHEN s.shared THEN extract(epoch FROM ti.two_hours_end)::int8 END FROM users u " ++
+        "CROSS JOIN LATERAL (SELECT EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = u.id AND f.feature = {d}) AS shared) s " ++
+        "LEFT JOIN user_time_in_game ti ON ti.user_id = u.id WHERE u.id = $1",
     .{@import("../esi/online.zig").feature_id},
 ), &.{.int8}, &.{ .text, .text, .int8, .int8, .bool, .int8, .int8, .int8, .int8 });
 
@@ -845,7 +847,7 @@ fn seenRow(bytes: *[256]u8, times: [6]?i64, flag: u8) query.Row {
 
 test "account: what leadership sees is read back with named errors" {
     try testing.expect(std.mem.find(u8, ReadAccount.text, "LEFT JOIN user_time_in_game ti ON ti.user_id = u.id WHERE u.id = $1") != null);
-    try testing.expect(std.mem.find(u8, ReadAccount.text, "f.feature = 2)") != null);
+    try testing.expect(std.mem.find(u8, ReadAccount.text, "f.feature = 2) AS shared) s") != null);
     var bytes: [256]u8 = undefined;
     // Login, check-in, then (after the flag) in game, since, the hour's end.
     var row = seenRow(&bytes, .{ 10, null, 30, 20, 25, null }, 1);
