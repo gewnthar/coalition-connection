@@ -236,6 +236,7 @@ pub const Job = union(enum) {
     location: struct { meta: Meta, location: parts.Location },
     ship: struct { meta: Meta, ship: *const parts.Ship },
     wallet: struct { meta: Meta, cents: i64 },
+    attributes: struct { meta: Meta, read: parts.Attributes },
     online: struct { meta: Meta, seen: ?i64 },
     jobs: struct { meta: Meta, list: []const industry_jobs.Job },
     unchanged: struct { character_id: u32, part: Part, expires: i64 },
@@ -903,6 +904,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                     return .{ .ship = .{ .meta = meta, .ship = &slot.data.ship } };
                 },
                 .wallet => return .{ .wallet = .{ .meta = meta, .cents = try parts.parseWallet(body) } },
+                .attributes => return .{ .attributes = .{ .meta = meta, .read = try parts.parseAttributes(body) } },
                 .online => return .{ .online = .{ .meta = meta, .seen = (try parts.parseOnline(body)).seenAt(wall) } },
                 .industry_jobs => {
                     slot.data = .{ .jobs = undefined };

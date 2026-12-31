@@ -112,6 +112,20 @@ pub const industry_sql =
     \\DELETE FROM sde_tables WHERE name = 'types'
 ;
 
+/// Run with migration 36: each skill's rank, its primary and secondary attribute (164 to
+/// 168, charisma to willpower) and the skills it needs, as [{"type_id", "level"}], from
+/// the export's typeDogma (training plans, roadmap core 88).
+pub const skills_sql =
+    \\CREATE TABLE sde_skills (
+    \\    id int4 PRIMARY KEY CHECK (id > 0),
+    \\    rank int2 NOT NULL CHECK (rank BETWEEN 1 AND 16),
+    \\    primary_attribute int2 NOT NULL CHECK (primary_attribute BETWEEN 164 AND 168),
+    \\    secondary_attribute int2 NOT NULL CHECK (secondary_attribute BETWEEN 164 AND 168),
+    \\    requires jsonb NOT NULL,
+    \\    release text NOT NULL
+    \\)
+;
+
 /// Run with the schema (migration 21): skills, ship types and systems are named by the
 /// static data from here on, so the name sweep stops reading them. Their rows in eve_names
 /// go: those read as a type or a system, and those not yet read whose ID only a skill, a
@@ -199,6 +213,25 @@ fn writeActivities(row: *const Row, w: *std.Io.Writer) std.Io.Writer.Error!void 
     }
     try w.writeByte('}');
 }
+fn writeRank(row: *const Row, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try w.print("{d}", .{row.rank});
+}
+fn writePrimary(row: *const Row, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try w.print("{d}", .{row.primary_attribute});
+}
+fn writeSecondary(row: *const Row, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try w.print("{d}", .{row.secondary_attribute});
+}
+fn writeRequires(row: *const Row, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    assert(row.id > 0);
+    assert(row.rank >= 1 and row.rank <= tables.rank_max);
+    try w.writeByte('[');
+    for (row.requiresSlice(), 0..) |skill, n| {
+        if (n > 0) try w.writeByte(',');
+        try w.print("{{\"type_id\":{d},\"level\":{d}}}", .{ skill.type_id, skill.level });
+    }
+    try w.writeByte(']');
+}
 fn writeItems(items: []const records.Item, w: *std.Io.Writer) std.Io.Writer.Error!void {
     assert(items.len <= @max(records.materials_max, records.products_max));
     assert(w.buffer.len > 0);
@@ -258,6 +291,13 @@ const table_columns = [_][]const Column{
         id_column,
         .{ .name = "max_production_limit", .sql_type = "int4", .size_max = 10, .write = writeLimit },
         .{ .name = "activities", .sql_type = "jsonb", .size_max = activities_size_max, .write = writeActivities },
+    },
+    &.{
+        id_column,
+        .{ .name = "rank", .sql_type = "int2", .size_max = 2, .write = writeRank },
+        .{ .name = "primary_attribute", .sql_type = "int2", .size_max = 3, .write = writePrimary },
+        .{ .name = "secondary_attribute", .sql_type = "int2", .size_max = 3, .write = writeSecondary },
+        .{ .name = "requires", .sql_type = "jsonb", .size_max = 2 + skill_size_max * tables.requires_max, .write = writeRequires },
     },
 };
 
@@ -331,6 +371,7 @@ pub const UpsertCategories = query.Statement(upsertSql(.categories), &upsertType
 pub const UpsertSchematics = query.Statement(upsertSql(.planet_schematics), &upsertTypes(.planet_schematics), counts_types);
 pub const UpsertSystems = query.Statement(upsertSql(.solar_systems), &upsertTypes(.solar_systems), counts_types);
 pub const UpsertBlueprints = query.Statement(upsertSql(.blueprints), &upsertTypes(.blueprints), counts_types);
+pub const UpsertSkills = query.Statement(upsertSql(.type_dogma), &upsertTypes(.type_dogma), counts_types);
 
 /// Each table's name and the version it was last loaded at.
 pub const Versions = query.Statement("SELECT name, version FROM sde_tables", &.{}, &.{ .text, .text });
@@ -497,6 +538,7 @@ pub fn Store(comptime Storage: type) type {
                     .planet_schematics => return self.startUpsert(UpsertSchematics, writer, batch),
                     .solar_systems => return self.startUpsert(UpsertSystems, writer, batch),
                     .blueprints => return self.startUpsert(UpsertBlueprints, writer, batch),
+                    .type_dogma => return self.startUpsert(UpsertSkills, writer, batch),
                 },
             }
         }
@@ -714,6 +756,22 @@ test "static data store: a batch of blueprints at every bound fits its statement
     try writeActivities(row, &writer);
     try testing.expect(writer.end <= activities_size_max);
     try testing.expect(writer.end > activities_size_max - 128 * tables.activity_count);
+}
+
+test "static data store: a skill's requires is written whole, at its longest within bound" {
+    const row = &static.rows[0];
+    var seen: records.Seen = .empty;
+    try records.parse(.type_dogma, records.dogma_24625, row, &seen);
+    var text: [2 + skill_size_max * tables.requires_max]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&text);
+    try writeRequires(row, &writer);
+    try testing.expectEqualStrings("[{\"type_id\":3387,\"level\":4},{\"type_id\":3380,\"level\":5}]", writer.buffered());
+    row.requires_len = tables.requires_max;
+    @memset(&row.requires, .{ .type_id = records.id_max, .level = 5 });
+    writer = .fixed(&text);
+    try writeRequires(row, &writer);
+    try testing.expect(writer.end > text.len - tables.requires_max);
+    try testing.expect(std.mem.find(u8, comptime upsertSql(.type_dogma), "INSERT INTO sde_skills (id, rank, primary_attribute, secondary_attribute, requires, release)") != null);
 }
 
 test "static data store: versions are read by table name, and a stranger refused" {

@@ -29,6 +29,10 @@ pub const Table = enum(u8) {
     planet_schematics,
     solar_systems,
     blueprints,
+    /// Each type's dogma attributes, of which only a skill's are kept (src/sde/records.zig
+    /// drops every record without a training rank): its rank, its two attributes and the
+    /// skills it needs (roadmap core 88).
+    type_dogma,
 
     /// The table's name in the export's index and file names.
     pub fn file(table: Table) []const u8 {
@@ -58,11 +62,12 @@ pub const Table = enum(u8) {
 };
 
 /// By `Table`, in its order.
-const table_files = [_][]const u8{ "types", "groups", "categories", "planetSchematics", "mapSolarSystems", "blueprints" };
-const table_sql = [_][]const u8{ "sde_types", "sde_groups", "sde_categories", "sde_schematics", "sde_systems", "sde_blueprints" };
+const table_files = [_][]const u8{ "types", "groups", "categories", "planetSchematics", "mapSolarSystems", "blueprints", "typeDogma" };
+const table_sql = [_][]const u8{ "sde_types", "sde_groups", "sde_categories", "sde_schematics", "sde_systems", "sde_blueprints", "sde_skills" };
 const table_keys = [_]Names{
     &.{ "_key", "typeID" },      &.{ "_key", "groupID" },       &.{ "_key", "categoryID" },
     &.{ "_key", "schematicID" }, &.{ "_key", "solarSystemID" }, &.{ "_key", "blueprintTypeID" },
+    &.{ "_key", "typeID" },
 };
 const table_fields = [_][]const Field{
     &.{ .name, .group, .published, .volume, .capacity, .packaged_volume },
@@ -71,6 +76,7 @@ const table_fields = [_][]const Field{
     &.{ .name, .cycle_time, .schematic_types },
     &.{ .name, .security },
     &.{ .max_production_limit, .activities },
+    &.{.dogma_attributes},
 };
 
 pub const Field = enum(u8) {
@@ -86,6 +92,7 @@ pub const Field = enum(u8) {
     packaged_volume,
     max_production_limit,
     activities,
+    dogma_attributes,
 
     pub fn names(field: Field) Names {
         return field_names[@backingInt(field)];
@@ -98,7 +105,28 @@ const field_names = [_]Names{
     &.{"published"},                           &.{"volume"},             &.{"capacity"},
     &.{"cycleTime"},                           &.{"types"},              &.{ "securityStatus", "security" },
     &.{"packagedVolume"},                      &.{"maxProductionLimit"}, &.{"activities"},
+    &.{"dogmaAttributes"},
 };
+
+/// Inside `dogmaAttributes`: each attribute's ID and value.
+pub const dogma_attribute_id: Names = &.{"attributeID"};
+pub const dogma_value: Names = &.{"value"};
+
+/// The dogma attributes a skill is read by, as CCP numbers them (dgmAttributeTypes):
+/// its training rank, its primary and secondary attribute, and up to six skills it needs,
+/// each with the level, in the order the game lists them.
+pub const attribute_rank: u32 = 275;
+pub const attribute_primary: u32 = 180;
+pub const attribute_secondary: u32 = 181;
+pub const attribute_required_skills = [_]u32{ 182, 183, 184, 1285, 1289, 1290 };
+pub const attribute_required_levels = [_]u32{ 277, 278, 279, 1286, 1287, 1288 };
+/// Charisma, intelligence, memory, perception and willpower: the values a skill's primary
+/// and secondary attribute name.
+pub const attribute_first: u32 = 164;
+pub const attribute_last: u32 = 168;
+/// The highest rank a skill has in the game is 16; a record above it is refused.
+pub const rank_max: u32 = 16;
+pub const requires_max: u32 = attribute_required_skills.len;
 
 /// A blueprint's activities, as its `activities` object names them. One the app doesn't
 /// know is skipped, and a load logs its name once.

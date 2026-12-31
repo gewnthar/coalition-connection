@@ -170,7 +170,7 @@ test "character reads: nothing due ends after the plan, with no refresh" {
     try testing.expect(run.reads.busy(user));
     run.reads.tick(1, wall);
     const fresh: parts.Stored = .{ .read_at = wall - 10, .expires_at = wall + 50 };
-    run.plan(scopes.known, true, &.{ fresh, fresh, fresh, fresh, fresh });
+    run.plan(scopes.known, true, &.{ fresh, fresh, fresh, fresh, fresh, fresh });
     try testing.expectEqual(@as(u32, 0), run.refresher.started);
     try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.nothing_due)]);
     try testing.expect(!run.reads.busy(user));
@@ -235,10 +235,16 @@ test "character reads: a full job asks each part, keeping on after failures" {
     run.done(1);
     // On the last of My characters' parts the job still counts as the page's.
     try testing.expect(run.reads.busy(user));
-    // Wallet: no answer at all keeps what was stored, and the job ends.
+    // Wallet: no answer at all keeps what was stored.
     run.reads.onAnswer(.{ .tag = reads.esiTag(0), .ticket = .{ .index = 0, .generation = run.esi.generation }, .result = error.DeadlinePassed }, 1, wall);
+    try testing.expectEqual(@as(u64, 0), run.reads.counts.ended[@backingInt(reads.Outcome.done)]);
+    // Attributes, read with the same tick: answered and stored, and the job ends.
+    try testing.expectEqual(parts.Part.attributes.routeOf(), run.esi.last.?.params.route);
+    run.reads.onAnswer(run.esi.reply(200, "{\"charisma\":17,\"intelligence\":27,\"memory\":21,\"perception\":20,\"willpower\":19}", null), 1, wall);
+    try testing.expectEqual(@as(u8, 27), run.store.take(0).attributes.read.intelligence);
+    run.done(1);
     try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.done)]);
-    try testing.expectEqual(@as(u32, 4), run.esi.released);
+    try testing.expectEqual(@as(u32, 5), run.esi.released);
     try testing.expectEqual(@as(u64, 1), run.reads.counts.failed[@backingInt(parts.Part.skillqueue)]);
     try testing.expectEqual(@as(u64, 1), run.reads.counts.failed[@backingInt(parts.Part.wallet)]);
     try testing.expectEqual(@as(u64, 1), run.reads.counts.unchanged[@backingInt(parts.Part.location)]);

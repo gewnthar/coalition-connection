@@ -252,6 +252,15 @@ pub const login_build_size_max: u32 = 128 * 1024;
 /// industry activities together; past this the page says which skills it couldn't check.
 pub const build_skills_max: u32 = 128;
 
+/// The most skill levels one character's training plan holds (roadmap core 88).
+/// Reason: the owner's choice; a level is one row, and a plan at the limit, ordered, fits
+/// one page.
+pub const training_plan_levels_max: u32 = 150;
+
+/// The most skills one goal adds to a plan before their prerequisites: a thing's
+/// activity, or its whole chain. Reason: no more than a Build page reads for a character.
+pub const training_goal_skills_max: u32 = build_skills_max;
+
 /// The login routes' copy of one inventory page job: 256 characters, and 500 rows with
 /// every name at its longest, and the page's question. Reason: they come to under 704 KiB;
 /// src/live/login_inventory.zig checks it at compile time.

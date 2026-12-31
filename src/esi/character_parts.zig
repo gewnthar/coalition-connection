@@ -51,6 +51,11 @@ pub const Part = enum(u8) {
     location,
     ship,
     wallet,
+    /// Attributes: charisma, intelligence, memory, perception and willpower, which set how
+    /// fast a skill trains (training plans, roadmap core 88). Read with My characters' tick
+    /// and the skills' scope, for the pilot's own pages; never by a sweep. It comes
+    /// right after them, before the parts only a sweep or a walk reads.
+    attributes,
     /// Last time in game: read once a day by the sweep, never for the pilot's own page.
     online,
     /// Industry jobs: the list as one answer, read for the pilot's own page and by the
@@ -96,13 +101,14 @@ pub const Part = enum(u8) {
             .inventory => .assets,
             .industry_jobs => .industry_jobs,
             .dens => .den_operations,
+            .attributes => .attributes,
         };
     }
 
     /// The feature (src/users/features.zig) whose tick lets the part be read.
     pub fn feature(part: Part) u6 {
         const result: u6 = switch (part) {
-            .skills, .skillqueue, .location, .ship, .wallet => 1,
+            .skills, .skillqueue, .location, .ship, .wallet, .attributes => 1,
             .online => 2,
             .inventory => 3,
             .planets => 4,
@@ -112,14 +118,14 @@ pub const Part = enum(u8) {
             .dens => 8,
         };
         assert(result >= 1);
-        assert((result == 1) == (@backingInt(part) < 5));
+        assert((result == 1) == (@backingInt(part) < 5 or part == .attributes));
         return result;
     }
 
     /// The scope the token must hold for this part.
     pub fn scope(part: Part) scopes.Mask {
         return switch (part) {
-            .skills => comptime scopes.bitOf("esi-skills.read_skills.v1").?,
+            .skills, .attributes => comptime scopes.bitOf("esi-skills.read_skills.v1").?,
             .skillqueue => comptime scopes.bitOf("esi-skills.read_skillqueue.v1").?,
             .location => comptime scopes.bitOf("esi-location.read_location.v1").?,
             .ship => comptime scopes.bitOf("esi-location.read_ship_type.v1").?,
@@ -141,7 +147,7 @@ pub const Part = enum(u8) {
         const result: i64 = switch (part) {
             .location, .ship => constants.character_read_fast_gap_s,
             // ESI keeps the jobs for 5 minutes, as it does skills.
-            .skills, .skillqueue, .wallet, .industry_jobs => constants.character_read_slow_gap_s,
+            .skills, .skillqueue, .wallet, .industry_jobs, .attributes => constants.character_read_slow_gap_s,
             .online => constants.character_online_gap_s,
             .inventory => constants.inventory_read_gap_s,
             .planets => constants.planets_read_gap_s,
@@ -165,11 +171,16 @@ comptime {
     var bits: scopes.Mask = 0;
     for (all) |part| {
         assert(part.routeOf().info().token);
+        // Attributes share the skills' scope: every other part has its own.
+        if (part == .attributes) continue;
         assert(bits & part.scope() == 0);
         bits |= part.scope();
     }
     assert(bits & ~scopes.known == 0);
-    for (all, 0..) |part, index| assert((part.feature() == 1) == (index < mine.len));
+    assert(Part.attributes.scope() == Part.skills.scope());
+    // My characters' five come first, then attributes, read with the same tick.
+    for (all, 0..) |part, index| assert((part.feature() == 1) == (index <= mine.len));
+    assert(@backingInt(Part.attributes) == mine.len);
 }
 
 /// What is stored about a part's last read.
@@ -643,6 +654,52 @@ comptime {
     assert(std.math.pow(i64, 10, wallet_digits_max + 2) < std.math.maxInt(i64));
 }
 
+/// What `/characters/{id}/attributes` says, as the app keeps it.
+pub const Attributes = struct {
+    charisma: u8 = 0,
+    intelligence: u8 = 0,
+    memory: u8 = 0,
+    perception: u8 = 0,
+    willpower: u8 = 0,
+};
+
+/// The highest attribute kept. Reason: a character's are some 17 to 32 with implants; one
+/// past this is refused, so the store's columns and a plan's arithmetic stay small.
+pub const attribute_max: u8 = 100;
+
+pub const attributes_spec_fields = [_][]const u8{ "charisma", "intelligence", "memory", "perception", "willpower" };
+
+/// Reads the five attributes, each a whole number from 1 to `attribute_max`; the remaps
+/// and other members are skipped.
+pub fn parseAttributes(body: []const u8) ParseError!Attributes {
+    var reader = try begin(body);
+    reader.objectBegin() catch return error.AnswerSyntax;
+    const Field = enum { charisma, intelligence, memory, perception, willpower, unknown };
+    var out: Attributes = .{};
+    var seen: u32 = 0;
+    var members: u32 = 0;
+    while (try nextMember(Field, &reader, members)) |field| : (members += 1) {
+        if (field == .unknown) continue;
+        try mark(&seen, @intCast(@backingInt(field)));
+        const value = reader.integer() catch return error.AnswerSyntax;
+        if (value < 1 or value > attribute_max) return error.NumberInvalid;
+        const kept: u8 = @intCast(value);
+        switch (field) {
+            .charisma => out.charisma = kept,
+            .intelligence => out.intelligence = kept,
+            .memory => out.memory = kept,
+            .perception => out.perception = kept,
+            .willpower => out.willpower = kept,
+            .unknown => unreachable, // Skipped above.
+        }
+    }
+    reader.end() catch return error.AnswerSyntax;
+    if (seen != 0b11111) return error.FieldInvalid;
+    assert(out.charisma >= 1 and out.willpower >= 1);
+    assert(out.memory <= attribute_max and out.perception <= attribute_max);
+    return out;
+}
+
 /// The wallet is a bare number: no field.
 pub const wallet_spec_fields = [_][]const u8{};
 
@@ -681,6 +738,18 @@ pub fn parseWallet(body: []const u8) ParseError!i64 {
 // ---- Tests -------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "character parts: attributes are read whole, and each bad one refused" {
+    const read = try parseAttributes("{\"accrued_remap_cooldown_date\":\"2026-01-01T00:00:00Z\",\"bonus_remaps\":2,\"charisma\":17,\"intelligence\":27," ++
+        "\"memory\":21,\"perception\":20,\"willpower\":100}");
+    try testing.expectEqual(Attributes{ .charisma = 17, .intelligence = 27, .memory = 21, .perception = 20, .willpower = 100 }, read);
+    try testing.expectError(error.FieldInvalid, parseAttributes("{\"charisma\":17,\"intelligence\":27,\"memory\":21,\"perception\":20}"));
+    try testing.expectError(error.FieldInvalid, parseAttributes("{\"charisma\":17,\"charisma\":17,\"intelligence\":27,\"memory\":21,\"perception\":20,\"willpower\":1}"));
+    try testing.expectError(error.NumberInvalid, parseAttributes("{\"charisma\":0,\"intelligence\":27,\"memory\":21,\"perception\":20,\"willpower\":1}"));
+    try testing.expectError(error.NumberInvalid, parseAttributes("{\"charisma\":101,\"intelligence\":27,\"memory\":21,\"perception\":20,\"willpower\":1}"));
+    try testing.expectError(error.AnswerSyntax, parseAttributes("{\"charisma\":\"17\",\"intelligence\":27,\"memory\":21,\"perception\":20,\"willpower\":1}"));
+    try testing.expectError(error.AnswerSyntax, parseAttributes("[]"));
+}
 
 test "character parts: each part's route, scope and gap" {
     try testing.expectEqual(route.Route.skillqueue, Part.skillqueue.routeOf());

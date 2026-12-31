@@ -113,6 +113,9 @@ pub const Route = enum(u8) {
     /// GET /characters/{character_id}/mercenary-tactical-operations/{operation_id}: one
     /// operation's dungeon, expiry and state (esi-activities.read_character.v1).
     den_operation,
+    /// GET /characters/{character_id}/attributes: charisma, intelligence, memory,
+    /// perception and willpower (esi-skills.read_skills.v1). Not paged.
+    attributes,
 
     pub fn info(route: Route) Info {
         return switch (route) {
@@ -142,6 +145,7 @@ pub const Route = enum(u8) {
             .den => .{ .method = .get, .before = "/characters/", .after = "/structures/mercenary-dens/", .subject = .den, .token = true, .paged = false, .body = false },
             .den_operations => character("/mercenary-tactical-operations", false),
             .den_operation => .{ .method = .get, .before = "/characters/", .after = "/mercenary-tactical-operations/", .subject = .operation, .token = true, .paged = false, .body = false },
+            .attributes => character("/attributes", false),
         };
     }
 };
