@@ -7,6 +7,11 @@
 //! rule only. It also counts the app functions of 8 lines or more with just one assertion,
 //! and fails when there are more than `one_assertion_max`.
 //!
+//! In app code, every `catch unreachable` needs a proof before it in the same function: a
+//! `comptime assert(...)` that the longest possible output fits. Where the input comes from
+//! storage or the network there is no such proof: return a named error instead. A
+//! `catch unreachable` outside any function runs at compile time and is its own proof.
+//!
 //! Prints each breach on stderr as "path:line: rule: function" and exits 1 if there is one;
 //! a clean tree prints nothing. Built and run by `zig build rules` and by `zig build test`;
 //! never installed. Like the other tools it reads its input whole at startup, into an arena.
@@ -57,6 +62,9 @@ pub const exempt = [_]Exempt{
     .{ .path = "src/users/my_characters.zig", .name = "listTypes", .reason = "builds a fixed list of column types at compile time" },
     .{ .path = "src/users/my_characters.zig", .name = "testListRow", .reason = "a test helper other files' tests share" },
 };
+
+/// An app function whose `catch unreachable` has no comptime proof, and why it can't fail.
+pub const unreachable_exempt = [_]Exempt{};
 
 const directories = [_][]const u8{ "src", "fuzz", "sim", "tools" };
 const files_max: u32 = 2048;
@@ -395,6 +403,16 @@ pub const Checker = struct {
 
     /// Resolves every call of every function, then reports what breaks the rules.
     pub fn check(checker: *Checker, writer: *std.Io.Writer, exempted: []const Exempt, limit: u32) !Result {
+        return checker.checkWith(writer, exempted, &unreachable_exempt, limit);
+    }
+
+    pub fn checkWith(
+        checker: *Checker,
+        writer: *std.Io.Writer,
+        exempted: []const Exempt,
+        unproven: []const Exempt,
+        limit: u32,
+    ) !Result {
         assert(checker.files.items.len <= files_max);
         for (checker.functions.items, 0..) |*function, index| {
             try checker.resolveCalls(@intCast(index), function);
@@ -403,6 +421,7 @@ pub const Checker = struct {
         try checker.markTestOnly();
         var result: Result = .{};
         try checker.checkFunctions(writer, exempted, &result);
+        try checker.checkUnreachables(writer, unproven, &result);
         try checker.checkCircles(writer, &result);
         if (result.one_assertion > limit) {
             try writer.print("tools/rules_check.zig: assertions: {d} app functions of {d} lines or more " ++
@@ -440,6 +459,67 @@ pub const Checker = struct {
             result.breaches += 1;
         }
         assert(used.len == exempted.len);
+    }
+
+    /// Reports each app function with a `catch unreachable` that no comptime assertion
+    /// before it, in the same function, proves.
+    fn checkUnreachables(checker: *Checker, writer: *std.Io.Writer, unproven: []const Exempt, result: *Result) !void {
+        const used = try checker.arena.alloc(bool, unproven.len);
+        @memset(used, false);
+        const breaches_before = result.breaches;
+        for (checker.functions.items, 0..) |function, index| {
+            if (function.returns_type or function.test_block or !function.app or function.test_only) continue;
+            const line = checker.firstUnproven(@intCast(index)) orelse continue;
+            const path = checker.files.items[function.file].path;
+            if (findExempt(unproven, path, function.name)) |entry| {
+                used[entry] = true;
+                continue;
+            }
+            try writer.print("{s}:{d}: unreachable: {s} has a catch unreachable without a proof. Put " ++
+                "`comptime assert(<longest output> <= <buffer length>);` before it in {s}, or return a " ++
+                "named error when the input comes from storage or the network\n", .{ path, line, function.name, function.name });
+            result.breaches += 1;
+        }
+        for (unproven, used) |entry, was_used| {
+            if (was_used) continue;
+            try writer.print("tools/rules_check.zig: unreachable_exempt: {s} in {s} is not an app function " ++
+                "with an unproven catch unreachable\n", .{ entry.name, entry.path });
+            result.breaches += 1;
+        }
+        assert(result.breaches >= breaches_before);
+    }
+
+    /// The line of the first `catch unreachable` in `index`'s own body, not a nested
+    /// function's, with no `comptime assert` before it there.
+    fn firstUnproven(checker: *const Checker, index: u32) ?u32 {
+        const function = checker.functions.items[index];
+        const tree = &checker.files.items[function.file].tree;
+        assert(function.body_first <= function.body_last);
+        var proven = false;
+        var token = function.body_first;
+        while (token < function.body_last) : (token += 1) {
+            if (checker.innermostFunction(function.file, token) != index) continue;
+            if (tree.tokenTag(token) == .keyword_comptime and isAssertion(tree, token + 1)) proven = true;
+            if (tree.tokenTag(token) != .keyword_catch or tree.tokenTag(token + 1) != .keyword_unreachable) continue;
+            if (!proven) return checker.lineOf(function.file, token);
+        }
+        assert(token == function.body_last);
+        return null;
+    }
+
+    /// The function or test with the narrowest body around `token` in `file`.
+    fn innermostFunction(checker: *const Checker, file: u32, token: Ast.TokenIndex) u32 {
+        assert(file < checker.files.items.len);
+        var best: u32 = none;
+        var width: u32 = none;
+        for (checker.functions.items, 0..) |function, index| {
+            if (function.file != file or token < function.body_first or token > function.body_last) continue;
+            if (function.body_last - function.body_first >= width) continue;
+            width = function.body_last - function.body_first;
+            best = @intCast(index);
+        }
+        assert(best != none);
+        return best;
     }
 
     fn resolveCalls(checker: *Checker, caller: u32, function: *Function) !void {
@@ -716,6 +796,22 @@ fn countAssertions(tree: *const Ast, first: Ast.TokenIndex, last: Ast.TokenIndex
     }
     assert(count <= last - first);
     return count;
+}
+
+/// Whether `token` starts a call of an assertion: `assert(`, `assertFits(` or
+/// `std.debug.assert(`.
+fn isAssertion(tree: *const Ast, token: Ast.TokenIndex) bool {
+    assert(token > 0 and token < tree.tokens.len);
+    var name = token;
+    if (token + 5 < tree.tokens.len and tree.tokenTag(token) == .identifier and
+        std.mem.eql(u8, tree.tokenSlice(token), "std") and tree.tokenTag(token + 2) == .identifier and
+        std.mem.eql(u8, tree.tokenSlice(token + 2), "debug"))
+    {
+        name = token + 4;
+    }
+    assert(name >= token);
+    if (name + 1 >= tree.tokens.len or tree.tokenTag(name) != .identifier) return false;
+    return tree.tokenTag(name + 1) == .l_paren and std.mem.startsWith(u8, tree.tokenSlice(name), "assert");
 }
 
 /// Each `name: Type` parameter between `fn` and the body, with the last identifier of its
