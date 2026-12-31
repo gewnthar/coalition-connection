@@ -78,7 +78,7 @@ fn cents(comptime column: []const u8) []const u8 {
 }
 
 pub const Items = query.Statement(
-    "WITH " ++ recipes_cte ++ ", ids AS (SELECT product AS id FROM r UNION " ++
+    "WITH " ++ recipes_cte ++ ", ids AS (SELECT product AS id FROM r UNION SELECT source FROM r WHERE activity <> 2 UNION " ++
         "SELECT (m->>'type_id')::int8 FROM r, jsonb_array_elements(r.materials) AS m) " ++
         "SELECT t.id::int8, t.name, t.group_id::int8, g.name, " ++
         "CASE WHEN t.packaged_volume < 1e12 THEN round(t.packaged_volume * 1000000)::int8 END, " ++
@@ -275,4 +275,10 @@ fn optionalAmount(field: ?[]const u8) Error!?u64 {
     if (value < 0) return error.ValueInvalid;
     assert(bytes.len == 8);
     return @intCast(value);
+}
+
+test "industry fill: a recipe's blueprint is an item too, so the page can name it" {
+    try std.testing.expect(std.mem.find(u8, Items.text, "SELECT product AS id FROM r UNION SELECT source FROM r WHERE activity <> 2 UNION") != null);
+    // A schematic's number is no type's: planet recipes (activity 2) are left out.
+    try std.testing.expect(std.mem.find(u8, recipes_cte, "2::int2") != null);
 }

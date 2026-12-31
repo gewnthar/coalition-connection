@@ -156,11 +156,14 @@ const page_head = html.markup(
     \\<head>
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\
+++ html.layout.style_link ++
     \\<title>Inventory - Coalition Connection</title>
     \\</head>
     \\<body>
+    \\
+++ html.layout.nav ++
     \\<h1>Inventory</h1>
-    \\<p><a href="/">Home</a> | <a href="/my-characters">My characters</a> | <a href="/characters">Manage characters and features</a></p>
     \\<form method="get" action="/inventory">
     \\<p><label>Search <input type="search" name="q" maxlength="100"
 );
@@ -207,9 +210,14 @@ const too_long = html.markup(
     \\<html lang="en">
     \\<head>
     \\<meta charset="utf-8">
+    \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\
+++ html.layout.style_link ++
     \\<title>Inventory - Coalition Connection</title>
     \\</head>
     \\<body>
+    \\
+++ html.layout.nav ++
     \\<h1>Inventory</h1>
     \\<p>This page has more to show than it can hold.</p>
     \\</body>

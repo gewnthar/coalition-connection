@@ -211,6 +211,27 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\    FOR EACH ROW EXECUTE FUNCTION alert_watches_token()
 , .{ .sync = syncSql(migration24_kinds), .person = personSql(migration24_kinds) });
 
+/// Migration 35: a new grant wakes the character's watches when EVE had refused one of its
+/// reads. A refused watch waits a day, which nobody who just granted again expects. Only a
+/// login writes a token's scopes, never a refresh. Triggers on one event run in the order
+/// of their names, so this one, `alert_watches_token`, still sees the refusal that
+/// `character_reads_regranted` and the others then clear. Every route is named so the read
+/// goes through the table's key, not the whole table.
+pub const regrant_sql =
+    \\CREATE OR REPLACE FUNCTION alert_watches_token() RETURNS trigger LANGUAGE plpgsql AS $token$
+    \\BEGIN
+    \\    PERFORM alert_watches_sync(c.user_id) FROM characters c
+    \\        WHERE c.character_id = CASE TG_OP WHEN 'DELETE' THEN OLD.character_id ELSE NEW.character_id END;
+    \\    IF TG_OP = 'UPDATE' THEN
+    \\        UPDATE alert_watches SET due_at = now() WHERE character_id = NEW.character_id AND step = 0 AND due_at > now()
+    \\            AND EXISTS (SELECT 1 FROM esi_reads r WHERE r.route = ANY (ARRAY(SELECT generate_series(1, 62)::int2))
+    \\                AND r.subject = NEW.character_id AND r.page = 0 AND r.refused_at IS NOT NULL);
+    \\    END IF;
+    \\    RETURN NULL;
+    \\END
+    \\$token$
+;
+
 /// The skill queue's state, its end and whether it was read in the last hour, for each
 /// watch in `due` (columns character_id, kind, state).
 const seen_sql = std.fmt.comptimePrint(

@@ -114,10 +114,13 @@ blueprints=v1@1798156800 | 7
 36 | Mexallon | 18 | Mineral | 10000 |  | 100
 37 | Isogen | 18 | Mineral | 10000 |  | 
 587 | Rifter | 25 | Frigate | 2500000000 |  | 40000050
+691 | Rifter Blueprint | 105 | Frigate Blueprint | 10000 |  | 
+700 | Second Rifter Blueprint | 105 | Frigate Blueprint | 10000 |  | 
 2073 | Microorganisms | 1032 | Planet Solid - Raw Resource | 10000 |  | 
 2393 | Bacteria | 1042 | Basic Commodities - Tier 1 | 380000 |  | 
 16659 | Carbon Polymers | 429 | Composite |  |  | 
 16679 | Fullerides | 429 | Composite | 150000 |  | 
+46209 | Fullerides Reaction Formula | 1888 | Composite Reaction Formulas |  |  | 
 90000001
 90000001
 90000002

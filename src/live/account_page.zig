@@ -219,9 +219,13 @@ const page_start = html.markup(
     \\<head>
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\
+++ html.layout.style_link ++
     \\<title>Your account - Coalition Connection</title>
     \\</head>
     \\<body>
+    \\
+++ html.layout.nav ++
     \\<h1>Your account</h1>
     \\
 );

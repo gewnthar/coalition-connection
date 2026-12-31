@@ -9,7 +9,7 @@
 //!   an hour they repeat is its first pass. A member's local time comes from their zone's
 //!   offset at the hour's start, so their windows keep their local hours across their own
 //!   clock changes. Members who saved no timezone or no times are counted apart as
-//!   unknown. For one chosen hour the job also keeps the names of the mains who play
+//!   unknown. A member on leave isn't counted in the hours their leave touches. For one chosen hour the job also keeps the names of the mains who play
 //!   then, at most `names_max` of them, and counts the rest. Members with no main
 //!   (every character removed) aren't counted.
 //!
@@ -32,6 +32,7 @@ const assert = std.debug.assert;
 const constants = @import("../constants.zig");
 const users = @import("../users/root.zig");
 const account = @import("../users/account.zig");
+const leave = @import("../users/leave.zig");
 const tz = @import("../tz/root.zig");
 const html = @import("../html/root.zig");
 const wire = @import("../pg/wire.zig");
@@ -55,16 +56,18 @@ comptime {
 /// Every member with a main, ordered by timezone so that members of one zone come
 /// together: their timezone, their availability and their main's name.
 pub const ListAvailability = query.Statement(
-    "SELECT u.timezone, u.availability, c.name FROM users u " ++
+    "SELECT u.timezone, u.availability, c.name, extract(epoch FROM u.leave_start)::int8, extract(epoch FROM u.leave_end)::int8 FROM users u " ++
         "JOIN characters c ON c.user_id = u.id AND c.character_id = u.main_character_id " ++
         "ORDER BY u.timezone NULLS LAST, u.id",
     &.{},
-    &.{ .text, .text, .text },
+    &.{ .text, .text, .text, .int8, .int8 },
 );
 
 pub const Error = users.Error || account.Error || query.Error || tz.LoadError || tz.convert.Error || error{
     /// More rows than the users the app allows.
     RowsTooMany,
+    /// A leave with one end, or that ends before it starts.
+    LeaveInvalid,
     /// Postgres refused the statement (its SQLSTATE in `sqlstate`).
     QueryRefused,
 };
@@ -142,6 +145,19 @@ fn playsFrom(availability: *const account.Availability, from: i64) bool {
     assert(on == today + 2);
     return false;
 }
+
+/// A member's leave in Unix seconds, from `start` up to `end`; both 0 for none.
+const Away = struct {
+    start: i64 = 0,
+    end: i64 = 0,
+
+    /// Whether the leave takes any part of the hour from UTC second `hour_start`.
+    fn touches(away: Away, hour_start: i64) bool {
+        assert(away.start <= away.end);
+        assert(hour_start >= 0);
+        return away.start < hour_start + seconds_per_hour and hour_start < away.end;
+    }
+};
 
 /// One main's name, kept for the chosen hour.
 pub const Name = struct {
@@ -241,13 +257,17 @@ pub const Job = struct {
         const timezone = try account.decodeTimezone(try fields.field());
         const availability = try account.decodeAvailability(try fields.field());
         const name = try users.decodeName(try fields.field());
+        const start_field = try fields.field();
+        const read = leave.decodeStored(start_field, try fields.field(), null) catch return error.LeaveInvalid;
+        const away: Away = if (read) |held| .{ .start = held.start, .end = held.end } else .{};
         if (timezone.len == 0 or availability == .unset) {
             self.unknown += 1;
             return;
         }
         try self.useZone(&timezone);
         for (self.week.starts, 0..) |slot, cell| {
-            if (slot == null) continue;
+            const hour_start = slot orelse continue;
+            if (away.touches(hour_start)) continue;
             if (!playsFrom(&availability, self.local_minutes[cell])) continue;
             self.counts[cell] += 1;
             if (self.chosen != null and self.chosen.? == cell) self.keepName(name);
@@ -326,11 +346,16 @@ const page_start = html.markup(
     \\<head>
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\
+++ html.layout.style_link ++
     \\<title>Availability overview - Coalition Connection</title>
     \\</head>
     \\<body>
+    \\
+++ html.layout.admin_nav ++
     \\<h1>Availability overview</h1>
-    \\<p>How many members play in each hour of the coming week. Open an hour to see who.</p>
+    \\<p>How many members play in each hour of the coming week. Open an hour to see who.
+    \\Members on leave then are left out.</p>
     \\
 );
 const shown_eve = html.markup(
@@ -604,16 +629,21 @@ fn testJob(zone_name: []const u8, now: i64, chosen: ?u8) Job {
 
 /// Feeds one member's row to `job` as Postgres would send it.
 fn feed(job: *Job, timezone: ?[]const u8, availability: ?[]const u8, name: []const u8) Error!void {
+    return feedLeave(job, timezone, availability, name, .{ null, null });
+}
+
+/// The same for a member with a leave, its ends as Postgres sends them.
+fn feedLeave(job: *Job, timezone: ?[]const u8, availability: ?[]const u8, name: []const u8, ends: [2]?[]const u8) Error!void {
     var bytes: [256]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&bytes);
-    writer.writeInt(i16, 3, .big) catch unreachable;
-    for ([_]?[]const u8{ timezone, availability, name }) |field| {
+    writer.writeInt(i16, 5, .big) catch unreachable;
+    for ([_]?[]const u8{ timezone, availability, name, ends[0], ends[1] }) |field| {
         if (field) |value| {
             writer.writeInt(i32, @intCast(value.len), .big) catch unreachable;
             writer.writeAll(value) catch unreachable;
         } else writer.writeInt(i32, -1, .big) catch unreachable;
     }
-    var row: query.Row = .{ .reader = .init(writer.buffered()), .columns = 3 };
+    var row: query.Row = .{ .reader = .init(writer.buffered()), .columns = 5 };
     _ = try row.reader.int16();
     return job.takeRow(&row);
 }
@@ -644,6 +674,24 @@ test "availability: the job counts each hour's players, the unknown apart, and n
     try testing.expectError(error.AvailabilityInvalid, feed(&bad, "UTC", "d 2100-2100", "Ann"));
     try testing.expectError(error.TimezoneInvalid, feed(&bad, "Bad Zone", "d 2000-2100", "Ann"));
     try testing.expectError(error.NameInvalid, feed(&bad, "UTC", "d 2000-2100", ""));
+}
+
+test "availability: a member on leave isn't counted in the hours it touches, and a broken leave is a named error" {
+    const now = utc(2026, 12, 22, 12);
+    var job = testJob("UTC", now, hours + 20);
+    // Away Wednesday 2026-12-23 from 00:00 up to Thursday 00:00.
+    const from: []const u8 = &std.mem.toBytes(std.mem.nativeToBig(i64, utc(2026, 12, 23, 0)));
+    const to: []const u8 = &std.mem.toBytes(std.mem.nativeToBig(i64, utc(2026, 12, 24, 0)));
+    try feedLeave(&job, "UTC", "d 2000-0100", "Ann", .{ from, to });
+    try testing.expectEqual(@as(u32, 1), job.counts[23]); // Tuesday 23:00, the last hour before.
+    for (job.counts[hours .. 2 * hours]) |count| try testing.expectEqual(@as(u32, 0), count);
+    try testing.expectEqual(@as(u32, 1), job.counts[2 * hours]); // Thursday 00:00, back.
+    try testing.expectEqual(@as(u32, 0), job.names_count);
+    try testing.expectEqual(@as(u32, 0), job.unknown);
+    for ([_][2]?[]const u8{ .{ from, null }, .{ null, to }, .{ to, from }, .{ "x", to } }) |ends| {
+        var bad = testJob("UTC", now, null);
+        try testing.expectError(error.LeaveInvalid, feedLeave(&bad, "UTC", "d 2000-2100", "Ann", ends));
+    }
 }
 
 test "availability: the chosen hour keeps at most its names and counts the rest" {

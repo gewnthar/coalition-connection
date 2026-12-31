@@ -58,7 +58,7 @@ pub const Failure = enum(u8) {
     /// EVE's data changed between pages: the next read is after ESI's Expires.
     changed = 2,
     /// A page failed, couldn't be read, or its token was refused mid-read: the next read
-    /// is an hour on, as after a whole one.
+    /// is ten minutes on (`inventory_retry_s`).
     failed = 3,
 };
 
@@ -355,10 +355,11 @@ pub const StoreNames = query.Statement(
 
 /// The esi_reads row that vouches for a read, its Expires $4 (Unix seconds), from the
 /// characters `from` selects.
-fn vouch(comptime from: []const u8) []const u8 {
+fn vouch(comptime from: []const u8, comptime read_at: []const u8) []const u8 {
+    comptime assert(from.len > 0 and read_at.len > 0);
     return std.fmt.comptimePrint("vouched AS (INSERT INTO esi_reads (route, subject, page, etag, expires_at, read_at, refused_at) " ++
-        "SELECT {d}, character_id, 0, NULL, to_timestamp($4), now(), NULL FROM {s} ON CONFLICT (route, subject, page) DO UPDATE SET " ++
-        "etag = NULL, expires_at = EXCLUDED.expires_at, read_at = now(), refused_at = NULL RETURNING subject) ", .{ route_number, from });
+        "SELECT {d}, character_id, 0, NULL, to_timestamp($4), {s}, NULL FROM {s} ON CONFLICT (route, subject, page) DO UPDATE SET " ++
+        "etag = NULL, expires_at = EXCLUDED.expires_at, read_at = EXCLUDED.read_at, refused_at = NULL RETURNING subject) ", .{ route_number, read_at, from });
 }
 
 /// A subquery for the one row of `table` of character $1's read $3 and item `key`, run
@@ -422,17 +423,24 @@ const fill_rows = "mixed AS (SELECT s.*, NULL::int4 AS h_type, NULL::text AS h_n
 pub const Switch = query.Statement(
     "WITH RECURSIVE " ++ guard["WITH ".len..] ++ "cur AS (UPDATE character_inventory i SET shown = $3, shown_at = now(), failure = NULL FROM ok " ++
         "WHERE i.character_id = ok.character_id AND i.latest = $3 RETURNING i.character_id), " ++
-        dropOthers("cur", "$3") ++ ", " ++ fill_source ++ fill_places ++ fill_rows ++ vouch("cur") ++ "SELECT subject FROM vouched",
+        dropOthers("cur", "$3") ++ ", " ++ fill_source ++ fill_places ++ fill_rows ++ vouch("cur", "now()") ++ "SELECT subject FROM vouched",
     &.{ .int8, .int8, .int8, .int8 },
     &.{.int8},
 );
 
+/// When a read that stopped counts as made. The plan asks again `inventory_read_gap_s` after
+/// that: a whole gap on for a character with too much to show, since asking again changes
+/// nothing, but `inventory_retry_s` on when EVE didn't answer.
+const stopped_at = std.fmt.comptimePrint("CASE WHEN $3 = {d} THEN now() - interval '{d} seconds' ELSE now() END", .{
+    @backingInt(Failure.failed), constants.inventory_read_gap_s - constants.inventory_retry_s,
+});
+
 /// Read $5 given up for `Failure` $3, while it is still the latest: the shown set stays,
-/// the failure is noted for the page, and nothing is asked again before Expires $4 or an
-/// hour after now.
+/// the failure is noted for the page, and nothing is asked again before Expires $4 or the
+/// time `stopped_at` leaves.
 pub const Stop = query.Statement(
     guard ++ "cur AS (UPDATE character_inventory i SET failure = $3 FROM ok WHERE i.character_id = ok.character_id " ++
-        "AND i.latest = $5 RETURNING i.character_id), " ++ vouch("cur") ++ "SELECT subject FROM vouched",
+        "AND i.latest = $5 RETURNING i.character_id), " ++ vouch("cur", stopped_at) ++ "SELECT subject FROM vouched",
     &.{ .int8, .int8, .int2, .int8, .int8 },
     &.{.int8},
 );

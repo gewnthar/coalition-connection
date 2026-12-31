@@ -8,10 +8,12 @@
 //! Limits: none of its own; each page renders into a buffer its caller sizes.
 
 pub const render = @import("render.zig");
+pub const layout = @import("layout.zig");
 pub const Writer = render.Writer;
 pub const Markup = render.Markup;
 pub const markup = render.markup;
 
 test {
     _ = render;
+    _ = layout;
 }

@@ -178,10 +178,11 @@ const pinned = struct {
     const contract_alerts: Pin = .{ .trace = 0x90318aed73ce6fb0, .counts = 0xa1ba64d2fd5ad857 };
     /// Added with the project alerts workload.
     const project_alerts: Pin = .{ .trace = 0x32f24a1ae56dc972, .counts = 0x858012fd3c0d97b7 };
-    /// Added with the industry job alerts workload.
     /// Added with the mercenary den alerts workload.
     const den_alerts: Pin = .{ .trace = 0xcf497440e0b13e40, .counts = 0xf5b42c7065ef181c };
-    const industry_alerts: Pin = .{ .trace = 0xa65dadb0e97574af, .counts = 0xd67c19e4b35f9222 };
+    /// Added with the industry job alerts workload; moved when granting access again came to
+    /// wake a refused watch at once.
+    const industry_alerts: Pin = .{ .trace = 0xd2095e238fd22a89, .counts = 0xc41d6cbe3225be5d };
     /// The alert email workload (sim/alert_mail.zig).
     const alert_mail: Pin = .{ .trace = 0x5da28bee45ae24d3, .counts = 0xd039c8ffc527fa83 };
     /// The Discord alert workload (sim/alert_hooks.zig).

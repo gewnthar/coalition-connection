@@ -349,9 +349,13 @@ const page_start = html.markup(
     \\<head>
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\
+++ html.layout.style_link ++
     \\<title>Who hasn't been seen - Coalition Connection</title>
     \\</head>
     \\<body>
+    \\
+++ html.layout.admin_nav ++
     \\<h1>Who hasn't been seen</h1>
     \\<p>Unseen counts from the later of the last login here and the last time in game. Times are EVE time (UTC).</p>
     \\<p>Unseen for at least:

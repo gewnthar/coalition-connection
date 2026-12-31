@@ -70,11 +70,14 @@ const page_head = html.markup(
     \\<head>
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\
+++ html.layout.style_link ++
     \\<title>Planets - Coalition Connection</title>
     \\</head>
     \\<body>
+    \\
+++ html.layout.nav ++
     \\<h1>Planets</h1>
-    \\<p><a href="/">Home</a> | <a href="/my-characters">My characters</a> | <a href="/characters">Manage characters and features</a></p>
     \\<p><a href="/planets/plan">The planners: what a chain takes, and what your planets can make</a></p>
     \\
 );
@@ -100,9 +103,14 @@ const too_long = html.markup(
     \\<html lang="en">
     \\<head>
     \\<meta charset="utf-8">
+    \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\
+++ html.layout.style_link ++
     \\<title>Planets - Coalition Connection</title>
     \\</head>
     \\<body>
+    \\
+++ html.layout.nav ++
     \\<h1>Planets</h1>
     \\<p>This page has more to show than it can hold.</p>
     \\</body>

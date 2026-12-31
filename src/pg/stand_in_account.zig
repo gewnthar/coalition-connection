@@ -332,13 +332,14 @@ pub fn listAvailability(self: anytype, store: *Users, out: *Output) Error!?*cons
     for (picked[0..count]) |row| {
         const name = store.characterRowConst(row.main).?.nameSlice();
         try out.begin('D');
-        try out.int(i16, 3);
+        try out.int(i16, 5);
         for ([_]?[]const u8{ row.timezoneSlice(), row.availabilitySlice(), name }) |field| {
             if (field) |bytes| {
                 try out.int(i32, @intCast(bytes.len));
                 try out.bytes(bytes);
             } else try out.int(i32, -1);
         }
+        for ([_]?i64{ row.leave_start, row.leave_end }) |field| try optionalInt(out, field);
         out.finish();
     }
     assert(count <= Users.users_max);

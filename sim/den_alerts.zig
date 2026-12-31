@@ -603,6 +603,11 @@ fn settle(w: *World) void {
     w.ticked = @splat(true);
     for (&w.characters) |*c| {
         c.token = true;
+        // Every pilot grants again: that clears EVE's refusal and wakes the watch, unless
+        // it waits for its judge.
+        if (c.refused) if (c.watch) |*held| {
+            if (!held.judge) held.due_at = @min(held.due_at, w.wall());
+        };
         c.refused = false;
     }
     w.sync();

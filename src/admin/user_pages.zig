@@ -38,8 +38,8 @@ const value_attribute = " value=\"\"".len;
 
 fn head(comptime title: []const u8) []const u8 {
     return "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n" ++
-        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>" ++ title ++
-        " - Coalition Connection</title>\n</head>\n<body>\n";
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n" ++ html.layout.style_link ++ "<title>" ++ title ++
+        " - Coalition Connection</title>\n</head>\n<body>\n" ++ html.layout.admin_nav;
 }
 
 const page_end = html.markup(

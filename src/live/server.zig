@@ -881,8 +881,8 @@ fn ServerOf(comptime IO: type, comptime Routes: type) type {
             assert(!self.connAt(index).login);
             var answer = self.login.?.response(index);
             answer.close = after == .close;
-            // Only the page carries a body, and it fits a buffer (login.zig checks).
-            assert(answer.body.len == 0 or answer.status == .ok);
+            // Only a page and an error carry a body, and it fits a buffer (login.zig checks).
+            assert(answer.body.len == 0 or answer.status == .ok or @backingInt(answer.status) >= 400);
             return answer;
         }
 

@@ -144,6 +144,11 @@ SELECT count(*), (SELECT round(extract(epoch FROM due_at - now()) / 3600) FROM a
 SELECT '-- a new grant clears the refusal; a claim takes due watches to step judge, ten minutes on';
 UPDATE esi_tokens SET scopes = 49152 WHERE character_id = 90000001;
 SELECT count(*) FROM esi_reads WHERE refused_at IS NOT NULL;
+SELECT '-- and wakes the watch a refusal left a day on; a login with nothing refused leaves a watch as it is';
+SELECT due_at <= now() FROM alert_watches WHERE kind = 7 AND character_id = 90000001;
+UPDATE alert_watches SET due_at = now() + interval '3 hours' WHERE kind = 7 AND character_id = 90000001;
+UPDATE esi_tokens SET scopes = 49152 WHERE character_id = 90000001;
+SELECT due_at > now() + interval '2 hours' FROM alert_watches WHERE kind = 7 AND character_id = 90000001;
 UPDATE alert_watches SET step = 0, due_at = now() - interval '1 second' WHERE kind = 7;
 EXECUTE den_alerts_claim(5);
 SELECT count(*) FROM alert_watches WHERE kind = 7 AND step = 1 AND due_at > now() + interval '9 minutes';
@@ -282,6 +287,9 @@ the den on planet 40009081|90000001|7|16
 5|24
 -- a new grant clears the refusal; a claim takes due watches to step judge, ten minutes on
 0
+-- and wakes the watch a refusal left a day on; a login with nothing refused leaves a watch as it is
+t
+t
 90000001|1|
 90000002|1|
 ||0

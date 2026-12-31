@@ -131,14 +131,17 @@ const page_start = html.markup(
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1">
     \\
+++ html.layout.style_link ++
+    \\
 );
 const reload = html.markup(std.fmt.comptimePrint("<meta http-equiv=\"refresh\" content=\"{d}\">\n", .{reload_s}));
 const list_title = html.markup(
     \\<title>My characters - Coalition Connection</title>
     \\</head>
     \\<body>
+    \\
+++ html.layout.nav ++
     \\<h1>My characters</h1>
-    \\<p><a href="/">Home</a> | <a href="/characters">Manage characters and features</a> | <a href="/inventory">Inventory</a> | <a href="/notifications">Notifications</a></p>
     \\
 );
 const times_in = html.markup("<p>Times are in ");
@@ -176,9 +179,14 @@ const too_long = html.markup(
     \\<html lang="en">
     \\<head>
     \\<meta charset="utf-8">
+    \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\
+++ html.layout.style_link ++
     \\<title>My characters - Coalition Connection</title>
     \\</head>
     \\<body>
+    \\
+++ html.layout.nav ++
     \\<h1>My characters</h1>
     \\<p>This page has more to show than it can hold. Shorter account labels may help.</p>
     \\</body>
@@ -543,7 +551,8 @@ const detail_title = html.markup(
     \\<title>A character - Coalition Connection</title>
     \\</head>
     \\<body>
-    \\<p><a href="/my-characters">My characters</a></p>
+    \\
+++ html.layout.nav ++
     \\<h1>
 );
 const detail_title_end = html.markup("</h1>\n");
