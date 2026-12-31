@@ -36,8 +36,9 @@ pub const who_max = inventory.who_max;
 pub const unit_cents_max: i64 = @intCast(inventory.price_isk_max * 100);
 /// The most of one item a character holds: every stack of every page at an int4's most.
 const quantity_max: u128 = @as(u128, constants.inventory_pages_max) * constants.inventory_page_rows_max * std.math.maxInt(i32);
-/// The most all of a person's rows can be worth.
-pub const worth_max: u128 = quantity_max * who_max * @as(u128, @intCast(unit_cents_max));
+/// The most one character's rows can be worth, and all of a person's.
+pub const character_worth_max: u128 = quantity_max * @as(u128, @intCast(unit_cents_max));
+pub const worth_max: u128 = character_worth_max * who_max;
 /// The most blueprints or rows a person holds: every item of every character.
 const count_max: u64 = @as(u64, constants.inventory_pages_max) * constants.inventory_page_rows_max * 2 * who_max;
 /// The most items all of a person's rows hold.
@@ -120,7 +121,8 @@ pub const Totals = struct {
     fn takeCharacter(totals: *Totals, id: u32, spot: ?[]const u8, worth: Worth, who: []const inventory.Who) inventory.Error!void {
         assert(totals.character_count <= who_max);
         assert(worth.cents <= worth_max);
-        if (id == 0 or spot != null) return error.ValueInvalid;
+        if (id == 0 or spot != null or worth.cents > character_worth_max) return error.ValueInvalid;
+        if (totals.ofCharacter(id) != null) return error.ValueInvalid;
         if (totals.character_count == who.len) return error.RowsTooMany;
         for (who) |*one| {
             if (one.id == id) break;
@@ -164,8 +166,8 @@ pub const Sums = query.Statement(
         "WHEN GROUPING(spot) = 0 THEN 2 ELSE 0 END AS grp, character_id, spot, coalesce(sum(quantity::numeric * cents), 0) AS worth, " ++
         "count(*) FILTER (WHERE cents IS NULL AND (runs IS NULL OR runs = -1)) AS unpriced, count(*) FILTER (WHERE runs >= 0) AS copy_rows, " ++
         "coalesce(sum(quantity) FILTER (WHERE runs = -1), 0)::int8 AS originals, coalesce(sum(quantity) FILTER (WHERE runs >= 0), 0)::int8 AS copies, " ++
-        std.fmt.comptimePrint("coalesce(sum(quantity) FILTER (WHERE runs = -1 AND (material_efficiency < {d} OR time_efficiency < {d})), 0)::int8 AS researching ", .{ inventory.material_full, inventory.time_full }) ++
-        "FROM m GROUP BY GROUPING SETS ((), (character_id), (spot))) " ++
+        std.fmt.comptimePrint("coalesce(sum(quantity) FILTER (WHERE runs = -1 AND NOT formula AND (material_efficiency < {d} OR time_efficiency < {d})), 0)::int8 AS researching ", .{ inventory.material_full, inventory.time_full }) ++
+        "FROM m GROUP BY GROUPING SETS ((), (character_id), (place, place_id, spot))) " ++
         "SELECT g.*, row_number() OVER (PARTITION BY grp ORDER BY worth DESC, spot COLLATE \"C\", character_id) AS rank FROM g) x " ++
         std.fmt.comptimePrint("WHERE grp <> 2 OR rank <= {d} ORDER BY grp, rank", .{places_max}),
     &.{ .int8, .int8, .text, .text, .text, .text, .text, .int2 },
@@ -194,6 +196,15 @@ fn heldOf(field: ?[]const u8) inventory.Error!u64 {
     const number = try inventory.intOf(i64, field);
     if (number < 0 or number > held_max) return error.ValueInvalid;
     return @intCast(number);
+}
+
+/// One character's worth, as My characters reads it: at most `character_worth_max`, so the
+/// sum of a person's stays within `worth_max`.
+pub fn characterCentsOf(field: ?[]const u8) error{ValueInvalid}!u128 {
+    const cents = try centsOf(field);
+    if (cents > character_worth_max) return error.ValueInvalid;
+    assert(cents <= worth_max);
+    return cents;
 }
 
 /// A numeric's text of whole cents: digits only, at most `worth_max`.
@@ -254,6 +265,9 @@ test "inventory value: each group lands in its place, and a worth is whole cents
     try totals.take(&row, &who);
     try testing.expectEqual(@as(u128, 100), totals.ofCharacter(90000001).?.cents);
     try testing.expectEqual(@as(?Worth, null), totals.ofCharacter(90000002));
+    // The same character twice is refused.
+    row = buffer.row();
+    try testing.expectError(error.ValueInvalid, totals.take(&row, &who));
     testSumsRow(&buffer, .place, 0, "Jita IV - Moon 4", "7");
     row = buffer.row();
     try totals.take(&row, &who);
@@ -284,6 +298,8 @@ test "inventory value: another person's character, a second total or a bad worth
     var digits: [40]u8 = undefined;
     try testing.expectEqual(worth_max, try centsOf(std.fmt.bufPrint(&digits, "{d}", .{worth_max}) catch unreachable));
     try testing.expectError(error.ValueInvalid, centsOf(std.fmt.bufPrint(&digits, "{d}", .{worth_max + 1}) catch unreachable));
+    try testing.expectEqual(character_worth_max, try characterCentsOf(std.fmt.bufPrint(&digits, "{d}", .{character_worth_max}) catch unreachable));
+    try testing.expectError(error.ValueInvalid, characterCentsOf(std.fmt.bufPrint(&digits, "{d}", .{character_worth_max + 1}) catch unreachable));
 }
 
 test "inventory value: the places stop at their limit, and the sums read the rows' own match" {

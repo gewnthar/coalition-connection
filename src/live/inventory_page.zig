@@ -719,7 +719,8 @@ test "inventory page: each row's value, copies and missing prices said, and the 
     job.rows[0].unit_cents = 1_250;
     job.rows[0].quantity = 1_000_000;
     job.rows[2].runs = 5;
-    job.totals = .{ .read = true, .all = .{ .cents = 1_250_000_000, .unpriced = 1, .copy_rows = 1 } };
+    job.totals.read = true;
+    job.totals.all = .{ .cents = 1_250_000_000, .unpriced = 1, .copy_rows = 1 };
     job.totals.characters[0] = .{ .id = 90000001, .worth = .{ .cents = 1_250_000_000 } };
     job.totals.character_count = 1;
     job.totals.places[0] = .{ .spot = undefined, .spot_len = 4, .worth = .{ .cents = 5, .unpriced = 2 } };

@@ -289,7 +289,10 @@ test "blueprints page: products head their groups and link to Build; counts and 
         row.product_name.len = @intCast(name.len);
     }
     job.rows[1].in_job = true;
-    job.totals = .{ .read = true, .originals = 2, .copies = 1, .researching = 2 };
+    job.totals.read = true;
+    job.totals.originals = 2;
+    job.totals.copies = 1;
+    job.totals.researching = 2;
     var held: [inv.who_max]bool = @splat(false);
     var buffer: [64 * 1024]u8 = undefined;
     const view: View = .{ .now = 1_800_000_000, .held = &held, .refused = false };

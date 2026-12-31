@@ -385,7 +385,7 @@ pub const Job = struct {
         for (&mine.stored) |*stored| stored.* = try decodeStored(row);
         try decodeIndustry(&mine.industry, row);
         const worth = try row.field();
-        mine.inventory_cents = if (worth == null) null else try inventory_value.centsOf(worth);
+        mine.inventory_cents = if (worth == null) null else try inventory_value.characterCentsOf(worth);
         // The statement reads the tick and the timezone once for every row.
         if (job.count > 0 and (ticked != job.ticked or !std.mem.eql(u8, timezone.slice(), job.timezone.slice())))
             return error.ValueInvalid;

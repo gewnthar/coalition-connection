@@ -253,6 +253,8 @@ fn wordMatch(comptime n: u8) []const u8 {
 const product_of = "coalesce(bp.activities->'manufacturing'->'products'->0->>'type_id', " ++
     "bp.activities->'reaction'->'products'->0->>'type_id')";
 const product_text = "CASE WHEN " ++ product_of ++ " ~ '^[1-9][0-9]{0,8}$' THEN " ++ product_of ++ "::int8 END";
+/// A reaction formula: it can't be researched, so it never has research left to do.
+const formula_text = "coalesce(bp.activities ? 'reaction' AND NOT bp.activities ? 'manufacturing', false)";
 /// EVE's average price in cents, from the prices read last; none for a copy or past the cap.
 pub const cents_text = std.fmt.comptimePrint("CASE WHEN r.runs >= 0 THEN NULL WHEN pr.average_price < {d} " ++
     "THEN round(pr.average_price * 100)::int8 END", .{price_isk_max});
@@ -261,7 +263,7 @@ pub const cents_text = std.fmt.comptimePrint("CASE WHEN r.runs >= 0 THEN NULL WH
 /// holds them, each with what it makes, its unit price and how many match in all. Both the
 /// rows and the totals read it, so they never disagree.
 pub const matched_sql = "WITH " ++ structures_store.personNames("$1") ++ ", n AS (SELECT r.*, c.name AS who, st.name AS station_name, sn.name AS structure_name, " ++ place_text ++ " AS spot, " ++
-    product_text ++ " AS product, " ++ cents_text ++ " AS cents FROM characters c " ++
+    product_text ++ " AS product, " ++ cents_text ++ " AS cents, " ++ formula_text ++ " AS formula FROM characters c " ++
     "JOIN character_inventory i ON i.character_id = c.character_id " ++
     "JOIN character_item_rows r ON r.character_id = c.character_id AND r.read = i.shown " ++
     std.fmt.comptimePrint("LEFT JOIN eve_names st ON r.place = {d} AND st.id = r.place_id ", .{@backingInt(Place.station)}) ++
@@ -269,7 +271,7 @@ pub const matched_sql = "WITH " ++ structures_store.personNames("$1") ++ ", n AS
     "LEFT JOIN sde_blueprints bp ON r.runs IS NOT NULL AND bp.id = r.type_id " ++
     "LEFT JOIN eve_prices pr ON pr.answer_id = (SELECT answer_id FROM industry_reads WHERE name = 'prices') AND pr.type_id = r.type_id " ++
     "WHERE c.user_id = $1 AND ($2 = 0 OR c.character_id = $2) AND ($8 = 0 OR ($8 = 1 AND r.runs IS NOT NULL) " ++
-    std.fmt.comptimePrint("OR ($8 = 2 AND r.runs = -1) OR ($8 = 3 AND r.runs >= 0) OR ($8 = 4 AND r.runs = -1 AND " ++
+    std.fmt.comptimePrint("OR ($8 = 2 AND r.runs = -1) OR ($8 = 3 AND r.runs >= 0) OR ($8 = 4 AND r.runs = -1 AND NOT " ++ formula_text ++ " AND " ++
         "(r.material_efficiency < {d} OR r.time_efficiency < {d})))), ", .{ material_full, time_full }) ++
     "m AS (SELECT n.*, count(*) OVER () AS matched FROM n WHERE true " ++
     wordMatch(3) ++ wordMatch(4) ++ wordMatch(5) ++ wordMatch(6) ++ wordMatch(7) ++ ")";

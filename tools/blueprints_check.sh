@@ -84,7 +84,15 @@ EXECUTE inventory_rows(:cid, 0, '', '', '', '', '', 1, 3, 99500) \g /dev/null
 EXECUTE inventory_sums(:cid, 0, 'type', '', '', '', '', 0) \g /dev/null
 EXECUTE my_characters_list(:cid, 0) \g /dev/null
 RESET statement_timeout;
-EXECUTE inventory_sums(:cid, 0, '', '', '', '', '', 1);
+SELECT '-- the most of an item at the highest price counted, three times, and one past it';
+WITH d AS (INSERT INTO users DEFAULT VALUES RETURNING id) SELECT id AS dee FROM d \gset
+INSERT INTO characters (character_id, user_id, owner_hash, name) VALUES (90000006, :dee, 'f', 'Dee');
+INSERT INTO character_inventory (character_id, shown, latest, shown_at) VALUES (90000006, 1, 1, now());
+INSERT INTO eve_prices (answer_id, type_id, average_price, adjusted_price) VALUES (5, 200001, 9999999999999.99, 1), (5, 200002, 10000000000000, 1);
+INSERT INTO character_item_rows (character_id, read, first_id, type_id, place, place_id, deeper, in_job, quantity, stacks, words)
+SELECT 90000006, 1, n, CASE WHEN n = 4 THEN 200002 ELSE 200001 END, 1, 60003760, false, false, 2147483647, 1, '' FROM generate_series(1, 4) n;
+EXECUTE inventory_sums(:dee, 0, '', '', '', '', '', 0);
+EXECUTE my_characters_list(:dee, 0);
 SQL
 } > "$work/check.sql"
 
@@ -102,14 +110,13 @@ cat > "$work/want.txt" <<'WANT'
 691|5|587|Rifter||4
 692|-1|0|||4
 -- originals with research left
-46209|-1|16679|Fullerides||2
-692|-1|0|||2
+692|-1|0|||1
 -- the sums of everything of Ann
-0|0||1061816840|3|1|5|1|4
-1|90000001||1061811830|3|1|5|1|4
+0|0||1061816840|3|1|5|1|3
+1|90000001||1061811830|3|1|5|1|3
 1|90000003||5010|0|0|0|0|0
 2|0|Station 60003760|1061811830|0|1|1|1|0
-2|0|Jita|5010|3|0|4|0|4
+2|0|Jita|5010|3|0|4|0|3
 -- of a search, and of Ann Sea alone
 0|0||506010|0|0|0|0|0
 1|90000001||501000|0|0|0|0|0
@@ -129,12 +136,15 @@ cat > "$work/want.txt" <<'WANT'
 90000003|5010
 90000004|
 -- 100,000 rows of one character: each statement within a second, without statistics
+-- the most of an item at the highest price counted, three times, and one past it
+0|0||6442450940999993557549059|1|0|0|0|0
+1|90000006||6442450940999993557549059|1|0|0|0|0
+2|0|Station 60003760|6442450940999993557549059|1|0|0|0|0
+90000006|6442450940999993557549059
 WANT
 
-if ! diff -u "$work/want.txt" "$(head -n "$(wc -l < "$work/want.txt")" "$work/got.txt" > "$work/head.txt"; echo "$work/head.txt")"; then
+if ! diff -u "$work/want.txt" "$work/got.txt"; then
     echo "The blueprint and value statements read back something else than they should." >&2
     exit 1
 fi
-# The originals' sums at the limits: 10,000 of them, each 2,147,483,647 of a price.
-tail -n +"$(($(wc -l < "$work/want.txt") + 1))" "$work/got.txt"
 echo "The blueprint and value statements read back as they should."
