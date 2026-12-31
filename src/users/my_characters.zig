@@ -243,12 +243,12 @@ fn listTypes() [head_columns + part_columns * parts.mine.len + industry_columns 
 }
 
 /// What a character's shown inventory read is worth, as the inventory's totals count it
-/// (src/users/inventory_value.zig): no row, so NULL, without a read shown. Its rows are
+/// (src/users/inventory_value.zig): no group, so NULL, without a read shown. Its rows are
 /// read through their key.
 const worth_column = "(SELECT coalesce(sum(r.quantity::numeric * " ++ inventory.cents_text ++ "), 0)::text " ++
     "FROM character_inventory i LEFT JOIN character_item_rows r ON r.character_id = i.character_id AND r.read = i.shown " ++
     "LEFT JOIN eve_prices pr ON pr.answer_id = (SELECT answer_id FROM industry_reads WHERE name = 'prices') AND pr.type_id = r.type_id " ++
-    "WHERE i.character_id = c.character_id AND i.shown > 0)";
+    "WHERE i.character_id = c.character_id AND i.shown > 0 GROUP BY i.character_id)";
 
 /// Character $2's skills (kind 1) and queue (kind 2) when it is person $1's, with names.
 /// A skill's two levels are trained and active; a queue entry's are its level and its

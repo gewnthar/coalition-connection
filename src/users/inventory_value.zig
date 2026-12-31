@@ -40,11 +40,14 @@ const quantity_max: u128 = @as(u128, constants.inventory_pages_max) * constants.
 pub const worth_max: u128 = quantity_max * who_max * @as(u128, @intCast(unit_cents_max));
 /// The most blueprints or rows a person holds: every item of every character.
 const count_max: u64 = @as(u64, constants.inventory_pages_max) * constants.inventory_page_rows_max * 2 * who_max;
+/// The most items all of a person's rows hold.
+const held_max: u64 = @intCast(quantity_max * who_max);
 /// A place told in words: a station's, system's or structure's name, or words and an ID.
 pub const spot_size_max: u32 = 256;
 
 comptime {
     assert(worth_max < std.math.maxInt(i128));
+    assert(quantity_max * who_max < std.math.maxInt(i64));
     assert(names.name_size_max + 32 <= spot_size_max and inventory.own_name_size_max + 32 <= spot_size_max);
     assert(places_max >= 1 and places_max <= 100);
 }
@@ -97,7 +100,7 @@ pub const Totals = struct {
         var worth: Worth = .{ .cents = try centsOf(try row.field()) };
         worth.unpriced = try countOf(try row.field());
         worth.copy_rows = try countOf(try row.field());
-        const counts = [3]u64{ try countOf(try row.field()), try countOf(try row.field()), try countOf(try row.field()) };
+        const counts = [3]u64{ try heldOf(try row.field()), try heldOf(try row.field()), try heldOf(try row.field()) };
         if (counts[2] > counts[0]) return error.ValueInvalid;
         switch (group) {
             .all => {
@@ -183,6 +186,13 @@ fn groupOf(field: ?[]const u8) inventory.Error!Group {
 fn countOf(field: ?[]const u8) inventory.Error!u64 {
     const number = try inventory.intOf(i64, field);
     if (number < 0 or number > count_max) return error.ValueInvalid;
+    return @intCast(number);
+}
+
+/// How many items a group sums: at most every character's most.
+fn heldOf(field: ?[]const u8) inventory.Error!u64 {
+    const number = try inventory.intOf(i64, field);
+    if (number < 0 or number > held_max) return error.ValueInvalid;
     return @intCast(number);
 }
 

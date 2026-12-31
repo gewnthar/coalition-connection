@@ -87,6 +87,11 @@ jobs:
           docker exec groups-race createdb -h 127.0.0.1 -U postgres --template=template0 --locale=C.UTF-8 inventory
           PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d inventory" \
             sh tools/inventory_check.sh "$RUNNER_TEMP/groups.sql"
+          # The blueprint library's and the inventory values' statements, the same way.
+          shellcheck tools/blueprints_check.sh
+          docker exec groups-race createdb -h 127.0.0.1 -U postgres --template=template0 --locale=C.UTF-8 blueprints
+          PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d blueprints" \
+            sh tools/blueprints_check.sh "$RUNNER_TEMP/groups.sql"
           # The alerts statements, in a database of their own.
           shellcheck tools/alerts_check.sh
           docker exec groups-race createdb -h 127.0.0.1 -U postgres alerts
