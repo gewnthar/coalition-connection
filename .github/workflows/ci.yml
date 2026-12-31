@@ -112,6 +112,11 @@ jobs:
           docker exec groups-race createdb -h 127.0.0.1 -U postgres dens
           PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d dens" \
             sh tools/dens_check.sh "$RUNNER_TEMP/groups.sql"
+          # The contracts and projects pages' statements at their limits, in a database of their own.
+          shellcheck tools/contracts_page_check.sh
+          docker exec groups-race createdb -h 127.0.0.1 -U postgres contracts_page
+          PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d contracts_page" \
+            sh tools/contracts_page_check.sh "$RUNNER_TEMP/groups.sql"
           # The people list's pages and search, in a database of their own.
           shellcheck tools/people_check.sh
           docker exec groups-race createdb -h 127.0.0.1 -U postgres people

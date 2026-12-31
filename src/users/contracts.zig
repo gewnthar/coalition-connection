@@ -12,9 +12,9 @@
 //!   their characters, and then one page of the contracts of the corporations they may
 //!   see (src/users/corp_sight.zig): open and in progress first, then the finished, each by
 //!   when it ends, soonest first. A contract between two of the person's characters shows
-//!   once. A filter by character, by type and by open or finished narrows both; every row
-//!   carries how many match in all. For /projects, `Projects` reads the projects of those
-//!   corporations, active first, by end.
+//!   once, under the first of them by ID. A filter by character, by type and by open or
+//!   finished narrows both; every row carries how many match in all. For /projects,
+//!   `Projects` reads the projects of those corporations, active first, by end.
 //!
 //!   The person is the session's user, the first parameter of every statement: another
 //!   person's character reads as none. Values read back are untrusted and checked with
@@ -219,17 +219,21 @@ fn partySql(comptime column: []const u8) []const u8 {
 /// corporations' ($2 true), of character $3 (0 all), type $4 (-1 all) and state $5, past $6.
 pub const Rows = query.Statement(
     std.fmt.comptimePrint("WITH mine AS (SELECT character_id, name, corporation_id FROM characters WHERE user_id = $1 ORDER BY character_id LIMIT {[who]d}), " ++
-        "lists AS (SELECT false AS corporation, m.character_id AS owner_id, m.name AS owner_name FROM mine m WHERE NOT $2 AND ($3 = 0 OR m.character_id = $3) " ++
-        "UNION ALL SELECT true, s.corporation_id, NULL FROM ({[sight]s}) s WHERE $2 AND ($3 = 0 OR s.corporation_id = " ++
+        "lists AS (SELECT false AS corporation, m.character_id AS owner_id FROM mine m WHERE NOT $2 AND ($3 = 0 OR m.character_id = $3) " ++
+        "UNION ALL SELECT true, s.corporation_id FROM ({[sight]s}) s WHERE $2 AND ($3 = 0 OR s.corporation_id = " ++
         "(SELECT corporation_id FROM mine WHERE character_id = $3))), " ++
-        "picked AS (SELECT DISTINCT ON (ct.contract_id) ct.contract_id, ct.owner_id, l.owner_name, ct.type, ct.title, ct.issuer_id, ct.assignee_id, " ++
-        "ct.acceptor_id, ct.price_cents, ct.reward_cents, ct.collateral_cents, ct.volume, ct.status, ct.expires_at FROM lists l " ++
-        "JOIN contracts ct ON ct.corporation = l.corporation AND ct.owner_id = l.owner_id WHERE ($4 < 0 OR ct.type = $4) " ++
-        "AND ($5 = 0 OR (ct.{[open]s}) = ($5 = 1)) ORDER BY ct.contract_id, l.owner_name COLLATE \"C\") " ++
-        "SELECT p.contract_id, coalesce(p.owner_name, (SELECT n.name FROM eve_names n WHERE n.id = p.owner_id)), p.type, p.title, " ++
+        // The order and the page are worked out on narrow rows; only the page's rows are
+        // read whole, each through its key, with their names.
+        "picked AS (SELECT DISTINCT ON (ct.contract_id) ct.corporation, ct.owner_id, ct.contract_id, ct.{[open]s} AS open, " ++
+        "ct.expires_at FROM lists l JOIN contracts ct ON ct.corporation = l.corporation AND ct.owner_id = l.owner_id " ++
+        "WHERE ($4 < 0 OR ct.type = $4) AND ($5 = 0 OR (ct.{[open]s}) = ($5 = 1)) ORDER BY ct.contract_id, ct.owner_id), " ++
+        "paged AS (SELECT k.*, count(*) OVER () AS total FROM picked k ORDER BY k.open DESC, k.expires_at, k.contract_id OFFSET $6 LIMIT {[rows]d}) " ++
+        "SELECT p.contract_id, coalesce((SELECT m.name FROM mine m WHERE m.character_id = p.owner_id AND NOT p.corporation), " ++
+        "(SELECT n.name FROM eve_names n WHERE n.id = p.owner_id)), p.type, p.title, " ++
         "{[issuer]s}, {[assignee]s}, {[acceptor]s}, p.price_cents, p.reward_cents, p.collateral_cents, " ++
-        "LEAST(round(p.volume * 100), {[volume]d})::int8, p.status, extract(epoch FROM p.expires_at)::int8, count(*) OVER () " ++
-        "FROM picked p ORDER BY p.{[open]s} DESC, p.expires_at, p.contract_id OFFSET $6 LIMIT {[rows]d}", .{
+        "LEAST(round(p.volume * 100), {[volume]d})::int8, p.status, extract(epoch FROM p.expires_at)::int8, g.total " ++
+        "FROM paged g JOIN contracts p ON p.corporation = g.corporation AND p.owner_id = g.owner_id AND p.contract_id = g.contract_id " ++
+        "ORDER BY g.open DESC, g.expires_at, g.contract_id", .{
         .who = who_max,
         .sight = sight.contracts_sql,
         .open = open_sql,
@@ -564,7 +568,8 @@ test "contracts: every statement filters on the person and reads lists through t
     try testing.expect(std.mem.find(u8, Rows.text, "FROM characters WHERE user_id = $1 ORDER BY character_id LIMIT 256)") != null);
     try testing.expect(std.mem.find(u8, Rows.text, "JOIN contracts ct ON ct.corporation = l.corporation AND ct.owner_id = l.owner_id") != null);
     try testing.expect(std.mem.find(u8, Rows.text, sight.contracts_sql) != null);
-    try testing.expect(std.mem.find(u8, Rows.text, "ORDER BY p.status IN (0, 1) DESC, p.expires_at, p.contract_id OFFSET $6 LIMIT") != null);
+    try testing.expect(std.mem.find(u8, Rows.text, "ORDER BY k.open DESC, k.expires_at, k.contract_id OFFSET $6 LIMIT 100)") != null);
+    try testing.expect(std.mem.find(u8, Rows.text, "JOIN contracts p ON p.corporation = g.corporation AND p.owner_id = g.owner_id AND p.contract_id = g.contract_id") != null);
     try testing.expect(std.mem.find(u8, Projects.text, sight.projects_sql) != null);
     try testing.expect(std.mem.find(u8, Projects.text, "JOIN projects p ON p.corporation_id = s.corporation_id") != null);
 }
