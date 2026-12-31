@@ -153,12 +153,12 @@ const pinned = struct {
     /// inventory routes, again with GET /universe/structures/{id}, with the price routes,
     /// with the planets routes, with the projects routes, with the industry jobs route, and
     /// with the mercenary den routes.
-    const esi_queue: Pin = .{ .trace = 0xd2d4333eef2ca85f, .counts = 0x0867e79b87826305 };
+    const esi_queue: Pin = .{ .trace = 0xc880226e2c88a1f1, .counts = 0xeb809ddf268e22f6 };
     /// The ESI rate-limit workload (sim/esi_limits.zig); moved with the queue's, and when
     /// structures' route joined with a group of its own, again with the price routes, and
     /// with the planets routes, with the projects routes, which share a group, and with the
     /// industry jobs route, in a group of its own, and with the mercenary den routes, in two.
-    const esi_limits: Pin = .{ .trace = 0x0dcb3dc5f3e9be22, .counts = 0x6c365e14c2063014 };
+    const esi_limits: Pin = .{ .trace = 0x4c3872d676876e0d, .counts = 0xa9e26e5111298625 };
     /// The ESI paged-read workload (sim/esi_pages.zig).
     const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
     /// The affiliation sweep workload (sim/affiliation.zig).
@@ -196,13 +196,13 @@ const pinned = struct {
     const industry: Pin = .{ .trace = 0x77d01fcf9051d88d, .counts = 0x5aa96a7d0ba74dc3 };
     /// The industry book workload (sim/book.zig).
     const book: Pin = .{ .trace = 0x101d32c2d14e82cf, .counts = 0x8194e115ba2481b7 };
-    const sde: Pin = .{ .trace = 0x73d4e6eee280c191, .counts = 0x7833726afa5dc02a };
+    const sde: Pin = .{ .trace = 0xe23af70495a09814, .counts = 0x495f2fc169917ac3 };
     /// The character read workload (sim/character_reads.zig); moved when a full claim of
     /// the sweep came to send the next one at once, and when each read came to ask for the
     /// names of the structures its items are in, when planets became a part, and when a
     /// claimed character that has a job came to be read after it, and when projects became
     /// a part, when industry jobs did, and when mercenary dens did.
-    const character_reads: Pin = .{ .trace = 0xb26e1fa89eef0e3f, .counts = 0x326f251ed3d7b35b };
+    const character_reads: Pin = .{ .trace = 0x311d931ba037418e, .counts = 0x5f53a3b9ca377b7e };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;

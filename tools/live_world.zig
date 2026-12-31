@@ -488,6 +488,14 @@ pub fn wallet(world: *World, request: *const Request, answer: *Answer) void {
     answer.group = "char-wallet";
 }
 
+pub fn attributes(world: *World, request: *const Request, answer: *Answer) void {
+    _ = own(world, request, answer) orelse return;
+    assert(answer.status == 200);
+    answer.body.writeAll("{\"bonus_remaps\":1,\"charisma\":17,\"intelligence\":27,\"memory\":21,\"perception\":20,\"willpower\":19}") catch unreachable;
+    answer.cache_s = 120;
+    answer.group = "char-detail";
+}
+
 pub fn journal(world: *World, request: *const Request, answer: *Answer) void {
     _ = own(world, request, answer) orelse return;
     assert(answer.status == 200);

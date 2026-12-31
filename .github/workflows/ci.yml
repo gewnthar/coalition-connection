@@ -122,6 +122,11 @@ jobs:
           docker exec groups-race createdb -h 127.0.0.1 -U postgres industry_overview
           PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d industry_overview" \
             sh tools/industry_overview_check.sh "$RUNNER_TEMP/groups.sql"
+          # Training plans' statements at their limits, in a database of their own.
+          shellcheck tools/training_check.sh
+          docker exec groups-race createdb -h 127.0.0.1 -U postgres training
+          PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d training" \
+            sh tools/training_check.sh "$RUNNER_TEMP/groups.sql"
 
       - name: The app's image starts as its unit runs it, on epoll under the default seccomp
         run: |

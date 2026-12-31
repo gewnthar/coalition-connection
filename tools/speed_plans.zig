@@ -267,7 +267,7 @@ pub const lists = Lists{
         .{ .name = "", .table = "groups", .reason = "at most constants.groups_max (2,048) rows, capped by a trigger" },
         .{ .name = "", .table = "token_key_checks", .reason = "one row a token key, at most 256" },
         .{ .name = "", .table = "schema_migrations", .reason = "one row a migration" },
-        .{ .name = "", .table = "sde_tables", .reason = "one row a static data table, six" },
+        .{ .name = "", .table = "sde_tables", .reason = "one row a static data table, seven" },
         .{ .name = "", .table = "sde_types", .reason = "EVE's types: some 50,000, whatever the number of people" },
         .{ .name = "", .table = "sde_groups", .reason = "EVE's groups: some 1,500" },
         .{ .name = "", .table = "sde_categories", .reason = "EVE's categories: some 50" },
@@ -277,6 +277,7 @@ pub const lists = Lists{
         .{ .name = "", .table = "eve_prices", .reason = "EVE's public prices: some 15,000, whatever the number of people" },
         .{ .name = "", .table = "eve_cost_indexes", .reason = "EVE's cost indexes: some 5,400 solar systems" },
         .{ .name = "", .table = "sde_blueprints", .reason = "EVE's blueprints and reaction formulas: some 5,200" },
+        .{ .name = "", .table = "sde_skills", .reason = "EVE's skills: some 500, whatever the number of people" },
     },
     .scans = &.{
         .{ .name = "admin.availability.ListAvailability", .table = "users", .reason = availability },

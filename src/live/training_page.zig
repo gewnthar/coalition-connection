@@ -389,3 +389,64 @@ test "training page: a duration rounds up to the minute and drops empty larger u
     try testing.expectEqualStrings("1h 0m", durationText(&text, 3600));
     try testing.expectEqualStrings("2d 4h 10m", durationText(&text, 2 * 86400 + 4 * 3600 + 9 * 60 + 1));
 }
+
+fn testItem(skill: u32, level: u8, name: []const u8, requires: []const training.Seed) Item {
+    var item: Item = .{ .skill = skill, .level = level, .goal_type = 587, .goal_kind = .make, .rank = 1, .primary = 165, .secondary = 166, .requires = undefined, .requires_len = @intCast(requires.len), .name = .{}, .goal_name = .{} };
+    @memcpy(item.requires[0..requires.len], requires);
+    @memcpy(item.name.bytes[0..name.len], name);
+    item.name.len = @intCast(name.len);
+    @memcpy(item.goal_name.bytes[0..6], "Rifter");
+    item.goal_name.len = 6;
+    return item;
+}
+
+test "training page: the plan leaves out what is trained, orders the rest, and gives times and the game's text" {
+    const static = struct {
+        var job: mine_type.Job = undefined;
+        var buffer: [16 * 1024]u8 = undefined;
+    };
+    const job = &static.job;
+    job.init(4, 90000001);
+    job.count = 1;
+    job.done = true;
+    // Industry 1 is trained, 2 half way; Mass Production 1 is in the queue.
+    job.plan[0] = testItem(3387, 1, "Mass Production", &.{.{ .skill = 3380, .level = 2 }});
+    job.plan[1] = testItem(3380, 2, "Industry", &.{});
+    job.plan[2] = testItem(3380, 1, "Industry", &.{});
+    job.plan_len = 3;
+    job.skills[0] = .{ .id = 3380, .name = .{}, .trained = 1, .active = 1, .points = 1000 };
+    job.skills_len = 1;
+    job.queue[0] = .{ .id = 3387, .name = .{}, .level = 1, .position = 0, .starts = null, .finishes = null };
+    job.queue_len = 1;
+    job.attributes = .{ .charisma = 17, .intelligence = 27, .memory = 21, .perception = 20, .willpower = 19 };
+    var writer: Writer = .init(&static.buffer);
+    try writePlan(&writer, job, .{ .skills = true });
+    const page = writer.written();
+    // Industry 2 lacks 415 points at 37.5 a minute: 664 s, 12 minutes; Mass Production 1,
+    // 250 points: 400 s, 7 minutes.
+    const industry = std.mem.find(u8, page, "<tr><td>Industry</td><td>2</td><td>12m</td><td>make Rifter</td>").?;
+    const mass = std.mem.find(u8, page, "<tr><td>Mass Production <small>(in the queue)</small></td><td>1</td><td>7m</td>").?;
+    try testing.expect(industry < mass);
+    try testing.expect(std.mem.find(u8, page, "<td>Industry</td><td>1</td>") == null);
+    try testing.expect(std.mem.find(u8, page, "<p>2 levels to train, 18m in all.</p>") != null);
+    try testing.expect(std.mem.find(u8, page, "readonly rows=\"10\" cols=\"40\">Industry 2\nMass Production 1\n</textarea>") != null);
+    try testing.expect(std.mem.find(u8, page, "name=\"skill\" value=\"3380\"><input type=\"hidden\" name=\"level\" value=\"2\">") != null);
+    // Without attributes the times aren't known and the page says why.
+    job.attributes = null;
+    writer = .init(&static.buffer);
+    try writePlan(&writer, job, .{ .skills = false });
+    try testing.expect(std.mem.find(u8, writer.written(), "Attributes aren't read yet") != null);
+    try testing.expect(std.mem.find(u8, writer.written(), "Skills aren't read yet") != null);
+    try testing.expect(std.mem.find(u8, writer.written(), "<p>2 levels to train.</p>") != null);
+    // Everything trained.
+    job.skills[0].trained = 2;
+    job.skills[1] = .{ .id = 3387, .name = .{}, .trained = 1, .active = 1, .points = 250 };
+    job.skills_len = 2;
+    writer = .init(&static.buffer);
+    try writePlan(&writer, job, .{ .skills = true });
+    try testing.expectEqualStrings("<h2>Training plan</h2>\n<p>Everything in the plan is trained.</p>\n", writer.written());
+    job.plan_len = 0;
+    writer = .init(&static.buffer);
+    try writePlan(&writer, job, .{ .skills = true });
+    try testing.expect(std.mem.find(u8, writer.written(), "No plan yet.") != null);
+}

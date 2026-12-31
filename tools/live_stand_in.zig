@@ -77,6 +77,7 @@ const routes = [_]Route{
     .{ .host = "esi.evetech.net", .method = "GET", .path = "/characters/{}/ship", .handler = live.ship },
     .{ .host = "esi.evetech.net", .method = "GET", .path = "/characters/{}/wallet", .handler = live.wallet },
     .{ .host = "esi.evetech.net", .method = "GET", .path = "/characters/{}/wallet/journal", .handler = live.journal },
+    .{ .host = "esi.evetech.net", .method = "GET", .path = "/characters/{}/attributes", .handler = live.attributes },
     .{ .host = "esi.evetech.net", .method = "GET", .path = "/characters/{}/online", .handler = live.online },
     .{ .host = "esi.evetech.net", .method = "GET", .path = "/characters/{}/assets", .handler = live.assets },
     .{ .host = "esi.evetech.net", .method = "POST", .path = "/characters/{}/assets/names", .handler = live.assetNames },

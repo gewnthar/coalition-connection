@@ -366,6 +366,10 @@ fn tableFor(w: *Workload, release: u32, table: Table, fate: Fate, writer: *std.I
             body.print("{{\"_key\":{d},\"activities\":{{\"manufacturing\":{{\"materials\":[{{\"quantity\":{d},\"typeID\":34}}]," ++
                 "\"products\":[{{\"quantity\":1,\"typeID\":{d}}}],\"skills\":[{{\"level\":1,\"typeID\":3380}}],\"time\":600}}}}," ++
                 "\"maxProductionLimit\":10}}\n", .{ id, version, id + 1 }) catch return error.OutOfBounds;
+        } else if (table == .type_dogma) {
+            // A skill's dogma as CCP writes it: its rank and two attributes, as floats.
+            body.print("{{\"_key\":{d},\"dogmaAttributes\":[{{\"attributeID\":275,\"value\":{d}.0}},{{\"attributeID\":180,\"value\":165.0}}," ++
+                "{{\"attributeID\":181,\"value\":166.0}}]}}\n", .{ id, 1 + version % 16 }) catch return error.OutOfBounds;
         } else {
             body.print("{{\"_key\":{d},\"name\":\"t{d}\"}}\n", .{ id, at }) catch return error.OutOfBounds;
         }

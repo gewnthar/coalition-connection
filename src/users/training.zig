@@ -139,7 +139,8 @@ pub const schema_sql = std.fmt.comptimePrint(
 /// Person $1's character $2: the goal's skills $3 and levels $4 (comma lists), its thing
 /// $5 (null for slots) and kind $6. Every level up to each, and every prerequisite's,
 /// through sde_skills, goes in unless trained or planned; nothing goes in when the plan
-/// would pass `levels_max`. A skill the static data doesn't know is left out. Returns the
+/// would pass `levels_max`. A skill the static data doesn't know is left out. Each level is
+/// looked up in the plan through its key, never by reading every plan. Returns the
 /// character's name when the plan has room, else no row. The character's row is locked
 /// first, so two adds never both find room.
 pub const AddPlan = query.Statement(std.fmt.comptimePrint(
@@ -149,9 +150,10 @@ pub const AddPlan = query.Statement(std.fmt.comptimePrint(
         "FROM need JOIN sde_skills k ON k.id = need.skill_id CROSS JOIN LATERAL jsonb_array_elements(k.requires) r), " ++
         "wanted AS (SELECT n.skill_id, generate_series(1, max(n.level)::int4)::int2 AS level FROM need n " ++
         "JOIN sde_skills k ON k.id = n.skill_id GROUP BY n.skill_id), " ++
-        "fresh AS (SELECT w.skill_id, w.level FROM wanted w, own WHERE w.level > coalesce((SELECT cs.trained_level FROM character_skills cs " ++
-        "WHERE cs.character_id = own.character_id AND cs.skill_id = w.skill_id), 0) AND NOT EXISTS (SELECT 1 FROM training_plans p " ++
-        "WHERE p.character_id = own.character_id AND p.skill_id = w.skill_id AND p.level = w.level)), " ++
+        "fresh AS (SELECT w.skill_id, w.level FROM wanted w CROSS JOIN own LEFT JOIN LATERAL (SELECT 1 AS planned FROM training_plans p " ++
+        "WHERE p.character_id = own.character_id AND p.skill_id = w.skill_id AND p.level = w.level LIMIT 1) x ON true " ++
+        "WHERE x.planned IS NULL AND w.level > coalesce((SELECT cs.trained_level FROM character_skills cs " ++
+        "WHERE cs.character_id = own.character_id AND cs.skill_id = w.skill_id), 0)), " ++
         "room AS (SELECT (SELECT count(*) FROM training_plans p, own WHERE p.character_id = own.character_id) + " ++
         "(SELECT count(*) FROM fresh) <= {d} AS fits), " ++
         "added AS (INSERT INTO training_plans (character_id, skill_id, level, goal_type_id, goal_kind) " ++

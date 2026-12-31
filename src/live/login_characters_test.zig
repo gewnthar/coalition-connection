@@ -727,3 +727,58 @@ test "login: the features form's body is read field by field" {
         try testing.expectEqual(@as(?u64, null), characters.featuresOfForm(text));
     }
 }
+
+/// A training plan form's post to `path`, with `origin` and `cookie` lines and `form`.
+fn planText(buffer: *[1024]u8, comptime path: []const u8, origin: []const u8, cookie: []const u8, form: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "POST " ++ path ++ " HTTP/1.1\r\nHost: a\r\n{s}{s}" ++
+        "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n{s}", .{ origin, cookie, form.len, form });
+}
+
+test "login: a training plan's add and remove go to the character's page, and a bad form or another's character is refused" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    const user = try plantUser(&f);
+    try testing.expect(f.world.users.link(90000002, user, "hashB", "Bob Cee"));
+    const other = f.world.users.newUser(90000004).?;
+    try testing.expect(f.world.users.link(90000004, other, "hashO", "Abe Other"));
+    var buffer: [1024]u8 = undefined;
+    // An add, its goal's dots and underscore as a browser may escape them, and a remove.
+    const adds = [_][]const u8{ "character=90000002&type=587&goal=1_3380-5.3387-4", "character=90000002&type=0&goal=6%5F24625-4", "goal=5_3380-1&type=587&character=90000002" };
+    for (adds) |form| {
+        try testing.expectEqual(http_response.Status.see_other, try f.ask(0, try planText(&buffer, "/training/add", site_origin, planted_cookie, form)));
+        try testing.expectEqualStrings("/my-characters/90000002", f.field("Location: ").?);
+    }
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(1, try planText(&buffer, "/training/remove", site_origin, planted_cookie, "character=90000002&skill=3380&level=5")));
+    try testing.expectEqualStrings("/my-characters/90000002", f.field("Location: ").?);
+    // Another site: 403. A form the rules refuse: 400 before the job.
+    try testing.expectEqual(http_response.Status.forbidden, try f.ask(2, try planText(&buffer, "/training/add", "Origin: https://evil.example\r\n", planted_cookie, adds[0])));
+    const bad = [_][]const u8{
+        "character=90000002&type=587",
+        "character=90000002&type=587&goal=1-3380-5",
+        "character=90000002&type=587&goal=7_3380-5",
+        "character=90000002&type=587&goal=0_3380-5",
+        "character=90000002&type=587&goal=6_3380-5",
+        "character=90000002&type=0&goal=1_3380-5",
+        "character=90000002&type=587&goal=1_3380-6",
+        "character=90000002&type=587&goal=1_",
+        "character=90000002&type=x&goal=1_3380-5",
+        "character=2147483648&type=587&goal=1_3380-5",
+    };
+    for (bad) |form| {
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(2, try planText(&buffer, "/training/add", site_origin, planted_cookie, form)));
+    }
+    for ([_][]const u8{ "character=90000002&skill=3380", "character=90000002&skill=3380&level=0", "character=90000002&skill=0&level=1" }) |form| {
+        try testing.expectEqual(http_response.Status.bad_request, try f.ask(3, try planText(&buffer, "/training/remove", site_origin, planted_cookie, form)));
+    }
+    // Another person's character, or one nobody holds: 400 after the job.
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(3, try planText(&buffer, "/training/add", site_origin, planted_cookie, "character=90000004&type=587&goal=1_3380-1")));
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(3, try planText(&buffer, "/training/remove", site_origin, planted_cookie, "character=90000009&skill=3380&level=1")));
+    // No session: home. Only POST.
+    try testing.expectEqual(http_response.Status.see_other, try f.ask(3, try planText(&buffer, "/training/add", site_origin, "", adds[0])));
+    try testing.expectEqualStrings("/", f.field("Location: ").?);
+    try testing.expectEqual(http_response.Status.method_not_allowed, try f.ask(3, "GET /training/add HTTP/1.1\r\nHost: a\r\n\r\n"));
+    try testing.expectEqual(@as(u64, adds.len + 1 + 1 + bad.len + 3 + 2 + 1 + 1), f.login.counts.plans);
+    try testing.expectEqual(@as(u32, 0), f.login.activeCount());
+    try testing.expect(choicesFree(&f));
+}
