@@ -30,7 +30,7 @@ const Table = tables.Table;
 
 pub const Error = error{ Mismatch, LimitMissed };
 
-const Fault = enum(u8) { no_key, long_name, many_types, negative, many_materials, bad_rank };
+const Fault = enum(u8) { no_key, long_name, many_types, negative, many_materials, bad_dogma };
 
 const line_size_max: u32 = 8192;
 /// Items a drawn activity's list holds at most. Reason: the bounds are unit-tested; short
@@ -300,9 +300,9 @@ fn writeRecord(random: std.Random, w: *std.Io.Writer, table: Table, model: *cons
         for (0..records.materials_max + 1) |n| try w.print("{s}{{\"typeID\":{d},\"quantity\":1}}", .{ if (n == 0) "" else ",", n + 1 });
         try w.writeAll("]}}");
     }
-    if (fault == .bad_rank) {
+    if (fault == .bad_dogma) {
         try member(random, w, &first, "dogmaAttributes");
-        try w.writeAll("[{\"attributeID\":275,\"value\":17.0},{\"attributeID\":180,\"value\":165.0},{\"attributeID\":181,\"value\":165.0}]");
+        try w.writeAll("[{\"attributeID\":275,\"value\":2.0},{\"attributeID\":180}]");
     }
     if (fault == .many_types) {
         try member(random, w, &first, "types");
@@ -432,7 +432,7 @@ fn stepFault(random: std.Random, state: *State, counts: *Counts, table: Table) E
         .types => if (random.boolean()) .negative else .no_key,
         .planet_schematics => if (random.boolean()) .many_types else .long_name,
         .blueprints => if (random.boolean()) .many_materials else .no_key,
-        .type_dogma => if (random.boolean()) .bad_rank else .no_key,
+        .type_dogma => if (random.boolean()) .bad_dogma else .no_key,
         else => if (random.boolean()) .no_key else .long_name,
     };
     const expected: records.Error = switch (fault) {
@@ -441,7 +441,7 @@ fn stepFault(random: std.Random, state: *State, counts: *Counts, table: Table) E
         .many_types => error.TypesTooMany,
         .negative => error.FieldInvalid,
         .many_materials => error.MaterialsTooMany,
-        .bad_rank => error.FieldInvalid,
+        .bad_dogma => error.FieldInvalid,
     };
     var writer: std.Io.Writer = .fixed(&state.broken);
     writeRecord(random, &writer, table, &state.model, fault) catch return error.Mismatch;

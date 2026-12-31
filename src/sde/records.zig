@@ -243,8 +243,9 @@ const Dogma = struct {
 };
 
 /// A type's `dogmaAttributes`: an array of objects, each an attribute's ID and value. A
-/// type with a rank is a skill, whose rank, attributes and needed skills must all be in
-/// range; any other type keeps nothing.
+/// type with a rank and both attributes in range is a skill, and keeps the needed skills
+/// whose ID and level are in range; any other type keeps nothing. Only a list that isn't
+/// one, or an attribute without its ID or value, is refused.
 fn readDogma(reader: *json.Reader, row: *Row) Error!void {
     assert(reader.at > 0);
     assert(row.rank == 0 and row.requires_len == 0);
@@ -258,21 +259,29 @@ fn readDogma(reader: *json.Reader, row: *Row) Error!void {
         first = false;
         try readDogmaAttribute(reader, &dogma);
     } else return error.Syntax;
-    const rank = dogma.rank orelse return;
-    row.rank = @intCast(try wholeIn(rank, 1, tables.rank_max));
-    const primary = dogma.primary orelse return error.FieldInvalid;
-    const secondary = dogma.secondary orelse return error.FieldInvalid;
-    row.primary_attribute = @intCast(try wholeIn(primary, tables.attribute_first, tables.attribute_last));
-    row.secondary_attribute = @intCast(try wholeIn(secondary, tables.attribute_first, tables.attribute_last));
+    // A type is kept as a skill only with a rank and both attributes in range: CCP's export
+    // gives a few other types a rank too, which aren't skills and are left out.
+    const rank = wholeOrNull(dogma.rank orelse return, 1, tables.rank_max) orelse return;
+    const primary = wholeOrNull(dogma.primary orelse return, tables.attribute_first, tables.attribute_last) orelse return;
+    const secondary = wholeOrNull(dogma.secondary orelse return, tables.attribute_first, tables.attribute_last) orelse return;
+    row.rank = @intCast(rank);
+    row.primary_attribute = @intCast(primary);
+    row.secondary_attribute = @intCast(secondary);
     for (dogma.skills, dogma.levels) |skill, level| {
-        // A slot the game leaves empty has neither; one with only half is refused.
-        if (skill == null and level == null) continue;
-        const id = try wholeIn(skill orelse return error.FieldInvalid, 1, id_max);
-        const needed = try wholeIn(level orelse return error.FieldInvalid, 1, 5);
+        // A slot the game leaves empty has neither, or a zero: it names no skill.
+        const id = wholeOrNull(skill orelse continue, 1, id_max) orelse continue;
+        const needed = wholeOrNull(level orelse continue, 1, 5) orelse continue;
         row.requires[row.requires_len] = .{ .type_id = id, .level = @intCast(needed) };
         row.requires_len += 1;
     }
     assert(row.rank >= 1 and row.requires_len <= tables.requires_max);
+}
+
+/// `value` as a whole number from `low` to `high`, or null for anything else.
+fn wholeOrNull(value: f64, low: u32, high: u32) ?u32 {
+    assert(low <= high);
+    assert(high <= id_max);
+    return wholeIn(value, low, high) catch null;
 }
 
 /// One `{"attributeID": n, "value": x}`; other members are skipped.
@@ -914,8 +923,8 @@ test "records: a type without a rank keeps no dogma and reads as the placeholder
     try testing.expectEqual(@as(u32, 0), row.id);
 }
 
-test "records: each bad skill dogma gives FieldInvalid" {
-    const bad = [_][]const u8{
+test "records: a type whose dogma isn't a skill's is left out, and a needed skill out of range skipped" {
+    const dropped = [_][]const u8{
         // Rank 17, past the game's highest.
         "{\"_key\":1,\"dogmaAttributes\":[{\"attributeID\":275,\"value\":17.0},{\"attributeID\":180,\"value\":165.0},{\"attributeID\":181,\"value\":166.0}]}",
         // A rank that isn't whole.
@@ -924,10 +933,26 @@ test "records: each bad skill dogma gives FieldInvalid" {
         "{\"_key\":1,\"dogmaAttributes\":[{\"attributeID\":275,\"value\":1.0},{\"attributeID\":180,\"value\":165.0}]}",
         // An attribute that isn't one of the five.
         "{\"_key\":1,\"dogmaAttributes\":[{\"attributeID\":275,\"value\":1.0},{\"attributeID\":180,\"value\":169.0},{\"attributeID\":181,\"value\":166.0}]}",
-        // A needed skill without its level.
-        "{\"_key\":1,\"dogmaAttributes\":[{\"attributeID\":275,\"value\":1.0},{\"attributeID\":180,\"value\":165.0},{\"attributeID\":181,\"value\":166.0},{\"attributeID\":182,\"value\":3380.0}]}",
-        // Level 6.
-        "{\"_key\":1,\"dogmaAttributes\":[{\"attributeID\":275,\"value\":1.0},{\"attributeID\":180,\"value\":165.0},{\"attributeID\":181,\"value\":166.0},{\"attributeID\":182,\"value\":3380.0},{\"attributeID\":277,\"value\":6.0}]}",
+    };
+    for (dropped) |line| {
+        var row: Row = .{};
+        var seen: Seen = .empty;
+        try parse(.type_dogma, line, &row, &seen);
+        try testing.expectEqual(@as(u32, 0), row.id);
+    }
+    // A needed skill without its level, at level 6, or of ID 0 is skipped; the rest stay.
+    var row: Row = .{};
+    var seen: Seen = .empty;
+    try parse(.type_dogma, "{\"_key\":1,\"dogmaAttributes\":[{\"attributeID\":275,\"value\":1.0},{\"attributeID\":180,\"value\":165.0},{\"attributeID\":181,\"value\":166.0}," ++
+        "{\"attributeID\":182,\"value\":3380.0},{\"attributeID\":183,\"value\":3381.0},{\"attributeID\":278,\"value\":6.0}," ++
+        "{\"attributeID\":184,\"value\":0.0},{\"attributeID\":279,\"value\":0.0},{\"attributeID\":1285,\"value\":3387.0},{\"attributeID\":1286,\"value\":4.0}]}", &row, &seen);
+    try testing.expectEqual(@as(u32, 1), row.id);
+    try testing.expectEqual(@as(u8, 1), row.requires_len);
+    try testing.expectEqual(Skill{ .type_id = 3387, .level = 4 }, row.requires[0]);
+}
+
+test "records: each badly formed dogma gives FieldInvalid" {
+    const bad = [_][]const u8{
         // An attribute without its value.
         "{\"_key\":1,\"dogmaAttributes\":[{\"attributeID\":275}]}",
         "{\"_key\":1,\"dogmaAttributes\":{}}",
