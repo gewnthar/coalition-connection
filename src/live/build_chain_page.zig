@@ -554,7 +554,9 @@ test "build chain page: the whole page holds the chain inside its form" {
     const text = page.render(&fixture.buffer, &fixture.ask, &view);
     const form_open = std.mem.find(u8, text, "action=\"/build/587\"").?;
     const chain = std.mem.find(u8, text, "<h3>The whole chain</h3>").?;
-    const form_closed = std.mem.findLast(u8, text, "</form>").?;
+    // The search's form, then the page's, then the training plan's two, empty: none inside another.
+    try testing.expect(!html.layout.formsNest(text));
+    const form_closed = form_open + std.mem.find(u8, text[form_open..], "</form>").?;
     try testing.expect(form_open < chain and chain < form_closed);
     try testing.expect(std.mem.find(u8, text[form_open..chain], "</form>") == null);
     try testing.expect(has(text, "value=\"buy\""));

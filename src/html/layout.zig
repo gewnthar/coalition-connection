@@ -83,7 +83,31 @@ pub const not_found = errorPage("Nothing here", "This page does not exist, or it
 pub const not_allowed = errorPage("That did not work", "This address does not take that kind of request. Start again from the home page.");
 pub const unavailable = errorPage("Not available right now", "The site is busy, or something it needs is not answering. Try again in a minute.");
 
+/// Whether `page` opens a form inside another, which a browser drops: the inner one's
+/// buttons then belong to the outer, and its end tag ends that one early. For the tests.
+pub fn formsNest(page: []const u8) bool {
+    assert(page.len <= std.math.maxInt(u32));
+    var at: usize = 0;
+    var open = false;
+    for (0..page.len + 1) |_| {
+        const next = std.mem.findPos(u8, page, at, "<form") orelse page.len;
+        const end = std.mem.findPos(u8, page, at, "</form>") orelse page.len;
+        assert(next >= at and end >= at);
+        if (next == page.len and end == page.len) return false;
+        if (next < end and open) return true;
+        open = next < end;
+        at = @min(next, end) + 1;
+    } else unreachable; // Each round moves past one tag.
+}
+
 const testing = std.testing;
+
+test "layout: a form inside a form is found, and forms side by side are not" {
+    try testing.expect(!formsNest(""));
+    try testing.expect(!formsNest("<form a><p></p></form>\n<form b></form>"));
+    try testing.expect(formsNest("<form a><p><form b></form></p></form>"));
+    try testing.expect(formsNest("<form a></form><form b><form c>"));
+}
 
 test "layout: the link names the stylesheet by its bytes, and the menus differ by the admin space alone" {
     try testing.expect(std.mem.startsWith(u8, style_link, "<link rel=\"stylesheet\" href=\"/style.css?v="));

@@ -222,14 +222,35 @@ pub const Seeds = struct {
     }
 };
 
-const goal_start = html.markup("<form method=\"post\" action=\"/training/add\"><label>Add to the training plan of <select name=\"character\">");
+/// The goal forms themselves, empty, for the page to write outside its own form: a browser
+/// drops a form inside a form, so each form's fields name theirs by ID instead.
+pub const goal_forms = html.markup("<form id=\"plan-thing\" method=\"post\" action=\"/training/add\"></form>\n" ++
+    "<form id=\"plan-chain\" method=\"post\" action=\"/training/add\"></form>\n");
+
+/// Which of `goal_forms` a goal's fields belong to.
+pub const GoalForm = enum {
+    thing,
+    chain,
+};
+
+/// The attribute that makes a field, whose tag is open, one of `form`'s.
+fn writeFormName(writer: *Writer, form: GoalForm) Error!void {
+    assert(writer.context == .tag);
+    defer assert(writer.context == .tag);
+    switch (form) {
+        .thing => try writer.raw(comptime html.markup(" form=\"plan-thing\"")),
+        .chain => try writer.raw(comptime html.markup(" form=\"plan-chain\"")),
+    }
+}
+
+const goal_start = html.markup("<p><label>Add to the training plan of <select name=\"character\"");
 const option_start = html.markup("<option");
 const option_end = html.markup("</option>");
 const select_end = html.markup("</select></label> <input type=\"hidden\" name=\"type\"");
 const tag_end = html.markup(">");
 const goal_button = html.markup(" <button type=\"submit\" name=\"goal\"");
 const goal_button_end = html.markup("</button>");
-const goal_end = html.markup("</form>\n");
+const goal_end = html.markup("</p>\n");
 
 /// A character to pick: its ID and name.
 pub const Pick = struct { id: u32, name: []const u8 };
@@ -238,14 +259,16 @@ pub const Pick = struct { id: u32, name: []const u8 };
 /// gets no button.
 pub const Button = struct { label: []const u8, kind: training.Kind, seeds: *const Seeds };
 
-/// A form that adds a goal for thing `type_id` (0 for slots) to a chosen character's plan:
-/// a list of the person's characters and a button for each goal.
-pub fn writeGoalForm(writer: *Writer, who: []const Pick, type_id: u32, buttons: []const Button) Error!void {
+/// The fields that add a goal for thing `type_id` to a chosen character's plan: a list of
+/// the person's characters and a button for each goal, all of `form`, one of `goal_forms`.
+pub fn writeGoalFields(writer: *Writer, form: GoalForm, who: []const Pick, type_id: u32, buttons: []const Button) Error!void {
     assert(writer.context == .text);
     assert(buttons.len >= 1 and buttons.len <= 8);
     if (who.len == 0) return;
     var number: [16]u8 = undefined;
     try writer.raw(goal_start);
+    try writeFormName(writer, form);
+    try writer.raw(tag_end);
     for (who) |pick| {
         try writer.raw(option_start);
         try writer.attribute("value", fits.print(&number, "{d}", .{pick.id}));
@@ -255,12 +278,14 @@ pub fn writeGoalForm(writer: *Writer, who: []const Pick, type_id: u32, buttons: 
     }
     try writer.raw(select_end);
     try writer.attribute("value", fits.print(&number, "{d}", .{type_id}));
+    try writeFormName(writer, form);
     try writer.raw(tag_end);
     for (buttons) |button| {
         if (button.seeds.count == 0) continue;
         var value: [goal_value_size_max]u8 = undefined;
         try writer.raw(goal_button);
         try writer.attribute("value", goalValue(&value, button.kind, button.seeds));
+        try writeFormName(writer, form);
         try writer.raw(tag_end);
         try writer.text(button.label);
         try writer.raw(goal_button_end);
@@ -360,14 +385,15 @@ test "training page: a goal form lists the characters and a button for each goal
     make.add(3380, 1);
     const none: Seeds = .{};
     const who = [_]Pick{ .{ .id = 90000001, .name = "Ann" }, .{ .id = 90000002, .name = "B<b" } };
-    try writeGoalForm(&writer, &who, 587, &.{ .{ .label = "Make", .kind = .make, .seeds = &make }, .{ .label = "Copy", .kind = .copy, .seeds = &none } });
+    try writeGoalFields(&writer, .thing, &who, 587, &.{ .{ .label = "Make", .kind = .make, .seeds = &make }, .{ .label = "Copy", .kind = .copy, .seeds = &none } });
     const page = writer.written();
     try testing.expect(std.mem.find(u8, page, "<option value=\"90000002\">B&lt;b</option>") != null);
-    try testing.expect(std.mem.find(u8, page, "name=\"type\" value=\"587\">") != null);
-    try testing.expect(std.mem.find(u8, page, "name=\"goal\" value=\"1_3380-1\">Make</button>") != null);
+    try testing.expect(std.mem.find(u8, page, "name=\"type\" value=\"587\" form=\"plan-thing\">") != null);
+    try testing.expect(std.mem.find(u8, page, "name=\"goal\" value=\"1_3380-1\" form=\"plan-thing\">Make</button>") != null);
     try testing.expect(std.mem.find(u8, page, "Copy") == null);
+    try testing.expect(std.mem.find(u8, page, "<form") == null);
     var empty: Writer = .init(&buffer);
-    try writeGoalForm(&empty, &.{}, 587, &.{.{ .label = "Make", .kind = .make, .seeds = &make }});
+    try writeGoalFields(&empty, .thing, &.{}, 587, &.{.{ .label = "Make", .kind = .make, .seeds = &make }});
     try testing.expectEqual(@as(usize, 0), empty.written().len);
 }
 

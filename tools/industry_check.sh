@@ -34,7 +34,8 @@ INSERT INTO sde_blueprints (id, max_production_limit, activities, release) VALUE
  (999, 1, '{"manufacturing":{"time":1,"materials":[{"type_id":34,"quantity":1}],"products":[{"type_id":998,"quantity":1}],"skills":[]}}', '1'),
  (700, 1, '{"manufacturing":{"time":1,"materials":[{"type_id":34,"quantity":1}],"products":[{"type_id":587,"quantity":1}],"skills":[]},"invention":{"time":1,"materials":[],"products":[{"type_id":11372,"quantity":5,"probability":5e-1}],"skills":[]}}', '1'),
  (998, 1, '{"research_time":{"time":1,"materials":[],"products":[],"skills":[{"type_id":3403,"level":1}]},"research_material":{"time":1,"materials":[],"products":[],"skills":[{"type_id":3409,"level":2}]},"invention":{"time":1,"materials":[{"type_id":20410,"quantity":8}],"products":[{"type_id":11372,"quantity":9,"probability":9e-1}],"skills":[{"type_id":3402,"level":1}]}}', '1');
-INSERT INTO sde_types (id, group_id, name, published, volume, capacity, release, packaged_volume) VALUES (700, 105, 'Second Rifter Blueprint', true, 0.01, 0, '1', 0.01);
+INSERT INTO sde_types (id, group_id, name, published, volume, capacity, release, packaged_volume) VALUES (700, 105, 'Second Rifter Blueprint', true, 0.01, 0, '1', 0.01),
+    (20172, 333, 'Datacore - Minmatar Starship Engineering', true, 0.1, 0, '1', 0.1);
 INSERT INTO sde_schematics (id, name, cycle_time, types, release) VALUES (131, 'Bacteria', 1800, '[{"type_id":2073,"quantity":3000,"input":true},{"type_id":2393,"quantity":20,"input":false}]', '1');
 INSERT INTO sde_tables (name, version, release, loaded_at) VALUES ('blueprints', 'v1', '1', '2026-12-25 00:00:00+00');
 INSERT INTO industry_reads (name, answer_id, etag, row_count, read_at) VALUES ('prices', 7, NULL, 3, now());
@@ -129,6 +130,7 @@ blueprints=v1@1798156800 | 7
 2393 | Bacteria | 1042 | Basic Commodities - Tier 1 | 380000 |  | 
 16659 | Carbon Polymers | 429 | Composite |  |  | 
 16679 | Fullerides | 429 | Composite | 150000 |  | 
+20172 | Datacore - Minmatar Starship Engineering | 333 |  | 100000 |  | 
 46209 | Fullerides Reaction Formula | 1888 | Composite Reaction Formulas |  |  | 
 90000001
 90000001

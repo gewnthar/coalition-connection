@@ -171,7 +171,7 @@ pub fn writeTable(writer: *Writer, snapshot: *const Snapshot, job: *const mine.J
     try writeGoals(writer, snapshot.recipe.product, columns[0..count], job);
 }
 
-/// The form that adds what a character should be able to do with the thing to its
+/// The fields that add what a character should be able to do with the thing to its
 /// training plan: make or react, copy, research (material and time together) and invent,
 /// each with the skills its column takes.
 fn writeGoals(writer: *Writer, product: u32, columns: []const Column, job: *const mine.Job) Error!void {
@@ -192,7 +192,7 @@ fn writeGoals(writer: *Writer, product: u32, columns: []const Column, job: *cons
         .{ .label = "Research", .kind = .research, .seeds = &seeds[2] },
         .{ .label = "Invent", .kind = .invent, .seeds = &seeds[3] },
     };
-    try training_page.writeGoalForm(writer, who[0..job.who_count], product, &buttons);
+    try training_page.writeGoalFields(writer, .thing, who[0..job.who_count], product, &buttons);
 }
 
 /// " (2 manufacturing, 5 science free)" for the kinds the columns need.
@@ -561,7 +561,7 @@ pub fn writeChainWho(writer: *Writer, book: *const Book, job: *const mine.Job, m
     try writeChainGoal(writer, book, job, made, product);
 }
 
-/// The form that adds every skill the chain's parts take to a character's training plan.
+/// The fields that add every skill the chain's parts take to a character's training plan.
 fn writeChainGoal(writer: *Writer, book: *const Book, job: *const mine.Job, made: []const u32, product: u32) Error!void {
     assert(made.len <= mine.chain_max);
     assert(product > 0);
@@ -578,7 +578,7 @@ fn writeChainGoal(writer: *Writer, book: *const Book, job: *const mine.Job, made
     var who: [who_max]training_page.Pick = undefined;
     for (job.who[0..job.who_count], who[0..job.who_count]) |*character, *pick| pick.* = .{ .id = character.id, .name = character.nameSlice() };
     const button: training_page.Button = .{ .label = "The whole chain", .kind = .chain, .seeds = &seeds };
-    try training_page.writeGoalForm(writer, who[0..job.who_count], product, &.{button});
+    try training_page.writeGoalFields(writer, .chain, who[0..job.who_count], product, &.{button});
     if (seeds.cut) try page.sentence(writer, "The chain takes more skills than one plan's goal holds: the rest can be added from each part's page.");
 }
 
