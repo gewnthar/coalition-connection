@@ -173,9 +173,10 @@ pub const login_list_size_max: u32 = 56 * 1024;
 pub const login_choices_max: u32 = 16;
 
 /// The login routes' copy of one main choice, removal or label: the action, the user, the
-/// character, its label, its name and the query's state. Reason: they come to under 320
-/// bytes; src/live/login.zig checks it at compile time.
-pub const login_choice_size_max: u32 = 320;
+/// character, its label, its name and the query's state, and a training plan's goal with
+/// the lists its statement sends. Reason: they come to under 4608 bytes;
+/// src/live/login.zig checks it at compile time.
+pub const login_choice_size_max: u32 = 4608;
 
 /// Groups page jobs the login routes hold at once (src/live/login.zig): one per groups page
 /// being read from Postgres or written out, or groups page form being saved. Reason: like
@@ -198,9 +199,10 @@ pub const login_group_size_max: u32 = 68 * 1024;
 pub const login_mines_max: u32 = 4;
 
 /// The login routes' copy of one My characters page job: 256 characters with every name at
-/// its longest, and one character's 1,024 skills and 256 queue entries. Reason: they come to
-/// under 800 KiB; src/live/login_my_characters.zig checks it at compile time.
-pub const login_mine_size_max: u32 = 800 * 1024;
+/// its longest, and one character's 1,024 skills, 256 queue entries and training plan of
+/// `training_plan_levels_max` levels with two names each. Reason: they come to under
+/// 896 KiB; src/live/login_my_characters.zig checks it at compile time.
+pub const login_mine_size_max: u32 = 896 * 1024;
 
 /// Inventory page jobs the login routes hold at once (src/live/login.zig): one per page
 /// being read from Postgres or written out. Reason: as My characters', a page holds one only
@@ -325,9 +327,10 @@ pub const login_characters_page_size_max: u32 = 576 * 1024;
 /// groups form with a group's name and description, a groups page form with its note, the
 /// people list's search, a contact address with a one-time token, and a My characters
 /// page's character and sort, the inventory page's question (its search at its longest),
-/// a Discord webhook a form sets, and the Build page's address with its switched parts,
-/// come to under 4096 bytes; src/live/login.zig checks it at compile time.
-pub const login_wait_size_max: u32 = 4096;
+/// a Discord webhook a form sets, the Build page's address with its switched parts, and a
+/// training plan form's goal with its skills, come to under 6144 bytes;
+/// src/live/login.zig checks it at compile time.
+pub const login_wait_size_max: u32 = 6144;
 
 /// The login routes' copy of one Valkey command, held until its result: a key and a value.
 /// Reason: a session key and a session's value (an ID and a name) come to under 192 bytes;

@@ -33,6 +33,7 @@ const wire = @import("../pg/wire.zig");
 const query = @import("../pg/query.zig");
 const driver = @import("../pg/driver.zig");
 const features = @import("features.zig");
+const training = @import("training.zig");
 
 const UserId = users.UserId;
 
@@ -55,6 +56,10 @@ pub const Action = enum(u8) {
     remove_access,
     /// Make the user's chosen features a set (`SetFeatures`); names no character.
     set_features,
+    /// Add a goal to its training plan (training.zig `AddPlan`).
+    plan_add,
+    /// Take a level, and what needs it, out of its training plan (`RemovePlan`).
+    plan_remove,
 };
 
 pub const Choose = struct {
@@ -65,6 +70,11 @@ pub const Choose = struct {
     label: users.label.Label = .{},
     /// For `set_features`, the set it makes the user's.
     features: features.Set = 0,
+    /// For `plan_add`, the goal and the lists its statement sends; for `plan_remove`, the
+    /// level.
+    plan: training.Ask = .{},
+    plan_lists: training.Lists = .{},
+    plan_seed: training.Seed = .{ .skill = 0, .level = 0 },
     query: query.Query = undefined,
     name: [users.name_size_max]u8 = undefined,
     name_len: u8 = 0,
@@ -77,7 +87,22 @@ pub const Choose = struct {
         assert(user > 0 and user <= std.math.maxInt(i64));
         assert(character > 0 and character <= std.math.maxInt(i64));
         assert(action != .set_label and action != .set_features);
+        assert(action != .plan_add and action != .plan_remove);
         return .{ .action = action, .user = user, .character = character };
+    }
+
+    /// A job that adds `ask`'s goal to the character's training plan.
+    pub fn initPlanAdd(user: UserId, character: u32, ask: *const training.Ask) Choose {
+        assert(user > 0 and user <= std.math.maxInt(i64));
+        assert(character > 0 and ask.len >= 1 and ask.len <= training.seeds_max);
+        return .{ .action = .plan_add, .user = user, .character = character, .plan = ask.* };
+    }
+
+    /// A job that takes `seed`, and what needs it, out of the character's training plan.
+    pub fn initPlanRemove(user: UserId, character: u32, seed: training.Seed) Choose {
+        assert(user > 0 and user <= std.math.maxInt(i64));
+        assert(character > 0 and seed.skill > 0 and seed.level >= 1 and seed.level <= 5);
+        return .{ .action = .plan_remove, .user = user, .character = character, .plan_seed = seed };
     }
 
     /// A job that makes `user`'s chosen features `set`.
@@ -139,12 +164,20 @@ pub const Choose = struct {
             const parameters = try features.setParameters(self.user, self.features);
             return query.startExtended(writer, features.SetFeatures, &parameters);
         }
+        if (self.action == .plan_add) {
+            const parameters = training.addParameters(self.user, @intCast(self.character), &self.plan, &self.plan_lists);
+            return query.startExtended(writer, training.AddPlan, &parameters);
+        }
+        if (self.action == .plan_remove) {
+            const parameters = training.removeParameters(self.user, @intCast(self.character), self.plan_seed);
+            return query.startExtended(writer, training.RemovePlan, &parameters);
+        }
         const parameters = try users.chooseParameters(self.user, self.character);
         return switch (self.action) {
             .make_main => query.startExtended(writer, users.ChooseMain, &parameters),
             .remove => query.startExtended(writer, users.RemoveCharacter, &parameters),
             .remove_access => query.startExtended(writer, features.RemoveAccess, &parameters),
-            .set_label, .set_features => unreachable,
+            .set_label, .set_features, .plan_add, .plan_remove => unreachable,
         };
     }
 

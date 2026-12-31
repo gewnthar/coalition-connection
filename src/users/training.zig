@@ -269,7 +269,10 @@ pub const Item = struct {
 
 /// Reads one `Plan` row into `item`, and the character's attributes into `attributes`
 /// (null when not read). The fields come in `Plan`'s order.
-pub fn decodeItem(item: *Item, attributes: *?parts.Attributes, row: *query.Row) Error!void {
+/// What decoding a row may fail with: the row's own framing, or a value out of range.
+pub const DecodeError = Error || query.Error;
+
+pub fn decodeItem(item: *Item, attributes: *?parts.Attributes, row: *query.Row) DecodeError!void {
     assert(attributes.* == null or attributes.*.?.charisma >= 1);
     item.skill = try idOf(try row.field());
     const level = try intOf(i16, try row.field());

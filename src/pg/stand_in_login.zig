@@ -117,33 +117,7 @@ pub fn login(self: anytype, out: *Output) Error!void {
     };
     try out.message('1', "");
     try out.message('2', "");
-    const column = "\x00\x00\x00\x00\x00\x00\x00";
-    const int8 = "\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01";
-    const text = "\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x01";
-    try out.message('T', switch (kind) {
-        .find_character => "\x00\x02user_id" ++ column ++ int8 ++ "owner_hash" ++ column ++ text,
-        .name_main, .choose_main, .remove_character, .set_label, .set_features, .remove_access => "\x00\x01name" ++ column ++ text,
-        .list_characters => "\x00\x06character_id" ++ column ++ int8 ++ "name" ++ column ++ text ++
-            "coalesce" ++ column ++ "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01" ++
-            "label" ++ column ++ text ++ "coalesce" ++ column ++ int8 ++ "features" ++ column ++ int8,
-        .read_setup => comptime describe(setup_types),
-        .read_account => "\x00\x02timezone" ++ column ++ text ++ "availability" ++ column ++ text,
-        .save_account, .save_leave, .append_audit => "\x00\x01id" ++ column ++ int8,
-        .read_leave => "\x00\x03leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text,
-        .list_leaves => "\x00\x06name" ++ column ++ text ++ "count" ++ column ++ int8 ++ "leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text ++ "total" ++ column ++ int8,
-        .list_inactive => comptime describe(inactive_types),
-        .list_availability => "\x00\x05timezone" ++ column ++ text ++ "availability" ++ column ++ text ++ "name" ++ column ++ text ++ "leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8,
-        .my_characters => comptime describe(my_list_types),
-        .my_detail => comptime describe(my_detail_types),
-        .inventory_who, .planets_who, .dens_who => comptime describe(inventory_who_types),
-        .inventory_rows => comptime describe(inventory_row_types),
-        .planets_lines => comptime describe(planets_line_types),
-        .industry_who => comptime describe(industry_who_types),
-        .industry_jobs => comptime describe(industry_job_types),
-        .dens_lines => comptime describe(dens_line_types),
-        .notes_read => comptime describe(notes_read_types),
-        else => "\x00\x01user_id" ++ column ++ int8,
-    });
+    try out.message('T', rowDescription(kind));
     const refused: ?*const [5]u8 = switch (kind) {
         .find_character => try findCharacter(self, store, out),
         .create_user => try createUser(self, store, out),
@@ -154,8 +128,9 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .my_characters => try listMine(self, store, out),
         .inventory_who, .planets_who, .dens_who => try listInventoryWho(self, store, out, whoFeature(kind)),
         .industry_who => try listIndustryWho(self, store, out),
-        // The stand-in keeps nothing read: no skills or queue, inventory rows, colonies or jobs.
-        .my_detail, .inventory_rows, .planets_lines, .dens_lines, .industry_jobs => null,
+        // Nothing read and no plans: an add or a remove names the person's character.
+        .my_detail, .my_plan, .inventory_rows, .planets_lines, .dens_lines, .industry_jobs => null,
+        .plan_add, .plan_remove => try nameOwned(self, store, out),
         .notes_read => try readNotes(self, store, out),
         .alerts_choose => try chooseAlerts(self, store, out),
         .alerts_seen => null, // The stand-in keeps no alerts: no mark names one of theirs.
@@ -176,6 +151,41 @@ pub fn login(self: anytype, out: *Output) Error!void {
         else => unreachable,
     };
     try reply(out, refused);
+}
+
+/// The RowDescription of a login statement's answer.
+fn rowDescription(kind: anytype) []const u8 {
+    comptime assert(@typeInfo(@TypeOf(kind)) == .@"enum");
+    comptime assert(std.enums.values(@TypeOf(kind)).len > 8);
+    @setEvalBranchQuota(20_000);
+    const column = "\x00\x00\x00\x00\x00\x00\x00";
+    const int8 = "\x00\x00\x00\x14\x00\x08\xff\xff\xff\xff\x00\x01";
+    const text = "\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x01";
+    return switch (kind) {
+        .find_character => "\x00\x02user_id" ++ column ++ int8 ++ "owner_hash" ++ column ++ text,
+        .name_main, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .plan_add, .plan_remove => "\x00\x01name" ++ column ++ text,
+        .list_characters => "\x00\x06character_id" ++ column ++ int8 ++ "name" ++ column ++ text ++
+            "coalesce" ++ column ++ "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01" ++
+            "label" ++ column ++ text ++ "coalesce" ++ column ++ int8 ++ "features" ++ column ++ int8,
+        .read_setup => comptime describe(setup_types),
+        .read_account => "\x00\x02timezone" ++ column ++ text ++ "availability" ++ column ++ text,
+        .save_account, .save_leave, .append_audit => "\x00\x01id" ++ column ++ int8,
+        .read_leave => "\x00\x03leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text,
+        .list_leaves => "\x00\x06name" ++ column ++ text ++ "count" ++ column ++ int8 ++ "leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text ++ "total" ++ column ++ int8,
+        .list_inactive => comptime describe(inactive_types),
+        .list_availability => "\x00\x05timezone" ++ column ++ text ++ "availability" ++ column ++ text ++ "name" ++ column ++ text ++ "leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8,
+        .my_characters => comptime describe(my_list_types),
+        .my_detail => comptime describe(my_detail_types),
+        .my_plan => comptime describe(my_plan_types),
+        .inventory_who, .planets_who, .dens_who => comptime describe(inventory_who_types),
+        .inventory_rows => comptime describe(inventory_row_types),
+        .planets_lines => comptime describe(planets_line_types),
+        .industry_who => comptime describe(industry_who_types),
+        .industry_jobs => comptime describe(industry_job_types),
+        .dens_lines => comptime describe(dens_line_types),
+        .notes_read => comptime describe(notes_read_types),
+        else => "\x00\x01user_id" ++ column ++ int8,
+    };
 }
 
 /// The statement's end: refused with `refused`'s SQLSTATE, or done.
@@ -326,6 +336,22 @@ pub fn chooseMain(self: anytype, store: *Users, out: *Output) Error!?*const [5]u
 
 /// `SetLabel`: the character's label becomes the bound one (NULL clears it) when it is
 /// one of the user's, and its name comes back; otherwise no row and nothing changes.
+/// The bound character's name when it is the bound person's ($1, $2), else no row.
+pub fn nameOwned(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const owner_of = try self.boundId(0);
+    const id = try self.boundId(1);
+    const row = store.characterRow(id) orelse return null;
+    if (row.user != owner_of) return null;
+    assert(row.name_len > 0);
+    try out.begin('D');
+    try out.int(i16, 1);
+    try out.int(i32, row.name_len);
+    try out.bytes(row.nameSlice());
+    out.finish();
+    return null;
+}
+
 pub fn setLabel(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
     assert(self.state == .ready);
     const owner_of = try self.boundId(0);
@@ -507,6 +533,8 @@ fn featuresAudit(store: *Users, user: i64, action: []const u8, count: u32) void 
 /// stand-in is built on its own, so it can't import them.
 pub const my_list_types = "8tt8t8t88t2888t8tb8tt88bt" ++ "88b" ++ "88b" ++ "88b" ++ "88b" ++ "88b" ++ "888b" ++ "88b";
 pub const my_detail_types = "28t22888";
+/// The column types of a training plan's read (src/users/training.zig `Plan`).
+pub const my_plan_types = "828222" ++ "2ttt22222";
 /// The column types of the inventory page's statements (src/users/inventory.zig, whose
 /// tests check these against them).
 pub const inventory_who_types = "8t8b88b82";
@@ -528,7 +556,7 @@ pub const dens_line_types = "288888t2882828882";
 pub const planets_line_types = "2882828888t888888";
 /// The column types of the industry overview's characters and jobs (src/users/industry.zig,
 /// whose tests check these against them).
-pub const industry_who_types = "8tt8tbb88b88b222222288888888";
+pub const industry_who_types = "8tt8tbb88b88b2222222888888888";
 pub const industry_job_types = "8228t88";
 /// The column types of the setup checklist's read (src/users/setup.zig, whose tests check
 /// these against it).
@@ -616,7 +644,7 @@ pub fn listInventoryWho(self: anytype, store: *Users, out: *Output, feature: u6)
 /// scopes and the person's two ticks, and nothing read: no levels and no jobs.
 pub fn listIndustryWho(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
     assert(self.state == .ready);
-    assert(industry_who_types.len == 28);
+    assert(industry_who_types.len == 29);
     const owner_of = try self.boundId(0);
     const user = store.userRowConst(owner_of) orelse return null;
     // In the statement's order: by label (none last), then name and ID, as bytes.
@@ -652,8 +680,8 @@ pub fn listIndustryWho(self: anytype, store: *Users, out: *Output) Error!?*const
             try out.bytes(&.{0});
         }
         for (0..7) |_| try out.int(i32, -1);
-        // The counts: no jobs.
-        for (0..8) |_| {
+        // The counts: no jobs; and no training plan.
+        for (0..9) |_| {
             try out.int(i32, 8);
             try out.int(i64, 0);
         }

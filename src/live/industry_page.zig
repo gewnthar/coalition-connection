@@ -24,6 +24,7 @@ const parts = @import("../esi/character_parts.zig");
 const industry_jobs = @import("../esi/industry_jobs.zig");
 const slots = @import("../industry/slots.zig");
 const by_hand = @import("../industry/by_hand.zig");
+const training_page = @import("training_page.zig");
 const ind = @import("../users/industry.zig");
 const pl = @import("../users/planets.zig");
 const colony_state = @import("../users/colony_state.zig");
@@ -325,9 +326,27 @@ fn writeRow(writer: *html.Writer, job: *const Job, who: *const Who, row: Row, no
         try writer.text(" more of an activity this page does not know");
     }
     try writer.raw(summary_end);
+    try writePlan(writer, who, row);
     try writeJobs(writer, job, who, row, zone);
     try writeColonies(writer, job, who, now);
     try writer.raw(row_end);
+}
+
+/// The character's training plan in short, and a button for each slot or planet skill
+/// that would add one next, when its skills were read (roadmap core 88).
+fn writePlan(writer: *html.Writer, who: *const Who, row: Row) html.render.Error!void {
+    assert(who.id > 0);
+    assert(writer.context == .text);
+    var nexts: [slots.meters.len]training_page.SlotSkill = undefined;
+    var count: u32 = 0;
+    for (slots.meters, 0..) |meter, at| {
+        if (row.available[at] == null) continue;
+        const next = slots.next(meter, &who.levels) orelse continue;
+        const skill = by_hand.slot_skills[next.skill];
+        nexts[count] = .{ .skill = skill.id, .level = next.level, .name = skill.name };
+        count += 1;
+    }
+    try training_page.writePlanLine(writer, who.id, who.plan_left, nexts[0..count]);
 }
 
 /// One meter: used of available, with a meter element, the jobs done and the next skill

@@ -74,7 +74,7 @@ pub fn write(writer: *Writer, book: *const Book, ask: *const Ask, job: *const mi
     try writeSummary(writer, ask, job, planner, cut);
     try writeShopping(writer, book, ask, job, planner, &sums);
     try writeMultibuy(writer, book, planner);
-    try writeChainWho(writer, book, job, planner);
+    try writeChainWho(writer, book, job, planner, ask.product);
     for (hauls[0..planner.steps], 1..) |*haul, step| try writeStep(writer, book, ask, planner, @intCast(step), haul);
     try writeHiddenSwitches(writer, ask, planner);
     try writer.raw(chain_end);
@@ -254,7 +254,7 @@ fn writeMultibuy(writer: *Writer, book: *const Book, planner: *const Planner) Er
 }
 
 /// Who can make each part the chain makes.
-fn writeChainWho(writer: *Writer, book: *const Book, job: *const mine.Job, planner: *const Planner) Error!void {
+fn writeChainWho(writer: *Writer, book: *const Book, job: *const mine.Job, planner: *const Planner, product: u32) Error!void {
     assert(planner.order_count == planner.count);
     assert(planner.count <= planner_type.parts_max);
     var made: [planner_type.parts_max]u32 = undefined;
@@ -265,7 +265,7 @@ fn writeChainWho(writer: *Writer, book: *const Book, job: *const mine.Job, plann
         made[count] = part.type_id;
         count += 1;
     }
-    try who_page.writeChainWho(writer, book, job, made[0..count]);
+    try who_page.writeChainWho(writer, book, job, made[0..count], product);
 }
 
 fn writeShoppingRow(writer: *Writer, book: *const Book, ask: *const Ask, job: *const mine.Job, part: *const Part) Error!void {

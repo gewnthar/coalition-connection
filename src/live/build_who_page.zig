@@ -39,6 +39,7 @@ const page = @import("build_page.zig");
 
 const Book = book_type.Book;
 const Skill = book_type.Skill;
+const training_page = @import("training_page.zig");
 const Writer = html.Writer;
 const Error = html.render.Error;
 const Snapshot = plan_type.Snapshot;
@@ -167,6 +168,31 @@ pub fn writeTable(writer: *Writer, snapshot: *const Snapshot, job: *const mine.J
     }
     try writer.raw(table_end);
     if (job.skills_cut) try page.sentence(writer, "Some skills couldn't be checked: there were too many. A cell that names one as missing may be wrong.");
+    try writeGoals(writer, snapshot.recipe.product, columns[0..count], job);
+}
+
+/// The form that adds what a character should be able to do with the thing to its
+/// training plan: make or react, copy, research (material and time together) and invent,
+/// each with the skills its column takes.
+fn writeGoals(writer: *Writer, product: u32, columns: []const Column, job: *const mine.Job) Error!void {
+    assert(columns.len >= 1 and columns.len <= columns_max);
+    assert(job.who_count <= who_max);
+    var seeds: [4]training_page.Seeds = @splat(.{});
+    for (columns, 0..) |column, at| {
+        const slot: usize = if (at == 0) 0 else if (std.mem.eql(u8, column.label, "Copy")) 1 else if (std.mem.eql(u8, column.label, "Invent")) 3 else 2;
+        for (column.skills) |skill| {
+            if (skill.level >= 1) seeds[slot].add(skill.type_id, skill.level);
+        }
+    }
+    var who: [who_max]training_page.Pick = undefined;
+    for (job.who[0..job.who_count], who[0..job.who_count]) |*character, *pick| pick.* = .{ .id = character.id, .name = character.nameSlice() };
+    const buttons = [_]training_page.Button{
+        .{ .label = columns[0].label, .kind = .make, .seeds = &seeds[0] },
+        .{ .label = "Copy", .kind = .copy, .seeds = &seeds[1] },
+        .{ .label = "Research", .kind = .research, .seeds = &seeds[2] },
+        .{ .label = "Invent", .kind = .invent, .seeds = &seeds[3] },
+    };
+    try training_page.writeGoalForm(writer, who[0..job.who_count], product, &buttons);
 }
 
 /// " (2 manufacturing, 5 science free)" for the kinds the columns need.
@@ -493,7 +519,7 @@ fn anyoneHas(skill: Skill, job: *const mine.Job) bool {
 }
 
 /// For each part made, how many characters can make it, and the skills nobody has yet.
-pub fn writeChainWho(writer: *Writer, book: *const Book, job: *const mine.Job, made: []const u32) Error!void {
+pub fn writeChainWho(writer: *Writer, book: *const Book, job: *const mine.Job, made: []const u32, product: u32) Error!void {
     assert(made.len <= mine.chain_max);
     assert(writer.context == .text);
     try writer.raw(h4_start);
@@ -532,6 +558,28 @@ pub fn writeChainWho(writer: *Writer, book: *const Book, job: *const mine.Job, m
     }
     try writer.raw(p_end);
     if (job.skills_cut or nobody.cut) try page.sentence(writer, "Some skills couldn't be checked: there were too many.");
+    try writeChainGoal(writer, book, job, made, product);
+}
+
+/// The form that adds every skill the chain's parts take to a character's training plan.
+fn writeChainGoal(writer: *Writer, book: *const Book, job: *const mine.Job, made: []const u32, product: u32) Error!void {
+    assert(made.len <= mine.chain_max);
+    assert(product > 0);
+    assert(job.who_count <= who_max);
+    if (made.len == 0) return;
+    var seeds: training_page.Seeds = .{};
+    for (made) |type_id| {
+        const recipe = book.recipeOf(type_id) orelse continue;
+        if (recipe.activity == .planet) continue;
+        for (book.skillsOf(recipe)) |skill| {
+            if (skill.level >= 1) seeds.add(skill.type_id, skill.level);
+        }
+    }
+    var who: [who_max]training_page.Pick = undefined;
+    for (job.who[0..job.who_count], who[0..job.who_count]) |*character, *pick| pick.* = .{ .id = character.id, .name = character.nameSlice() };
+    const button: training_page.Button = .{ .label = "The whole chain", .kind = .chain, .seeds = &seeds };
+    try training_page.writeGoalForm(writer, who[0..job.who_count], product, &.{button});
+    if (seeds.cut) try page.sentence(writer, "The chain takes more skills than one plan's goal holds: the rest can be added from each part's page.");
 }
 
 // ---- Tests -------------------------------------------------------------------------------
@@ -743,12 +791,12 @@ test "who page: the whole chain, how many can make each part, and the skills nob
     try fixture.setUp(3);
     fixture.set(1, 3380, 1);
     var writer: Writer = .init(&fixture.buffer);
-    try writeChainWho(&writer, &fixture.book, &fixture.job, &.{587});
+    try writeChainWho(&writer, &fixture.book, &fixture.job, &.{587}, 587);
     try testing.expect(has(writer.written(), "<li>Rifter: 1 of 3</li>"));
     try testing.expect(has(writer.written(), "Each part can be made by one of your characters."));
     fixture.set(1, 3380, 0);
     writer = .init(&fixture.buffer);
-    try writeChainWho(&writer, &fixture.book, &fixture.job, &.{ 587, 587 });
+    try writeChainWho(&writer, &fixture.book, &fixture.job, &.{ 587, 587 }, 587);
     try testing.expect(has(writer.written(), "<li>Rifter: 0 of 3</li>"));
     // Named twice by the parts, the skill is listed once.
     try testing.expect(has(writer.written(), "Skills none of your characters has yet: Industry 1.</p>"));

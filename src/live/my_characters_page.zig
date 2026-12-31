@@ -29,6 +29,7 @@ const html = @import("../html/root.zig");
 const tz = @import("../tz/root.zig");
 const scopes = @import("../sso/scopes.zig");
 const mine_type = @import("../users/my_characters.zig");
+const training_page = @import("training_page.zig");
 const parts = @import("../esi/character_parts.zig");
 
 const Job = mine_type.Job;
@@ -612,8 +613,9 @@ fn writeDetail(buffer: []u8, job: *const Job, now: i64, busy: bool, held: bool, 
     try writer.text(mine.nameSlice());
     try writer.raw(detail_title_end);
     try writeTimes(&writer, job, zone != null);
-    try writer.raw(skills_start);
     const skills_status = status(mine, .skills, job.ticked, held, now);
+    try training_page.writePlan(&writer, job, .{ .skills = skills_status == .age });
+    try writer.raw(skills_start);
     try writeStatusLine(&writer, skills_status);
     try writer.raw(skills_table);
     var indexes: [mine_type.skills_max]u16 = undefined;
