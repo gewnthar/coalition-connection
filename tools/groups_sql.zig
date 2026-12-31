@@ -90,6 +90,9 @@ const checked = .{
     .{ "build_system", app.industry.mine.System },
     .{ "build_owned", app.industry.mine.Owned },
     .{ "build_stock", app.industry.mine.Stock },
+    .{ "build_activities", app.industry.mine.Activities },
+    .{ "build_names", app.industry.mine.Names },
+    .{ "build_slots", app.industry.mine.Slots },
 };
 
 pub fn main() void {

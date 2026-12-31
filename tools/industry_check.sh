@@ -1,7 +1,8 @@
 #!/bin/sh
 # The Build page's statements on a real Postgres: the book's fill (its stamp, every
 # recipe and every item) and what one person's page reads (characters, best blueprint,
-# held materials, skills, solar system, and the whole chain's blueprints and holdings),
+# held materials, skills, solar system, the whole chain's blueprints and holdings, the
+# blueprint's other activities and the one it is invented from, and skills' names),
 # with two people who hold the same materials,
 # and the person's reads timed with 100,000 stacks on tables without statistics.
 #
@@ -31,7 +32,8 @@ INSERT INTO sde_blueprints (id, max_production_limit, activities, release) VALUE
  (691, 30, '{"copying":{"time":4800,"materials":[],"products":[],"skills":[]},"manufacturing":{"time":6000,"materials":[{"type_id":34,"quantity":32000},{"type_id":35,"quantity":6000},{"type_id":36,"quantity":2500},{"type_id":37,"quantity":500}],"products":[{"type_id":587,"quantity":1}],"skills":[{"type_id":3380,"level":1}]},"invention":{"time":63900,"materials":[{"type_id":20172,"quantity":2}],"products":[{"type_id":11372,"quantity":1,"probability":3e-1}],"skills":[]}}', '1'),
  (46209, 1000, '{"reaction":{"time":10800,"materials":[{"type_id":4051,"quantity":5},{"type_id":16659,"quantity":100},{"type_id":16662,"quantity":100}],"products":[{"type_id":16679,"quantity":3000}],"skills":[{"type_id":45746,"level":3}]}}', '1'),
  (999, 1, '{"manufacturing":{"time":1,"materials":[{"type_id":34,"quantity":1}],"products":[{"type_id":998,"quantity":1}],"skills":[]}}', '1'),
- (700, 1, '{"manufacturing":{"time":1,"materials":[{"type_id":34,"quantity":1}],"products":[{"type_id":587,"quantity":1}],"skills":[]}}', '1');
+ (700, 1, '{"manufacturing":{"time":1,"materials":[{"type_id":34,"quantity":1}],"products":[{"type_id":587,"quantity":1}],"skills":[]},"invention":{"time":1,"materials":[],"products":[{"type_id":11372,"quantity":5,"probability":5e-1}],"skills":[]}}', '1'),
+ (998, 1, '{"research_time":{"time":1,"materials":[],"products":[],"skills":[{"type_id":3403,"level":1}]},"research_material":{"time":1,"materials":[],"products":[],"skills":[{"type_id":3409,"level":2}]},"invention":{"time":1,"materials":[{"type_id":20410,"quantity":8}],"products":[{"type_id":11372,"quantity":9,"probability":9e-1}],"skills":[{"type_id":3402,"level":1}]}}', '1');
 INSERT INTO sde_types (id, group_id, name, published, volume, capacity, release, packaged_volume) VALUES (700, 105, 'Second Rifter Blueprint', true, 0.01, 0, '1', 0.01);
 INSERT INTO sde_schematics (id, name, cycle_time, types, release) VALUES (131, 'Bacteria', 1800, '[{"type_id":2073,"quantity":3000,"input":true},{"type_id":2393,"quantity":20,"input":false}]', '1');
 INSERT INTO sde_tables (name, version, release, loaded_at) VALUES ('blueprints', 'v1', '1', '2026-12-25 00:00:00+00');
@@ -76,6 +78,13 @@ EXECUTE build_held(:bob, '34,35,36,37');
 EXECUTE build_skills(:bob, '3380,45746');
 EXECUTE build_owned(:bob, '691,46209');
 EXECUTE build_stock(:bob, '34,35,36,37,587,16679');
+SELECT '-- the blueprint''s other activities; the invention that makes 11372, the lowest published';
+EXECUTE build_activities(691);
+EXECUTE build_activities(998);
+EXECUTE build_activities(11372);
+EXECUTE build_activities(46209);
+SELECT '-- names by type, an unknown one left out';
+EXECUTE build_names('587,34,5');
 SELECT '-- systems in any case, an old index ignored';
 EXECUTE build_system('JITA');
 EXECUTE build_system('hek');
@@ -147,6 +156,16 @@ blueprints=v1@1798156800 | 7
 90000002 | 3380 | 5
 691 | 10
 34 | 77
+-- the blueprint's other activities; the invention that makes 11372, the lowest published
+0 | 691 | 0 | 0 |  | 
+3 | 691 | 0 | 0 | 20172:2 | 
+1 | 998 | 0 | 0 |  | 3409:2
+2 | 998 | 0 | 0 |  | 3403:1
+3 | 998 | 0 | 0 | 20410:8 | 3402:1
+4 | 691 | 300000 | 1 | 20172:2 | 
+-- names by type, an unknown one left out
+34 | Tritanium
+587 | Rifter
 -- systems in any case, an old index ignored
 30000142 | Jita | 9 | 52300 | 
 30002053 | Hek | 5 |  | 

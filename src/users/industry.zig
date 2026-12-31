@@ -102,7 +102,7 @@ pub const Line = struct {
 };
 
 /// The statuses in which a job holds its slot: active, paused and ready.
-const holding = std.fmt.comptimePrint("{d}, {d}, {d}", .{
+pub const holding = std.fmt.comptimePrint("{d}, {d}, {d}", .{
     @backingInt(industry_jobs.Status.active), @backingInt(industry_jobs.Status.paused), @backingInt(industry_jobs.Status.ready),
 });
 /// A job holding its slot is done once ready, or active and past its end at $2: a paused
@@ -127,7 +127,7 @@ fn numberList(comptime numbers: []const u16) []const u8 {
 }
 
 /// The activities of a class, as a condition on j.activity.
-fn classWhere(comptime class: slots.Class) []const u8 {
+pub fn classWhere(comptime class: slots.Class) []const u8 {
     comptime assert(slots.classes.len == 4);
     comptime assert(slots.manufacturing_activities.len + slots.science_activities.len + slots.reaction_activities.len == 8);
     const known = numberList(&slots.manufacturing_activities) ++ ", " ++ numberList(&slots.science_activities) ++

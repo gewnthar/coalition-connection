@@ -21,6 +21,7 @@ const mine = @import("../industry/mine.zig");
 const address = @import("build_address.zig");
 const plan_type = @import("build_plan.zig");
 const chain_page = @import("build_chain_page.zig");
+const who_page = @import("build_who_page.zig");
 const planner_type = @import("../industry/planner.zig");
 
 const Book = book_type.Book;
@@ -200,7 +201,7 @@ fn write(buffer: []u8, ask: *const Ask, view: *const View) Error![]const u8 {
     try writer.raw(search_end);
     if (view.book) |book| {
         if (ask.product == 0) {
-            try writeFound(&writer, book, ask);
+            try writeFound(&writer, book, ask, view);
         } else if (view.snapshot) |snapshot| {
             try writeThing(&writer, book, snapshot, ask, view);
         } else try writer.raw(unknown_thing);
@@ -209,8 +210,10 @@ fn write(buffer: []u8, ask: *const Ask, view: *const View) Error![]const u8 {
     return writer.written();
 }
 
-fn writeFound(writer: *Writer, book: *const Book, ask: *const Ask) Error!void {
+fn writeFound(writer: *Writer, book: *const Book, ask: *const Ask, view: *const View) Error!void {
+    const job = view.job;
     assert(ask.product == 0);
+    assert(job == null or job.?.done);
     assert(book.recipe_count <= book_type.recipes_max);
     if (ask.search_refused) return writer.raw(search_refused);
     const needle = ask.searchSlice();
@@ -219,25 +222,54 @@ fn writeFound(writer: *Writer, book: *const Book, ask: *const Ask) Error!void {
     var found: [book_type.found_max]u32 = undefined;
     const result = book.search(needle, &found);
     if (result.count == 0) return writer.raw(none_found);
+    // How many can make each thing, once the person's characters and skills are read.
+    const counted = if (job) |read| read.who_count > 0 and read.mine_ticked else false;
+    if (job != null and !counted) {
+        if (job.?.who_count == 0) try sentence(writer, "You have no characters yet.") else try writer.raw(tick_mine_found);
+    }
     try writer.raw(list_start);
     for (found[0..result.count]) |product| {
         try writer.raw(item_start);
         try writer.numberedLink("/build/", product);
         try writeName(writer, book, product);
         try writer.raw(link_end);
-        const item = book.itemOf(product);
-        if (item) |known| {
-            const group = book.groupName(known.group_id);
-            if (group.len > 0) {
-                try writer.text(" (");
-                try writer.text(group);
-                try writer.text(")");
-            }
-        }
+        try writeFoundDetail(writer, book, needle, product);
+        if (counted) try writeAble(writer, book, product, job.?);
         try writer.raw(item_end);
     }
     try writer.raw(list_end);
+    if (counted and job.?.skills_cut) try sentence(writer, "Some skills couldn't be checked: there were too many. A count may be low.");
+    if (counted and view.chain_cut) try sentence(writer, "The game's data changed since your skills were read: a count may be low.");
     if (result.more) try writer.raw(more_found);
+}
+
+const tick_mine_found = html.markup("<p>Tick My characters on <a href=\"/characters\">Manage characters and features</a> to see how many of your characters can make each.</p>\n");
+
+/// The thing's group, and the blueprint or formula when the search found that name.
+fn writeFoundDetail(writer: *Writer, book: *const Book, needle: []const u8, product: u32) Error!void {
+    assert(product > 0);
+    assert(needle.len >= book_type.search_size_min);
+    const recipe = book.recipeOf(product).?;
+    if (std.ascii.findIgnoreCase(book.nameOf(product), needle) == null) {
+        try writer.text(", from ");
+        try writeName(writer, book, recipe.source);
+    }
+    const item = book.itemOf(product) orelse return;
+    const group = book.groupName(item.group_id);
+    if (group.len == 0) return;
+    try writer.text(" (");
+    try writer.text(group);
+    try writer.text(")");
+}
+
+/// ": 2 of your 5 characters can make it".
+fn writeAble(writer: *Writer, book: *const Book, product: u32, job: *const mine.Job) Error!void {
+    assert(job.who_count > 0);
+    assert(product > 0);
+    const recipe = book.recipeOf(product).?;
+    const able = who_page.ableCount(book.skillsOf(recipe), job);
+    var buffer: [64]u8 = undefined;
+    try writer.text(fits.print(&buffer, ": {d} of your {d} characters can make it", .{ able, job.who_count }));
 }
 
 fn writeThing(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask: *const Ask, view: *const View) Error!void {
@@ -270,7 +302,9 @@ fn writeWorkedOut(writer: *Writer, book: *const Book, snapshot: *const Snapshot,
     try writeEfficiency(writer, snapshot, job, &plan);
     try writeMaterials(writer, book, snapshot, job, &plan);
     try writeFee(writer, recipe, ask, job, &plan);
-    try writeWho(writer, snapshot, job);
+    const invention = if (plan.runs > 0) try who_page.writeInvention(writer, book, job, plan.runs, plan.cost_all) else 0;
+    try who_page.writeWorth(writer, book, snapshot, &plan, invention);
+    try who_page.writeTable(writer, snapshot, job);
     try writeHauling(writer, book, snapshot, ask, &plan);
 }
 
@@ -500,31 +534,6 @@ fn writeFee(writer: *Writer, recipe: *const book_type.Recipe, ask: *const Ask, j
     try writer.raw(p_end);
 }
 
-const tick_mine = html.markup("<p>Tick My characters on <a href=\"/characters\">Manage characters and features</a> to see which of your characters can build it.</p>\n");
-
-fn writeWho(writer: *Writer, snapshot: *const Snapshot, job: *const mine.Job) Error!void {
-    assert(job.who_count <= mine.who_max);
-    assert(writer.context == .text);
-    try writer.raw(h3_start);
-    try writer.text("Who can build it");
-    try writer.raw(h3_end);
-    if (job.who_count == 0) return sentence(writer, "You have no characters yet.");
-    if (snapshot.recipe.skills_len > 0 and !job.mine_ticked) return writer.raw(tick_mine);
-    try writer.raw(p_start);
-    var count: u32 = 0;
-    for (0..job.who_count) |at| {
-        const who: u32 = @intCast(at);
-        if (!plan_type.canBuild(snapshot, job, who)) continue;
-        if (count > 0) try writer.text(", ");
-        try writer.text(job.who[who].nameSlice());
-        count += 1;
-    }
-    if (count == 0) {
-        try writer.text("None of your characters has every skill it takes.");
-    } else try writer.text(".");
-    try writer.raw(p_end);
-}
-
 fn writeHauling(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask: *const Ask, plan: *const Plan) Error!void {
     assert(plan.volume_missing <= plan.volume_all);
     assert(writer.context == .text);
@@ -635,6 +644,9 @@ test "build page: the Rifter with what is held, whose blueprint, and who can bui
     fixture.job.held[0] = 30_000;
     fixture.job.levels[0][0] = 0;
     fixture.job.levels[1][0] = 1;
+    fixture.mine_ask.names = true;
+    fixture.job.names[0] = .{ .bytes = undefined, .len = 17 };
+    @memcpy(fixture.job.names[0].bytes[0..17], "Spaceship Command");
     const page = fixture.page(true);
     try testing.expect(has(page, "<h2>Rifter &lt;b&gt;</h2>"));
     try testing.expect(has(page, "Frigate. Made from Rifter Blueprint: 1 a run, each run 1h 40m before skills."));
@@ -644,7 +656,11 @@ test "build page: the Rifter with what is held, whose blueprint, and who can bui
     try testing.expect(has(page, "<td>Mexallon</td><td>2,250</td><td>0</td><td>2,250</td><td>no price</td><td></td></tr>"));
     try testing.expect(has(page, "what is missing costs at least "));
     try testing.expect(has(page, "No solar system has that name."));
-    try testing.expect(has(page, "<p>Cat Dee.</p>"));
+    try testing.expect(has(page, "<tr><td>Cat Dee</td><td>yes</td></tr>"));
+    try testing.expect(has(page, "<tr><td>Ann Bee</td><td>Spaceship Command 0 of 1</td></tr>"));
+    try testing.expect(std.mem.find(u8, page, "Cat Dee</td>").? < std.mem.find(u8, page, "Ann Bee</td>").?);
+    // A price is missing (Mexallon), so the worth gives no number.
+    try testing.expect(has(page, "What it is worth isn&#39;t worked out: a price is missing."));
     try testing.expect(has(page, "What is made: 2,500.00 m³, 3 trips."));
     try testing.expect(has(page, "Isogen: its size isn&#39;t known"));
     try testing.expect(has(page, "Rifter &lt;b&gt;: one is larger than the hold."));
@@ -681,6 +697,27 @@ test "build page: a search lists things by name, and refuses what is too short" 
     const view: View = .{ .book = null, .snapshot = null, .job = null };
     page = render(&fixture.buffer, &fixture.ask, &view);
     try testing.expect(has(page, "isn't loaded yet"));
+}
+
+test "build page: a search finds a blueprint by its name and says how many can make each" {
+    const fixture = &static.fixture;
+    fixture.* = .{};
+    try fixture.setUp("/build?q=blueprint");
+    var page = fixture.page(false);
+    try testing.expect(has(page, "<li><a href=\"/build/587\">Rifter &lt;b&gt;</a>, from Rifter Blueprint (Frigate)</li>"));
+    try testing.expect(has(page, "Tick My characters on"));
+    fixture.mine_ask.addSkill(3380);
+    fixture.job.init(1, &fixture.mine_ask);
+    fixture.job.done = true;
+    fixture.job.who_count = 2;
+    fixture.job.mine_ticked = true;
+    fixture.job.levels[0][0] = 1;
+    fixture.job.levels[1][0] = 0;
+    page = fixture.page(false);
+    try testing.expect(has(page, "(Frigate): 1 of your 2 characters can make it</li>"));
+    try testing.expect(!has(page, "Tick My characters on"));
+    fixture.job.levels[1][0] = 5;
+    try testing.expect(has(fixture.page(false), ": 2 of your 2 characters can make it"));
 }
 
 test "build page: a page that doesn't fit says so" {
