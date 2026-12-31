@@ -148,7 +148,7 @@ test "server with login: a client logs in through the loop, and a stop ends the 
         "<p><a href=\"/my-characters\">My characters: skills, places, ships and wallets</a></p>\n" ++
         "<p><a href=\"/inventory\">Inventory: everything your characters own, and where</a></p>\n" ++
         "<p><a href=\"/build\">Build: can I build it, and what does it take</a></p>\n" ++
-        "<p><a href=\"/industry\">Industry: every character&#39;s slots, planets, jobs and colonies</a></p>\n" ++
+        "<p><a href=\"/industry\">Industry: slots, planets, jobs and colonies of every character</a></p>\n" ++
         "<p><a href=\"/planets\">Planets: your colonies, and the planners</a></p>\n" ++
         "<p><a href=\"/dens\">Mercenary dens: your dens and the operations they offer</a></p>\n" ++
         "<p><a href=\"/notifications\">Notifications</a></p>\n" ++
