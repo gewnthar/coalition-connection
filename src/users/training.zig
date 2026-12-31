@@ -579,6 +579,21 @@ test "training: each level comes after everything it needs" {
     }
 }
 
+test "training: a skill comes after the needed skill's last needed level, whatever the IDs" {
+    // Skill 100 needs skill 5000 at level 2: both of 5000's levels come first, though 100
+    // sorts before 5000 and would tie with level 2 on depth if only level 1 were needed.
+    const items = [_]Item{
+        testItem(100, 1, &.{.{ .skill = 5000, .level = 2 }}),
+        testItem(5000, 2, &.{}),
+        testItem(5000, 1, &.{}),
+    };
+    var out: [levels_max]u8 = undefined;
+    const sorted = order(&items, &out);
+    try testing.expectEqual(@as(u8, 2), sorted[0]);
+    try testing.expectEqual(@as(u8, 1), sorted[1]);
+    try testing.expectEqual(@as(u8, 0), sorted[2]);
+}
+
 test "training: a loop in the data still ends, with every level placed once" {
     const items = [_]Item{
         testItem(1, 1, &.{.{ .skill = 2, .level = 1 }}),
