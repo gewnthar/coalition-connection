@@ -4,7 +4,7 @@
 //!   Both pages run the same statement (src/users/setup.zig) once their session is found.
 //!   The home page keeps only the count of items done and in all, and says "Setup: 4 of 6
 //!   done" while something is missing; a read that fails leaves the line out rather than
-//!   the page. The account page holds the read's slot until the page is written from it,
+//!   the page; the list of what needs the pilot comes next (login_today.zig). The account page holds the read's slot until the page is written from it,
 //!   as it holds the contact email's; a read that fails answers 503, and a user Postgres no
 //!   longer holds is refused (400), as the page's other reads are.
 
@@ -14,6 +14,7 @@ const constants = @import("../constants.zig");
 const pg_driver = @import("../pg/driver.zig");
 const setup_type = @import("../users/setup.zig");
 const login_contact = @import("login_contact.zig");
+const login_today = @import("login_today.zig");
 
 const setups_max = constants.login_setups_max;
 const read_timeout_ns = constants.postgres_query_timeout_ns;
@@ -120,14 +121,12 @@ fn failSetup(self: anytype, index: u32, now: u64) void {
     homeNext(self, index, now);
 }
 
-/// The home page's next step: its characters' read when the config names first admins,
-/// so it links the admin space only for one of them, or else the page.
+/// The home page's next step: the list of what needs the pilot (login_today.zig).
 fn homeNext(self: anytype, index: u32, now: u64) void {
     const wait = &self.waits[index];
     assert(wait.route == .home and wait.tag == 0);
     assert(wait.setup_done <= wait.setup_total);
-    if (self.settings.first_admins.count == 0) return self.finish(index, .page);
-    self.startListing(index, now);
+    login_today.submitToday(self, index, now);
 }
 
 /// The checklist the account page holds, to write it from.

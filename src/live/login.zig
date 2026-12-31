@@ -120,6 +120,7 @@ const login_dens = @import("login_dens.zig");
 const login_contracts = @import("login_contracts.zig");
 const contracts_type = @import("../users/contracts.zig");
 const login_industry = @import("login_industry.zig");
+const login_today = @import("login_today.zig");
 const login_build = @import("login_build.zig");
 const build_address = @import("build_address.zig");
 const planets_address = @import("planets_address.zig");
@@ -148,6 +149,7 @@ const ColoniesHeld = login_colonies.ColoniesHeld;
 const DensHeld = login_dens.DensHeld;
 const ContractsHeld = login_contracts.ContractsHeld;
 const IndustryHeld = login_industry.IndustryHeld;
+const TodayHeld = login_today.TodayHeld;
 const BuildHeld = login_build.BuildHeld;
 pub const BookHook = login_build.BookHook;
 const NoteHeld = login_notifications.NoteHeld;
@@ -172,6 +174,7 @@ pub const colonies_max = constants.login_colonies_max;
 pub const dens_max = constants.login_dens_max;
 pub const contracts_max = constants.login_contracts_max;
 pub const industry_max = constants.login_industry_max;
+pub const today_max = constants.login_today_max;
 pub const builds_max = constants.login_builds_max;
 pub const notes_max = constants.login_notes_max;
 pub const contacts_max = constants.login_contacts_max;
@@ -376,6 +379,8 @@ pub const Step = enum(u8) {
     reading_dens,
     reading_contracts,
     reading_industry,
+    /// `/`: the list of what needs the pilot, in Postgres.
+    reading_today,
     /// `/build/<type>`: its read in Postgres.
     reading_build,
     /// `/notifications` or one of its forms: its statement in Postgres.
@@ -555,6 +560,8 @@ pub const Wait = struct {
     contracts: ?u8 = null,
     contracts_ask: contracts_type.Ask = .{},
     industry: ?u8 = null,
+    /// The home page: the list of what needs the pilot, once read, until released.
+    today: ?u8 = null,
     /// The Build page: the slot it holds once it can be written, until released; its
     /// address.
     build: ?u8 = null,
@@ -713,6 +720,8 @@ pub const Counts = struct {
     admin_links_dropped: u64 = 0,
     /// Home pages sent without their setup line: the checklist couldn't be read.
     setups_dropped: u64 = 0,
+    /// Home pages sent without their list of what needs the pilot: it couldn't be read.
+    today_dropped: u64 = 0,
     sessions: u64 = 0,
     refused: u64 = 0,
     unavailable: u64 = 0,
@@ -753,6 +762,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         dens: []DensHeld,
         contracts: []ContractsHeld,
         industry: []IndustryHeld,
+        today: []TodayHeld,
         builds: []BuildHeld,
         notes: []NoteHeld,
         contacts: []ContactHeld,
@@ -820,8 +830,6 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             errdefer gpa.free(groupings);
             const mines = try allocDefault(gpa, MineHeld, mines_max);
             errdefer gpa.free(mines);
-            const inventories = try allocDefault(gpa, InventoryHeld, inventories_max);
-            errdefer gpa.free(inventories);
             const page_jobs = try PageJobs.alloc(gpa);
             errdefer page_jobs.free(gpa);
             const builds = try allocDefault(gpa, BuildHeld, builds_max);
@@ -851,11 +859,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .views = views,
                 .groupings = groupings,
                 .mines = mines,
-                .inventories = inventories,
+                .inventories = page_jobs.inventories,
                 .colonies = page_jobs.colonies,
                 .dens = page_jobs.dens,
                 .contracts = page_jobs.contracts,
                 .industry = page_jobs.industry,
+                .today = page_jobs.today,
                 .builds = builds,
                 .notes = notes,
                 .contacts = contacts,
@@ -871,37 +880,47 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
 
         /// The planets, mercenary dens and industry pages' jobs, taken together at startup.
         const PageJobs = struct {
+            inventories: []InventoryHeld,
             colonies: []ColoniesHeld,
             dens: []DensHeld,
             contracts: []ContractsHeld,
             industry: []IndustryHeld,
+            today: []TodayHeld,
 
             fn alloc(gpa: std.mem.Allocator) error{OutOfMemory}!PageJobs {
+                const inventories = try allocDefault(gpa, InventoryHeld, inventories_max);
+                errdefer gpa.free(inventories);
                 const colonies = try allocDefault(gpa, ColoniesHeld, colonies_max);
                 errdefer gpa.free(colonies);
                 const den_jobs = try allocDefault(gpa, DensHeld, dens_max);
                 errdefer gpa.free(den_jobs);
                 const contract_jobs = try allocDefault(gpa, ContractsHeld, contracts_max);
                 errdefer gpa.free(contract_jobs);
+                const industry_jobs = try allocDefault(gpa, IndustryHeld, industry_max);
+                errdefer gpa.free(industry_jobs);
                 const result: PageJobs = .{
+                    .inventories = inventories,
                     .colonies = colonies,
                     .dens = den_jobs,
                     .contracts = contract_jobs,
-                    .industry = try allocDefault(gpa, IndustryHeld, industry_max),
+                    .industry = industry_jobs,
+                    .today = try allocDefault(gpa, TodayHeld, today_max),
                 };
                 assert(result.colonies.len == colonies_max and result.dens.len == dens_max);
                 assert(result.contracts.len == contracts_max);
-                assert(result.industry.len == industry_max);
+                assert(result.industry.len == industry_max and result.today.len == today_max);
                 return result;
             }
 
             fn free(jobs: *const PageJobs, gpa: std.mem.Allocator) void {
                 assert(jobs.colonies.len == colonies_max and jobs.dens.len == dens_max);
                 assert(jobs.industry.len == industry_max);
+                gpa.free(jobs.inventories);
                 gpa.free(jobs.colonies);
                 gpa.free(jobs.dens);
                 gpa.free(jobs.contracts);
                 gpa.free(jobs.industry);
+                gpa.free(jobs.today);
             }
         };
 
@@ -942,6 +961,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.dens) |*held| assert(held.free());
             for (self.contracts) |*held| assert(held.free());
             for (self.industry) |*held| assert(held.free());
+            for (self.today) |*held| assert(held.free());
             for (self.builds) |*held| assert(held.free());
             for (self.notes) |*held| assert(held.free());
             for (self.contacts) |*held| assert(held.free());
@@ -958,6 +978,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             gpa.free(self.dens);
             gpa.free(self.contracts);
             gpa.free(self.industry);
+            gpa.free(self.today);
             gpa.free(self.builds);
             gpa.free(self.notes);
             gpa.free(self.views);
@@ -1047,6 +1068,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.industry) |*held| {
                 if (held.tag == tag) return held.ended == null;
             }
+            for (self.today) |*held| {
+                if (held.tag == tag) return held.ended == null;
+            }
             for (self.builds) |*held| {
                 if (held.tag == tag) return held.ended == null;
             }
@@ -1095,7 +1119,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 held.ended = done.result;
                 return;
             }
-            inline for (.{ self.mines, self.inventories, self.colonies, self.dens, self.contracts, self.industry }) |list| {
+            inline for (.{ self.mines, self.inventories, self.colonies, self.dens, self.contracts, self.industry, self.today }) |list| {
                 for (list) |*held| {
                     if (held.tag != done.tag) continue;
                     assert(held.ended == null);
@@ -1296,7 +1320,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(step != .free and step != .exchanging and step != .linking and step != .listing);
             assert(step != .choosing and step != .accounting and step != .answered and step != .grouping);
             assert(step != .contacting and step != .mining and step != .checking and step != .reading_inventory and step != .noting);
-            assert(step != .reading_build and step != .reading_colonies and step != .reading_dens and step != .reading_contracts and step != .reading_industry);
+            assert(step != .reading_build and step != .reading_colonies and step != .reading_dens and step != .reading_contracts and step != .reading_industry and step != .reading_today);
             assert(wait.step != .answered and wait.tag == 0);
             // Stopped: anything that needs Valkey is answered at once.
             if (self.driver_stopped) return self.settle(wait, .unavailable);
@@ -1437,6 +1461,9 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.industry, 0..) |*held, slot| {
                 if (held.ended != null) login_industry.onRead(self, slot, now);
             }
+            for (self.today, 0..) |*held, slot| {
+                if (held.ended != null) login_today.onToday(self, slot, now);
+            }
             for (self.inventories, 0..) |*held, slot| {
                 if (held.ended != null) login_inventory.onRead(self, slot, now);
             }
@@ -1507,7 +1534,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.step != .choosing and wait.step != .accounting and wait.exchange == null);
             assert(wait.step != .auditing and wait.step != .viewing and wait.step != .grouping);
             assert(wait.step != .contacting and wait.step != .mining and wait.step != .checking);
-            assert(wait.step != .reading_inventory and wait.step != .noting and wait.step != .reading_build and wait.step != .reading_colonies and wait.step != .reading_dens and wait.step != .reading_contracts and wait.step != .reading_industry);
+            assert(wait.step != .reading_inventory and wait.step != .noting and wait.step != .reading_build and wait.step != .reading_colonies and wait.step != .reading_dens and wait.step != .reading_contracts and wait.step != .reading_industry and wait.step != .reading_today);
             wait.tag = 0;
             // Valkey down, slow or refusing: any step may work on a retry.
             const result = done.result catch return self.finish(index, .unavailable);
@@ -1556,7 +1583,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     _ = session.loggedOut(result) catch return self.finish(index, .unavailable);
                     self.finish(index, .redirect_out);
                 },
-                .free, .exchanging, .linking, .listing, .choosing, .accounting, .auditing, .viewing, .grouping, .contacting, .mining, .reading_inventory, .reading_colonies, .reading_dens, .reading_contracts, .reading_industry, .reading_build, .noting, .checking, .answered => unreachable, // `waitOf` and the asserts above.
+                .free, .exchanging, .linking, .listing, .choosing, .accounting, .auditing, .viewing, .grouping, .contacting, .mining, .reading_inventory, .reading_colonies, .reading_dens, .reading_contracts, .reading_industry, .reading_today, .reading_build, .noting, .checking, .answered => unreachable, // `waitOf` and the asserts above.
             }
         }
 
@@ -1636,8 +1663,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         /// the admin space, or the home page's admin link.
         pub fn startListing(self: *Self, index: u32, now: u64) void {
             const wait = &self.waits[index];
-            // The home page reads its setup checklist first.
-            assert(wait.step == .looking_up or (wait.step == .checking and wait.route == .home));
+            // The home page reads its setup checklist and its list first.
+            assert(wait.step == .looking_up or ((wait.step == .checking or wait.step == .reading_today) and wait.route == .home));
             assert(wait.tag == 0);
             assert(wait.user != 0);
             const storage = self.storage orelse return self.failList(index);
@@ -1867,6 +1894,18 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             return planets_page.render(self.characters_buffer, &wait.planets_ask, &view);
         }
 
+        /// Lets go of the page jobs a written page held: the planets, dens, contracts and
+        /// industry pages' and the home page's list.
+        fn releasePageJobs(self: *Self, wait: *const Wait) void {
+            assert(wait.step != .free);
+            assert(wait.today == null or wait.route == .home);
+            if (wait.colonies) |slot| login_colonies.release(self, slot);
+            if (wait.dens) |slot| login_dens.release(self, slot);
+            if (wait.contracts) |slot| login_contracts.release(self, slot);
+            if (wait.industry) |slot| login_industry.release(self, slot);
+            if (wait.today) |slot| login_today.release(self, slot);
+        }
+
         fn wipe(self: *Self, index: u32) void {
             const wait = &self.waits[index];
             assert(wait.step != .free);
@@ -1877,7 +1916,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 (wait.contracts == null or wait.answer == .contracts_page));
             assert((wait.industry == null or wait.answer == .industry_page) and (wait.build == null or wait.answer == .build_page));
             assert((wait.note == null or wait.answer == .notes_page) and (wait.contact_slot == null or wait.answer == .account_page));
-            assert(wait.setup_slot == null or wait.route == .account); // A failed contact read still frees its slot.
+            // A failed contact read still frees its slot.
+            assert((wait.setup_slot == null or wait.route == .account) and (wait.today == null or wait.route == .home));
             // The page just written held an address or a token: it goes with its wait.
             if (self.secret_len > 0) {
                 std.crypto.secureZero(u8, self.characters_buffer[0..self.secret_len]);
@@ -1913,10 +1953,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 self.inventories[slot].owned = false;
                 login_inventory.freeInventory(self, slot);
             }
-            if (wait.colonies) |slot| login_colonies.release(self, slot);
-            if (wait.dens) |slot| login_dens.release(self, slot);
-            if (wait.contracts) |slot| login_contracts.release(self, slot);
-            if (wait.industry) |slot| login_industry.release(self, slot);
+            self.releasePageJobs(wait);
             if (wait.build) |slot| {
                 assert(self.builds[slot].owned);
                 self.builds[slot].owned = false;
@@ -1973,6 +2010,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.dens) |*held| if (held.tag != null) return false;
             for (self.contracts) |*held| if (held.tag != null) return false;
             for (self.industry) |*held| if (held.tag != null) return false;
+            for (self.today) |*held| if (held.tag != null) return false;
             for (self.builds) |*held| if (held.tag != null) return false;
             for (self.notes) |*held| if (held.tag != null) return false;
             for (self.contacts) |held| if (held.tag != null) return false;

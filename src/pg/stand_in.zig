@@ -216,6 +216,8 @@ const Extended = enum(u8) {
     /// The industry overview's reads (src/users/industry.zig).
     industry_who,
     industry_jobs,
+    /// The front page's list of what needs the pilot (src/users/today.zig).
+    today_needs,
     dens_who,
     dens_lines,
     contracts_who,
@@ -314,6 +316,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "SELECT l.kind::int2, col.character_id, col.planet_id", .kind = .planets_lines },
         .{ .start = "SELECT c.character_id, c.name, c.label, tok.scopes, u.timezone, uf.reads, uf.jobs", .kind = .industry_who },
         .{ .start = "SELECT j.character_id, j.activity, j.status, coalesce(j.product_type_id", .kind = .industry_jobs },
+        .{ .start = "SELECT tq.ends, tq.unfinished, tq.paused, ", .kind = .today_needs },
         .{ .start = "SELECT c.character_id, c.name, tok.scopes AS den_held, EXISTS", .kind = .dens_who },
         .{ .start = "SELECT l.kind::int2, l.character_id, l.den_id", .kind = .dens_lines },
         .{ .start = "SELECT 0::int2, u.timezone, u.alerts_seen_id", .kind = .notes_read },
@@ -600,6 +603,9 @@ pub const Users = struct {
     refuse_account: bool = false,
     /// The next `ReadSetup` is refused as canceled (57014), once.
     refuse_setup: bool = false,
+    /// The next front page list's read (src/users/today.zig) is refused as canceled
+    /// (57014), once.
+    refuse_today: bool = false,
     /// The next `SaveLeave` is refused as canceled (57014), once.
     refuse_leave: bool = false,
     /// The next audit log entry is refused as canceled (57014), once.
@@ -1038,7 +1044,7 @@ pub const StandIn = struct {
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .my_plan, .plan_add, .plan_remove, .inventory_who, .inventory_rows, .inventory_sums, .planets_who, .planets_lines, .industry_who, .industry_jobs, .dens_who, .dens_lines, .contracts_who, .projects_who, .contract_rows, .project_rows, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .my_plan, .plan_add, .plan_remove, .inventory_who, .inventory_rows, .inventory_sums, .planets_who, .planets_lines, .industry_who, .industry_jobs, .today_needs, .dens_who, .dens_lines, .contracts_who, .projects_who, .contract_rows, .project_rows, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
                     .store_token => try stand_in_login.bindToken(self, whole[5..]),
                     .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => try stand_in_contact.bindContact(self, whole[5..]),
                     .checkin_candidates, .checkin_queue => try stand_in_checkin.bindCheckin(self, whole[5..]),
@@ -1053,7 +1059,7 @@ pub const StandIn = struct {
                     .migration_read => self.read(out),
                     .role_check => self.roleCheck(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch, .due_affiliations, .due_names, .due_hooks => self.tokens(out),
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .my_plan, .plan_add, .plan_remove, .inventory_who, .inventory_rows, .inventory_sums, .planets_who, .planets_lines, .industry_who, .industry_jobs, .dens_who, .dens_lines, .contracts_who, .projects_who, .contract_rows, .project_rows, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability => stand_in_login.login(self, out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .my_plan, .plan_add, .plan_remove, .inventory_who, .inventory_rows, .inventory_sums, .planets_who, .planets_lines, .industry_who, .industry_jobs, .today_needs, .dens_who, .dens_lines, .contracts_who, .projects_who, .contract_rows, .project_rows, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability => stand_in_login.login(self, out),
                     .store_token => stand_in_login.storeToken(self, out),
                     .group_change => stand_in_groups.groupChange(self, out),
                     .group_read => stand_in_groups.groupRead(self, out),

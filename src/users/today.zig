@@ -342,3 +342,18 @@ test "today: the statement reads through keys, filters on the person, and keeps 
     try testing.expect(std.mem.find(u8, text, "x.subject = c.character_id AND x.page = 0") != null);
     try testing.expectEqual(@as(usize, 2), Needs.parameter_types.len);
 }
+
+test "today: the stand-in Postgres describes the statement's columns as they are" {
+    const stand_in_login = @import("../pg/stand_in_login.zig");
+    try testing.expectEqual(Needs.column_types.len, stand_in_login.today_types.len);
+    for (Needs.column_types, stand_in_login.today_types) |kind, letter| {
+        const expected: u8 = switch (kind) {
+            .bool => 'b',
+            .int2 => '2',
+            .int8 => '8',
+            .text => 't',
+            else => unreachable,
+        };
+        try testing.expectEqual(expected, letter);
+    }
+}

@@ -53,7 +53,7 @@ pub const Fixture = struct {
     text_len: u32,
 
     pub fn setUp(self: *Fixture) !void {
-        const bytes: u64 = 16 * 1024 * 1024;
+        const bytes: u64 = 32 * 1024 * 1024;
         self.startup = .init(testing.allocator, bytes);
         self.gpa = self.startup.allocator();
         self.table = try connections.Table.initReserved(self.gpa, capacity + slots + pg_slots, slots + pg_slots);
@@ -577,7 +577,9 @@ pub fn body(f: *const Fixture) []const u8 {
 
 const logged_in_line = "<p>Logged in as <strong>" ++ world_type.character_name ++ "</strong>.</p>\n";
 /// The home page's setup line for a pilot with nothing set up and email off.
-const setup_none_line = "<p><a href=\"/account\">Setup: 0 of 3 done</a></p>\n";
+const setup_none_line = "<p><a href=\"/account\">Setup</a>: 0 of 3 done</p>\n";
+/// The list of what needs the pilot, first on the page after the logout button.
+const list_heading = "<h2>What needs you</h2>\n";
 pub const logout_form = "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Log out</button></form>\n";
 const login_line = "<p><a href=\"/login\">Log in with EVE Online</a></p>\n";
 
@@ -597,8 +599,8 @@ test "login: the page offers the login button with no session, and names the cha
     var buffer: [256]u8 = undefined;
     const page = try std.fmt.bufPrint(&buffer, "GET /?x=1 HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{line});
     try testing.expectEqual(http_response.Status.ok, try f.ask(2, page));
-    // Nothing is set up yet: the setup line sits between the name and the logout button.
-    try testing.expect(std.mem.find(u8, body(&f), logged_in_line ++ setup_none_line ++ logout_form) != null);
+    // Nothing is set up yet: the list holds the setup line alone.
+    try testing.expect(std.mem.find(u8, body(&f), logged_in_line ++ logout_form ++ list_heading ++ setup_none_line ++ "<h2>Pages</h2>") != null);
     try testing.expect(std.mem.find(u8, body(&f), login_line) == null);
     try testing.expect(std.mem.endsWith(u8, body(&f), "</body>\n</html>\n"));
     try testing.expectEqual(@as(?[]const u8, null), f.field("Set-Cookie: "));
@@ -633,28 +635,35 @@ test "login: the home page counts the setup, leaves the line out once all is don
     row.timezone_len = 3;
     row.features = @as(i64, 1) << features.all[0].id;
     try testing.expectEqual(http_response.Status.ok, try f.ask(2, page));
-    try testing.expect(std.mem.find(u8, body(&f), "<p><a href=\"/account\">Setup: 2 of 4 done</a></p>\n") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "<p><a href=\"/account\">Setup</a>: 2 of 4 done</p>\n") != null);
     // All done: no line.
     @memcpy(row.availability[0..11], "d 1800-2300");
     row.availability_len = 11;
     if (store.tokenRow(world_type.character_id) == null) store.plantToken(world_type.character_id);
     store.tokenRow(world_type.character_id).?.scopes = @intCast(features.all[0].scopes);
     try testing.expectEqual(http_response.Status.ok, try f.ask(3, page));
-    try testing.expect(std.mem.find(u8, body(&f), "Setup: ") == null);
-    try testing.expect(std.mem.find(u8, body(&f), logged_in_line ++ logout_form) != null);
+    try testing.expect(std.mem.find(u8, body(&f), "Setup</a>") == null);
+    try testing.expect(std.mem.find(u8, body(&f), logged_in_line ++ logout_form ++ list_heading ++
+        "<p>Nothing needs you now. Nothing has been read from EVE yet.</p>\n") != null);
+    // A list Postgres refuses is said to be unread, and the page goes on.
+    store.refuse_today = true;
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, page));
+    try testing.expect(std.mem.find(u8, body(&f), list_heading ++ "<p>What needs you couldn't be read just now") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "Nothing needs you") == null);
+    try testing.expectEqual(@as(u64, 1), f.login.counts.today_dropped);
     // A read Postgres refuses leaves the line out, not the page.
     row.timezone_len = null;
     store.refuse_setup = true;
     try testing.expectEqual(http_response.Status.ok, try f.ask(1, page));
-    try testing.expect(std.mem.find(u8, body(&f), "Setup: ") == null);
+    try testing.expect(std.mem.find(u8, body(&f), "Setup</a>") == null);
     try testing.expect(std.mem.find(u8, body(&f), logged_in_line) != null);
     try testing.expectEqual(@as(u64, 1), f.login.counts.setups_dropped);
     try testing.expectEqual(http_response.Status.ok, try f.ask(2, page));
-    try testing.expect(std.mem.find(u8, body(&f), "<p><a href=\"/account\">Setup: 3 of 4 done</a></p>\n") != null);
+    try testing.expect(std.mem.find(u8, body(&f), "<p><a href=\"/account\">Setup</a>: 3 of 4 done</p>\n") != null);
     // A session whose user Postgres no longer holds: the page, without the line.
     row.* = .{};
     try testing.expectEqual(http_response.Status.ok, try f.ask(3, page));
-    try testing.expect(std.mem.find(u8, body(&f), "Setup: ") == null);
+    try testing.expect(std.mem.find(u8, body(&f), "Setup</a>") == null);
     try testing.expectEqual(@as(u64, 2), f.login.counts.setups_dropped);
     try testing.expectEqual(@as(u32, 0), f.login.activeCount());
 }

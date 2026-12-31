@@ -81,6 +81,9 @@ const exchange_head = token_endpoint.head;
 const exchange_fields = token_endpoint.fields;
 const login = @import("login.zig");
 const login_setup = @import("login_setup.zig");
+const login_today = @import("login_today.zig");
+const today_list = @import("today_list.zig");
+const tz = @import("../tz/root.zig");
 
 const Answer = login.Answer;
 const Wait = login.Wait;
@@ -582,14 +585,21 @@ pub fn page(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     const admin_link = name != null and admin.mayEnter(wait.permissions);
     // The setup line only while something is missing, and only with a session.
     assert(wait.setup_done <= wait.setup_total);
-    const missing: ?Setup = if (name != null and wait.setup_done < wait.setup_total)
+    const missing: ?today_list.Setup = if (name != null and wait.setup_done < wait.setup_total)
         .{ .done = wait.setup_done, .total = wait.setup_total }
     else
         null;
-    // The page's fixed parts and the longest name, escaped, fit (`page_size_max`).
+    // The list of what needs the pilot, in their timezone; a read that failed says so.
+    const job = if (wait.today) |slot| login_today.jobOf(self, slot) else null;
+    var zone: tz.Zone = undefined;
+    const zoned = if (job) |read| read.head.timezone.len > 0 and
+        (if (tz.load(read.head.timezone.slice(), &zone)) |_| true else |_| false) else false;
+    const view: today_list.View = .{ .job = job, .setup = missing, .zone = if (zoned) &zone else null };
+    // The page's fixed parts, the longest name, escaped, and the longest list fit
+    // (`page_size_max`).
     const alerts_new: u8 = if (name != null) wait.alerts_new else 0;
     comptime assert(page_size_max <= @typeInfo(@FieldType(@TypeOf(self.*), "page_buffer")).array.len);
-    const written = renderPage(&self.page_buffer, name, missing, alerts_new, admin_link) catch unreachable;
+    const written = renderPage(&self.page_buffer, name, if (name != null) &view else null, alerts_new, admin_link) catch unreachable;
     assert(written.len > 0 and written.ptr == &self.page_buffer);
     return written;
 }
@@ -642,8 +652,12 @@ const page_logged_out = html.markup(
 );
 const page_name_start = html.markup("<p>Logged in as <strong>");
 const page_name_end = html.markup("</strong>.</p>\n");
-const page_links = html.markup(
+const page_logout = html.markup(
     \\<form method="post" action="/logout"><button type="submit">Log out</button></form>
+    \\
+);
+const page_links_heading = html.markup("<h2>Pages</h2>\n");
+const page_links = html.markup(
     \\<p><a href="/characters">Your characters</a></p>
     \\<p><a href="/my-characters">My characters: skills, places, ships and wallets</a></p>
     \\<p><a href="/inventory">Inventory: everything your characters own, and where</a></p>
@@ -664,11 +678,8 @@ const page_links_rest = html.markup(
     \\<p><a href="/groups">Your groups</a></p>
     \\
 );
-const page_setup_start = html.markup("<p><a href=\"/account\">Setup: ");
-const page_setup_of = html.markup(" of ");
-const page_setup_end = html.markup(" done</a></p>\n");
-/// Digits of the setup line's counts at their longest.
-const setup_digits_max: u32 = 3;
+/// Digits of the new alerts' count at its longest.
+const digits_max: u32 = 3;
 const page_admin_link = html.markup(
     \\<p><a href="/admin/">Admin</a></p>
     \\
@@ -681,43 +692,35 @@ const page_end = html.markup(
 /// The longest page: its fixed parts with the logged-in lines, and the longest name with
 /// every byte escaped at its longest.
 pub const page_size_max: u32 = page_start.trusted_bytes.len + page_name_start.trusted_bytes.len +
-    session.name_size_max * html.render.escape_expansion_max + page_name_end.trusted_bytes.len + page_links.trusted_bytes.len +
+    session.name_size_max * html.render.escape_expansion_max + page_name_end.trusted_bytes.len + page_logout.trusted_bytes.len +
+    page_links_heading.trusted_bytes.len + page_links.trusted_bytes.len +
     page_notes_many.trusted_bytes.len + page_links_rest.trusted_bytes.len +
-    page_setup_start.trusted_bytes.len + page_setup_of.trusted_bytes.len + page_setup_end.trusted_bytes.len +
-    2 * setup_digits_max + page_admin_link.trusted_bytes.len + page_end.trusted_bytes.len;
-
-/// The home page's setup line: items done of those in all, while some are missing.
-pub const Setup = struct { done: u8, total: u8 };
+    today_list.size_max + digits_max + page_admin_link.trusted_bytes.len + page_end.trusted_bytes.len;
 
 comptime {
     assert(page_logged_out.trusted_bytes.len <= page_name_start.trusted_bytes.len + page_name_end.trusted_bytes.len +
-        page_links.trusted_bytes.len);
+        page_logout.trusted_bytes.len + page_links.trusted_bytes.len);
     // The page and its head fit one response buffer.
     assert(page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
 }
 
-/// Writes the page into `buffer`: who `name` is, escaped, with the logout button, the setup
-/// line when `setup` says something is missing and, when `admin_link`, a link to the admin
-/// space; or with no name the login button.
-fn renderPage(buffer: *[page_size_max]u8, name: ?[]const u8, setup: ?Setup, alerts_new: u8, admin_link: bool) html.render.Error![]const u8 {
+/// Writes the page into `buffer`: who `name` is, escaped, with the logout button, the list
+/// of what needs them (with the setup line while something is missing) and, when
+/// `admin_link`, a link to the admin space; or with no name the login button.
+fn renderPage(buffer: *[page_size_max]u8, name: ?[]const u8, list: ?*const today_list.View, alerts_new: u8, admin_link: bool) html.render.Error![]const u8 {
     assert(name == null or (name.?.len > 0 and name.?.len <= session.name_size_max));
     assert(alerts_new <= setup_type.alerts_new_max + 1 and (alerts_new == 0 or name != null));
     assert(!admin_link or name != null);
-    assert(setup == null or (name != null and setup.?.done < setup.?.total));
+    assert((list == null) == (name == null));
     var writer: html.Writer = .init(buffer);
     try writer.raw(page_start);
     if (name) |text| {
         try writer.raw(page_name_start);
         try writer.text(text);
         try writer.raw(page_name_end);
-        if (setup) |counts| {
-            var digits: [setup_digits_max]u8 = undefined;
-            try writer.raw(page_setup_start);
-            try writer.text(fits.print(&digits, "{d}", .{counts.done}));
-            try writer.raw(page_setup_of);
-            try writer.text(fits.print(&digits, "{d}", .{counts.total}));
-            try writer.raw(page_setup_end);
-        }
+        try writer.raw(page_logout);
+        try today_list.write(&writer, list.?);
+        try writer.raw(page_links_heading);
         try writer.raw(page_links);
         try writeNew(&writer, alerts_new);
         try writer.raw(page_links_rest);
@@ -737,7 +740,7 @@ fn writeNew(writer: *html.Writer, alerts_new: u8) html.render.Error!void {
     assert(writer.context == .text);
     if (alerts_new == 0) return;
     if (alerts_new > setup_type.alerts_new_max) return writer.raw(page_notes_many);
-    var digits: [setup_digits_max]u8 = undefined;
+    var digits: [digits_max]u8 = undefined;
     try writer.raw(page_notes_new);
     try writer.text(fits.print(&digits, "{d}", .{alerts_new}));
     try writer.raw(page_notes_new_end);
@@ -754,13 +757,14 @@ test "home page: the notifications link says how many alerts are new, when any a
     const static = struct {
         var buffer: [page_size_max]u8 = undefined;
     };
-    const none = try renderPage(&static.buffer, "Ann Bee", null, 0, false);
+    const list: today_list.View = .{ .job = null, .setup = null, .zone = null };
+    const none = try renderPage(&static.buffer, "Ann Bee", &list, 0, false);
     try std.testing.expect(std.mem.find(u8, none, "<a href=\"/notifications\">Notifications</a></p>") != null);
-    const some = try renderPage(&static.buffer, "Ann Bee", null, 7, false);
+    const some = try renderPage(&static.buffer, "Ann Bee", &list, 7, false);
     try std.testing.expect(std.mem.find(u8, some, "<a href=\"/notifications\">Notifications</a> (7 new)</p>") != null);
-    const most = try renderPage(&static.buffer, "Ann Bee", null, setup_type.alerts_new_max, false);
+    const most = try renderPage(&static.buffer, "Ann Bee", &list, setup_type.alerts_new_max, false);
     try std.testing.expect(std.mem.find(u8, most, "Notifications</a> (100 new)</p>") != null);
-    const many = try renderPage(&static.buffer, "Ann Bee", null, setup_type.alerts_new_max + 1, false);
+    const many = try renderPage(&static.buffer, "Ann Bee", &list, setup_type.alerts_new_max + 1, false);
     try std.testing.expect(std.mem.find(u8, many, "Notifications</a> (more than 100 new)</p>") != null);
     const out = try renderPage(&static.buffer, null, null, 0, false);
     try std.testing.expect(std.mem.find(u8, out, "/notifications") == null);
