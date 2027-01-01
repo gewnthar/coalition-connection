@@ -1021,6 +1021,31 @@ pub const fleet_records_shown_max: u32 = 20;
 /// take them. Reason: `admin_first_admins_max` IDs of at most 19 digits and a comma each.
 pub const fleet_admins_size_max: u32 = admin_first_admins_max * 20;
 
+/// Shopping lists one person keeps (src/users/shopping.zig). Reason: the board's 50, a
+/// list for each build in hand with room to spare.
+pub const shopping_lists_max: u32 = 50;
+
+/// Things one shopping list holds. Reason: the board's 500; the longest chain's shopping
+/// list names some 150 things.
+pub const shopping_things_max: u32 = 500;
+
+/// Length of a shopping list's name, in bytes. Reason: as a fleet record's, "Rorqual for
+/// the home system, second hull" fits with room.
+pub const shopping_name_size_max: u32 = 64;
+
+/// How many of one thing a list may want. Reason: a trillion is past any real build (a
+/// titan's chain wants some 4 billion Tritanium), and its worth at the highest price
+/// still fits an int8 of cents many times over in a numeric.
+pub const shopping_quantity_max: u64 = 1_000_000_000_000;
+
+/// Bytes of a pasted list. Reason: it comes in one form, inside `http_request_size_max`
+/// with the form's encoding; a longer list is pasted in parts.
+pub const shopping_paste_size_max: u32 = 12 * 1024;
+
+/// Lines of a pasted list. Reason: the same thing twice adds up, so a paste may name each
+/// of `shopping_things_max` things once; more is refused by name.
+pub const shopping_paste_lines_max: u32 = 500;
+
 /// Mercenary dens kept for one character. Reason: EVE lets a character run a handful of
 /// dens, as many as its skills allow; sixteen leave room, and more is refused by name.
 pub const dens_max: u8 = 16;
