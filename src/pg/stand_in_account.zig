@@ -25,7 +25,7 @@ pub fn readAccount(self: anytype, store: *Users, out: *Output) Error!?*const [5]
     const row = store.userRow(try self.boundId(0)) orelse return null;
     assert(row.id > 0);
     try out.begin('D');
-    try out.int(i16, 9);
+    try out.int(i16, 11);
     for ([_]?[]const u8{ row.timezoneSlice(), row.availabilitySlice() }) |field| {
         if (field) |bytes| {
             try out.int(i32, @intCast(bytes.len));
@@ -38,7 +38,8 @@ pub fn readAccount(self: anytype, store: *Users, out: *Output) Error!?*const [5]
     try optionalInt(out, row.last_checkin);
     try out.int(i32, 1);
     try out.bytes(&.{@intFromBool((row.features & 4) != 0)});
-    for (0..4) |_| try out.int(i32, -1);
+    // No time in game, and no fleets: their last one and their months.
+    for (0..6) |_| try out.int(i32, -1);
     out.finish();
     return null;
 }

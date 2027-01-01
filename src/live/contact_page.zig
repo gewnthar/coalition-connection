@@ -489,6 +489,10 @@ const privacy_page = html.markup(
     \\and the character's token holds both, the operations no sooner than five minutes after the last read, the
     \\list of dens hourly, and at most ten dens' details a time; it starts as My characters' reads do, and when you
     \\open the dens page.</li>
+    \\<li>Fleet participation is offered to fleet commanders only, on the fleets page. Only when a commander presses
+    \\Record there is the character they picked asked, once and with its own token (the scope
+    \\esi-fleets.read_fleet.v1), which fleet it is in and who its boss is, and, if it is the boss, who is in the
+    \\fleet. Nothing else is ever read with that scope.</li>
     \\<li>For each character read for My characters: its total and unallocated skill points; each skill with its
     \\trained and active level and skill points; its skill queue, each entry's skill, level and start and finish
     \\times; the solar system it is in, and the station or structure if it is docked; its ship's type and name; and
@@ -542,6 +546,15 @@ const privacy_page = html.markup(
     \\when EVE says they may be read again, and when EVE last refused them. A list read whole replaces the dens or
     \\operations kept; one EVE no longer lists goes. These go with the character, its token or your tick of
     \\Mercenary dens.</li>
+    \\<li>For each fleet recorded: its name, its time, its ID in EVE, the commander who recorded it, each person who
+    \\was in it once with how many of their characters were there, and how many characters the app doesn't know,
+    \\whose IDs are not kept. A record made with a link counts each signed-in pilot who pressed its button, once;
+    \\the link works for 20 minutes and its key is kept only as a hash. The commander who recorded a fleet, or an
+    \\admin, may take a person off it or remove it, and that goes in the audit log. A commander's Record keeps
+    \\the character asked, the fleet's name, when and how it ended, for a day; each fleet's ID and last record's
+    \\time are kept for 30 minutes to an hour and a half, so one fleet isn't counted twice. Records are deleted 24 months after they
+    \\were made, by a sweep each hour. The commander who recorded a fleet and the admins see it on the fleets
+    \\page, and you see your own last fleet and a count for each of the last 12 months on your account page.</li>
     \\<li>For each character read for Inventory, the player structures its items are in: once a read is shown, up
     \\to 20 of them are asked about, one at a time, with that character's token. EVE gives a structure's name and
     \\solar system only to a character that may dock there, and refuses the rest. For each structure asked about
@@ -938,6 +951,10 @@ test "contact page: the privacy page is whole and fits a response" {
     try testing.expect(std.mem.find(u8, page, "Mercenary dens reads each character's mercenary dens and the tactical operations they offer") != null);
     try testing.expect(std.mem.find(u8, page, "up to 16 of its dens, each with its ID and planet") != null);
     try testing.expect(std.mem.find(u8, page, "Attacks as they happen are not read") != null);
+    // Fleet participation (src/users/fats.zig, src/users/fats_sweep.zig): the scope, what is kept, how long.
+    try testing.expect(std.mem.find(u8, page, "Fleet participation is offered to fleet commanders only") != null);
+    try testing.expect(std.mem.find(u8, page, "whose IDs are not kept") != null);
+    try testing.expect(std.mem.find(u8, page, "Records are deleted 24 months after they\nwere made, by a sweep each hour") != null);
     // Alerts (src/alerts/watch.zig): the choice, the background reads, and how long alerts stay.
     try testing.expect(std.mem.find(u8, page, "its skill queue is also read in the background about once a day") != null);
     try testing.expect(std.mem.find(u8, page, "deleted\nafter 30 days") != null);

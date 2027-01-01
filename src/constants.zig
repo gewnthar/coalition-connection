@@ -305,9 +305,10 @@ pub const login_note_size_max: u32 = 72 * 1024;
 pub const login_accounts_max: u32 = 16;
 
 /// The login routes' copy of one account settings or leave job: the user, the timezone and
-/// availability or the leave and its note, their stored text and the query's state. Reason:
-/// they come to under 384 bytes; src/live/login.zig checks it at compile time.
-pub const login_account_size_max: u32 = 384;
+/// availability or the leave and its note, what leadership sees with 12 months of fleets,
+/// their stored text and the query's state. Reason: they come to under 512 bytes;
+/// src/live/login.zig checks it at compile time.
+pub const login_account_size_max: u32 = 512;
 
 /// Setup checklist reads the login routes hold at once (src/live/login.zig): one per home
 /// page or account page being read from Postgres, or account page being written. Reason:

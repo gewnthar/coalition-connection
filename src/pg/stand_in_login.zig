@@ -587,7 +587,7 @@ pub const setup_types = "tbb8t88";
 /// checks these against it).
 pub const inactive_types = "tt8b888888b888";
 /// `ReadAccount`'s columns (src/users/account.zig): text, int8 or bool.
-pub const account_types = "tt88b8888";
+pub const account_types = "tt88b88888t";
 /// The feature whose tick lets every part be read (src/esi/character_store.zig).
 pub const my_feature_id: u6 = 1;
 /// The feature whose tick lets industry jobs be read (src/esi/industry_jobs_store.zig).

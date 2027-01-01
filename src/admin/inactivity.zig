@@ -482,6 +482,8 @@ pub const never_game = "not shared";
 pub const never_checkin = "none";
 /// Before the date recording began, for someone who shares with no such stretch yet.
 pub const none_since = "none since ";
+/// A person with no counted fleet, since fleets are recorded at all.
+pub const no_fats = "none since recording began";
 const leave_until = " to ";
 
 const moment_size = leave_list.moment_size;
