@@ -92,6 +92,7 @@ pub const fats_page = @import("fats_page.zig");
 pub const fats_sweep = @import("fats_sweep.zig");
 pub const shopping = @import("shopping.zig");
 pub const shopping_paste = @import("shopping_paste.zig");
+pub const shopping_page = @import("shopping_page.zig");
 /// Training plans: migration 36's table, the statements that add, remove and read a plan,
 /// and the order and times worked out from it.
 pub const training = @import("training.zig");
@@ -623,6 +624,7 @@ test {
     _ = fats_sweep;
     _ = shopping;
     _ = shopping_paste;
+    _ = shopping_page;
     _ = training;
     _ = notifications;
     _ = choose;
