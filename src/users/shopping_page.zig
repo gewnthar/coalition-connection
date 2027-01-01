@@ -99,6 +99,8 @@ pub const Action = union(enum) {
     /// A pasted list, as the form sent it.
     paste: struct { list: u64, text: []const u8 },
     add: struct { list: u64, wants: []const shopping.Want },
+    /// Things another page sent, to be added to a list the person picks: their lists.
+    pick: []const shopping.Want,
 };
 
 /// What an add answered: the things the list then holds, or a refusal; how many rows were
@@ -166,10 +168,11 @@ pub const Job = struct {
                 job.text_len = @intCast(p.text.len);
                 try paste_mod.parse(job.text[0..job.text_len], &job.paste);
             },
-            .add => |a| {
-                if (a.wants.len > adds_max) return error.PasteTooManyLines;
-                @memcpy(job.wants[0..a.wants.len], a.wants);
-                job.wants_count = @intCast(a.wants.len);
+            .add, .pick => {
+                const wants = if (action == .add) action.add.wants else action.pick;
+                if (wants.len > adds_max) return error.PasteTooManyLines;
+                @memcpy(job.wants[0..wants.len], wants);
+                job.wants_count = @intCast(wants.len);
             },
             else => {},
         }
@@ -208,7 +211,7 @@ pub const Job = struct {
         const name: query.Value = .{ .text = job.name[0..job.name_len] };
         assert(job.name_len <= name_size_max);
         return switch (job.action) {
-            .index, .list => query.startExtended(writer, shopping.Lists, &.{user}),
+            .index, .list, .pick => query.startExtended(writer, shopping.Lists, &.{user}),
             .make => query.startExtended(writer, shopping.Make, &.{ user, name }),
             .copy => |c| query.startExtended(writer, shopping.Copy, &.{ user, idValue(c.list), name }),
             .rename => |r| query.startExtended(writer, shopping.Rename, &.{ user, idValue(r.list), name }),
@@ -264,7 +267,7 @@ pub const Job = struct {
         assert(job.rows <= lists_max + things_max + 1);
         assert(!job.done);
         switch (job.action) {
-            .index, .list => return if (job.phase == .lists) job.takeList(row) else job.takeThing(row),
+            .index, .list, .pick => return if (job.phase == .lists) job.takeList(row) else job.takeThing(row),
             .make, .copy => {
                 if (job.rows > 0) return error.RowsTooMany;
                 job.number = try intOf(try row.field(), @backingInt(shopping.Refusal.not_owner), std.math.maxInt(i64));
@@ -345,9 +348,16 @@ pub const Job = struct {
         return error.ExchangeFailed;
     }
 
+    /// The things an add or a pick carries.
+    pub fn wantsSlice(job: *const Job) []const shopping.Want {
+        assert(job.wants_count <= adds_max);
+        assert(job.wants_count == 0 or job.action == .add or job.action == .pick);
+        return job.wants[0..job.wants_count];
+    }
+
     pub fn listsSlice(job: *const Job) []const List {
         assert(job.lists_count <= lists_max);
-        assert(job.action == .index or job.action == .list);
+        assert(job.action == .index or job.action == .list or job.action == .pick);
         return job.lists[0..job.lists_count];
     }
 

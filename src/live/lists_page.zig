@@ -83,7 +83,13 @@ pub fn viewOf(target: []const u8) error{QueryInvalid}!View {
 
 // ---- The form ----------------------------------------------------------------------------
 
-pub const Do = enum(u8) { make, copy, rename, delete, amount, remove, paste };
+/// `pick` carries things from another page and answers a choice of list; `add` puts them
+/// on the list chosen.
+pub const Do = enum(u8) { make, copy, rename, delete, amount, remove, paste, pick, add };
+
+/// Bytes of a form's `things`: each thing's type, a dash, its amount and a dot. Only
+/// digits, dashes and dots, so a browser sends them as they are.
+pub const things_size_max: u32 = sp.adds_max * (std.fmt.count("{d}-{d}.", .{ shopping.type_id_max, shopping.quantity_max }));
 
 pub const Form = struct {
     do: Do,
@@ -94,6 +100,9 @@ pub const Form = struct {
     name: [sp.name_size_max]u8 = undefined,
     /// The pasted text, decoded into the caller's buffer.
     paste: []const u8 = "",
+    /// A pick's or an add's things.
+    wants_count: u16 = 0,
+    wants: [sp.adds_max]shopping.Want = undefined,
 
     pub fn nameSlice(f: *const Form) []const u8 {
         assert(f.name_len <= f.name.len);
@@ -103,8 +112,9 @@ pub const Form = struct {
 
     /// The job's action for this form. Its slices point into `f` and the paste buffer.
     pub fn action(f: *const Form) sp.Action {
-        assert(f.list >= 1 or f.do == .make);
+        assert(f.list >= 1 or f.do == .make or f.do == .pick);
         assert(f.type_id >= 1 or (f.do != .amount and f.do != .remove));
+        assert(f.wants_count >= 1 or (f.do != .pick and f.do != .add));
         return switch (f.do) {
             .make => .{ .make = f.nameSlice() },
             .copy => .{ .copy = .{ .list = f.list, .name = f.nameSlice() } },
@@ -113,6 +123,8 @@ pub const Form = struct {
             .amount => .{ .amount = .{ .list = f.list, .type_id = f.type_id, .quantity = f.quantity } },
             .remove => .{ .remove = .{ .list = f.list, .type_id = f.type_id } },
             .paste => .{ .paste = .{ .list = f.list, .text = f.paste } },
+            .pick => .{ .pick = f.wants[0..f.wants_count] },
+            .add => .{ .add = .{ .list = f.list, .wants = f.wants[0..f.wants_count] } },
         };
     }
 };
@@ -122,6 +134,8 @@ pub const FormError = forms.FormError || error{
     NameInvalid,
     /// An amount of 0, past the limit or not plain digits; a type ID past int4.
     AmountInvalid,
+    /// Things that are none, too many, or not each a type, a dash and an amount.
+    ThingsInvalid,
 };
 
 /// The form `body` holds: `do`, then the fields that form names. Others are ignored. A
@@ -129,7 +143,7 @@ pub const FormError = forms.FormError || error{
 pub fn parseForm(body: []const u8, paste_buffer: *[sp.paste_size_max]u8) FormError!Form {
     assert(body.len <= constants.http_request_size_max);
     var result: Form = .{ .do = try forms.choiceField(Do, body, "do") };
-    if (result.do != .make) result.list = try forms.idField(body, "list");
+    if (result.do != .make and result.do != .pick) result.list = try forms.idField(body, "list");
     switch (result.do) {
         .make, .copy, .rename => try nameField(body, &result),
         .delete => {},
@@ -144,10 +158,53 @@ pub fn parseForm(body: []const u8, paste_buffer: *[sp.paste_size_max]u8) FormErr
             }
         },
         .paste => result.paste = try forms.textField(body, "paste", paste_buffer),
+        .pick, .add => {
+            var buffer: [things_size_max]u8 = undefined;
+            const text = forms.textField(body, "things", &buffer) catch return error.ThingsInvalid;
+            result.wants_count = try parseThings(text, &result.wants);
+        },
     }
-    assert(result.do == .make or result.list >= 1);
+    assert(result.do == .make or result.do == .pick or result.list >= 1);
     assert(result.paste.len <= sp.paste_size_max);
     return result;
+}
+
+/// Reads `text`, things as `writeThings` writes them, into `out`; answers how many. The
+/// same type twice adds up when it is put.
+pub fn parseThings(text: []const u8, out: *[sp.adds_max]shopping.Want) error{ThingsInvalid}!u16 {
+    assert(out.len == sp.adds_max);
+    if (text.len == 0 or text.len > things_size_max) return error.ThingsInvalid;
+    var count: u16 = 0;
+    var entries = std.mem.splitScalar(u8, if (text[text.len - 1] == '.') text[0 .. text.len - 1] else text, '.');
+    // Each entry takes at least two bytes, so the loop ends within the text.
+    while (entries.next()) |entry| {
+        if (count == sp.adds_max) return error.ThingsInvalid;
+        const dash = std.mem.findScalar(u8, entry, '-') orelse return error.ThingsInvalid;
+        const type_id = forms.idOf(entry[0..dash]) catch return error.ThingsInvalid;
+        const quantity = forms.idOf(entry[dash + 1 ..]) catch return error.ThingsInvalid;
+        if (type_id > shopping.type_id_max or quantity > shopping.quantity_max) return error.ThingsInvalid;
+        out[count] = .{ .type_id = @intCast(type_id), .quantity = quantity };
+        count += 1;
+    }
+    assert(count >= 1 and count <= sp.adds_max);
+    assert(out[count - 1].quantity >= 1);
+    return count;
+}
+
+/// Writes `wants` as a form's `things` into `out`: `<type>-<amount>.` each.
+pub fn writeThings(wants: []const shopping.Want, out: *[things_size_max]u8) []const u8 {
+    assert(wants.len <= sp.adds_max);
+    var len: u32 = 0;
+    for (wants) |want| {
+        assert(want.type_id >= 1 and want.type_id <= shopping.type_id_max);
+        assert(want.quantity >= 1 and want.quantity <= shopping.quantity_max);
+        // Each entry fits its share of the buffer, as things_size_max counts it.
+        comptime assert(sp.adds_max * std.fmt.count("{d}-{d}.", .{ shopping.type_id_max, shopping.quantity_max }) <= things_size_max);
+        const printed = std.fmt.bufPrint(out[len..], "{d}-{d}.", .{ want.type_id, want.quantity }) catch unreachable;
+        len += @intCast(printed.len);
+    }
+    assert(len <= things_size_max);
+    return out[0..len];
 }
 
 fn nameField(body: []const u8, out: *Form) FormError!void {
@@ -479,6 +536,73 @@ fn writeVolume(writer: *Writer, micro: u128) Error!void {
 // ---- What a form did ---------------------------------------------------------------------
 
 /// Renders what the form's ended job did.
+// ---- Things from another page -------------------------------------------------------
+
+const pick_head = html.markup(head("Add to a shopping list") ++ "<h1>Add to a shopping list</h1>\n");
+const pick_none = html.markup("<p>You have no lists yet. <a href=\"/lists\">Make one</a>, then come back and add again.</p>\n");
+const pick_start = html.markup("<form method=\"post\" action=\"/lists/do\"><input type=\"hidden\" name=\"do\" value=\"add\"><input type=\"hidden\" name=\"things\"");
+const pick_select = html.markup("><p><label>List <select name=\"list\" required>\n");
+const option_start = html.markup("<option");
+const option_middle = html.markup(">");
+const option_end = html.markup("</option>\n");
+const pick_end = html.markup("</select></label> <button type=\"submit\">Add</button></p></form>\n");
+/// What another page writes to send things here: the form's start, then `things`.
+const send_start = html.markup("<form method=\"post\" action=\"/lists/do\"><input type=\"hidden\" name=\"do\" value=\"pick\"><input type=\"hidden\" name=\"things\"");
+const send_middle = html.markup("><button type=\"submit\">");
+const send_end = html.markup("</button></form>\n");
+
+/// Writes a form that sends `wants` to be added to a list the person then picks, with the
+/// button's words `label`. It is a form of its own: write it outside any other.
+pub fn writeSendForm(writer: *Writer, comptime label: []const u8, wants: []const shopping.Want) Error!void {
+    assert(wants.len >= 1 and wants.len <= sp.adds_max);
+    assert(writer.context == .text);
+    var buffer: [things_size_max]u8 = undefined;
+    try writer.raw(send_start);
+    try writer.attribute("value", writeThings(wants, &buffer));
+    try writer.raw(send_middle);
+    try writer.raw(html.markup(label));
+    try writer.raw(send_end);
+}
+
+/// Renders the choice of list for things another page sent.
+pub fn renderPick(buffer: []u8, job: *const Job) []const u8 {
+    assert(buffer.len >= notice_size_max);
+    assert(job.done and job.failure == null and job.action == .pick);
+    var writer: Writer = .init(buffer);
+    // Fifty escaped names and the things fit.
+    comptime assert(pick_head.trusted_bytes.len + sp.lists_max * (sp.name_size_max * 6 + 64) + things_size_max + 1024 <= notice_size_max);
+    writePick(&writer, job) catch unreachable;
+    return writer.written();
+}
+
+fn writePick(writer: *Writer, job: *const Job) Error!void {
+    assert(writer.len == 0);
+    assert(job.wants_count >= 1);
+    var digits: [64]u8 = undefined;
+    try writer.raw(pick_head);
+    try writer.raw(p_start);
+    try writer.text(fits.print(&digits, "{d} things to add. The same thing twice adds up.", .{job.wants_count}));
+    try writer.raw(p_end);
+    if (job.lists_count == 0) {
+        try writer.raw(pick_none);
+        return writer.raw(body_end);
+    }
+    var things: [things_size_max]u8 = undefined;
+    try writer.raw(pick_start);
+    try writer.attribute("value", writeThings(job.wantsSlice(), &things));
+    try writer.raw(pick_select);
+    for (job.listsSlice()) |*list| {
+        try writer.raw(option_start);
+        try writer.attribute("value", fits.print(&digits, "{d}", .{list.id}));
+        try writer.raw(option_middle);
+        try writer.text(list.nameSlice());
+        try writer.text(fits.print(&digits, " ({d} things)", .{list.things}));
+        try writer.raw(option_end);
+    }
+    try writer.raw(pick_end);
+    try writer.raw(body_end);
+}
+
 pub fn renderNotice(buffer: []u8, job: *const Job) []const u8 {
     assert(buffer.len >= notice_size_max);
     assert(job.done and job.failure == null);
@@ -525,7 +649,7 @@ fn backOf(job: *const Job) ?u64 {
     assert(job.done);
     const number = job.number orelse 0;
     const list: u64 = switch (job.action) {
-        .index, .list, .delete => return null,
+        .index, .list, .pick, .delete => return null,
         .make, .copy => return if (number > 0) @intCast(number) else null,
         .rename => |r| r.list,
         .amount => |a| a.list,
@@ -545,7 +669,7 @@ fn noticeText(job: *const Job) []const u8 {
     const gone = "That list isn't yours, or it was deleted.";
     const full = std.fmt.comptimePrint("You keep {d} lists, the most one person may: delete one first.", .{sp.lists_max});
     return switch (job.action) {
-        .index, .list => unreachable, // Their reads are written, never told.
+        .index, .list, .pick => unreachable, // Their reads are written, never told.
         .make => if (number > 0) "Made the list." else full,
         .copy => if (number > 0) "Copied the list." else if (number == -1) full else gone,
         .rename => if (number == 1) "Renamed the list." else gone,
@@ -698,4 +822,72 @@ test "lists page: the lists, and a paste's notice shows back every line it didn'
     try testing.expect(std.mem.find(u8, refused, "That list isn&#39;t yours") != null);
     try testing.expect(std.mem.find(u8, refused, "Line 3") == null);
     try testing.expect(std.mem.find(u8, refused, "Back to the list") == null);
+}
+
+test "lists page: things from another page are read strictly, and written back the same" {
+    var paste: [sp.paste_size_max]u8 = undefined;
+    const picked = try parseForm("do=pick&things=34-1000.35-5.34-2.", &paste);
+    const wants = picked.action().pick;
+    try testing.expectEqual(@as(usize, 3), wants.len);
+    try testing.expectEqual(@as(u32, 35), wants[1].type_id);
+    try testing.expectEqual(@as(u64, 2), wants[2].quantity);
+    const added = try parseForm("do=add&list=7&things=34-1000", &paste);
+    try testing.expectEqual(@as(u64, 7), added.action().add.list);
+    try testing.expectEqual(@as(u64, 1000), added.action().add.wants[0].quantity);
+    // An add names its list; a pick doesn't need one.
+    try testing.expectError(error.FieldInvalid, parseForm("do=add&things=34-1", &paste));
+    var out: [sp.adds_max]shopping.Want = undefined;
+    for ([_][]const u8{ "", ".", "34", "34-", "-5", "34-0", "0-5", "34-5..35-1", "34-5-6", "2147483648-1", "34-1000000000001", "34-+5", "34-05" }) |bad| {
+        try testing.expectError(error.ThingsInvalid, parseThings(bad, &out));
+    }
+    try testing.expectError(error.ThingsInvalid, parseForm("do=pick", &paste));
+    // The most things, then one more.
+    var many: [things_size_max + 16]u8 = undefined;
+    var len: usize = 0;
+    for (0..sp.adds_max) |_| {
+        @memcpy(many[len..][0..5], "34-1.");
+        len += 5;
+    }
+    try testing.expectEqual(@as(u16, sp.adds_max), try parseThings(many[0..len], &out));
+    @memcpy(many[len..][0..4], "35-1");
+    try testing.expectError(error.ThingsInvalid, parseThings(many[0 .. len + 4], &out));
+    // Written and read back, at the largest values.
+    const sent = [_]shopping.Want{ .{ .type_id = shopping.type_id_max, .quantity = shopping.quantity_max }, .{ .type_id = 34, .quantity = 1 } };
+    var text: [things_size_max]u8 = undefined;
+    const written = writeThings(&sent, &text);
+    try testing.expectEqualStrings("2147483647-1000000000000.34-1.", written);
+    try testing.expectEqual(@as(u16, 2), try parseThings(written, &out));
+    try testing.expectEqual(shopping.quantity_max, out[0].quantity);
+}
+
+test "lists page: the choice of list carries the things, and none means make one first" {
+    const job = try testing.allocator.create(Job);
+    defer testing.allocator.destroy(job);
+    const buffer = try testing.allocator.alloc(u8, notice_size_max);
+    defer testing.allocator.free(buffer);
+    const wants = [_]shopping.Want{ .{ .type_id = 34, .quantity = 28_800 }, .{ .type_id = 35, .quantity = 5_400 } };
+    try job.init(5, .{ .pick = &wants });
+    job.done = true;
+    const none = renderPick(buffer, job);
+    try testing.expect(std.mem.find(u8, none, "2 things to add.") != null);
+    try testing.expect(std.mem.find(u8, none, "<a href=\"/lists\">Make one</a>") != null);
+    try testing.expect(std.mem.endsWith(u8, none, "</html>\n"));
+    job.lists[0] = .{ .id = 3, .things = 2, .name_len = 6, .name = undefined };
+    @memcpy(job.lists[0].name[0..6], "<Fuel>");
+    job.lists_count = 1;
+    const page = renderPick(buffer, job);
+    try testing.expect(std.mem.find(u8, page, "value=\"add\"><input type=\"hidden\" name=\"things\" value=\"34-28800.35-5400.\">") != null);
+    try testing.expect(std.mem.find(u8, page, "<option value=\"3\">&lt;Fuel&gt; (2 things)</option>") != null);
+    try testing.expect(std.mem.find(u8, page, html.layout.nav) != null);
+    try testing.expect(!html.layout.formsNest(page));
+    // The form another page writes sends them here to pick.
+    var writer: Writer = .init(buffer);
+    try writeSendForm(&writer, "Add to a list", &wants);
+    try testing.expectEqualStrings("<form method=\"post\" action=\"/lists/do\"><input type=\"hidden\" name=\"do\" value=\"pick\"><input type=\"hidden\" name=\"things\" value=\"34-28800.35-5400.\"><button type=\"submit\">Add to a list</button></form>\n", writer.written());
+    // An add's notice names how it went, as a paste's does.
+    try job.init(5, .{ .add = .{ .list = 3, .wants = &wants } });
+    job.added = .{ .after = 2, .put = 2, .refusal = null };
+    job.sent_count = 2;
+    job.done = true;
+    try testing.expect(std.mem.find(u8, renderNotice(buffer, job), "Added to the list.") != null);
 }

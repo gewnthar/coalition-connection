@@ -244,9 +244,10 @@ pub const login_fleets_size_max: u32 = 32 * 1024;
 pub const login_shopping_max: u32 = 4;
 
 /// The login routes' copy of one shopping lists job: a list's 500 things with every name at
-/// its longest, a paste and its decoded copy. Reason: they come to some 195 KiB;
-/// src/live/login_shopping.zig checks it at compile time.
-pub const login_shopping_size_max: u32 = 200 * 1024;
+/// its longest, a paste and its decoded copy, and the 500 things a form sends from another
+/// page. Reason: they come to some 203 KiB; src/live/login_shopping.zig checks it at
+/// compile time.
+pub const login_shopping_size_max: u32 = 208 * 1024;
 
 /// Contracts and projects page jobs the login routes hold at once
 /// (src/live/login_contracts.zig): one per page being read from Postgres or written out.

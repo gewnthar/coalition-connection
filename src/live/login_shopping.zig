@@ -200,7 +200,7 @@ pub fn shoppingPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     return switch (wait.route) {
         .shopping_lists => page.renderIndex(self.characters_buffer, &held.job),
         .shopping_list => page.renderList(self.characters_buffer, &held.job, wait.shopping_view.hide_held),
-        .shopping_do => page.renderNotice(self.characters_buffer, &held.job),
+        .shopping_do => if (held.job.action == .pick) page.renderPick(self.characters_buffer, &held.job) else page.renderNotice(self.characters_buffer, &held.job),
         else => unreachable,
     };
 }

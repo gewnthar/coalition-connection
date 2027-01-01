@@ -147,3 +147,25 @@ test "login: the stand-in's copied starts and limits match the shopping statemen
     try testing.expectEqual(@backingInt(shopping.Refusal.not_owner), @backingInt(copied.shopping.Refusal.not_owner));
     try testing.expectEqual(@backingInt(shopping.Refusal.too_much), @backingInt(copied.shopping.Refusal.too_much));
 }
+
+test "login: things another page sends are added to the list the pilot picks" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    // With no list yet, the pilot is sent to make one.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, post("/lists/do", "do=pick&things=34-100.35-7.")));
+    try testing.expect(has(&f, "You have no lists yet."));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, post("/lists/do", "do=make&name=Rifters")));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, post("/lists/do", "do=pick&things=34-100.35-7.")));
+    try testing.expect(has(&f, "<option value=\"1\">Rifters (0 things)</option>"));
+    try testing.expect(has(&f, "name=\"things\" value=\"34-100.35-7.\""));
+    // The same type twice adds up.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(3, post("/lists/do", "do=add&list=1&things=34-100.35-7.34-50.")));
+    try testing.expect(has(&f, "Added to the list."));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, get("/lists/1")));
+    try testing.expect(has(&f, "Tritanium\t150\n"));
+    // Things that aren't read strictly are refused, and nothing changes.
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(1, post("/lists/do", "do=add&list=1&things=34-0.")));
+    try allFree(&f);
+}
