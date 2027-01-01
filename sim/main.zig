@@ -159,7 +159,7 @@ const pinned = struct {
     /// structures' route joined with a group of its own, again with the price routes, and
     /// with the planets routes, with the projects routes, which share a group, and with the
     /// industry jobs route, in a group of its own, and with the mercenary den routes, in two.
-    const esi_limits: Pin = .{ .trace = 0x68b799968c190260, .counts = 0x6f478c7d6b556900 };
+    const esi_limits: Pin = .{ .trace = 0x68b799968c190260, .counts = 0xc0c7d1433706d6c0 };
     /// The ESI paged-read workload (sim/esi_pages.zig).
     const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
     /// The affiliation sweep workload (sim/affiliation.zig).
@@ -206,7 +206,7 @@ const pinned = struct {
     /// claimed character that has a job came to be read after it, and when projects became
     /// a part, when industry jobs did, when mercenary dens did, and when last time in game came
     /// to be read every half hour to every hour.
-    const character_reads: Pin = .{ .trace = 0x33b6debaf8a9ade1, .counts = 0xd2eeced14e2ad6d2 };
+    const character_reads: Pin = .{ .trace = 0xecb868e84130dd84, .counts = 0x56a42a08de20efd5 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
