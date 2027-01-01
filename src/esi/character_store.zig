@@ -729,7 +729,7 @@ test "character store: a plan decodes, and each bad field is named" {
     try testing.expectError(error.PlanInvalid, decodePlan(&static.fields, &static.planned));
     // A feature the app doesn't know, or bit 0, which no feature uses.
     static.fields[7] = &static.storage[7];
-    std.mem.writeInt(i64, &static.storage[7], 1 << 9, .big);
+    std.mem.writeInt(i64, &static.storage[7], 1 << 10, .big);
     try testing.expectError(error.FeaturesInvalid, decodePlan(&static.fields, &static.planned));
     std.mem.writeInt(i64, &static.storage[7], 1, .big);
     try testing.expectError(error.FeaturesInvalid, decodePlan(&static.fields, &static.planned));

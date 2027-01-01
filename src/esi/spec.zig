@@ -17,6 +17,7 @@ const contracts = @import("contracts.zig");
 const projects = @import("projects.zig");
 const industry_jobs = @import("industry_jobs.zig");
 const dens = @import("dens.zig");
+const fleet = @import("fleet.zig");
 
 const Route = route.Route;
 
@@ -59,7 +60,11 @@ pub const entries = [_]Entry{
     .{ .route = .den_operations, .scope = operations_scope, .fields = &dens.operations_spec_fields },
     .{ .route = .den_operation, .scope = operations_scope, .fields = &dens.operation_spec_fields },
     .{ .route = .attributes, .scope = "esi-skills.read_skills.v1", .fields = &character_parts.attributes_spec_fields },
+    .{ .route = .fleet, .scope = fleet_scope, .fields = &fleet.fleet_spec_fields },
+    .{ .route = .fleet_members, .scope = fleet_scope, .fields = &fleet.members_spec_fields },
 };
+
+const fleet_scope = "esi-fleets.read_fleet.v1";
 
 const planets_scope = "esi-planets.manage_planets.v1";
 const dens_scope = "esi-structures.read_character.v1";
@@ -68,7 +73,7 @@ const projects_scope = "esi-corporations.read_projects.v1";
 
 /// Routes the app means to read next: their whole spec text is printed. A path ending in
 /// "/" names every route below it too.
-pub const coming = [_][]const u8{ "/characters/{character_id}/fleet", "/fleets/" };
+pub const coming = [_][]const u8{};
 
 comptime {
     @setEvalBranchQuota(10_000);
@@ -101,6 +106,7 @@ pub fn pathOf(entry: *const Entry, buffer: *[128]u8) []const u8 {
         .structure => "{structure_id}",
         .colony, .den, .operation => "{character_id}",
         .corporation, .project => "{corporation_id}",
+        .fleet => "{fleet_id}",
     };
     const planet: []const u8 = switch (info.subject) {
         .colony => "{planet_id}",
@@ -142,6 +148,8 @@ test "spec: each route's path is the spec's, its IDs named" {
     try testing.expectEqualStrings("/characters/{character_id}/structures/mercenary-dens", pathOf(&entries[@backingInt(Route.dens)], &buffer));
     try testing.expectEqualStrings("/characters/{character_id}/structures/mercenary-dens/{mercenary_den_id}", pathOf(&entries[@backingInt(Route.den)], &buffer));
     try testing.expectEqualStrings("/characters/{character_id}/mercenary-tactical-operations", pathOf(&entries[@backingInt(Route.den_operations)], &buffer));
+    try testing.expectEqualStrings("/characters/{character_id}/fleet", pathOf(&entries[@backingInt(Route.fleet)], &buffer));
+    try testing.expectEqualStrings("/fleets/{fleet_id}/members", pathOf(&entries[@backingInt(Route.fleet_members)], &buffer));
     try testing.expectEqualStrings("/characters/{character_id}/mercenary-tactical-operations/{operation_id}", pathOf(&entries[@backingInt(Route.den_operation)], &buffer));
     try testing.expectEqualStrings("post", methodOf(&entries[@backingInt(Route.names)]));
     try testing.expectEqualStrings("get", methodOf(&entries[@backingInt(Route.wallet)]));

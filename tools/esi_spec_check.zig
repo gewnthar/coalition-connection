@@ -208,7 +208,7 @@ fn printComing(root: Value, out: *std.Io.Writer) !void {
 
 /// Words that name what the coming routes are about: every path, and every schema, whose
 /// name holds one is printed too, so a route moved or renamed still shows.
-const coming_words = [_][]const u8{ "fleet", "Fleet" };
+const coming_words = [_][]const u8{ "planet", "Planet", "contract", "Contract", "project", "Project" };
 
 fn printNamed(root: Value, out: *std.Io.Writer) !void {
     assert(coming_words.len > 0);

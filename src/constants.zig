@@ -968,6 +968,32 @@ pub const industry_alert_gap_s: u32 = 1_800;
 /// in 15 minutes.
 pub const industry_read_gap_max_s: u32 = 1_800;
 
+/// Members one fleet read keeps (src/esi/fleet.zig). Reason: EVE caps a fleet at 256
+/// members; 1,024 leave room should that cap rise, and more is refused by name. Each
+/// member's entry is some 300 bytes of JSON, so the longest answer is some 300 KiB, far
+/// under `esi_response_size_max`.
+pub const fleet_members_max: u32 = 1_024;
+
+/// Length of a fleet record's name, in bytes. Reason: a line such as "Sunday home defense,
+/// Stain" fits, with room.
+pub const fleet_name_size_max: u32 = 64;
+
+/// Seconds within which a second record of the same fleet asks to be confirmed. Reason: the
+/// board's 30 minutes, so a fleet recorded twice by two commanders isn't counted twice.
+pub const fleet_repeat_s: u32 = 30 * 60;
+
+/// Seconds a fleet record's join link works. Reason: the board's 20 minutes, long enough
+/// for a fleet to open it, short enough that it isn't passed around later.
+pub const fleet_link_s: u32 = 20 * 60;
+
+/// Seconds a commander's Record waits for ESI before the page says EVE didn't answer.
+/// Reason: a read is two ESI requests and a token refresh, each some seconds at worst.
+pub const fleet_ask_wait_s: u32 = 120;
+
+/// Months a fleet record is kept before the sweep deletes it. Reason: the board's 24
+/// months, said on the privacy page.
+pub const fleet_kept_months: u32 = 24;
+
 /// Mercenary dens kept for one character. Reason: EVE lets a character run a handful of
 /// dens, as many as its skills allow; sixteen leave room, and more is refused by name.
 pub const dens_max: u8 = 16;

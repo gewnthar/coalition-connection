@@ -489,7 +489,11 @@ fn renderCharacters(buffer: []u8, rows: []const users.Listed, chosen: features.S
     try writer.raw(characters_start);
     try writer.raw(features_start);
     inline for (features.all, feature_lines) |feature, pair| {
-        if (chosen & (@as(features.Set, 1) << feature.id) != 0) try writer.raw(pair[1]) else try writer.raw(pair[0]);
+        // A commanders' feature is offered on the fleets page; here it shows only once
+        // ticked, so it can be unticked.
+        if (chosen & (@as(features.Set, 1) << feature.id) != 0) {
+            try writer.raw(pair[1]);
+        } else if (!feature.commanders_only) try writer.raw(pair[0]);
     }
     try writer.raw(features_end);
     if (descending) try writer.raw(characters_sort_ascending) else try writer.raw(characters_sort_descending);
