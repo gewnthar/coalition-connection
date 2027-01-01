@@ -71,6 +71,9 @@ pub const Outcome = enum(u8) {
     not_boss = 4,
     /// ESI didn't answer, or answered something that couldn't be read.
     no_answer = 5,
+    /// ESI refused the character's token for the fleet (401 or 403): the scope was taken
+    /// back, or the token no longer works.
+    no_access = 6,
 };
 
 pub const schema_sql = std.fmt.comptimePrint(
@@ -231,11 +234,12 @@ pub fn storeParameters(
 const allowed_sql = "allowed AS (SELECT r.id, r.name FROM fleet_records r WHERE r.id = $3 AND (r.recorded_by = $1 OR " ++ admin_sql ++ "))";
 
 /// Person $1 (first admins $2) takes the person whose character is named $4 off record $3,
-/// with an audit entry naming the record; the name is looked up through its index. Answers
-/// how many were taken off: 0 or 1.
+/// with an audit entry naming the record; the name is looked up through its index. Every
+/// person with a character of that name is taken off, as names aren't unique in storage.
+/// Answers how many were taken off.
 pub const RemovePerson = query.Statement(
     "WITH " ++ allowed_sql ++ ", " ++
-        "who AS (SELECT user_id FROM characters WHERE name = $4 LIMIT 1), " ++
+        "who AS (SELECT DISTINCT user_id FROM characters WHERE name = $4), " ++
         "gone AS (DELETE FROM fleet_members m USING allowed a, who w WHERE m.record_id = a.id AND m.user_id = w.user_id RETURNING m.record_id, m.user_id), " ++
         "logged AS (INSERT INTO audit_log (actor_user_id, action, subject_user_id, detail) " ++
         "SELECT $1, 'fat.person_removed', g.user_id, 'fleet ' || a.id || ': ' || a.name FROM allowed a JOIN gone g ON g.record_id = a.id) " ++
@@ -312,18 +316,6 @@ pub const Sweep = query.Statement(std.fmt.comptimePrint(
     .{ .months = kept_months, .batch = sweep_batch_max, .repeat = repeat_s },
 ), &.{.int8}, &.{.int8});
 
-/// Person $1's fleets at Unix second $2: the last one's time (NULL for none), then one row
-/// per month of the last 12 in EVE time (UTC) that has any, as 'YYYY-MM' and a count.
-/// Through the members' index on the person and time.
-pub const Mine = query.Statement(
-    "SELECT NULL::text, extract(epoch FROM max(recorded_at))::int8 FROM fleet_members WHERE user_id = $1 " ++
-        "UNION ALL (SELECT to_char(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM'), count(*) FROM fleet_members " ++
-        "WHERE user_id = $1 AND recorded_at >= (date_trunc('month', to_timestamp($2) AT TIME ZONE 'UTC') - interval '11 months') " ++
-        "AT TIME ZONE 'UTC' GROUP BY 1 ORDER BY 1)",
-    &.{ .int8, .int8 },
-    &.{ .text, .int8 },
-);
-
 // ---- Tests -------------------------------------------------------------------------------
 
 const testing = std.testing;
@@ -369,7 +361,7 @@ test "fats: a record keeps no unknown character's ID, and a repeat takes turns o
     try testing.expect(std.mem.find(u8, Store.text, "interval '1800 seconds'") != null);
     try testing.expect(std.mem.find(u8, Store.text, "asked_at > to_timestamp($5 - 120)") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "fleet_members_user ON fleet_members (user_id, recorded_at)") != null);
-    try testing.expect(std.mem.find(u8, schema_sql, "outcome int2 CHECK (outcome BETWEEN 1 AND 5)") != null);
+    try testing.expect(std.mem.find(u8, schema_sql, "outcome int2 CHECK (outcome BETWEEN 1 AND 6)") != null);
     try testing.expect(std.mem.find(u8, Sweep.text, "interval '24 months' ORDER BY recorded_at LIMIT 1000") != null);
     try testing.expectEqual(@as(u8, 2), @backingInt(Outcome.repeat));
 }

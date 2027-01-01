@@ -78,8 +78,9 @@ pub fn parseFleet(body: []const u8) ParseError!Fleet {
     }
     reader.end() catch return error.AnswerSyntax;
     if (seen != 3) return error.FieldInvalid;
-    assert(fleet.fleet_id >= 1 and fleet.fleet_id <= fleet_id_max);
-    assert(fleet.boss_id >= 1 and fleet.boss_id <= id_max);
+    // Both fields were read, each once, among at most an object's members.
+    assert(members >= 2);
+    assert(members <= object_members_max);
     return fleet;
 }
 
@@ -115,7 +116,7 @@ fn parseMember(reader: *json.Reader) ParseError!u32 {
         id = @intCast(value);
     }
     if (id == 0) return error.FieldInvalid;
-    assert(id <= id_max);
+    assert(members >= 1);
     assert(members <= object_members_max);
     return id;
 }

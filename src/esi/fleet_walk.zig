@@ -152,6 +152,7 @@ pub const Walk = struct {
     fn onFleet(walk: *Walk, got: *const answer.Response) void {
         assert(walk.step == .fleet_ask and !walk.out);
         if (got.status == 404) return walk.storeOutcome(.not_in_fleet);
+        if (got.status == 401 or got.status == 403) return walk.storeOutcome(.no_access);
         if (got.status != 200) return walk.storeOutcome(.no_answer);
         const read = fleet.parseFleet(got.body) catch return walk.storeOutcome(.no_answer);
         walk.fleet_id = read.fleet_id;
@@ -257,6 +258,13 @@ test "fleet walk: each way it fails ends in its own outcome, with no members kep
     _ = walk.next();
     walk.onRefusedAsk();
     try expectStore(walk, .no_answer, 0, &.{});
+    // The token refused for the fleet: no access, in words of its own.
+    for ([_]u16{ 401, 403 }) |status| {
+        walk.start(7, .live);
+        _ = walk.next();
+        respond(walk, status, "{\"error\":\"token not valid for scope\"}");
+        try expectStore(walk, .no_access, 0, &.{});
+    }
 }
 
 test "fleet walk: a store that fails ends the read" {

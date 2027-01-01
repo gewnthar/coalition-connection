@@ -63,16 +63,28 @@ const Kind = enum(u8) { me = 0, character = 1, record = 2 };
 pub const Page = query.Statement(std.fmt.comptimePrint(
     "WITH me AS (SELECT EXISTS (SELECT 1 FROM fleet_commanders fc WHERE fc.user_id = $1) AS row_given, " ++
         "EXISTS (SELECT 1 FROM characters ac WHERE ac.user_id = $1 AND ac.character_id = ANY (string_to_array($2, ',')::int8[])) AS admin) " ++
-        "SELECT 0::int8, (me.row_given OR me.admin)::int4::int8, me.admin::int4::int8, 0::int8, 0::int8, ''::text FROM me " ++
+        "SELECT kind, a, b, c, d, t FROM (" ++
+        "SELECT 0::int8 AS kind, (me.row_given OR me.admin)::int4::int8 AS a, me.admin::int4::int8 AS b, 0::int8 AS c, 0::int8 AS d, " ++
+        "''::text AS t, 0::int8 AS ord FROM me " ++
         "UNION ALL (SELECT 1::int8, c.character_id, coalesce(t.scopes, -1), " ++
         "CASE WHEN a.character_id IS NULL THEN 0 WHEN a.outcome IS NULL THEN -1 ELSE a.outcome END::int8, " ++
-        "coalesce(extract(epoch FROM a.asked_at)::int8, 0), c.name FROM characters c " ++
-        "LEFT JOIN esi_tokens t ON t.character_id = c.character_id LEFT JOIN fleet_asks a ON a.character_id = c.character_id " ++
-        "WHERE c.user_id = $1 ORDER BY c.name COLLATE \"C\" LIMIT {[characters]d}) " ++
+        "coalesce(extract(epoch FROM a.asked_at)::int8, 0), c.name, row_number() OVER (ORDER BY c.name COLLATE \"C\", c.character_id) FROM characters c " ++
+        "LEFT JOIN esi_tokens t ON t.character_id = c.character_id " ++
+        "LEFT JOIN fleet_asks a ON a.character_id = c.character_id AND a.user_id = c.user_id " ++
+        "WHERE c.user_id = $1 ORDER BY c.name COLLATE \"C\", c.character_id LIMIT {[characters]d}) " ++
+        // A commander's own records through (recorded_by, recorded_at); an admin's, everyone's.
         "UNION ALL (SELECT 2::int8, r.id, extract(epoch FROM r.recorded_at)::int8, " ++
-        "(SELECT count(*) FROM fleet_members m WHERE m.record_id = r.id), r.unknown::int8, r.name FROM fleet_records r, me " ++
-        "WHERE (r.recorded_by = $1 OR me.admin) AND r.recorded_at > to_timestamp($3) - interval '{[months]d} months' " ++
-        "ORDER BY r.recorded_at DESC LIMIT {[records]d})",
+        "(SELECT count(*) FROM fleet_members m WHERE m.record_id = r.id), r.unknown::int8, r.name, " ++
+        "row_number() OVER (ORDER BY r.recorded_at DESC, r.id DESC) FROM fleet_records r, me " ++
+        "WHERE r.recorded_by = $1 AND NOT me.admin AND r.recorded_at > to_timestamp($3) - interval '{[months]d} months' " ++
+        "ORDER BY r.recorded_at DESC, r.id DESC LIMIT {[records]d}) " ++
+        "UNION ALL (SELECT 2::int8, r.id, extract(epoch FROM r.recorded_at)::int8, " ++
+        "(SELECT count(*) FROM fleet_members m WHERE m.record_id = r.id), r.unknown::int8, r.name, " ++
+        "row_number() OVER (ORDER BY r.recorded_at DESC, r.id DESC) FROM fleet_records r, me " ++
+        "WHERE me.admin AND r.recorded_at > to_timestamp($3) - interval '{[months]d} months' " ++
+        "ORDER BY r.recorded_at DESC, r.id DESC LIMIT {[records]d})" ++
+        // Rows come in the order the job reads them: the permission, characters, records.
+        ") u ORDER BY kind, ord",
     .{ .characters = characters_max, .months = fats.kept_months, .records = records_max },
 ), &.{ .int8, .text, .int8 }, &.{ .int8, .int8, .int8, .int8, .int8, .text });
 
@@ -372,7 +384,6 @@ fn intOf(field: ?[]const u8, min: i64, max: i64) Error!i64 {
 
 fn flagOf(value: i64) Error!bool {
     if (value != 0 and value != 1) return error.ValueInvalid;
-    assert(value >= 0);
     return value == 1;
 }
 
@@ -388,8 +399,9 @@ fn nameOf(field: ?[]const u8) Error![]const u8 {
     if (name.len == 0 or name.len > fats.name_size_max) return error.ValueInvalid;
     for (name) |byte| if (byte < 0x20 or byte == 0x7f) return error.ValueInvalid;
     if (!std.unicode.utf8ValidateSlice(name)) return error.ValueInvalid;
-    assert(name.len <= fats.name_size_max);
+    // The whole field, not a copy: the caller copies it before the next row.
     assert(name.ptr == field.?.ptr);
+    assert(name.len == field.?.len);
     return name;
 }
 
@@ -433,9 +445,14 @@ fn pageRow(job: *Job, kind: i64, a: i64, b: i64, c: i64, d: i64, text: []const u
 
 test "fats page: the read checks the permission in SQL and filters on the person" {
     try testing.expect(std.mem.find(u8, Page.text, "FROM fleet_commanders fc WHERE fc.user_id = $1") != null);
-    try testing.expect(std.mem.find(u8, Page.text, "WHERE c.user_id = $1 ORDER BY c.name COLLATE \"C\" LIMIT 256") != null);
-    try testing.expect(std.mem.find(u8, Page.text, "(r.recorded_by = $1 OR me.admin)") != null);
-    try testing.expect(std.mem.find(u8, Page.text, "ORDER BY r.recorded_at DESC LIMIT 20") != null);
+    try testing.expect(std.mem.find(u8, Page.text, "WHERE c.user_id = $1 ORDER BY c.name COLLATE \"C\", c.character_id LIMIT 256") != null);
+    // A commander's own records go through their index; an admin's are everyone's.
+    try testing.expect(std.mem.find(u8, Page.text, "WHERE r.recorded_by = $1 AND NOT me.admin AND r.recorded_at >") != null);
+    try testing.expect(std.mem.find(u8, Page.text, "WHERE me.admin AND r.recorded_at >") != null);
+    try testing.expect(std.mem.find(u8, Page.text, "ORDER BY r.recorded_at DESC, r.id DESC LIMIT 20") != null);
+    // An ask of a character's last owner isn't its new owner's; rows come in the job's order.
+    try testing.expect(std.mem.find(u8, Page.text, "a.character_id = c.character_id AND a.user_id = c.user_id") != null);
+    try testing.expect(std.mem.endsWith(u8, Page.text, ") u ORDER BY kind, ord"));
 }
 
 test "fats page: the read's rows land in order, and each bad one is refused by name" {
@@ -464,7 +481,7 @@ test "fats page: the read's rows land in order, and each bad one is refused by n
     var other: Job = undefined;
     other.init(5, "", 1_800_000_000, .page);
     try pageRow(&other, 0, 0, 0, 0, 0, "");
-    try testing.expectError(error.ValueInvalid, pageRow(&other, 1, 91000001, 1, 6, 0, "Lead One"));
+    try testing.expectError(error.ValueInvalid, pageRow(&other, 1, 91000001, 1, 7, 0, "Lead One"));
     try testing.expectError(error.ValueInvalid, pageRow(&other, 1, 91000001, -2, 0, 0, "Lead One"));
     try testing.expectError(error.ValueInvalid, pageRow(&other, 2, 1, 5, 1, 0, "bad\x07"));
     try testing.expectError(error.ValueInvalid, pageRow(&other, 3, 1, 5, 1, 0, "x"));

@@ -551,7 +551,8 @@ const privacy_page = html.markup(
     \\whose IDs are not kept. A record made with a link counts each signed-in pilot who pressed its button, once;
     \\the link works for 20 minutes and its key is kept only as a hash. The commander who recorded a fleet, or an
     \\admin, may take a person off it or remove it, and that goes in the audit log. A commander's Record keeps
-    \\the character asked, the fleet's name, when and how it ended, for a day; each fleet's ID and last record's
+    \\the character asked, the fleet's name, when and how it ended, the fleet's ID in EVE and the record it made, for
+    \\about a day; each fleet's ID and last record's
     \\time are kept for 30 minutes to an hour and a half, so one fleet isn't counted twice. Records are deleted 24 months after they
     \\were made, by a sweep each hour. The commander who recorded a fleet and the admins see it on the fleets
     \\page, and you see your own last fleet and a count for each of the last 12 months on your account page.

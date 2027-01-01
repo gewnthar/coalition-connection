@@ -257,6 +257,7 @@ fn askText(character: *const fp.Character, now: i64) []const u8 {
         .not_in_fleet => "EVE says this character is in no fleet",
         .not_boss => "this character isn't the fleet's boss: only the boss can read who is in it",
         .no_answer => "EVE didn't answer; try again, or make a link",
+        .no_access => "EVE refused this character's fleet access: grant it again, or make a link",
     };
 }
 
@@ -510,7 +511,7 @@ pub fn joinKey(target: []const u8) ?[fats.key_hash_size]u8 {
     const end = std.mem.findScalar(u8, target, '?') orelse return null;
     if (!std.mem.eql(u8, target[0..end], join_path)) return null;
     const value = (form.value(target[end + 1 ..], "key") catch return null) orelse return null;
-    assert(end == join_path.len);
+    assert(value.len < target.len);
     return keyOf(value) catch null;
 }
 

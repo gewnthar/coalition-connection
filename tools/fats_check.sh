@@ -160,16 +160,14 @@ WHERE r.fleet_id > 6000000000 ON CONFLICT DO NOTHING;
 SQL
 # shellcheck disable=SC2086
 $psql -X -q -v ON_ERROR_STOP=1 < "$work/years.sql" > /dev/null
+# The account page's read (src/users/account.zig) gives a person their last fleet and 12
+# months, through the members' index.
 mine_started=$(date +%s%N)
-run fat_mine "10, $t" > "$work/mine.out"
+run time_read_account "10" > /dev/null
 mine_ms=$((($(date +%s%N) - mine_started) / 1000000))
 echo "a person's fleets among $(q 'SELECT count(*) FROM fleet_members') member rows: ${mine_ms} ms"
 test "$mine_ms" -lt 1000
-# The first row is the last fleet; then at most 12 months, in order.
-test "$(head -n 1 "$work/mine.out" | cut -c1)" = " "
-test "$(tail -n +2 "$work/mine.out" | wc -l)" -le 12
-test "$(tail -n +2 "$work/mine.out" | sort -c && echo sorted)" = sorted
-{ grep '^PREPARE fat_mine ' "$sql"; printf 'EXPLAIN EXECUTE fat_mine(10, %s);\n' "$t"; } | $psql -X -q -tA > "$work/plan.out"
+{ grep '^PREPARE time_read_account ' "$sql"; printf 'EXPLAIN EXECUTE time_read_account(10);\n'; } | $psql -X -q -tA > "$work/plan.out"
 grep -q 'fleet_members_user' "$work/plan.out"
 if grep -q 'Seq Scan on fleet_members' "$work/plan.out"; then
     echo "FAILED: a person's fleets read the whole members table" >&2

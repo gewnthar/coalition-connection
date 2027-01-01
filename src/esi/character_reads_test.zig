@@ -648,3 +648,25 @@ test "character reads: the fleet is never read without a waiting ask, and a fail
     try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.done)]);
     run.check();
 }
+
+test "character reads: an ask while the character's job runs queues it again when that one ends" {
+    var run: Run = .{};
+    run.init();
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    // The Record comes after the plan was asked for: the running job can't read it.
+    try testing.expectEqual(reads.Requested.already, try run.reads.request(character, user));
+    try testing.expect(run.reads.slots[0].again);
+    run.planTicked(parts.Part.fleet.scope(), 0);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.nothing_due)]);
+    // Ended, it left a job of its own waiting for the character, planned anew.
+    try testing.expect(!run.reads.slots[0].again);
+    try testing.expect(run.reads.holds(character));
+    try testing.expectEqual(@as(u32, 1), run.reads.waiting_len);
+    run.reads.tick(1, wall);
+    run.planTicked(parts.Part.fleet.scope(), @as(u64, 1) << parts.Part.fleet.feature());
+    _ = run.reads.onFetched(reads.refreshTag(0), 100, 1, wall);
+    run.done(1);
+    try testing.expectEqual(parts.Part.fleet.routeOf(), run.esi.last.?.params.route);
+    run.check();
+}

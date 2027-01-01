@@ -320,6 +320,9 @@ const Slot = struct {
     user_id: u64 = 0,
     /// A sweep started this job: it reads only `sweep_part`.
     sweep: bool = false,
+    /// A pilot's job was asked for while this one ran, after its plan was made (a
+    /// commander's Record, say): the character's job is queued again when this one ends.
+    again: bool = false,
     sweep_part: Part = .online,
     /// Parts wanted and due, one bit per part, as planned.
     due: u16 = 0,
@@ -445,6 +448,10 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             self.counts.requested += 1;
             if (self.holds(character_id)) {
                 self.counts.already += 1;
+                // A running job planned before this ask: it may not read what was asked.
+                for (&self.slots) |*slot| if (slot.phase != .free and slot.character_id == character_id) {
+                    slot.again = true;
+                };
                 return .already;
             }
             if (self.waiting_len == waiting_max) {
@@ -1282,13 +1289,23 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             std.crypto.secureZero(u8, &slot.access);
             std.crypto.secureZero(u8, std.mem.asBytes(&slot.sealed));
             slot.planned.wipe();
+            const again = slot.again;
+            const character_id = slot.character_id;
+            const user_id = slot.user_id;
             slot.access_len = 0;
             slot.phase = .free;
             slot.character_id = 0;
             slot.user_id = 0;
             slot.sweep = false;
             slot.sweep_part = .online;
+            slot.again = false;
             assert(self.running() < running_max);
+            // The ask that came while it ran gets a job of its own, planned now. A full
+            // queue drops it, as it refuses any request: the ask then ends unanswered.
+            if (again) _ = self.request(character_id, user_id) catch |err| switch (err) {
+                error.QueueFull => {},
+                error.CharacterIdInvalid, error.UserIdInvalid => unreachable, // It ran with both.
+            };
         }
 
         /// Checks every slot and count. Tests and the simulator call it.

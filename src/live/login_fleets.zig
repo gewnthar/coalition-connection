@@ -192,7 +192,7 @@ fn noticeOf(self: anytype, job: *const fp.Job, form: *const page.Form, user: u64
             return if (hook.request(hook.context, r.character_id, user)) .asked else .busy;
         },
         .link => return if (job.number == null) .not_commander else .{ .link_made = form.key },
-        .remove_person => return if (job.number == 1) .taken_off else .not_on_record,
+        .remove_person => return if ((job.number orelse 0) >= 1) .taken_off else .not_on_record,
         .remove_record => return if (job.number == 1) .removed else .not_allowed,
         .join => {
             if (job.number == null) return .link_dead;

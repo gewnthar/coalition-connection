@@ -463,7 +463,6 @@ fn decodeCount(field: ?[]const u8) Error!u32 {
     const bytes = field orelse return error.FatsInvalid;
     const count = query.decodeInt(i64, bytes) catch return error.FatsInvalid;
     if (count < 0 or count > fats_count_max) return error.FatsInvalid;
-    assert(count >= 0);
     return @intCast(count);
 }
 

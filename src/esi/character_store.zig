@@ -163,9 +163,10 @@ fn partJoin(comptime part: Part) []const u8 {
 
 /// Fleet participation's bit is the ask's, not the person's tick: set only while an ask of
 /// the character waits (no outcome yet, asked within `fats.ask_wait_s`), through the asks'
-/// key. The ask itself needed the commander's permission and the scope.
+/// key, and only the character's present owner's. The ask itself needed the commander's
+/// permission and the scope.
 const fleet_mask = std.fmt.comptimePrint("~(1::int8 << {[bit]d}) | CASE WHEN EXISTS (SELECT 1 FROM fleet_asks fa WHERE fa.character_id = c.character_id " ++
-    "AND fa.outcome IS NULL AND fa.asked_at > now() - interval '{[wait]d} seconds') THEN 1::int8 << {[bit]d} ELSE 0 END)", .{
+    "AND fa.user_id = c.user_id AND fa.outcome IS NULL AND fa.asked_at > now() - interval '{[wait]d} seconds') THEN 1::int8 << {[bit]d} ELSE 0 END)", .{
     .wait = fats.ask_wait_s,
     .bit = @as(u8, Part.fleet.feature()),
 });
@@ -629,7 +630,7 @@ test "character store: each store locks its guard and vouches in the same statem
     try testing.expect(contains(Plan.text, "LEFT JOIN esi_reads r7 ON r7.route = 8 AND r7.subject = c.character_id"));
     // The fleet's bit stays only while an ask of the character waits, within its wait.
     try testing.expect(contains(Plan.text, "c.user_id) & ~(1::int8 << 9) | CASE WHEN EXISTS (SELECT 1 FROM fleet_asks fa WHERE fa.character_id = c.character_id " ++
-        "AND fa.outcome IS NULL AND fa.asked_at > now() - interval '120 seconds') THEN 1::int8 << 9 ELSE 0 END)"));
+        "AND fa.user_id = c.user_id AND fa.outcome IS NULL AND fa.asked_at > now() - interval '120 seconds') THEN 1::int8 << 9 ELSE 0 END)"));
     try testing.expect(contains(Unchanged.text, "refused_at IS NULL"));
 }
 
