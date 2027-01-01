@@ -61,6 +61,7 @@ const steps = [_]Step{
     .{ .name = "three: a second character joins as a contract arrives", .run = stepSecondCharacter },
     .{ .name = "four: a corporation with more than 5 pages", .run = stepManyPages },
     .{ .name = "five: a corporation project half done, told once to each", .run = stepProjects },
+    .{ .name = "five b: the contracts and projects pages show what was read", .run = stepPages },
     .{ .name = "six: an industry job done, told once", .run = stepIndustry },
     .{ .name = "seven: a mercenary den reinforced, told once", .run = stepDens },
     .{ .name = "eight: a character leaves its corporation", .run = stepLeaves },
@@ -315,7 +316,7 @@ const Check = struct {
 
     fn runAll(check: *Check) u8 {
         assert(check.started > 0);
-        assert(steps.len == 10);
+        assert(steps.len == 11);
         check.waitReady() catch |err| {
             std.debug.print("live-check: the server never served: {t}\n", .{err});
             return 1;
@@ -999,6 +1000,23 @@ fn projectsNoted(check: *Check) !bool {
         "AND (SELECT count(*) FROM alert_watches WHERE kind = 5) > 0 AND (SELECT count(*) FROM projects WHERE ends_at IS NOT NULL) = 1 " ++
         "AND NOT EXISTS (SELECT 1 FROM alerts WHERE kind = 5)");
     return std.mem.startsWith(u8, out, "t");
+}
+
+/// The pages read what the alerts' reads stored: the corporation's contract from step
+/// three and the project half done, through the first pilot, who is in the corporation.
+fn stepPages(check: *Check) !void {
+    assert(check.one.session_len > 0);
+    try check.waitFor("the contracts and projects pages", pagesShown);
+}
+
+fn pagesShown(check: *Check) !bool {
+    assert(check.one.session_len > 0);
+    const contracts = (try check.page(&check.one, "GET", "/contracts", "")).body;
+    const corp_part = std.mem.find(u8, contracts, "<h2>Corporation contracts</h2>") orelse return false;
+    const arrival = std.mem.find(u8, contracts, "<td>Live arrival</td>") orelse return false;
+    if (arrival < corp_part) return false;
+    const projects = (try check.page(&check.one, "GET", "/projects", "")).body;
+    return std.mem.find(u8, projects, live.project_name) != null and std.mem.find(u8, projects, "60 of 100") != null;
 }
 
 const project_half = "Corporation project half done: " ++ live.project_name ++ ", 60 of 100";

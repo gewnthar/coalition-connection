@@ -16,8 +16,7 @@ const assert = std.debug.assert;
 pub const style_path = "/style.css";
 
 pub const style =
-    \\:root{color-scheme:light dark;--line:#8886;--soft:#8881;--link:#0a58ca}
-    \\@media(prefers-color-scheme:dark){:root{--link:#8ab4f8}}
+    \\:root{color-scheme:dark;--line:#8886;--soft:#8881;--link:#8ab4f8}
     \\*{box-sizing:border-box}
     \\body{font:16px/1.5 system-ui,sans-serif;max-width:72rem;margin:0 auto;padding:1rem;overflow-wrap:anywhere}
     \\a{color:var(--link)}
@@ -40,8 +39,37 @@ pub const style =
     \\
 ;
 
-/// The stylesheet's link, for a page's head.
-pub const style_link = std.fmt.comptimePrint("<link rel=\"stylesheet\" href=\"{s}?v={x:0>16}\">\n", .{ style_path, styleHash() });
+/// Where the person's choice of theme is served: a few rules over the stylesheet's, picked
+/// by a cookie (src/live/router.zig), so no page waits for Postgres and none needs a script.
+pub const theme_path = "/theme.css";
+/// Where the account page's choice of theme is sent.
+pub const theme_set_path = "/theme";
+/// The cookie that keeps the choice.
+pub const theme_cookie = "__Host-theme";
+
+/// Every page is dark unless its person chose otherwise.
+pub const Theme = enum(u8) { dark, light, device };
+
+/// The rules each choice adds. Dark is the stylesheet's own; light swaps the link colour
+/// for one that keeps its contrast on white; the device's own follows what it asks for.
+pub const theme_light = ":root{color-scheme:light;--link:#0a58ca}\n";
+pub const theme_dark = "/* dark: the stylesheet's own */\n";
+pub const theme_device = "@media(prefers-color-scheme:light){" ++ theme_light[0 .. theme_light.len - 1] ++ "}\n";
+
+pub fn themeRules(theme: Theme) []const u8 {
+    const result = switch (theme) {
+        .dark => theme_dark,
+        .light => theme_light,
+        .device => theme_device,
+    };
+    assert(result.len > 0);
+    assert(result[result.len - 1] == '\n');
+    return result;
+}
+
+/// The stylesheet's link, for a page's head, then the theme's.
+pub const style_link = std.fmt.comptimePrint("<link rel=\"stylesheet\" href=\"{s}?v={x:0>16}\">\n", .{ style_path, styleHash() }) ++
+    "<link rel=\"stylesheet\" href=\"" ++ theme_path ++ "\">\n";
 
 fn styleHash() u64 {
     @setEvalBranchQuota(100_000);
@@ -54,6 +82,7 @@ fn styleHash() u64 {
 const nav_links =
     "<a href=\"/\">Home</a>\n<a href=\"/my-characters\">My characters</a>\n<a href=\"/inventory\">Inventory</a>\n" ++
     "<a href=\"/build\">Build</a>\n<a href=\"/industry\">Industry</a>\n<a href=\"/planets\">Planets</a>\n<a href=\"/dens\">Mercenary dens</a>\n" ++
+    "<a href=\"/contracts\">Contracts</a>\n<a href=\"/projects\">Projects</a>\n" ++
     "<a href=\"/notifications\">Notifications</a>\n<a href=\"/groups\">Groups</a>\n" ++
     "<a href=\"/characters\">Characters and features</a>\n<a href=\"/account\">Account</a>\n";
 
@@ -101,6 +130,16 @@ pub fn formsNest(page: []const u8) bool {
 }
 
 const testing = std.testing;
+const theme_link_len = "<link rel=\"stylesheet\" href=\"/theme.css\">\n".len;
+
+test "layout: pages are dark unless the person chose otherwise, and light keeps the link readable" {
+    try testing.expect(std.mem.startsWith(u8, style, ":root{color-scheme:dark;"));
+    try testing.expect(std.mem.find(u8, style, "light") == null);
+    try testing.expect(std.mem.find(u8, themeRules(.light), "color-scheme:light") != null);
+    try testing.expect(std.mem.find(u8, themeRules(.dark), "color-scheme") == null);
+    try testing.expect(std.mem.startsWith(u8, themeRules(.device), "@media(prefers-color-scheme:light){:root{color-scheme:light;"));
+    try testing.expect(std.mem.endsWith(u8, themeRules(.device), "}}\n"));
+}
 
 test "layout: a form inside a form is found, and forms side by side are not" {
     try testing.expect(!formsNest(""));
@@ -111,7 +150,8 @@ test "layout: a form inside a form is found, and forms side by side are not" {
 
 test "layout: the link names the stylesheet by its bytes, and the menus differ by the admin space alone" {
     try testing.expect(std.mem.startsWith(u8, style_link, "<link rel=\"stylesheet\" href=\"/style.css?v="));
-    try testing.expectEqual("<link rel=\"stylesheet\" href=\"/style.css?v=\">\n".len + 16, style_link.len);
+    try testing.expectEqual("<link rel=\"stylesheet\" href=\"/style.css?v=\">\n".len + 16 + theme_link_len, style_link.len);
+    try testing.expect(std.mem.endsWith(u8, style_link, "<link rel=\"stylesheet\" href=\"/theme.css\">\n"));
     try testing.expect(std.mem.find(u8, nav, "/admin/") == null);
     try testing.expectEqual(nav.len + "<a href=\"/admin/\">Admin</a>\n".len, admin_nav.len);
 }

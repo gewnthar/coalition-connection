@@ -76,6 +76,9 @@ pub const inventory = @import("inventory.zig");
 pub const planets = @import("planets.zig");
 /// What the mercenary dens page shows: the job that reads a person's dens.
 pub const dens = @import("dens.zig");
+/// What the contracts and projects pages show, and who may see a corporation's lists.
+pub const contracts = @import("contracts.zig");
+pub const corp_sight = @import("corp_sight.zig");
 /// A colony's state, judged once for the planets page and the industry overview.
 pub const colony_state = @import("colony_state.zig");
 /// What the industry overview shows: the job that reads a person's slots, jobs and colonies.
@@ -600,6 +603,8 @@ test {
     _ = inventory;
     _ = planets;
     _ = dens;
+    _ = contracts;
+    _ = corp_sight;
     _ = colony_state;
     _ = industry;
     _ = training;

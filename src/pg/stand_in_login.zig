@@ -126,10 +126,10 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .name_main => try nameMain(self, store, out),
         .list_characters => try listCharacters(self, store, out),
         .my_characters => try listMine(self, store, out),
-        .inventory_who, .planets_who, .dens_who => try listInventoryWho(self, store, out, whoFeature(kind)),
+        .inventory_who, .planets_who, .dens_who, .contracts_who, .projects_who => try listInventoryWho(self, store, out, whoFeature(kind)),
         .industry_who => try listIndustryWho(self, store, out),
         // Nothing read and no plans: an add or a remove names the person's character.
-        .my_detail, .my_plan, .inventory_rows, .planets_lines, .dens_lines, .industry_jobs => null,
+        .my_detail, .my_plan, .inventory_rows, .planets_lines, .dens_lines, .industry_jobs, .contract_rows, .project_rows => null,
         .plan_add, .plan_remove => try nameOwned(self, store, out),
         .notes_read => try readNotes(self, store, out),
         .alerts_choose => try chooseAlerts(self, store, out),
@@ -177,7 +177,9 @@ fn rowDescription(kind: anytype) []const u8 {
         .my_characters => comptime describe(my_list_types),
         .my_detail => comptime describe(my_detail_types),
         .my_plan => comptime describe(my_plan_types),
-        .inventory_who, .planets_who, .dens_who => comptime describe(inventory_who_types),
+        .inventory_who, .planets_who, .dens_who, .contracts_who, .projects_who => comptime describe(inventory_who_types),
+        .contract_rows => comptime describe(contract_row_types),
+        .project_rows => comptime describe(project_row_types),
         .inventory_rows => comptime describe(inventory_row_types),
         .planets_lines => comptime describe(planets_line_types),
         .industry_who => comptime describe(industry_who_types),
@@ -531,7 +533,7 @@ fn featuresAudit(store: *Users, user: i64, action: []const u8, count: u32) void 
 /// The column types of the My characters statements (src/users/my_characters.zig, whose
 /// tests check these against them), one letter each: b bool, 2 int2, 8 int8, t text. The
 /// stand-in is built on its own, so it can't import them.
-pub const my_list_types = "8tt8t8t88t2888t8tb8tt88bt" ++ "88b" ++ "88b" ++ "88b" ++ "88b" ++ "88b" ++ "888b" ++ "88b";
+pub const my_list_types = "8tt8t8t888t2888t8tb8tt88bt" ++ "88b" ++ "88b" ++ "88b" ++ "88b" ++ "88b" ++ "888b" ++ "88b";
 pub const my_detail_types = "28t22888";
 /// The column types of a training plan's read (src/users/training.zig `Plan`).
 pub const my_plan_types = "828222" ++ "2ttt22222";
@@ -551,6 +553,14 @@ pub const dens_feature_id: u6 = 8;
 /// The column types of the dens page's lines (src/users/dens.zig, whose tests check these
 /// against them).
 pub const dens_line_types = "288888t2882828882";
+/// The features whose ticks let contracts and corporation projects be read
+/// (src/esi/contracts_store.zig, src/esi/projects_store.zig).
+pub const contracts_feature_id: u6 = 5;
+pub const projects_feature_id: u6 = 6;
+/// The column types of the contracts and projects pages' rows (src/users/contracts.zig,
+/// whose tests check these against them); their characters' are the inventory page's.
+pub const contract_row_types = "8t2t8t8t8t8888288";
+pub const project_row_types = "8tt288888";
 /// The column types of the planets page's lines (src/users/planets.zig); its characters'
 /// are the inventory page's.
 pub const planets_line_types = "2882828888t888888";
@@ -600,6 +610,8 @@ fn whoFeature(kind: anytype) u6 {
     const result: u6 = switch (kind) {
         .planets_who => planets_feature_id,
         .dens_who => dens_feature_id,
+        .contracts_who => contracts_feature_id,
+        .projects_who => projects_feature_id,
         else => inventory_feature_id,
     };
     assert(result == inventory_feature_id or kind != .inventory_who);
@@ -611,7 +623,8 @@ fn whoFeature(kind: anytype) u6 {
 /// scopes and the person's tick of `feature`, and nothing read.
 pub fn listInventoryWho(self: anytype, store: *Users, out: *Output, feature: u6) Error!?*const [5]u8 {
     assert(self.state == .ready);
-    assert(feature == inventory_feature_id or feature == planets_feature_id or feature == dens_feature_id);
+    assert(feature == inventory_feature_id or feature == planets_feature_id or feature == dens_feature_id or
+        feature == contracts_feature_id or feature == projects_feature_id);
     const owner_of = try self.boundId(0);
     const user = store.userRowConst(owner_of) orelse return null;
     assert(user.id == owner_of);
@@ -741,7 +754,7 @@ pub fn listMine(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 
             try out.bytes(label);
         } else try out.int(i32, -1);
         // Affiliation, state, queue and names: none.
-        for (0..14) |_| try out.int(i32, -1);
+        for (0..15) |_| try out.int(i32, -1);
         try out.int(i32, 1);
         try out.bytes(&.{0});
         for (0..4) |_| try out.int(i32, -1);

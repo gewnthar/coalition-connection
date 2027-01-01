@@ -26,6 +26,7 @@ const constants = @import("../constants.zig");
 const http_request = @import("http_request.zig");
 const http_response = @import("http_response.zig");
 const layout = @import("../html/layout.zig");
+const session = @import("../sessions/session.zig");
 
 const Request = http_request.Request;
 const Response = http_response.Response;
@@ -59,6 +60,30 @@ const style_headers = [_]Header{
     .{ .name = "Cache-Control", .value = "public, max-age=86400" },
 };
 
+/// The theme's rules follow the cookie, so no one else may keep them.
+const theme_headers = [_]Header{
+    .{ .name = "Content-Type", .value = "text/css; charset=utf-8" },
+    .{ .name = "Cache-Control", .value = "private, no-cache" },
+    .{ .name = "Vary", .value = "Cookie" },
+};
+
+/// A year, in seconds: how long the choice of theme is kept.
+const theme_kept_s: u32 = 365 * 86_400;
+
+fn themeSetHeaders(comptime theme: layout.Theme) [4]Header {
+    comptime assert(theme_kept_s >= 86_400);
+    comptime assert(std.mem.startsWith(u8, layout.theme_cookie, "__Host-"));
+    return .{
+        .{ .name = "Location", .value = "/account" },
+        .{ .name = "Set-Cookie", .value = std.fmt.comptimePrint("{s}={t}; Path=/; Max-Age={d}; Secure; HttpOnly; SameSite=Lax", .{ layout.theme_cookie, theme, theme_kept_s }) },
+        .{ .name = "Cache-Control", .value = "no-store" },
+        .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
+    };
+}
+
+const theme_set_headers = [_][4]Header{ themeSetHeaders(.dark), themeSetHeaders(.light), themeSetHeaders(.device) };
+const theme_set_body = "Saved. Back to /account.\n";
+
 /// The methods "/" and the stylesheet answer, as the Allow field of a 405 names them.
 const allow_headers = [_]Header{
     .{ .name = "Allow", .value = "GET, HEAD" },
@@ -78,6 +103,45 @@ comptime {
     assert(style_headers.len <= constants.http_response_headers_max);
     assert(http_response.head_room + layout.style.len <= constants.http_response_size_max);
     assert(allow_headers.len <= constants.http_response_headers_max);
+    assert(theme_headers.len + 1 <= constants.http_response_headers_max);
+    assert(theme_set_headers[0].len + 1 <= constants.http_response_headers_max);
+}
+
+/// The theme a request's cookie names; dark for none, or for one this server never set.
+pub fn themeOf(request: *const Request) layout.Theme {
+    const header = request.header("Cookie") orelse return .dark;
+    const value = (session.cookieValue(header, layout.theme_cookie) catch return .dark) orelse return .dark;
+    const result = std.meta.stringToEnum(layout.Theme, value) orelse return .dark;
+    assert(value.len <= "device".len);
+    assert(std.mem.eql(u8, @tagName(result), value));
+    return result;
+}
+
+/// The theme `/theme?set=` names, or null when it names none of them.
+fn themeAsked(target: []const u8) ?layout.Theme {
+    assert(target.len > 0);
+    const question = std.mem.findScalar(u8, target, '?') orelse return null;
+    const asked = target[question + 1 ..];
+    if (!std.mem.startsWith(u8, asked, "set=")) return null;
+    const result = std.meta.stringToEnum(layout.Theme, asked["set=".len..]) orelse return null;
+    assert(asked.len == "set=".len + @tagName(result).len);
+    return result;
+}
+
+/// `/theme.css` and `/theme`: the person's rules, or their choice kept in a cookie.
+fn themeRoute(request: *const Request, styled: bool) Response {
+    const head = request.method == .head;
+    assert(request.method == .get or head);
+    if (styled) {
+        const rules = layout.themeRules(themeOf(request));
+        assert(rules.len > 0);
+        return .{ .status = .ok, .headers = &theme_headers, .body = rules, .omit_body = head };
+    }
+    const theme = themeAsked(request.target) orelse
+        return .{ .status = .bad_request, .headers = &page_headers, .body = layout.bad_request, .omit_body = head };
+    const headers = &theme_set_headers[@backingInt(theme)];
+    assert(headers.len + 1 <= constants.http_response_headers_max);
+    return .{ .status = .see_other, .headers = headers, .body = theme_set_body, .omit_body = head };
 }
 
 /// The response to `request`.
@@ -88,7 +152,10 @@ pub fn route(request: *const Request) Response {
     const head = request.method == .head;
     const at = path(target);
     const styled = std.mem.eql(u8, at, layout.style_path);
-    const result: Response = if (!styled and !std.mem.eql(u8, at, "/"))
+    const themed = std.mem.eql(u8, at, layout.theme_path) or std.mem.eql(u8, at, layout.theme_set_path);
+    const result: Response = if (themed and (request.method == .get or head))
+        themeRoute(request, std.mem.eql(u8, at, layout.theme_path))
+    else if (!styled and !themed and !std.mem.eql(u8, at, "/"))
         .{ .status = .not_found, .headers = &page_headers, .body = layout.not_found, .omit_body = head }
     else switch (request.method) {
         .get, .head => if (styled)
@@ -194,6 +261,43 @@ test "router: the stylesheet is served at the address its link names, to keep fo
     try testing.expectEqualStrings(head ++ layout.style, try respond(get, &buffer));
     try testing.expectEqualStrings(head, try respond("HEAD /style.css HTTP/1.1\r\nHost: a\r\n\r\n", &buffer));
     const post = try respond("POST /style.css HTTP/1.1\r\nHost: a\r\n\r\n", &buffer);
+    try testing.expect(std.mem.startsWith(u8, post, "HTTP/1.1 405 "));
+}
+
+test "router: the theme's rules follow the cookie, dark by default, and are never shared" {
+    var buffer: [2048]u8 = undefined;
+    const cases = [_]struct { cookie: []const u8, rules: []const u8 }{
+        .{ .cookie = "", .rules = layout.theme_dark },
+        .{ .cookie = "Cookie: __Host-theme=light\r\n", .rules = layout.theme_light },
+        .{ .cookie = "Cookie: a=b; __Host-theme=device\r\n", .rules = layout.theme_device },
+        .{ .cookie = "Cookie: __Host-theme=dark\r\n", .rules = layout.theme_dark },
+        .{ .cookie = "Cookie: __Host-theme=pink\r\n", .rules = layout.theme_dark },
+        .{ .cookie = "Cookie: theme=light\r\n", .rules = layout.theme_dark },
+        .{ .cookie = "Cookie: __Host-theme=light; __Host-theme=light\r\n", .rules = layout.theme_dark },
+    };
+    for (cases) |case| {
+        var request: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&request, "GET /theme.css HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{case.cookie});
+        const answer = try respond(text, &buffer);
+        try testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 200 OK\r\n"));
+        try testing.expect(std.mem.find(u8, answer, "Cache-Control: private, no-cache\r\nVary: Cookie\r\n") != null);
+        try testing.expect(std.mem.endsWith(u8, answer, case.rules));
+    }
+}
+
+test "router: the account page's choice of theme is kept for a year and leads back" {
+    var buffer: [2048]u8 = undefined;
+    inline for (.{ "dark", "light", "device" }) |name| {
+        const answer = try respond("GET /theme?set=" ++ name ++ " HTTP/1.1\r\nHost: a\r\n\r\n", &buffer);
+        try testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 303 See Other\r\nLocation: /account\r\n"));
+        try testing.expect(std.mem.find(u8, answer, "Set-Cookie: __Host-theme=" ++ name ++ "; Path=/; Max-Age=31536000; Secure; HttpOnly; SameSite=Lax\r\n") != null);
+    }
+    for ([_][]const u8{ "/theme", "/theme?set=", "/theme?set=pink", "/theme?x=1&set=light", "/theme?set=light&x" }) |target| {
+        var request: [128]u8 = undefined;
+        const text = try std.fmt.bufPrint(&request, "GET {s} HTTP/1.1\r\nHost: a\r\n\r\n", .{target});
+        try testing.expect(std.mem.startsWith(u8, try respond(text, &buffer), "HTTP/1.1 400 "));
+    }
+    const post = try respond("POST /theme?set=light HTTP/1.1\r\nHost: a\r\n\r\n", &buffer);
     try testing.expect(std.mem.startsWith(u8, post, "HTTP/1.1 405 "));
 }
 

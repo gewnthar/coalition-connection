@@ -217,6 +217,10 @@ const Extended = enum(u8) {
     industry_jobs,
     dens_who,
     dens_lines,
+    contracts_who,
+    projects_who,
+    contract_rows,
+    project_rows,
     /// The notifications page's read and forms (src/users/notifications.zig and
     /// src/alerts/watch.zig).
     notes_read,
@@ -265,9 +269,19 @@ const Extended = enum(u8) {
     unknown,
 };
 
+const Known = struct { start: []const u8, kind: Extended };
+
+/// The contracts and projects pages' statements, by their opening words.
+const pages_known = [_]Known{
+    .{ .start = "SELECT c.character_id, c.name, tok.scopes AS contract_held, EXISTS", .kind = .contracts_who },
+    .{ .start = "SELECT c.character_id, c.name, tok.scopes AS project_held, EXISTS", .kind = .projects_who },
+    .{ .start = "WITH mine AS (SELECT character_id, name, corporation_id FROM characters WHERE user_id = $1", .kind = .contract_rows },
+    .{ .start = "SELECT p.corporation_id, (SELECT n.name FROM eve_names n WHERE n.id = p.corporation_id), p.name", .kind = .project_rows },
+};
+
 /// What the Parse with SQL `text` asks, by the statement's opening words.
 fn extendedOf(text: []const u8) Extended {
-    const known = [_]struct { start: []const u8, kind: Extended }{
+    const known = [_]Known{
         .{ .start = "SELECT coalesce(max(version), 0)::int4, count(*)::int8, (SELECT min(m.version) FROM schema_migrations", .kind = .migration_read },
         .{ .start = "SELECT coalesce(max(version), 0)::int4, coalesce((SELECT pg_has_role(current_user, relowner, 'MEMBER')", .kind = .role_check },
         .{ .start = "SELECT DISTINCT key_id FROM esi_tokens", .kind = .keys_in_use },
@@ -328,7 +342,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "WITH before AS (SELECT user_id, leadership, alerts FROM contact_addresses WHERE user_id = $1 AND leadership FOR", .kind = .turn_off_leadership },
         .{ .start = "WITH before AS (SELECT user_id, leadership, alerts FROM contact_addresses WHERE user_id = $1 AND alerts FOR", .kind = .turn_off_alerts },
     };
-    for (known) |each| {
+    for (known ++ pages_known) |each| {
         if (std.mem.startsWith(u8, text, each.start)) return each.kind;
     }
     return .unknown;
@@ -1022,7 +1036,7 @@ pub const StandIn = struct {
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .my_plan, .plan_add, .plan_remove, .inventory_who, .inventory_rows, .planets_who, .planets_lines, .industry_who, .industry_jobs, .dens_who, .dens_lines, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .my_plan, .plan_add, .plan_remove, .inventory_who, .inventory_rows, .planets_who, .planets_lines, .industry_who, .industry_jobs, .dens_who, .dens_lines, .contracts_who, .projects_who, .contract_rows, .project_rows, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
                     .store_token => try stand_in_login.bindToken(self, whole[5..]),
                     .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => try stand_in_contact.bindContact(self, whole[5..]),
                     .checkin_candidates, .checkin_queue => try stand_in_checkin.bindCheckin(self, whole[5..]),
@@ -1037,7 +1051,7 @@ pub const StandIn = struct {
                     .migration_read => self.read(out),
                     .role_check => self.roleCheck(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch, .due_affiliations, .due_names, .due_hooks => self.tokens(out),
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .my_plan, .plan_add, .plan_remove, .inventory_who, .inventory_rows, .planets_who, .planets_lines, .industry_who, .industry_jobs, .dens_who, .dens_lines, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability => stand_in_login.login(self, out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .my_plan, .plan_add, .plan_remove, .inventory_who, .inventory_rows, .planets_who, .planets_lines, .industry_who, .industry_jobs, .dens_who, .dens_lines, .contracts_who, .projects_who, .contract_rows, .project_rows, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability => stand_in_login.login(self, out),
                     .store_token => stand_in_login.storeToken(self, out),
                     .group_change => stand_in_groups.groupChange(self, out),
                     .group_read => stand_in_groups.groupRead(self, out),

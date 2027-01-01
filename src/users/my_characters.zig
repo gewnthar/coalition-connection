@@ -91,6 +91,8 @@ pub const Mine = struct {
     alliance_id: u32,
     alliance: EveName,
     total_sp: ?i64,
+    /// Skill points earned and not yet put into a skill.
+    unallocated_sp: ?i64,
     /// The first queue entry not yet finished, or a paused queue's first; 0 for none.
     training_id: u32,
     training: EveName,
@@ -146,7 +148,7 @@ const industry_columns: u16 = 7;
 pub const Skill = struct { id: u32, name: EveName, trained: u8, active: u8, points: i64 };
 pub const Queued = struct { id: u32, name: EveName, level: u8, position: u16, starts: ?i64, finishes: ?i64 };
 
-const head_columns: u16 = 25;
+const head_columns: u16 = 26;
 const part_columns: u16 = 3;
 
 fn partColumns(comptime part: Part) []const u8 {
@@ -194,7 +196,7 @@ pub const List = query.Statement(
         @setEvalBranchQuota(20_000);
         var columns: []const u8 = "SELECT c.character_id, c.name, c.label, c.corporation_id, " ++ nameOf("eve_names", "c.corporation_id") ++
             ", c.alliance_id, " ++ nameOf("eve_names", "c.alliance_id") ++ ", " ++
-            "s.total_sp, t.skill_id, " ++ nameOf("sde_types", "t.skill_id") ++ ", t.level, extract(epoch FROM t.finishes_at)::int8, " ++
+            "s.total_sp, s.unallocated_sp, t.skill_id, " ++ nameOf("sde_types", "t.skill_id") ++ ", t.level, extract(epoch FROM t.finishes_at)::int8, " ++
             "(SELECT extract(epoch FROM max(q.finishes_at))::int8 FROM character_queue q " ++
             "WHERE q.character_id = c.character_id AND q.finishes_at > now()), " ++
             "s.system_id, " ++ nameOf("sde_systems", "s.system_id") ++ ", s.station_id, coalesce(" ++ nameOf("eve_names", "s.station_id") ++
@@ -225,7 +227,7 @@ pub const List = query.Statement(
 fn listTypes() [head_columns + part_columns * parts.mine.len + industry_columns]query.Type {
     var types: [head_columns + part_columns * parts.mine.len + industry_columns]query.Type = undefined;
     types[0..head_columns].* = .{
-        .int8, .text, .text, .int8, .text, .int8, .text, .int8, .int8, .text, .int2, .int8, .int8,
+        .int8, .text, .text, .int8, .text, .int8, .text, .int8, .int8, .int8, .text, .int2, .int8, .int8,
         .int8, .text, .int8, .text, .bool, .int8, .text, .text, .int8, .int8, .bool, .text,
     };
     for (0..parts.mine.len) |index| types[head_columns + index * part_columns ..][0..part_columns].* = .{ .int8, .int8, .bool };
@@ -449,6 +451,7 @@ fn decodeHead(mine: *Mine, row: *query.Row) Error!void {
     mine.alliance_id = try optionalId(try row.field());
     try decodeEveName(&mine.alliance, try row.field());
     mine.total_sp = try optionalCount(try row.field());
+    mine.unallocated_sp = try optionalCount(try row.field());
     mine.training_id = try optionalId(try row.field());
     try decodeEveName(&mine.training, try row.field());
     const level = try row.field();
@@ -609,6 +612,7 @@ pub fn testListRow(out: *TestRow, id: i64, name: []const u8, wallet: ?i64, read_
     out.null_();
     out.null_();
     out.int(i64, 5_000_000);
+    out.int(i64, 250_000);
     out.int(i64, 3300);
     out.null_(); // no name yet
     out.int(i16, 4);
@@ -685,6 +689,7 @@ test "my characters: a list row decodes every column it carries" {
     try testing.expectEqualStrings("A Corp", mine.corporation.slice());
     try testing.expectEqual(@as(u32, 0), mine.alliance_id);
     try testing.expectEqual(@as(?i64, 5_000_000), mine.total_sp);
+    try testing.expectEqual(@as(?i64, 250_000), mine.unallocated_sp);
     try testing.expectEqual(@as(u32, 3300), mine.training_id);
     try testing.expectEqual(@as(u8, 0), mine.training.len);
     try testing.expectEqual(@as(u8, 4), mine.training_level);

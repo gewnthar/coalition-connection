@@ -308,6 +308,18 @@ const form_end = html.markup(
     \\</form>
     \\
 );
+/// The choice of theme: a form of its own, sent to the router (src/live/router.zig), which
+/// keeps it in a cookie. It holds no field of the account, so it waits for no statement.
+const theme_section = html.markup(
+    \\<h2>How pages look</h2>
+    \\<form method="get" action="/theme">
+    \\<p>Pages are dark unless you choose otherwise. This browser keeps your choice.</p>
+    \\<p><button type="submit" name="set" value="dark">Dark</button>
+    \\<button type="submit" name="set" value="light">Light</button>
+    \\<button type="submit" name="set" value="device">As this device asks</button></p>
+    \\</form>
+    \\
+);
 const page_end = html.markup(
     \\<p><a href="/privacy">Privacy: what this site keeps about you</a></p>
     \\<p><a href="/">Home</a></p>
@@ -405,7 +417,7 @@ pub const page_size_max: u32 = page_start.trusted_bytes.len + setup_section.sect
     play_every_start.trusted_bytes.len + play_every_end.trusted_bytes.len + play_weekday.trusted_bytes.len +
     play_table.trusted_bytes.len + checked.trusted_bytes.len + 2 * time_value_size + day_rows_size_max +
     form_end.trusted_bytes.len + leave_form.section_size_max + contact_page.section_size_max +
-    seen_size_max + page_end.trusted_bytes.len;
+    seen_size_max + theme_section.trusted_bytes.len + page_end.trusted_bytes.len;
 
 comptime {
     assert(page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
@@ -454,6 +466,7 @@ pub fn render(
     try renderPlay(&writer, &settings.availability);
     try leave_form.render(&writer, set, settings.timezone.slice(), now);
     if (contact) |view| try contact_page.renderSection(&writer, view);
+    try writer.raw(theme_section);
     try writer.raw(page_end);
     const written = writer.written();
     assert(std.mem.endsWith(u8, written, "</html>\n"));
@@ -933,6 +946,7 @@ test "account page: the person sees what leadership sees about them" {
     const page = try render(&buffer, &.{}, false, &shared, null, null, now);
     try testing.expect(std.mem.find(u8, page, "<h2>What leadership sees</h2>") != null);
     try testing.expect(!html.layout.formsNest(page));
+    try testing.expect(std.mem.find(u8, page, "<form method=\"get\" action=\"/theme\">") != null);
     try testing.expect(std.mem.find(u8, page, "it is not activity") != null);
     try testing.expect(std.mem.find(u8, page, "<li>Last time in game: <strong>Mon 2026-12-21 12:00</strong></li>\n") != null);
     try testing.expect(std.mem.find(u8, page, "<li>Last sign-in here: <strong>Sun 2026-12-20 12:00</strong></li>\n") != null);

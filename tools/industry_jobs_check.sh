@@ -49,7 +49,7 @@ EXECUTE industry_jobs_store(90000003, NULL, 0, '14', '1', '691', '587', '1', '0'
 UPDATE esi_tokens SET scopes = 8192 WHERE character_id = 90000003;
 SELECT count(*) FROM character_industry_jobs;
 SELECT '-- My characters: one running, one done, the next end, the tick; a paused one is neither';
-EXECUTE my_characters_list(:ann, 90000001) \g | cut -d'|' -f41-44
+EXECUTE my_characters_list(:ann, 90000001) \g | cut -d'|' -f42-45
 SELECT '-- a second read drops the job delivered, and keeps the ETag it gives';
 EXECUTE industry_jobs_store(90000001, NULL, extract(epoch FROM now())::int8, '11,13', '1,1', '691,691', '587,587', '10,2',
     '0,0', (extract(epoch FROM now() + interval '1 hour')::int8 || ',' || extract(epoch FROM now() + interval '2 hours')::int8), '0,3', :ann);
