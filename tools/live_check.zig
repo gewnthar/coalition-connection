@@ -649,11 +649,14 @@ fn percent(text: []const u8, out: []u8) ![]const u8 {
     return writer.buffered();
 }
 
-/// Routes the server never asks in this run: no page reads the wallet's journal yet, and
-/// items are named only once the static data says which are ships and containers.
+/// Routes the server never asks while this waits: no page reads the wallet's journal yet,
+/// items are named only once the static data says which are ships and containers, and a
+/// fleet is read only when a commander records it (step nine b).
 const routes_unasked = [_][]const u8{
     "esi.evetech.net/characters/{}/wallet/journal",
     "esi.evetech.net/characters/{}/assets/names",
+    "esi.evetech.net/characters/{}/fleet",
+    "esi.evetech.net/fleets/{}/members",
 };
 
 /// Every list read: each route of the stand-in's (but its own and those above) answered a
