@@ -1003,6 +1003,15 @@ pub const fleet_ask_wait_s: u32 = 120;
 /// months, said on the privacy page.
 pub const fleet_kept_months: u32 = 24;
 
+/// Nanoseconds between two runs of the fleet records' sweep (src/users/fats_sweep.zig).
+/// Reason: records are kept for months; an hour keeps the privacy page's words true to
+/// the hour, and a run is one statement through the records' time index.
+pub const fleet_sweep_gap_ns: u64 = 3600 * std.time.ns_per_s;
+
+/// Nanoseconds after the start before the fleet records' sweep first runs. Reason: after
+/// the migrations and the first page loads, as the book's first fill waits.
+pub const fleet_sweep_first_wait_ns: u64 = 90 * std.time.ns_per_s;
+
 /// Fleet records the fleets page lists, the newest first. Reason: a commander looks back
 /// at the week's fleets to take someone off or remove one; twenty cover several a day.
 pub const fleet_records_shown_max: u32 = 20;
