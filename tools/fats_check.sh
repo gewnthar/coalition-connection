@@ -205,6 +205,13 @@ q "SELECT c.name || '|' || u.id || '|' || coalesce(extract(epoch FROM (SELECT ma
     FROM users u JOIN characters c ON c.character_id = u.main_character_id ORDER BY u.id" | sort > "$work/expected.out"
 test "$(sort "$work/inactive.out")" = "$(cat "$work/expected.out")"
 grep -q "^Lead 3|3|$((t + 4000))|" "$work/inactive.out"
+# By a FAT over the last 4,000 seconds: Lead 3's fleet counts, so only the others are listed.
+inactive "$now, 4000, 0, 3" | cut -d '|' -f 1 > "$work/unseen.out"
+grep -q '^Lead 2$' "$work/unseen.out"
+if grep -q '^Lead 3$' "$work/unseen.out"; then
+    echo "FAILED: a fleet within the days didn't count as seen by a FAT" >&2
+    exit 1
+fi
 { grep '^PREPARE time_inactive ' "$sql"; printf 'EXPLAIN EXECUTE time_inactive(%s, 60, 0, 3);\n' "$now"; } | $psql -X -q -tA > "$work/plan.out"
 grep -q 'fleet_members_user' "$work/plan.out"
 if grep -q 'Seq Scan on fleet_members' "$work/plan.out"; then
