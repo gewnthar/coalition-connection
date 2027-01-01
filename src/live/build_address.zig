@@ -7,7 +7,7 @@
 //!   athanor or tatara), rig (the rigs' material saving in percent, two decimals at
 //!   most), tax (a structure's tax in percent, at most 10), sys (the solar system's name)
 //!   and cargo (a hold in m³). For the whole chain (roadmap core 85): make (which way
-//!   every part goes: own, all or buy), set (one of the three buttons: it sets make and
+//!   every part goes: own, all, buy or cheap), set (one of the four buttons: it sets make and
 //!   drops every switch), sw (a part that goes the other way from make; named once a part,
 //!   at most `switched_max`), ume (the efficiency for parts whose blueprint the person
 //!   owns none of, 0 to 10) and held (skip, to leave out what the person holds). A field
@@ -33,7 +33,7 @@ pub const cargo_max: u32 = 100_000_000;
 /// pilot who switches more picks another button.
 pub const switched_max: u32 = 64;
 pub const Mode = planner.Mode;
-/// The three buttons' and `make`'s values, in `Mode`'s order.
+/// The four buttons' and `make`'s values, in `Mode`'s order.
 pub const mode_names = [_][]const u8{ "own", "all", "buy", "cheap" };
 
 comptime {

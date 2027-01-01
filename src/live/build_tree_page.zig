@@ -124,16 +124,20 @@ fn writeTree(writer: *Writer, book: *const Book, planner: *const Planner, values
 fn writeOpen(writer: *Writer, book: *const Book, planner: *const Planner, values: *const tree.Values, event: *const Event) Error!void {
     assert(event.kind == .open);
     assert(planner.parts[event.part].how == .made);
-    const costs = tree.costsOf(values, planner, event.part, event.amount) catch tree.Costs{ .make = null, .buy = null };
+    var too_large = false;
+    const costs = tree.costsOf(values, planner, event.part, event.amount) catch costs: {
+        too_large = true;
+        break :costs tree.Costs{ .make = null, .buy = null };
+    };
     try writer.raw(open_start);
     if (event.depth < open_levels) try writer.raw(open_attribute);
     try writer.raw(summary_start);
     try writeAmount(writer, book, planner, event);
     try writer.text(": ");
-    try writeVerdict(writer, &costs);
+    if (too_large) try writer.text("a cost too large to show, so not compared") else try writeVerdict(writer, &costs);
     try writer.raw(summary_end);
-    try writeMake(writer, book, planner, event, costs.make);
-    try writeBuy(writer, book, planner, event, costs.buy);
+    try writeMake(writer, book, planner, event, costs.make, too_large);
+    try writeBuy(writer, book, planner, event);
     try writePartButton(writer, planner, event);
     try writeMaterialsButton(writer, book, planner, event);
     try writer.raw(details_end);
@@ -144,9 +148,6 @@ fn writeLeaf(writer: *Writer, book: *const Book, planner: *const Planner, event:
     assert(event.kind == .leaf);
     assert(event.amount >= 1 and event.part < planner.count);
     const part = &planner.parts[event.part];
-    const item = book.itemOf(part.type_id);
-    const each = if (item) |known| known.average_cents else null;
-    const buy: ?u64 = if (each) |price| std.math.mul(u64, price, event.amount) catch null else null;
     try writer.raw(leaf_start);
     try writeAmount(writer, book, planner, event);
     try writer.text(": ");
@@ -155,7 +156,7 @@ fn writeLeaf(writer: *Writer, book: *const Book, planner: *const Planner, event:
         .product => "the product taking itself, bought. ",
         .raw, .chosen => "bought: nothing makes it. ",
     });
-    try writeBuy(writer, book, planner, event, buy);
+    try writeBuy(writer, book, planner, event);
     try writePartButton(writer, planner, event);
     try writer.raw(leaf_end);
 }
@@ -214,38 +215,57 @@ fn writeVerdict(writer: *Writer, costs: *const tree.Costs) Error!void {
     try page.writeIsk(writer, verdict.difference);
 }
 
-fn writeMake(writer: *Writer, book: *const Book, planner: *const Planner, event: *const Event, make: ?u64) Error!void {
+fn writeMake(writer: *Writer, book: *const Book, planner: *const Planner, event: *const Event, make: ?u64, too_large: bool) Error!void {
     assert(event.kind == .open);
     assert(writer.context == .text);
     const part = &planner.parts[event.part];
     const recipe = part.recipe(book).?;
     try writer.text("Make: ");
-    if (make) |cents| try page.writeIsk(writer, cents) else try writer.text("cost not known, as a material or the fee has no price");
+    if (make) |cents| try page.writeIsk(writer, cents) else try writer.text(if (too_large) "too large to show" else "cost not known, as a material or the fee has no price");
     const runs = event.amount / recipe.per_run + @intFromBool(event.amount % recipe.per_run != 0);
     try writer.text("; ");
     try page.writeTime(writer, std.math.mul(u64, runs, recipe.time) catch std.math.maxInt(u64));
-    try writer.text(" before skills; to haul its materials ");
+    try writer.text(" at the blueprint's base time, before skills and time efficiency; to haul its materials ");
     var unsized = false;
-    var micro: u64 = 0;
+    var micro: ?u64 = 0;
     for (book.inputsOf(recipe)) |input| {
-        const total = cost.materialAmount(part.runs, input.quantity, part.savings) catch std.math.maxInt(u64);
-        const amount = tree.proportion(total, event.amount, part.need) catch std.math.maxInt(u64);
         const each = if (book.itemOf(input.type_id)) |item| item.volume_micro else null;
-        if (each) |size| micro +|= amount *| size else unsized = true;
+        const size = each orelse {
+            unsized = true;
+            continue;
+        };
+        const total = cost.materialAmount(part.runs, input.quantity, part.savings) catch null;
+        const amount = if (total) |whole| tree.proportion(whole, event.amount, part.need) catch null else null;
+        const volume = if (amount) |known| volumeOf(known, size) else null;
+        micro = if (micro != null and volume != null) std.math.add(u64, micro.?, volume.?) catch null else null;
     }
-    try page.writeVolume(writer, micro);
+    if (micro) |known| try page.writeVolume(writer, known) else try writer.text("too much to show");
     try writer.text(if (unsized) ", an item without a known size left out. " else ". ");
 }
 
-fn writeBuy(writer: *Writer, book: *const Book, planner: *const Planner, event: *const Event, buy: ?u64) Error!void {
+/// `amount` items of `size_micro` each, in millionths of a cubic metre; null past 64 bits.
+fn volumeOf(amount: u64, size_micro: u64) ?u64 {
+    const volume = std.math.mul(u64, amount, size_micro) catch return null;
+    assert(amount == 0 or volume / amount == size_micro);
+    assert(volume >= amount or size_micro == 0);
+    return volume;
+}
+
+fn writeBuy(writer: *Writer, book: *const Book, planner: *const Planner, event: *const Event) Error!void {
     assert(event.kind != .close);
     assert(writer.context == .text);
-    const part = &planner.parts[event.part];
+    const item = book.itemOf(planner.parts[event.part].type_id);
     try writer.text("Buy: ");
-    if (buy) |cents| try page.writeIsk(writer, cents) else try writer.text("no average price");
+    if (if (item) |known| known.average_cents else null) |each| {
+        const cents = std.math.mul(u64, each, event.amount) catch null;
+        if (cents) |known| try page.writeIsk(writer, known) else try writer.text("too much to show");
+    } else try writer.text("no average price");
     try writer.text("; to haul ");
-    const size = if (book.itemOf(part.type_id)) |item| item.volume_micro else null;
-    if (size) |each| try page.writeVolume(writer, event.amount *| each) else try writer.text("size not known");
+    const size = if (item) |known| known.volume_micro else null;
+    if (size) |each| {
+        const volume = volumeOf(event.amount, each);
+        if (volume) |micro| try page.writeVolume(writer, micro) else try writer.text("too much to show");
+    } else try writer.text("size not known");
     try writer.text(".");
 }
 
@@ -274,23 +294,31 @@ fn writeMaterialsButton(writer: *Writer, book: *const Book, planner: *const Plan
     try writeButton(writer, "Add its materials to a list", wants[0..count]);
 }
 
-/// A button to a shopping list, left out when a list couldn't take what it sends.
+/// A button to a shopping list; when a list couldn't take what it sends, words that say so.
 fn writeButton(writer: *Writer, comptime label: []const u8, wants: []const shopping.Want) Error!void {
     assert(label.len > 0);
     assert(writer.context == .text);
-    if (wants.len == 0 or wants.len > shopping.adds_max) return;
-    for (wants) |want| {
-        if (want.quantity == 0 or want.quantity > shopping.quantity_max) return;
-        if (want.type_id == 0 or want.type_id > shopping.type_id_max) return;
-    }
+    if (wants.len == 0) return;
+    if (!listTakes(wants)) return writer.text(" " ++ label ++ ": too many or too much for one list.");
     var buffer: [lists_page.things_size_max]u8 = undefined;
     const things = lists_page.writeThings(wants, &buffer);
-    if (things.len > lists_page.send_size_max) return;
+    if (things.len > lists_page.send_size_max) return writer.text(" " ++ label ++ ": too many or too much for one list.");
     try writer.raw(button_start);
     try writer.attribute("value", things);
     try writer.raw(button_middle);
     try writer.raw(html.markup(label));
     try writer.raw(button_end);
+}
+
+fn listTakes(wants: []const shopping.Want) bool {
+    assert(wants.len > 0);
+    assert(shopping.adds_max >= 1);
+    if (wants.len > shopping.adds_max) return false;
+    for (wants) |want| {
+        if (want.quantity == 0 or want.quantity > shopping.quantity_max) return false;
+        if (want.type_id == 0 or want.type_id > shopping.type_id_max) return false;
+    }
+    return true;
 }
 
 const testing = std.testing;
@@ -358,7 +386,7 @@ test "build tree page: each place says make or buy, its share and total, and its
     try testing.expect(!has(text, "The tree stops here"));
 }
 
-test "build tree page: a tree past its places stops, says so, and closes what is open" {
+test "build tree page: a tree past its share of the page stops, says so, and closes what is open" {
     static.book.clear();
     // Each level takes both parts of the level below: 2^n places at level n.
     var inputs: [32]u8 = undefined;
@@ -376,7 +404,21 @@ test "build tree page: a tree past its places stops, says so, and closes what is
     try testing.expect(has(text, "The tree stops here"));
     try testing.expectEqual(std.mem.count(u8, text, "<details"), std.mem.count(u8, text, "</details>"));
     try testing.expect(!html.layout.formsNest(text));
-    try testing.expect(std.mem.count(u8, text, "<li>") <= places_max);
+    const tree_at = std.mem.find(u8, text, "<h4>As a tree</h4>").?;
+    const tree_to = std.mem.find(u8, text, "The tree stops here").?;
+    try testing.expect(tree_to - tree_at <= tree_bytes_max);
+}
+
+test "build tree page: a volume past 64 bits says it is too much, never a wrong number" {
+    static.book.clear();
+    try addRecipe(1, 1, "9:1");
+    const huge: u64 = std.math.maxInt(u64) / 2;
+    try static.book.addItem(&book_type.testItem(1, 18, "Ship", 1_000_000, 100, 0));
+    try static.book.addItem(&book_type.testItem(9, 18, "Ore", huge, 100, 0));
+    const text = try render(1, 3);
+    try testing.expect(has(text, "Ore ×3: bought: nothing makes it. Buy: 3.00 ISK; to haul too much to show."));
+    try testing.expect(has(text, "to haul its materials too much to show. "));
+    try testing.expect(!has(text, "18,446,744"));
 }
 
 test "build tree page: a chain past the limits says why there is no tree" {

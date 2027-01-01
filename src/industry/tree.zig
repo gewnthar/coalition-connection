@@ -91,7 +91,7 @@ fn valueOf(values: *const Values, planner: *const Planner, book: *const Book, pa
     if (part.how == .made and part.runs > 0 and !part.fee_unpriced) {
         value.make_cents = try makeCost(values, planner, book, part, value.buy_each);
     }
-    value.cheaper = cheaperOf(&value, part.made);
+    value.cheaper = cheaperOf(&value, part.need);
     value.way = switch (value.cheaper) {
         .make => .made,
         .buy => .bought,
@@ -116,7 +116,7 @@ fn makeCost(values: *const Values, planner: *const Planner, book: *const Book, p
             try costOf(values, planner, planner.indexOf(input.type_id).?, amount);
         sum = try cost.plus(sum, each orelse return null);
     }
-    assert(sum >= part.fee);
+    assert(part.runs <= part.made);
     return sum;
 }
 
@@ -127,18 +127,26 @@ fn costOf(values: *const Values, planner: *const Planner, index: u16, amount: u6
     assert(part.visit == .done);
     const value = &values.values[index];
     return switch (value.way) {
-        .made => try proportion(value.make_cents.?, amount, part.made),
+        .made => try proportion(value.make_cents.?, amount, shareWhole(part)),
         .bought => if (value.buy_each) |each| try cost.times(each, amount) else null,
     };
 }
 
-fn cheaperOf(value: *const Value, made: u64) Cheaper {
-    assert(value.make_cents == null or made >= 1);
+/// Making the whole runs, leftovers and all, against buying only what is needed.
+fn cheaperOf(value: *const Value, need: u64) Cheaper {
     const make = value.make_cents orelse return .unknown;
     const each = value.buy_each orelse return .unknown;
-    const buy = @as(u128, each) * made;
-    assert(buy <= @as(u128, std.math.maxInt(u64)) * std.math.maxInt(u64));
+    assert(need >= 1);
+    assert(value.cheaper == .unknown);
+    const buy = @as(u128, each) * need;
     return if (make < buy) .make else .buy;
+}
+
+/// What a part's places share: its need, whose whole runs its making cost pays for.
+fn shareWhole(part: *const Part) u64 {
+    assert(part.made >= part.runs);
+    assert(part.type_id > 0);
+    return @max(part.need, 1);
 }
 
 /// `total` × `amount` / `whole`, rounded up; refused past 64 bits.
@@ -166,7 +174,7 @@ pub fn verdictOf(make: ?u64, buy: ?u64) Verdict {
     const bought = buy orelse return .{};
     const dear = @max(made, bought);
     const difference = dear - @min(made, bought);
-    assert(difference <= dear);
+    assert(difference == 0 or made != bought);
     const percent: u8 = if (dear == 0) 0 else @intCast(@as(u128, difference) * 100 / dear);
     assert(percent <= 100);
     return .{
@@ -186,7 +194,7 @@ pub fn costsOf(values: *const Values, planner: *const Planner, index: u16, amoun
     assert(amount <= part.need or index == 0);
     const value = &values.values[index];
     const buy = if (value.buy_each) |each| try cost.times(each, amount) else null;
-    const make = if (value.make_cents) |total| try proportion(total, amount, part.made) else null;
+    const make = if (value.make_cents) |total| try proportion(total, amount, shareWhole(part)) else null;
     return .{ .make = make, .buy = buy };
 }
 
@@ -288,7 +296,7 @@ pub fn boughtBelow(planner: *const Planner, book: *const Book, values: *const Va
             },
         }
     }
-    assert(places > places_max);
+    assert(walk.depth <= steps_max);
     return false;
 }
 
@@ -352,6 +360,26 @@ test "tree: worked by hand, making one part is cheaper and another is not" {
     try static.planner.plan(&static.book, &.{ .product = 1, .quantity = 1, .mode = .cheaper, .cheaper_made = static.values.madeSlice() });
     try testing.expectEqual(How.made, static.planner.partOf(2).?.how);
     try testing.expectEqual(How.bought, static.planner.partOf(3).?.how);
+}
+
+test "tree: a run that makes more than is needed is weighed whole against buying the need" {
+    // Part 2 makes 10 a run from 5 of 9 at 10 ISK: 50 ISK a run. It sells for 20 ISK.
+    try testBook(&static.book, &.{
+        .{ .product = 1, .inputs = "2:1" },
+        .{ .product = 2, .per_run = 10, .inputs = "9:5" },
+    }, &.{ .{ 1, 100_000 }, .{ 2, 2_000 }, .{ 9, 1_000 } });
+    try planAll(1, 1, &.{});
+    // One needed: the run's 50 ISK against 20, so it is bought, and the product pays 20.
+    try testing.expectEqual(@as(?u64, 5_000), valueOfType(2).make_cents);
+    try testing.expectEqual(Cheaper.buy, valueOfType(2).cheaper);
+    try testing.expectEqual(@as(?u64, 2_000), valueOfType(1).make_cents);
+    const one = try costsOf(&static.values, &static.planner, static.planner.indexOf(2).?, 1);
+    try testing.expectEqual(@as(?u64, 5_000), one.make);
+    try testing.expectEqual(@as(?u64, 2_000), one.buy);
+    // Three needed: still one run, 50 ISK against 60, so it is made, and the product pays 50.
+    try planAll(1, 3, &.{});
+    try testing.expectEqual(Cheaper.make, valueOfType(2).cheaper);
+    try testing.expectEqual(@as(?u64, 5_000), valueOfType(1).make_cents);
 }
 
 test "tree: the choice turns when a blueprint's efficiency changes" {
