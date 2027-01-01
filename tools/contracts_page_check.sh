@@ -5,7 +5,8 @@
 # and state; pages of rows with the count of all. The corporations' contracts and
 # projects seen only through a member now whose token, tick and read may see them
 # (src/users/corp_sight.zig): not through a character without the scope, nor one whose
-# read EVE refused, nor one that left. Last, each statement timed with every limit full.
+# read EVE refused, nor one that left. Last, each statement timed with a quarter of a
+# million contracts for one person, far past real use, since EVE lists about a month.
 #
 # Usage: zig build groups-sql 2> groups.sql && sh tools/contracts_page_check.sh groups.sql
 # $1 is what `zig build groups-sql` prints. psql connects as the PG* variables say, to an
@@ -82,7 +83,7 @@ SELECT count(*) FROM contracts WHERE corporation AND owner_id = 98000001;
 SELECT '-- the who lists name the person''s characters alone';
 EXECUTE contracts_page_who(:ann) \g /dev/null
 EXECUTE projects_page_who(:bob);
-SELECT '-- every limit full: 256 characters, each with 5,000 contracts, in 2,000 corporations, no statistics';
+SELECT '-- far past real use: 256 characters, each with 1,000 contracts, in 2,000 corporations, no statistics';
 CREATE TEMP TABLE bulk AS WITH u AS (INSERT INTO users SELECT FROM generate_series(1, 2000) RETURNING id)
 SELECT id, row_number() OVER (ORDER BY id) AS n FROM u;
 SELECT id AS heavy FROM bulk WHERE n = 1000 \gset
@@ -99,7 +100,7 @@ INSERT INTO contracts (corporation, owner_id, contract_id, read, type, status, a
     for_corporation, assignee_id, acceptor_id, title, price_cents, reward_cents, collateral_cents, volume, days_to_complete,
     issued_at, expires_at)
 SELECT false, c.character_id, c.character_id * 10000 % 2000000000 + k, 1, k % 5, k % 10, 1, c.character_id, 1, false, 0, 0, repeat('t', 200),
-    0, 0, 0, 1, 0, now(), now() + k * interval '1 minute' FROM characters c, generate_series(1, 5000) k WHERE c.user_id = :heavy;
+    0, 0, 0, 1, 0, now(), now() + k * interval '1 minute' FROM characters c, generate_series(1, 1000) k WHERE c.user_id = :heavy;
 INSERT INTO contracts (corporation, owner_id, contract_id, read, type, status, availability, issuer_id, issuer_corporation_id,
     for_corporation, assignee_id, acceptor_id, title, price_cents, reward_cents, collateral_cents, volume, days_to_complete,
     issued_at, expires_at)
@@ -126,7 +127,7 @@ SELECT pg_temp.timed('corp', :'t0');
 SELECT clock_timestamp() AS t0 \gset
 EXECUTE projects_page_rows(:heavy) \g /dev/null
 SELECT pg_temp.timed('projects', :'t0');
-SELECT name, ms < 5000 FROM timed ORDER BY name;
+SELECT name, ms < 2500 FROM timed ORDER BY name;
 SQL
 } | $psql -X -q -tA -v ON_ERROR_STOP=1 -v ann=0 > "$work/got.txt"
 
@@ -150,7 +151,7 @@ cat > "$work/want.txt" <<'WANT'
 1
 -- the who lists name the person's characters alone
 90000004|Pilot 4|2048|f|||f||
--- every limit full: 256 characters, each with 5,000 contracts, in 2,000 corporations, no statistics
+-- far past real use: 256 characters, each with 1,000 contracts, in 2,000 corporations, no statistics
 
 
 
