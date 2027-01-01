@@ -208,7 +208,7 @@ pub const WhoProjects = query.Statement(
     &who_columns,
 );
 
-const open_sql = std.fmt.comptimePrint("status IN ({d}, {d})", .{ @backingInt(contracts.Status.outstanding), @backingInt(contracts.Status.in_progress) });
+pub const open_sql = std.fmt.comptimePrint("status IN ({d}, {d})", .{ @backingInt(contracts.Status.outstanding), @backingInt(contracts.Status.in_progress) });
 
 fn partySql(comptime column: []const u8) []const u8 {
     return "p." ++ column ++ ", coalesce((SELECT m.name FROM mine m WHERE m.character_id = p." ++ column ++

@@ -120,6 +120,7 @@ const option_end = html.markup("</option>");
 const own_heading = html.markup("<h2>Your contracts</h2>\n");
 const corp_heading = html.markup("<h2>Corporation contracts</h2>\n");
 const corp_note = html.markup("<p>Shown through a character of yours in the corporation now that may read its contracts.</p>\n");
+const projects_note = html.markup("<p>Shown through a character of yours in the corporation now that may read its projects.</p>\n");
 const no_rows = html.markup("<p>None to show.</p>\n");
 const table_start = html.markup("<table>\n<tr><th>");
 const table_columns = html.markup("</th><th>Type</th><th>Title</th><th>Issued by</th><th>For</th><th>Taken by</th>" ++
@@ -373,7 +374,7 @@ fn writeProjects(writer: *html.Writer, job: *const Job, now: i64) html.render.Er
     assert(job.ask.kind == .projects);
     assert(job.project_count <= ct.projects_max);
     if (job.project_count == 0) return writer.raw(no_rows);
-    try writer.raw(corp_note);
+    try writer.raw(projects_note);
     try writer.raw(projects_table);
     var number: [2][40]u8 = undefined;
     var money: [64]u8 = undefined;

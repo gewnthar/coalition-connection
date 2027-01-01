@@ -114,6 +114,9 @@ test "$(state "$ann")" = "-1 -1 -1 -1"
 # Taking the tick away deletes them; ticking again starts recording afresh.
 q "DELETE FROM user_features WHERE user_id = $bob" > /dev/null
 test "$(q "SELECT count(*) FROM user_time_in_game WHERE user_id = $bob")" -eq 0
+# Not sharing hides nobody: Bob is still listed by an hour in game, marked, with no time.
+test "$(list "EXECUTE time_inactive($later, 60, 0, 1);" | grep '^Bob' | cut -d ' ' -f 1,4,12,13,14)" = "Bob f   "
+test -z "$(list "EXECUTE time_checkin_candidates($later, 60, 0, 0, 1);" | grep Bob || true)"
 q "INSERT INTO user_features (user_id, feature) VALUES ($bob, 2)" > /dev/null
 test "$(state "$bob")" = "-1 -1 -1 -1"
 

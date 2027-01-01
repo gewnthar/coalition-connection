@@ -151,15 +151,17 @@ pub fn seenSql(comptime mode: u8) []const u8 {
         .{ .feature = online.feature_id, .mode = mode },
     );
 }
-/// Who of `seen` is unseen since before `$1 - $2` by what `$mode` counts as seen. With
-/// any login, someone never seen comes first; with an hour or two in game, someone who
-/// doesn't share has no such time and is left out, never inactive for ever.
-pub fn unseenSql(comptime mode: u8) []const u8 {
+/// Who of `seen` is unseen since before `$1 - $2`, or has no time to go by.
+pub const unseen_sql = "WHERE last IS NULL OR last <= to_timestamp($1 - $2)";
+
+/// The list's order, by what `$mode` counts as seen. With any login, someone never seen
+/// comes first. With an hour or two in game, only someone who doesn't share has no time:
+/// they come last, marked, so that not sharing hides nobody, and get no check-in.
+pub fn orderSql(comptime mode: u8) []const u8 {
     comptime assert(mode >= 2);
     comptime assert(mode <= 5);
-    return std.fmt.comptimePrint("WHERE (last IS NULL AND ${d}::int2 = 0) OR last <= to_timestamp($1 - $2)", .{mode});
+    return std.fmt.comptimePrint("ORDER BY (last IS NULL AND ${d}::int2 <> 0), last NULLS FIRST, main COLLATE \"C\", id", .{mode});
 }
-pub const order_sql = "ORDER BY last NULLS FIRST, main COLLATE \"C\", id";
 
 /// One page of the people unseen since before `$1 - $2` (UTC seconds), from row `$3`, by
 /// what `$4` counts as seen: main, corporation, last login, whether they share their time
@@ -173,7 +175,7 @@ pub const ListInactive = query.Statement(std.fmt.comptimePrint(
         "extract(epoch FROM leave_start)::int8, extract(epoch FROM leave_end)::int8, extract(epoch FROM last_checkin_at)::int8, " ++
         "count(*) OVER (), id, emailable, extract(epoch FROM since)::int8, extract(epoch FROM hour)::int8, " ++
         "extract(epoch FROM two)::int8 FROM seen {[unseen]s} {[order]s} LIMIT {[rows]d} OFFSET $3",
-    .{ .seen = seenSql(4), .unseen = unseenSql(4), .order = order_sql, .rows = rows_max },
+    .{ .seen = seenSql(4), .unseen = unseen_sql, .order = orderSql(4), .rows = rows_max },
 ), &.{ .int8, .int8, .int8, .int2 }, &.{ .text, .text, .int8, .bool, .int8, .int8, .int8, .int8, .int8, .int8, .bool, .int8, .int8, .int8 });
 
 pub const Error = users.Error || query.Error || error{
@@ -251,9 +253,10 @@ pub const Row = struct {
 
     /// Whether a check-in can go to them at `now`, as `checkin_admit` judges it (checkin.zig):
     /// they can be emailed, have no leave that hasn't ended, and had no check-in in the
-    /// last `checkin_days` days.
-    pub fn canCheckIn(row: *const Row, now: i64) bool {
+    /// last `checkin_days` days. By time in game, nobody who doesn't share it gets one.
+    pub fn canCheckIn(row: *const Row, now: i64, mode: Seen) bool {
         assert(now > 0);
+        if (mode != .login and !row.shared) return false;
         assert((row.leave_start == null) == (row.leave_end == null));
         if (!row.emailable or row.leave_end != null) return false;
         const last = row.checkin orelse return true;
@@ -430,7 +433,7 @@ const page_start = html.markup(
     \\
 ++ html.layout.admin_nav ++
     \\<h1>Who hasn't been seen</h1>
-    \\<p>With any login, unseen counts from the later of the last login here and the last time in game. With an hour or two in game, it counts from the end of the latest stretch that long, across all of someone's characters, or from when recording began while there is none. People who don't share Last time in game are left out of those two. That is time logged in, read every half hour to every hour, not activity: EVE doesn't tell whether someone is at the keyboard. Times are EVE time (UTC).</p>
+    \\<p>With any login, unseen counts from the later of the last login here and the last time in game. With an hour or two in game, it counts from the end of the latest stretch that long, across all of someone's characters, or from when recording began while there is none. People who don't share Last time in game come last in those two, marked not shared, and get no check-in from them. That is time logged in, read every half hour to every hour, not activity: EVE doesn't tell whether someone is at the keyboard. Times are EVE time (UTC).</p>
     \\<p>Unseen for at least:
 );
 const seen_start = html.markup("<p>Seen means:");
@@ -557,7 +560,7 @@ pub fn render(buffer: []u8, job: *const Job, mail_on: bool) html.render.Error![]
     var can: u32 = 0;
     for (rows) |*row| {
         try renderRow(&writer, row, if (mail_on) job else null);
-        can += @intFromBool(mail_on and row.canCheckIn(job.now));
+        can += @intFromBool(mail_on and row.canCheckIn(job.now, job.view.seen));
     }
     if (rows.len > 0) try writer.raw(table_end);
     if (can > 0) {
@@ -601,7 +604,7 @@ fn renderRow(writer: *html.Writer, row: *const Row, job: ?*const Job) html.rende
     try writer.text(if (row.checkin) |time| leave_list.formatMoment(&text, time) else never_checkin);
     if (job) |listing| {
         try writer.raw(cell_next);
-        if (row.canCheckIn(listing.now)) {
+        if (row.canCheckIn(listing.now, listing.view.seen)) {
             try renderCheckin(writer, listing.view, row.user);
         } else if (!row.emailable) try writer.text(never_email);
     }
@@ -725,8 +728,8 @@ test "inactivity: the query takes a filter of the four choices and a page" {
 test "inactivity: the statement counts from the later time, longest unseen first" {
     const text = ListInactive.text;
     try testing.expect(std.mem.find(u8, text, "ELSE greatest(last_login_at, CASE WHEN shared THEN game END) END AS last") != null);
-    try testing.expect(std.mem.find(u8, text, "WHERE (last IS NULL AND $4::int2 = 0) OR last <= to_timestamp($1 - $2)") != null);
-    try testing.expect(std.mem.endsWith(u8, text, "ORDER BY last NULLS FIRST, main COLLATE \"C\", id LIMIT 100 OFFSET $3"));
+    try testing.expect(std.mem.find(u8, text, "WHERE last IS NULL OR last <= to_timestamp($1 - $2)") != null);
+    try testing.expect(std.mem.endsWith(u8, text, "ORDER BY (last IS NULL AND $4::int2 <> 0), last NULLS FIRST, main COLLATE \"C\", id LIMIT 100 OFFSET $3"));
     try testing.expect(std.mem.find(u8, text, "f.feature = 2) AS shared") != null);
     var job: Job = .init(test_now, .{ .days = 60, .page = 3 });
     var buffer: [4096]u8 = undefined;
@@ -802,6 +805,11 @@ test "inactivity: a check-in button for whoever can get one, and none with email
     try testing.expect(std.mem.find(u8, page, "<td>Wed 2026-12-09 12:00</td><td></td></tr>\n") != null);
     try testing.expect(std.mem.find(u8, page, "name=\"user\" value=\"45\"") != null);
     try testing.expect(std.mem.find(u8, page, "<p> " ++ form_start ++ "<button type=\"submit\">Send a check-in to everyone on this page who can get one</button></form></p>\n") != null);
+    // By an hour in game, someone who doesn't share gets none; one who shares does.
+    job.rows[4].shared = true;
+    try testing.expect(!job.rows[0].canCheckIn(test_now, .hour) and !job.rows[0].canCheckIn(test_now, .two_hours));
+    try testing.expect(job.rows[0].canCheckIn(test_now, .login) and job.rows[4].canCheckIn(test_now, .hour));
+    job.rows[4].shared = false;
     const off = try render(&buffer, &job, false);
     try testing.expect(std.mem.find(u8, off, "checkin") == null and std.mem.find(u8, off, "Check-in<") == null);
     try testing.expect(std.mem.find(u8, off, "emailed") == null);

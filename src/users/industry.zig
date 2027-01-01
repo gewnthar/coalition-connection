@@ -110,7 +110,7 @@ pub const holding = std.fmt.comptimePrint("{d}, {d}, {d}", .{
 });
 /// A job holding its slot is done once ready, or active and past its end at $2: a paused
 /// job's end moves while it waits.
-const done_where = std.fmt.comptimePrint("(j.status = {d} OR (j.status = {d} AND j.ends_at <= to_timestamp($2)))", .{
+pub const done_where = std.fmt.comptimePrint("(j.status = {d} OR (j.status = {d} AND j.ends_at <= to_timestamp($2)))", .{
     @backingInt(industry_jobs.Status.ready), @backingInt(industry_jobs.Status.active),
 });
 
@@ -491,14 +491,14 @@ fn countOf(field: ?[]const u8, max: u64) Error!u64 {
     return @intCast(value);
 }
 
-fn idOf(field: ?[]const u8) Error!u32 {
+pub fn idOf(field: ?[]const u8) Error!u32 {
     const value = try intOf(i64, field);
     if (value < 1 or value > id_max) return error.ValueInvalid;
     assert(field.?.len == 8);
     return @intCast(value);
 }
 
-fn boolOf(field: ?[]const u8) Error!bool {
+pub fn boolOf(field: ?[]const u8) Error!bool {
     const bytes = field orelse return error.ValueInvalid;
     return query.decodeBool(bytes) catch return error.ValueInvalid;
 }

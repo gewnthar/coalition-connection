@@ -128,6 +128,7 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .my_characters => try listMine(self, store, out),
         .inventory_who, .planets_who, .dens_who, .contracts_who, .projects_who => try listInventoryWho(self, store, out, whoFeature(kind)),
         .industry_who => try listIndustryWho(self, store, out),
+        .today_needs => try listToday(self, store, out),
         // Nothing read and no plans: an add or a remove names the person's character.
         .my_detail, .my_plan, .inventory_rows, .inventory_sums, .planets_lines, .dens_lines, .industry_jobs, .contract_rows, .project_rows => null,
         .plan_add, .plan_remove => try nameOwned(self, store, out),
@@ -184,6 +185,7 @@ fn rowDescription(kind: anytype) []const u8 {
         .inventory_sums => comptime describe(inventory_sums_types),
         .planets_lines => comptime describe(planets_line_types),
         .industry_who => comptime describe(industry_who_types),
+        .today_needs => comptime describe(today_types),
         .industry_jobs => comptime describe(industry_job_types),
         .dens_lines => comptime describe(dens_line_types),
         .notes_read => comptime describe(notes_read_types),
@@ -571,6 +573,9 @@ pub const planets_line_types = "2882828888t888888";
 /// whose tests check these against them).
 pub const industry_who_types = "8tt8tbb88b88b2222222888888888";
 pub const industry_job_types = "8228t88";
+/// The column types of the front page's list (src/users/today.zig, whose tests check these
+/// against it).
+pub const today_types = "8t8tttttttttb";
 /// The column types of the setup checklist's read (src/users/setup.zig, whose tests check
 /// these against it).
 pub const setup_types = "tbb8t88";
@@ -660,6 +665,48 @@ pub fn listInventoryWho(self: anytype, store: *Users, out: *Output, feature: u6)
 
 /// The industry overview's characters: person $1's, each with its name, label, token's
 /// scopes and the person's two ticks, and nothing read: no levels and no jobs.
+/// The front page's list: each of the person's characters, in the store's order, with
+/// its token, the person's two ticks, and nothing read: no queue, jobs, plan, contracts,
+/// dens or colonies.
+pub fn listToday(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    assert(today_types.len == 13);
+    if (store.refuse_today) {
+        store.refuse_today = false;
+        return "57014";
+    }
+    const owner_of = try self.boundId(0);
+    const user = store.userRowConst(owner_of) orelse return null;
+    var head: [4]u8 = "0,0,".*;
+    if ((user.features & (@as(i64, 1) << my_feature_id)) != 0) head[0] = '1';
+    if ((user.features & (@as(i64, 1) << industry_feature_id)) != 0) head[2] = '1';
+    const empty = [_][]const u8{ "0,0,0,", ",,,,,,", "0,0,0,0,0,0,0,0,", "0,0", ",0,0", "0,,0,", "0,", "0," };
+    for (&store.characters) |*row| {
+        if (row.id == 0 or row.user != owner_of) continue;
+        try out.begin('D');
+        try out.int(i16, @intCast(today_types.len));
+        try out.int(i32, 8);
+        try out.int(i64, row.id);
+        try out.int(i32, row.name_len);
+        try out.bytes(row.nameSlice());
+        if (store.tokenRowConst(row.id)) |held| {
+            try out.int(i32, 8);
+            try out.int(i64, held.scopes);
+        } else try out.int(i32, -1);
+        // No timezone: the head ends at its second comma.
+        try out.int(i32, head.len);
+        try out.bytes(&head);
+        for (empty) |text| {
+            try out.int(i32, @intCast(text.len));
+            try out.bytes(text);
+        }
+        try out.int(i32, 1);
+        try out.bytes(&.{0});
+        out.finish();
+    }
+    return null;
+}
+
 pub fn listIndustryWho(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
     assert(self.state == .ready);
     assert(industry_who_types.len == 29);

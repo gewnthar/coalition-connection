@@ -10,8 +10,11 @@
 // a run on the runner replaces it.
 // The blueprints row copies the inventory search's: it reads the same three statements, and
 // ran faster than the search in the sandbox, until a run on the runner replaces it.
+// The home row is from a sandbox run once the signed-in front page read its list of what
+// needs the pilot (the sandbox ran the old home page at 2,009 a second, near the runner's
+// 1,833), until a run on the runner replaces it.
 .{ .pages = .{
-    .{ .name = "home", .requests_per_second = 1833, .p50_us = 3967, .p99_us = 5631 },
+    .{ .name = "home", .requests_per_second = 250, .p50_us = 12799, .p99_us = 19455 },
     .{ .name = "account", .requests_per_second = 1698, .p50_us = 5631, .p99_us = 6911 },
     .{ .name = "my-characters", .requests_per_second = 330, .p50_us = 4607, .p99_us = 6911 },
     .{ .name = "people", .requests_per_second = 585, .p50_us = 5887, .p99_us = 7679 },

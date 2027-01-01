@@ -64,6 +64,8 @@ pub const build_who_page = @import("build_who_page.zig");
 pub const training_page = @import("training_page.zig");
 pub const planets_address = @import("planets_address.zig");
 pub const planets_page = @import("planets_page.zig");
+/// What needs the pilot now: the front page's list.
+pub const today_list = @import("today_list.zig");
 /// The notifications page: its words and forms.
 pub const notifications_page = @import("notifications_page.zig");
 /// The scripted Valkey and SSO the login's tests and simulation run against.
@@ -106,6 +108,7 @@ test {
     _ = build_who_page;
     _ = planets_address;
     _ = planets_page;
+    _ = today_list;
     _ = outgoing;
     _ = router;
     _ = server;

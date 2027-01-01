@@ -168,12 +168,13 @@ pub const Candidates = query.Statement(std.fmt.comptimePrint(
         "JOIN contact_addresses c ON c.user_id = l.id, asked " ++
         "WHERE c.leadership AND c.confirmed_version IS NOT NULL AND l.leave_end IS NULL " ++
         "AND (l.last_checkin_at IS NULL OR l.last_checkin_at <= to_timestamp($1) - interval '{[days]d} days') " ++
-        "AND (asked.who = 0 OR l.id = asked.who) " ++
+        // By time in game, someone who doesn't share it has no time to be written to about.
+        "AND (l.last IS NOT NULL OR $5::int2 = 0) AND (asked.who = 0 OR l.id = asked.who) " ++
         "ORDER BY l.last NULLS FIRST, l.main COLLATE \"C\", l.id",
     .{
         .seen = inactivity.seenSql(5),
-        .unseen = inactivity.unseenSql(5),
-        .order = inactivity.order_sql,
+        .unseen = inactivity.unseen_sql,
+        .order = inactivity.orderSql(5),
         .rows = rows_max,
         .sealed = confirmed_fields,
         .days = checkin_days,
@@ -713,7 +714,7 @@ test "checkin: the statements check the rules, and queue with the leadership top
     const read = Candidates.text;
     try testing.expect(std.mem.find(u8, read, "c.leadership AND c.confirmed_version IS NOT NULL AND l.leave_end IS NULL") != null);
     try testing.expect(std.mem.find(u8, read, "l.last_checkin_at <= to_timestamp($1) - interval '14 days'") != null);
-    try testing.expect(std.mem.find(u8, read, comptime inactivity.unseenSql(5) ++ " " ++ inactivity.order_sql ++ " LIMIT 100 OFFSET $3") != null);
+    try testing.expect(std.mem.find(u8, read, comptime inactivity.unseen_sql ++ " " ++ inactivity.orderSql(5) ++ " LIMIT 100 OFFSET $3") != null);
     try testing.expect(std.mem.find(u8, Queue.text, "mail_admit(a.who, $2)") != null);
     try testing.expect(std.mem.find(u8, Queue.text, "$8, 1 FROM admitted") != null);
     try testing.expect(std.mem.find(u8, Queue.text, "SELECT $9, 'admin.inactive.checkin', user_id, '' FROM mail_queued") != null);
