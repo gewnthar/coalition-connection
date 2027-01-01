@@ -71,6 +71,7 @@ const steps = [_]Step{
     .{ .name = "eight: a character leaves its corporation", .run = stepLeaves },
     .{ .name = "nine: an hour in game, on the account page", .run = stepTimeInGame },
     .{ .name = "nine b: a commander records a fleet", .run = stepFleet },
+    .{ .name = "nine c: a pasted shopping list, held counted, private", .run = stepShopping },
     .{ .name = "ten: the ticks go one by one", .run = stepUnticks },
 };
 
@@ -321,7 +322,7 @@ const Check = struct {
 
     fn runAll(check: *Check) u8 {
         assert(check.started > 0);
-        assert(steps.len == 13);
+        assert(steps.len == 14);
         check.waitReady() catch |err| {
             std.debug.print("live-check: the server never served: {t}\n", .{err});
             return 1;
@@ -1199,6 +1200,45 @@ fn stepFleet(check: *Check) !void {
     }
     const page = (try check.page(&check.one, "GET", "/fleets", "")).body;
     if (std.mem.find(u8, page, "Live fleet") == null) return error.FleetMissing;
+}
+
+/// Pilot one pastes a list: the known line is added, the unknown one shown back, the held
+/// Tritanium counted from the inventory step one read, and pilot two can't open the list.
+/// The static data is down in this check, so the two types it names are put in first.
+fn stepShopping(check: *Check) !void {
+    assert(check.one.session_len > 0 and check.two.session_len > 0);
+    _ = try check.sql("INSERT INTO sde_types (id, group_id, name, published, volume, capacity, release) VALUES " ++
+        "(34, 18, 'Tritanium', true, 0.01, 0, 'live'), (587, 25, 'Rifter', true, 27289, 140, 'live') ON CONFLICT (id) DO NOTHING");
+    const made = try check.page(&check.one, "POST", "/lists/do", "do=make&name=Live+list");
+    if (made.status != 200 and made.status != 303) return error.ListRefused;
+    var text: [256]u8 = undefined;
+    const id = try check.sql(try std.fmt.bufPrint(&text, "SELECT coalesce(max(l.id), 0) FROM shopping_lists l JOIN characters c " ++
+        "ON c.user_id = l.user_id WHERE c.character_id = {d} AND l.name = 'Live list'", .{live.pilot_one}));
+    const list = std.fmt.parseInt(u64, id, 10) catch return error.ListMissing;
+    if (list == 0) return error.ListMissing;
+    var body: [128]u8 = undefined;
+    const pasted = try check.page(&check.one, "POST", "/lists/do", try std.fmt.bufPrint(&body, "do=paste&list={d}&paste=Tritanium%09100%0ANo+such+thing%093", .{list}));
+    if (std.mem.find(u8, pasted.body, "<li>Line 2: No such thing</li>") == null) {
+        std.debug.print("live-check: the paste answered: {s}\n", .{pasted.body[0..@min(pasted.body.len, 600)]});
+        return error.PasteUnshown;
+    }
+    var target: [64]u8 = undefined;
+    const path = try std.fmt.bufPrint(&target, "/lists/{d}", .{list});
+    const shown = try check.page(&check.one, "GET", path, "");
+    // Each of the person's characters holds 5,000 Tritanium, so nothing is missing; how many
+    // characters the person has by now is step three's business.
+    const row = "<td>Tritanium</td><td>100</td><td>";
+    const at = std.mem.find(u8, shown.body, row);
+    const held = if (at) |start| shown.body[start + row.len ..] else "";
+    const none_missing = std.mem.startsWith(u8, held, "5,000</td><td>0</td>") or std.mem.startsWith(u8, held, "10,000</td><td>0</td>");
+    if (at == null or !none_missing or
+        std.mem.find(u8, shown.body, "https://red-frog.org") == null)
+    {
+        std.debug.print("live-check: the list reads: {s}\n", .{shown.body[0..@min(shown.body.len, 1200)]});
+        return error.ListMisread;
+    }
+    const other = try check.page(&check.two, "GET", path, "");
+    if (other.status != 404 or std.mem.find(u8, other.body, "Tritanium") != null) return error.ListNotPrivate;
 }
 
 /// One record of the fleet: two people, each once, and the stranger counted, not kept.
