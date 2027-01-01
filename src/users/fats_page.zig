@@ -31,6 +31,7 @@ const wire = @import("../pg/wire.zig");
 const query = @import("../pg/query.zig");
 const driver = @import("../pg/driver.zig");
 const route = @import("../esi/route.zig");
+const scopes = @import("../sso/scopes.zig");
 
 pub const characters_max = users.characters_per_user_max;
 pub const records_max = constants.fleet_records_shown_max;
@@ -55,15 +56,15 @@ pub const Error = users.Error || query.Error || error{
 const Kind = enum(u8) { me = 0, character = 1, record = 2 };
 
 /// The page's read: person $1 (first admins $2) at Unix second $3. Rows of kind, four
-/// numbers and a text: the permission (commander, admin); each character (ID, fleet scope
-/// held, its last ask's outcome or -1 while it waits or 0 for none, the ask's time) by
+/// numbers and a text: the permission (commander, admin); each character (ID, its token's
+/// scopes or -1 for none, its last ask's outcome or -1 while it waits or 0 for none, the ask's time) by
 /// name; the newest records made within `fats.kept_months` the person may change (ID,
 /// time, people, unknown characters), all of them for an admin.
 pub const Page = query.Statement(std.fmt.comptimePrint(
     "WITH me AS (SELECT EXISTS (SELECT 1 FROM fleet_commanders fc WHERE fc.user_id = $1) AS row_given, " ++
         "EXISTS (SELECT 1 FROM characters ac WHERE ac.user_id = $1 AND ac.character_id = ANY (string_to_array($2, ',')::int8[])) AS admin) " ++
         "SELECT 0::int8, (me.row_given OR me.admin)::int4::int8, me.admin::int4::int8, 0::int8, 0::int8, ''::text FROM me " ++
-        "UNION ALL (SELECT 1::int8, c.character_id, (coalesce(t.scopes, 0) & {[bit]d} = {[bit]d})::int4::int8, " ++
+        "UNION ALL (SELECT 1::int8, c.character_id, coalesce(t.scopes, -1), " ++
         "CASE WHEN a.character_id IS NULL THEN 0 WHEN a.outcome IS NULL THEN -1 ELSE a.outcome END::int8, " ++
         "coalesce(extract(epoch FROM a.asked_at)::int8, 0), c.name FROM characters c " ++
         "LEFT JOIN esi_tokens t ON t.character_id = c.character_id LEFT JOIN fleet_asks a ON a.character_id = c.character_id " ++
@@ -72,11 +73,14 @@ pub const Page = query.Statement(std.fmt.comptimePrint(
         "(SELECT count(*) FROM fleet_members m WHERE m.record_id = r.id), r.unknown::int8, r.name FROM fleet_records r, me " ++
         "WHERE (r.recorded_by = $1 OR me.admin) AND r.recorded_at > to_timestamp($3) - interval '{[months]d} months' " ++
         "ORDER BY r.recorded_at DESC LIMIT {[records]d})",
-    .{ .bit = fats.scope_bit, .characters = characters_max, .months = fats.kept_months, .records = records_max },
+    .{ .characters = characters_max, .months = fats.kept_months, .records = records_max },
 ), &.{ .int8, .text, .int8 }, &.{ .int8, .int8, .int8, .int8, .int8, .text });
 
 pub const Character = struct {
     id: u32,
+    /// The known scopes its token holds; null for no token.
+    scopes: ?u64,
+    /// Its token holds the fleet scope.
     granted: bool,
     /// The last ask's outcome; null for none.
     outcome: ?Outcome,
@@ -268,16 +272,18 @@ pub const Job = struct {
         }
     }
 
-    fn takeCharacter(job: *Job, id: i64, granted: i64, outcome: i64, asked_at: i64, text: ?[]const u8) Error!void {
+    fn takeCharacter(job: *Job, id: i64, held: i64, outcome: i64, asked_at: i64, text: ?[]const u8) Error!void {
         assert(job.characters_count <= characters_max);
         if (job.rows == 0 or job.records_count > 0) return error.ValueInvalid;
         if (job.characters_count == characters_max) return error.RowsTooMany;
         if (id < 1 or id > route.id_max) return error.ValueInvalid;
         const name = try users.decodeName(text);
         const character = &job.characters[job.characters_count];
+        const known: ?u64 = if (held == -1) null else @as(u64, @intCast(held)) & scopes.known;
         character.* = .{
             .id = @intCast(id),
-            .granted = try flagOf(granted),
+            .scopes = known,
+            .granted = if (known) |mask| mask & fats.scope_bit != 0 else false,
             .outcome = if (outcome <= 0) null else std.enums.fromInt(Outcome, outcome) orelse return error.ValueInvalid,
             .waiting = outcome == -1,
             .asked_at = asked_at,
@@ -427,9 +433,9 @@ test "fats page: the read's rows land in order, and each bad one is refused by n
     var job: Job = undefined;
     job.init(5, "91000002", 1_800_000_000, .page);
     try pageRow(&job, 0, 1, 0, 0, 0, "");
-    try pageRow(&job, 1, 91000001, 1, -1, 1_799_999_990, "Lead One");
-    try pageRow(&job, 1, 91000003, 0, 3, 1_799_000_000, "Lead Three");
-    try pageRow(&job, 1, 91000004, 1, 0, 0, "Lead Four");
+    try pageRow(&job, 1, 91000001, 65536 | 1, -1, 1_799_999_990, "Lead One");
+    try pageRow(&job, 1, 91000003, 1, 3, 1_799_000_000, "Lead Three");
+    try pageRow(&job, 1, 91000004, -1, 0, 0, "Lead Four");
     try pageRow(&job, 2, 17, 1_799_999_000, 240, 12, "Sunday defense");
     try testing.expect(job.commander and !job.admin);
     const characters = job.charactersSlice();
@@ -437,6 +443,9 @@ test "fats page: the read's rows land in order, and each bad one is refused by n
     try testing.expect(characters[0].waiting and characters[0].outcome == null and characters[0].granted);
     try testing.expectEqual(Outcome.not_in_fleet, characters[1].outcome.?);
     try testing.expect(!characters[2].waiting and characters[2].outcome == null);
+    try testing.expectEqual(@as(?u64, 65537), characters[0].scopes);
+    try testing.expect(!characters[1].granted and characters[1].scopes.? == 1);
+    try testing.expect(!characters[2].granted and characters[2].scopes == null);
     try testing.expectEqualStrings("Sunday defense", job.recordsSlice()[0].nameSlice());
     try testing.expectEqual(@as(u32, 240), job.recordsSlice()[0].people);
     // A character after a record, a second permission row, an outcome past the last, a
@@ -447,7 +456,7 @@ test "fats page: the read's rows land in order, and each bad one is refused by n
     other.init(5, "", 1_800_000_000, .page);
     try pageRow(&other, 0, 0, 0, 0, 0, "");
     try testing.expectError(error.ValueInvalid, pageRow(&other, 1, 91000001, 1, 6, 0, "Lead One"));
-    try testing.expectError(error.ValueInvalid, pageRow(&other, 1, 91000001, 2, 0, 0, "Lead One"));
+    try testing.expectError(error.ValueInvalid, pageRow(&other, 1, 91000001, -2, 0, 0, "Lead One"));
     try testing.expectError(error.ValueInvalid, pageRow(&other, 2, 1, 5, 1, 0, "bad\x07"));
     try testing.expectError(error.ValueInvalid, pageRow(&other, 3, 1, 5, 1, 0, "x"));
 }

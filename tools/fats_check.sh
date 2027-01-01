@@ -187,15 +187,16 @@ test "$(q 'SELECT count(*) FROM fleet_asks') $(q 'SELECT count(*) FROM fleet_cla
 # an admin sees everyone's.
 run fat_page "1, $admins, $t" > "$work/page.out"
 test "$(head -n 1 "$work/page.out")" = "0 1 0 0 0 "
-grep -q '^1 91000001 1 ' "$work/page.out"
+grep -q '^1 91000001 65536 ' "$work/page.out"
 test "$(grep -c '^2 ' "$work/page.out")" -le 20
 test "$(run fat_page "3, $admins, $t" | head -n 1)" = "0 0 0 0 0 "
 test "$(run fat_page "3, $admins, $t" | grep -c '^2 ')" -eq 0
 test "$(run fat_page "2, $admins, $t" | head -n 1)" = "0 1 1 0 0 "
 test "$(run fat_page "2, $admins, $t" | grep -c '^2 ')" -eq 20
 
-# A read job's plan (src/esi/character_store.zig) keeps fleet participation's tick, bit 9,
-# only while an ask of the character waits: none, a waiting one, an ended one, a stale one.
+# A read job's plan (src/esi/character_store.zig) sets fleet participation's bit, 9, only
+# while an ask of the character waits, whatever the person ticked: none, a waiting one, an
+# ended one, a stale one.
 q "INSERT INTO user_features (user_id, feature) VALUES (1, 1), (1, 9)" > /dev/null
 ticked() { run character_plan "91000001, 1" | cut -d ' ' -f 8; }
 test "$(ticked)" -eq 2
@@ -205,8 +206,8 @@ q "UPDATE fleet_asks SET outcome = 3 WHERE character_id = 91000001" > /dev/null
 test "$(ticked)" -eq 2
 q "UPDATE fleet_asks SET outcome = NULL, asked_at = now() - interval '121 seconds' WHERE character_id = 91000001" > /dev/null
 test "$(ticked)" -eq 2
-# Without the person's own tick, a waiting ask reads nothing either.
+# Without the person's own tick, a waiting ask still reads the fleet: the ask is the tick.
 q "UPDATE fleet_asks SET asked_at = now(); DELETE FROM user_features WHERE user_id = 1 AND feature = 9" > /dev/null
-test "$(ticked)" -eq 2
+test "$(ticked)" -eq 514
 q "DELETE FROM fleet_asks; DELETE FROM user_features WHERE user_id = 1" > /dev/null
 echo "fleet participation: every check passed"

@@ -161,12 +161,13 @@ fn partJoin(comptime part: Part) []const u8 {
     });
 }
 
-/// Every feature's bit, but fleet participation's only while an ask of the character
-/// waits: no outcome yet, and asked within `fats.ask_wait_s`, through the asks' key.
-const fleet_mask = std.fmt.comptimePrint("CASE WHEN EXISTS (SELECT 1 FROM fleet_asks fa WHERE fa.character_id = c.character_id " ++
-    "AND fa.outcome IS NULL AND fa.asked_at > now() - interval '{d} seconds') THEN -1::int8 ELSE ~(1::int8 << {d}) END", .{
-    fats.ask_wait_s,
-    @as(u8, Part.fleet.feature()),
+/// Fleet participation's bit is the ask's, not the person's tick: set only while an ask of
+/// the character waits (no outcome yet, asked within `fats.ask_wait_s`), through the asks'
+/// key. The ask itself needed the commander's permission and the scope.
+const fleet_mask = std.fmt.comptimePrint("~(1::int8 << {[bit]d}) | CASE WHEN EXISTS (SELECT 1 FROM fleet_asks fa WHERE fa.character_id = c.character_id " ++
+    "AND fa.outcome IS NULL AND fa.asked_at > now() - interval '{[wait]d} seconds') THEN 1::int8 << {[bit]d} ELSE 0 END)", .{
+    .wait = fats.ask_wait_s,
+    .bit = @as(u8, Part.fleet.feature()),
 });
 
 /// Columns of `Plan`'s row before the parts', and per part.
@@ -176,12 +177,12 @@ const plan_part_columns: u16 = 4;
 /// A read job's plan: the token of character $1 when it belongs to person $2, its scopes,
 /// the features the person ticked (bit `n` for feature `n`), and each part's esi_reads row (read time and
 /// Expires in Unix seconds, refused, ETag). No row when the character isn't the person's
-/// or has no token. Fleet participation's bit stays only while a commander's ask of this
+/// or has no token. Fleet participation's bit is set only while a commander's ask of this
 /// character waits (src/users/fats.zig), so the fleet is read on a Record and never else.
 pub const Plan = query.Statement(
     blk: {
         var columns: []const u8 = "SELECT t.version, t.key_id, t.nonce, t.tag, t.ciphertext, " ++
-            "(extract(epoch FROM t.stored_at) * 1000000)::int8, t.scopes, (SELECT coalesce(bit_or(1::int8 << f.feature), 0) " ++
+            "(extract(epoch FROM t.stored_at) * 1000000)::int8, t.scopes, ((SELECT coalesce(bit_or(1::int8 << f.feature), 0) " ++
             "FROM user_features f WHERE f.user_id = c.user_id) & " ++ fleet_mask;
         var joins: []const u8 = " FROM characters c JOIN esi_tokens t ON t.character_id = c.character_id";
         for (parts.all) |part| {
@@ -623,12 +624,12 @@ test "character store: each store locks its guard and vouches in the same statem
     try testing.expect(contains(StoreSkills.text, "skill_id <> ALL (string_to_array($6, ',')::int8[])"));
     try testing.expect(contains(StoreQueue.text, "position <> ALL (string_to_array($4, ',')::int2[])"));
     try testing.expect(contains(Plan.text, "LEFT JOIN esi_reads r4 ON r4.route = 5 AND r4.subject = c.character_id"));
-    try testing.expect(contains(Plan.text, "coalesce(bit_or(1::int8 << f.feature), 0) FROM user_features f WHERE f.user_id = c.user_id)"));
+    try testing.expect(contains(Plan.text, "t.scopes, ((SELECT coalesce(bit_or(1::int8 << f.feature), 0) FROM user_features f WHERE f.user_id = c.user_id)"));
     try testing.expect(contains(Plan.text, "LEFT JOIN esi_reads r5 ON r5.route = 26 AND r5.subject = c.character_id"));
     try testing.expect(contains(Plan.text, "LEFT JOIN esi_reads r7 ON r7.route = 8 AND r7.subject = c.character_id"));
     // The fleet's bit stays only while an ask of the character waits, within its wait.
-    try testing.expect(contains(Plan.text, "c.user_id) & CASE WHEN EXISTS (SELECT 1 FROM fleet_asks fa WHERE fa.character_id = c.character_id " ++
-        "AND fa.outcome IS NULL AND fa.asked_at > now() - interval '120 seconds') THEN -1::int8 ELSE ~(1::int8 << 9) END"));
+    try testing.expect(contains(Plan.text, "c.user_id) & ~(1::int8 << 9) | CASE WHEN EXISTS (SELECT 1 FROM fleet_asks fa WHERE fa.character_id = c.character_id " ++
+        "AND fa.outcome IS NULL AND fa.asked_at > now() - interval '120 seconds') THEN 1::int8 << 9 ELSE 0 END)"));
     try testing.expect(contains(Unchanged.text, "refused_at IS NULL"));
 }
 
