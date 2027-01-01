@@ -611,7 +611,7 @@ test "today: values the tables can't hold are refused by name" {
         .{ .at = 2, .text = "6,,,,,," }, // A level past 5.
         .{ .at = 3, .text = "1,0,0,0,2,0,0,0,1" }, // More done than held.
         .{ .at = 3, .text = "0,0,0,0,0,0,0,0,1" }, // A first done with none done.
-        .{ .at = 3, .text = "65,0,0,0,0,0,0,0," }, // More jobs than one read keeps.
+        .{ .at = 3, .text = "30,30,5,0,0,0,0,0," }, // More jobs than one read keeps, each class within it.
         .{ .at = 4, .text = "1,2" }, // More queued than left.
         .{ .at = 5, .text = "1800000000,0,0" }, // An end with nothing in the queue.
         .{ .at = 5, .text = ",1,x" }, // Not a number.
@@ -649,4 +649,28 @@ test "today: values the tables can't hold are refused by name" {
     testRow(&row, &columns, false);
     fields = row.row();
     try testing.expectError(error.ValueInvalid, job.take(&fields));
+}
+
+test "today: rows of random bytes are decoded or refused by name, never trusted" {
+    var prng = std.Random.DefaultPrng.init(0x70da7);
+    const random = prng.random();
+    var job: Job = undefined;
+    var refused: u32 = 0;
+    var round: u32 = 0;
+    while (round < 2_000) : (round += 1) {
+        var columns = good;
+        var bytes: [24]u8 = undefined;
+        const at = random.uintLessThan(usize, columns.len);
+        const len = random.uintAtMost(usize, bytes.len);
+        for (bytes[0..len]) |*byte| byte.* = "0123456789,-x"[random.uintLessThan(usize, 13)];
+        columns[at] = bytes[0..len];
+        job.init(7, 1_800_000_000);
+        var row: TestRow = .{};
+        testRow(&row, &columns, random.boolean());
+        var fields = row.row();
+        if (job.take(&fields)) |_| {
+            try testing.expectEqual(@as(u32, 1), job.count);
+        } else |_| refused += 1;
+    }
+    try testing.expect(refused > 0 and refused < round);
 }
