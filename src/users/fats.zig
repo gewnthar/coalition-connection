@@ -183,6 +183,50 @@ pub const Store = query.Statement(std.fmt.comptimePrint(
     },
 ), &.{ .int8, .int8, .int2, .text, .int8 }, &.{.int8});
 
+/// Bytes of `Store`'s members' text at most: each ID's ten digits and a comma.
+pub const members_text_size_max: u32 = members_max * 11;
+
+pub const StoreError = error{
+    /// A member's ID of 0, which no character has.
+    MemberInvalid,
+};
+
+/// `Store`'s parameters: character `character_id`'s ask ends at Unix second `wall` with
+/// `outcome`, a read of fleet `fleet_id` (0 for none) whose members are `members`, joined
+/// by commas into `text`. Only a recorded outcome keeps members.
+pub fn storeParameters(
+    character_id: u32,
+    fleet_id: u64,
+    outcome: Outcome,
+    members: []const u32,
+    wall: i64,
+    text: *[members_text_size_max]u8,
+) StoreError![Store.parameter_types.len]?query.Value {
+    assert(character_id >= 1 and wall >= 0);
+    assert(members.len <= members_max and fleet_id <= std.math.maxInt(i64));
+    assert(outcome == .recorded or members.len == 0);
+    var len: u32 = 0;
+    for (members, 0..) |member, index| {
+        if (member == 0) return error.MemberInvalid;
+        if (index > 0) {
+            text[len] = ',';
+            len += 1;
+        }
+        // Each ID with its comma fits its share of the buffer.
+        comptime assert(members_max * (std.fmt.count("{d}", .{std.math.maxInt(u32)}) + 1) <= members_text_size_max);
+        const printed = std.fmt.bufPrint(text[len..], "{d}", .{member}) catch unreachable;
+        len += @intCast(printed.len);
+    }
+    assert(len <= members_text_size_max);
+    return .{
+        .{ .int8 = character_id },
+        .{ .int8 = @intCast(fleet_id) },
+        .{ .int2 = @backingInt(outcome) },
+        .{ .text = text[0..len] },
+        .{ .int8 = wall },
+    };
+}
+
 /// The record $3 as person $1 (first admins $2) may change it: theirs, or any for an admin.
 const allowed_sql = "allowed AS (SELECT r.id, r.name FROM fleet_records r WHERE r.id = $3 AND (r.recorded_by = $1 OR " ++ admin_sql ++ "))";
 
@@ -294,6 +338,23 @@ test "fats: every statement that needs the permission checks it in SQL, with the
         try testing.expect(std.mem.find(u8, text, "fleet_commanders") == null);
     }
     try testing.expect(std.mem.find(u8, SetCommander.text, "'fleet_commander.given'") != null);
+}
+
+test "fats: the members go as one text of IDs, and a member of 0 is refused by name" {
+    var text: [members_text_size_max]u8 = undefined;
+    const got = try storeParameters(7, 1234567890123, .recorded, &.{ 90000001, 4294967295, 3 }, 1_767_225_600, &text);
+    try testing.expectEqualStrings("90000001,4294967295,3", got[3].?.text);
+    try testing.expectEqual(@as(i64, 1234567890123), got[1].?.int8);
+    try testing.expectEqual(@as(i16, 1), got[2].?.int2);
+    try testing.expectEqual(@as(i64, 1_767_225_600), got[4].?.int8);
+    const none = try storeParameters(7, 0, .not_in_fleet, &.{}, 5, &text);
+    try testing.expectEqualStrings("", none[3].?.text);
+    try testing.expectEqual(@as(i16, 3), none[2].?.int2);
+    try testing.expectError(error.MemberInvalid, storeParameters(7, 9, .recorded, &.{ 5, 0 }, 5, &text));
+    // The longest text fits: every member at the largest ID.
+    const most: [members_max]u32 = @splat(std.math.maxInt(u32));
+    const full = try storeParameters(7, 9, .recorded, &most, 5, &text);
+    try testing.expectEqual(@as(usize, members_text_size_max - 1), full[3].?.text.len);
 }
 
 test "fats: a record keeps no unknown character's ID, and a repeat takes turns on the claim" {

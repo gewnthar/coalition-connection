@@ -42,6 +42,9 @@ pub const Job = struct {
     fleet_id: u64,
     outcome: Outcome,
     members: []const u32,
+    /// Unix seconds of the store, set by the read job as it submits it: the walk keeps
+    /// no clock.
+    wall: i64 = 0,
 };
 
 pub const Ask = struct {

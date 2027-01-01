@@ -61,6 +61,7 @@ const colonies_mod = @import("planets_walk.zig");
 const contracts_mod = @import("contracts_walk.zig");
 const projects_mod = @import("projects_walk.zig");
 const dens_mod = @import("dens_walk.zig");
+const fleet_mod = @import("fleet_walk.zig");
 const industry_jobs = @import("industry_jobs.zig");
 const time_in_game = @import("time_in_game.zig");
 
@@ -95,6 +96,8 @@ comptime {
     assert(@backingInt(parts.Part.corp_projects) + 1 == @backingInt(parts.Part.dens));
     // An ended dens read goes on to the planets, the part after it.
     assert(@backingInt(parts.Part.dens) + 1 == @backingInt(parts.Part.planets));
+    // An ended fleet read goes on to the part after it.
+    assert(@backingInt(parts.Part.fleet) + 1 < parts.all.len);
 }
 
 pub fn esiTag(slot: u8) u64 {
@@ -252,6 +255,8 @@ pub const Job = union(enum) {
     projects: projects_mod.Job,
     /// A step of a mercenary dens read (src/esi/dens_walk.zig).
     dens: dens_mod.Job,
+    /// How a commander's fleet read ended (src/esi/fleet_walk.zig).
+    fleet: fleet_mod.Job,
 };
 
 pub const StoreError = error{StoreFailed};
@@ -298,7 +303,7 @@ pub const Counts = struct {
 
 pub const Requested = enum(u8) { queued, already };
 
-const Phase = enum(u8) { free, plan, refresh, save_token, forget, ask, store_part, inventory, planets, contracts, projects, dens };
+const Phase = enum(u8) { free, plan, refresh, save_token, forget, ask, store_part, inventory, planets, contracts, projects, dens, fleet };
 
 const Data = union {
     skills: [parts.skills_max]parts.Skill,
@@ -350,6 +355,10 @@ const Slot = struct {
     den_walk: dens_mod.Walk = .{},
     /// The dens walk's action that couldn't go yet: sent again on the next tick.
     den_action: dens_mod.Action = undefined,
+    /// A commander's fleet read, while the part asked for is the fleet.
+    fleet_walk: fleet_mod.Walk = .{},
+    /// The fleet walk's action that couldn't go yet: sent again on the next tick.
+    fleet_action: fleet_mod.Action = undefined,
 };
 
 const Waiting = struct { character_id: u32, user_id: u64 };
@@ -599,6 +608,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 .contracts => self.contractsStep(index, now, wall),
                 .projects => self.projectsStep(index, now, wall),
                 .dens => self.densStep(index, now, wall),
+                .fleet => self.fleetStep(index, now, wall),
             }
         }
 
@@ -650,6 +660,10 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 slot.den_walk.onStored(result catch null);
                 return self.densStep(index, now, wall);
             }
+            if (slot.phase == .fleet) {
+                slot.fleet_walk.onStored(result catch null);
+                return self.fleetStep(index, now, wall);
+            }
             const rows = result catch {
                 switch (slot.phase) {
                     .store_part => {
@@ -674,7 +688,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                     self.countStored(slot);
                     self.nextPart(index, now, wall);
                 },
-                .free, .refresh, .ask, .inventory, .planets, .contracts, .projects, .dens => unreachable,
+                .free, .refresh, .ask, .inventory, .planets, .contracts, .projects, .dens, .fleet => unreachable,
             }
         }
 
@@ -762,6 +776,12 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                     slot.contract_walk.start(slot.character_id, slot.user_id, part == .corp_contracts, if (slot.sweep) .background else .live);
                     return self.contractsStep(index, now, wall);
                 }
+                if (part == .fleet) {
+                    // A commander waits on the page: always the live lane.
+                    slot.phase = .fleet;
+                    slot.fleet_walk.start(slot.character_id, .live);
+                    return self.fleetStep(index, now, wall);
+                }
                 if (part == .dens) {
                     slot.phase = .dens;
                     slot.den_walk.start(slot.character_id, slot.user_id, if (slot.sweep) .background else .live);
@@ -814,7 +834,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             assert(answer.tag >= esi_tag_base and answer.tag < esi_tag_base + running_max);
             const index: u8 = @intCast(answer.tag - esi_tag_base);
             const slot = &self.slots[index];
-            assert((slot.phase == .ask or slot.phase == .inventory or slot.phase == .planets or slot.phase == .contracts or slot.phase == .projects or slot.phase == .dens) and slot.submitted);
+            assert((slot.phase == .ask or slot.phase == .inventory or slot.phase == .planets or slot.phase == .contracts or slot.phase == .projects or slot.phase == .dens or slot.phase == .fleet) and slot.submitted);
             assert(std.meta.eql(slot.ticket, answer.ticket));
             slot.submitted = false;
             if (slot.phase == .inventory) {
@@ -848,6 +868,14 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                     self.esi.release(answer.ticket);
                 } else |err| slot.den_walk.onAnswer(err, wall);
                 return self.densStep(index, now, wall);
+            }
+            if (slot.phase == .fleet) {
+                if (answer.result) |*response| {
+                    // The walk parses the body into the slot: the queue's buffer can go.
+                    slot.fleet_walk.onAnswer(response);
+                    self.esi.release(answer.ticket);
+                } else |err| slot.fleet_walk.onAnswer(err);
+                return self.fleetStep(index, now, wall);
             }
             if (slot.phase == .planets) {
                 if (answer.result) |*response| {
@@ -928,7 +956,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                     return .{ .jobs = .{ .meta = meta, .list = slot.data.jobs[0..count] } };
                 },
                 // Read by their walks, never as one answer.
-                .inventory, .planets, .contracts, .corp_contracts, .corp_projects, .dens => unreachable,
+                .inventory, .planets, .contracts, .corp_contracts, .corp_projects, .dens, .fleet => unreachable,
             }
         }
 
@@ -1189,6 +1217,59 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 .gone => return self.end(index, .gone),
             }
             // The dens are never the last part: planets and inventory come after.
+            slot.phase = .ask;
+            slot.part = @fromBackingInt(at + 1);
+        }
+
+        /// Sends the fleet walk's next action; one that can't go now stays for the next
+        /// tick. An ask the queue refuses for good ends the read as EVE not answering.
+        fn fleetStep(self: *Self, index: u8, now: u64, wall: i64) void {
+            const slot = &self.slots[index];
+            assert(slot.phase == .fleet and !slot.submitted);
+            assert(slot.access_len > 0);
+            // Two asks and one store, each refused at most once.
+            var passes: u32 = 0;
+            while (passes < 4) : (passes += 1) {
+                if (!slot.fleet_walk.running()) return self.fleetEnded(index);
+                if (!slot.fleet_walk.out) slot.fleet_action = slot.fleet_walk.next();
+                switch (slot.fleet_action) {
+                    .store => |job| {
+                        var stamped = job;
+                        stamped.wall = wall;
+                        return self.submit(index, .{ .fleet = stamped }, now);
+                    },
+                    .ask => |a| {
+                        slot.ticket = self.esi.enqueue(.{
+                            .tag = esiTag(index),
+                            .lane = a.lane,
+                            .params = .{ .route = a.route, .subject = slot.character_id, .structure = a.fleet_id, .token = slot.access[0..slot.access_len] },
+                            .stored = .{ .expires = 0, .wall = wall },
+                        }, now) catch |err| switch (err) {
+                            error.QueueFull => return,
+                            else => {
+                                slot.fleet_walk.onRefusedAsk();
+                                continue;
+                            },
+                        };
+                        slot.submitted = true;
+                        self.counts.asked[@backingInt(slot.part)] += 1;
+                        return;
+                    },
+                }
+            } else unreachable;
+        }
+
+        /// The fleet read ended: count it, then on to the next due part at the next tick.
+        fn fleetEnded(self: *Self, index: u8) void {
+            const slot = &self.slots[index];
+            assert(slot.phase == .fleet and !slot.fleet_walk.running());
+            assert(slot.part == .fleet and !slot.submitted);
+            const at = @backingInt(slot.part);
+            switch (slot.fleet_walk.result) {
+                .stored => self.counts.stored[at] += 1,
+                .store_failed => self.counts.failed[at] += 1,
+            }
+            // The fleet is never the last part: the sweeps' and the walks' come after.
             slot.phase = .ask;
             slot.part = @fromBackingInt(at + 1);
         }

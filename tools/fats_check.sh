@@ -8,7 +8,8 @@
 # record. Taking someone off and removing a record are the record's commander's or an
 # admin's, each logged. A link counts a pilot once, and not after its 20 minutes. Two
 # years of fleets: a person's last fleet and months read through the index, and the sweep
-# deletes what is past 24 months. The store is timed with the most members the app
+# deletes what is past 24 months. A read job's plan ticks the fleet only while an ask waits.
+# The store is timed with the most members the app
 # allows, on tables without statistics.
 #
 # Usage: zig build groups-sql 2> groups.sql && sh tools/fats_check.sh groups.sql
@@ -180,4 +181,19 @@ test "$(q "SELECT count(*) FROM fleet_records WHERE recorded_at < to_timestamp($
 test "$(q "SELECT count(*) FROM fleet_members m WHERE NOT EXISTS (SELECT 1 FROM fleet_records r WHERE r.id = m.record_id)")" -eq 0
 run fat_sweep "$((t + 90000))" > /dev/null
 test "$(q 'SELECT count(*) FROM fleet_asks') $(q 'SELECT count(*) FROM fleet_claims') $(q 'SELECT count(*) FROM fleet_links')" = "0 0 0"
+# A read job's plan (src/esi/character_store.zig) keeps fleet participation's tick, bit 9,
+# only while an ask of the character waits: none, a waiting one, an ended one, a stale one.
+q "INSERT INTO user_features (user_id, feature) VALUES (1, 1), (1, 9)" > /dev/null
+ticked() { run character_plan "91000001, 1" | cut -d ' ' -f 8; }
+test "$(ticked)" -eq 2
+q "INSERT INTO fleet_asks (character_id, user_id, name, confirm, asked_at) VALUES (91000001, 1, 'Plan', false, now())" > /dev/null
+test "$(ticked)" -eq 514
+q "UPDATE fleet_asks SET outcome = 3 WHERE character_id = 91000001" > /dev/null
+test "$(ticked)" -eq 2
+q "UPDATE fleet_asks SET outcome = NULL, asked_at = now() - interval '121 seconds' WHERE character_id = 91000001" > /dev/null
+test "$(ticked)" -eq 2
+# Without the person's own tick, a waiting ask reads nothing either.
+q "UPDATE fleet_asks SET asked_at = now(); DELETE FROM user_features WHERE user_id = 1 AND feature = 9" > /dev/null
+test "$(ticked)" -eq 2
+q "DELETE FROM fleet_asks; DELETE FROM user_features WHERE user_id = 1" > /dev/null
 echo "fleet participation: every check passed"

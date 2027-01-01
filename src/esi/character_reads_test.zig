@@ -588,3 +588,63 @@ test "character reads: an inventory store that finds nothing ends the job as gon
     try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.gone)]);
     run.check();
 }
+
+test "character reads: a commander's Record reads the fleet and its members in the live lane, then stores once" {
+    var run: Run = .{};
+    run.init();
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    // The plan keeps the fleet's bit only while an ask waits: here it does.
+    run.planTicked(parts.Part.fleet.scope(), @as(u64, 1) << parts.Part.fleet.feature());
+    _ = run.reads.onFetched(reads.refreshTag(0), 100, 1, wall);
+    run.done(1);
+    try testing.expectEqual(parts.Part.fleet.routeOf(), run.esi.last.?.params.route);
+    try testing.expectEqual(limits.Lane.live, run.esi.last.?.lane);
+    run.reads.onAnswer(run.esi.reply(200, "{\"fleet_id\":1234567890123,\"fleet_boss_id\":90000001}", null), 1, wall);
+    const members = run.esi.last.?;
+    try testing.expectEqual(@import("route.zig").Route.fleet_members, members.params.route);
+    try testing.expectEqual(@as(u64, 1234567890123), members.params.structure);
+    try testing.expectEqual(limits.Lane.live, members.lane);
+    run.reads.onAnswer(run.esi.reply(200, "[{\"character_id\":90000001},{\"character_id\":90000002}]", null), 1, wall);
+    const stored = run.store.take(0).fleet;
+    try testing.expectEqual(@import("fleet_walk.zig").Outcome.recorded, stored.outcome);
+    try testing.expectEqual(@as(u64, 1234567890123), stored.fleet_id);
+    try testing.expectEqualSlices(u32, &.{ 90000001, 90000002 }, stored.members);
+    // The store is stamped with the wall clock: the walk keeps none.
+    try testing.expectEqual(wall, stored.wall);
+    run.done(1);
+    run.reads.tick(1, wall);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.done)]);
+    try testing.expectEqual(@as(u64, 2), run.reads.counts.asked[@backingInt(parts.Part.fleet)]);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.stored[@backingInt(parts.Part.fleet)]);
+    try testing.expectEqual(@as(u32, 2), run.esi.released);
+    try testing.expect(std.mem.allEqual(u8, &run.reads.slots[0].access, 0));
+    run.check();
+}
+
+test "character reads: the fleet is never read without a waiting ask, and a failed store is counted" {
+    var run: Run = .{};
+    run.init();
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    // The scope alone, with no ask's bit: nothing is due.
+    run.planTicked(parts.Part.fleet.scope(), 0);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.nothing_due)]);
+    _ = try run.reads.request(character, user);
+    run.reads.tick(1, wall);
+    run.planTicked(parts.Part.fleet.scope(), @as(u64, 1) << parts.Part.fleet.feature());
+    _ = run.reads.onFetched(reads.refreshTag(0), 100, 1, wall);
+    run.done(1);
+    // Not the boss: stored with no members and no second ask.
+    run.reads.onAnswer(run.esi.reply(200, "{\"fleet_id\":55,\"fleet_boss_id\":42}", null), 1, wall);
+    const stored = run.store.take(0).fleet;
+    try testing.expectEqual(@import("fleet_walk.zig").Outcome.not_boss, stored.outcome);
+    try testing.expectEqual(@as(usize, 0), stored.members.len);
+    run.store.jobs[0] = null;
+    run.reads.onStored(0, error.StoreFailed, 1, wall);
+    run.reads.tick(1, wall);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.failed[@backingInt(parts.Part.fleet)]);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.asked[@backingInt(parts.Part.fleet)]);
+    try testing.expectEqual(@as(u64, 1), run.reads.counts.ended[@backingInt(reads.Outcome.done)]);
+    run.check();
+}

@@ -1352,9 +1352,11 @@ pub const postgres_scram_message_size_max: u32 = 512;
 /// values each; bounds the Bind message and the placeholder check done at compile time.
 pub const postgres_parameters_max: u16 = 32;
 
-/// Most columns one result row may carry. Reason: the app's queries name a few columns
-/// each; a row description wider than this is refused before a row is read.
-pub const postgres_columns_max: u16 = 64;
+/// Most columns one result row may carry. Reason: the widest is a character read's plan
+/// (src/esi/character_store.zig), eight columns and four for each of its 15 parts, 68; 72
+/// leaves room for one more part. A row description wider than this is refused before a
+/// row is read.
+pub const postgres_columns_max: u16 = 72;
 
 /// How long a query may wait for its ReadyForQuery before its connection is closed.
 /// Reason: the app's queries are short lookups and writes that finish in milliseconds, so
