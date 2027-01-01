@@ -328,6 +328,7 @@ pub fn renderList(buffer: []u8, job: *const Job, hide_held: bool) []const u8 {
 fn writeList(writer: *Writer, job: *const Job, hide_held: bool) Error!void {
     const list = job.listOf(job.action.list).?;
     assert(writer.len == 0);
+    assert(job.things_count <= sp.things_max);
     try writer.raw(list_head);
     try writer.text(list.nameSlice());
     try writer.raw(title_end);
@@ -539,6 +540,7 @@ fn backOf(job: *const Job) ?u64 {
 
 fn noticeText(job: *const Job) []const u8 {
     assert(job.done and job.failure == null);
+    assert(job.added != null or (job.action != .paste and job.action != .add));
     const number = job.number orelse 0;
     const gone = "That list isn't yours, or it was deleted.";
     const full = std.fmt.comptimePrint("You keep {d} lists, the most one person may: delete one first.", .{sp.lists_max});
