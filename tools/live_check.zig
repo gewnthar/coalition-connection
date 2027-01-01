@@ -27,6 +27,9 @@
 //!   8. a character leaves its corporation;
 //!   9. Last time in game, ticked in step one: the session the read saw, of an hour, is
 //!      the person's last hour in game, on their account page, and none of two hours yet;
+//!      then person one, made a fleet commander, records the stand-in's fleet: both people
+//!      are counted once and the stranger only as a number, and each sees it on their
+//!      account page;
 //!  10. the ticks go one by one, and the tables that held what was read are empty.
 //! At the end the stand-in must have refused nothing it didn't mean to; tools/live_check.sh
 //! then checks the server is alive and stops with exit 0, its log holds only the warnings
@@ -67,6 +70,7 @@ const steps = [_]Step{
     .{ .name = "seven b: the front page lists what needs the pilot", .run = stepToday },
     .{ .name = "eight: a character leaves its corporation", .run = stepLeaves },
     .{ .name = "nine: an hour in game, on the account page", .run = stepTimeInGame },
+    .{ .name = "nine b: a commander records a fleet", .run = stepFleet },
     .{ .name = "ten: the ticks go one by one", .run = stepUnticks },
 };
 
@@ -317,7 +321,7 @@ const Check = struct {
 
     fn runAll(check: *Check) u8 {
         assert(check.started > 0);
-        assert(steps.len == 12);
+        assert(steps.len == 13);
         check.waitReady() catch |err| {
             std.debug.print("live-check: the server never served: {t}\n", .{err});
             return 1;
@@ -1171,6 +1175,45 @@ fn stepTimeInGame(check: *Check) !void {
     if (std.mem.startsWith(u8, body[hour_at + "<li>Last hour in game: <strong>".len ..], "none")) return error.HourMissing;
     if (std.mem.find(u8, body, "<li>Last two hours in game: <strong>none since ") == null) return error.TwoHoursMissing;
     if (std.mem.find(u8, body, "not activity") == null) return error.WordsMissing;
+}
+
+/// Person one is made a fleet commander here, as an admin would on their page, and their
+/// token holds the fleet scope (the stand-in's tokens carry it). Their Record asks ESI at
+/// once, in the live lane, so the step waits on no sweep.
+fn stepFleet(check: *Check) !void {
+    assert(check.one.session_len > 0 and check.two.session_len > 0);
+    var text: [256]u8 = undefined;
+    _ = try check.sql(try std.fmt.bufPrint(&text, "INSERT INTO fleet_commanders (user_id) SELECT user_id FROM characters WHERE character_id = {d}", .{live.pilot_one}));
+    _ = try check.sql(try std.fmt.bufPrint(&text, "UPDATE esi_tokens SET scopes = scopes | 65536 WHERE character_id = {d}", .{live.pilot_one}));
+    var body: [128]u8 = undefined;
+    const asked = try check.page(&check.one, "POST", "/fleets/do", try std.fmt.bufPrint(&body, "do=record&character={d}&name=Live+fleet", .{live.pilot_one}));
+    if (std.mem.find(u8, asked.body, "Asked EVE who is in the fleet") == null) {
+        std.debug.print("live-check: the Record answered: {s}\n", .{asked.body[0..@min(asked.body.len, 600)]});
+        return error.RecordRefused;
+    }
+    try check.waitFor("the fleet recorded", fleetRecorded);
+    inline for (.{ &check.one, &check.two }) |person| {
+        const account = (try check.page(person, "GET", "/account", "")).body;
+        const at = std.mem.find(u8, account, "<p>Your last counted fleet: ") orelse return error.FleetMissing;
+        if (std.mem.startsWith(u8, account[at + "<p>Your last counted fleet: ".len ..], "none")) return error.FleetMissing;
+    }
+    const page = (try check.page(&check.one, "GET", "/fleets", "")).body;
+    if (std.mem.find(u8, page, "Live fleet") == null) return error.FleetMissing;
+}
+
+/// One record of the fleet: two people, each once, and the stranger counted, not kept.
+fn fleetRecorded(check: *Check) !bool {
+    assert(check.started > 0);
+    var text: [512]u8 = undefined;
+    const out = try check.sql(try std.fmt.bufPrint(&text, "SELECT count(*) || ' ' || coalesce(max(r.unknown), -1) || ' ' || " ++
+        "coalesce((SELECT count(*) FROM fleet_members m JOIN fleet_records x ON x.id = m.record_id WHERE x.fleet_id = {d}), 0) " ++
+        "FROM fleet_records r WHERE r.fleet_id = {d} AND r.name = 'Live fleet'", .{ live.fleet_id, live.fleet_id }));
+    if (std.mem.eql(u8, out, "0 -1 0")) return false;
+    if (!std.mem.eql(u8, out, "1 1 2")) {
+        std.debug.print("live-check: the fleet's record reads {s}, not 1 1 2\n", .{out});
+        return error.FleetMiscounted;
+    }
+    return true;
 }
 
 fn hourKept(check: *Check) !bool {

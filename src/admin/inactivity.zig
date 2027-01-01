@@ -563,7 +563,7 @@ const checkin_size_max: u32 = checkin_start.trusted_bytes.len + go_page.trusted_
     seen_field.trusted_bytes.len + seen_value_max + 4 * (" value=\"\"".len + 19) + go_button.trusted_bytes.len + checkin_all.len + go_end.trusted_bytes.len;
 
 const row_size_max: u32 = row_start.trusted_bytes.len + 11 * cell_next.trusted_bytes.len + row_end.trusted_bytes.len +
-    3 * @as(u32, @max(none_since.len + moment_size, never_game.len)) + 2 * digits_max +
+    3 * @as(u32, @max(none_since.len + moment_size, @max(never_game.len, no_fats.len))) + 2 * digits_max +
     @max(checkin_size_max, never_email.len) +
     (users.name_size_max + names.name_size_max) * html.render.escape_expansion_max +
     @max(moment_size, never_login.len) + @max(moment_size, never_game.len) + 2 * moment_size + leave_until.len +
@@ -665,7 +665,7 @@ fn renderRow(writer: *html.Writer, row: *const Row, job: ?*const Job) html.rende
     try renderStretch(writer, row.shared, row.two_hours_end, row.since);
     try writer.raw(cell_next);
     // A fleet is shown whatever someone shares: a commander counted them in it.
-    try renderStretch(writer, true, row.fat, row.fats_since);
+    if (row.fats_since == null) try writer.text(no_fats) else try renderStretch(writer, true, row.fat, row.fats_since);
     try writer.raw(cell_next);
     try writer.text(fits.print(&text, "{d}", .{row.fats_month}));
     try writer.raw(cell_next);
@@ -836,8 +836,8 @@ test "inactivity: the page shows each row, escaped, with words for what isn't th
     job.done = true;
     var buffer: [page_size_max]u8 = undefined;
     const page = try render(&buffer, &job, false);
-    try testing.expect(std.mem.find(u8, page, "<tr><td>Ann &lt;Bee&gt;</td><td>Corp &amp; Co</td><td>not since this was recorded</td><td>not shared</td><td>not shared</td><td>not shared</td><td>not since this was recorded</td><td>0</td><td>0</td><td></td><td>none</td></tr>\n") != null);
-    try testing.expect(std.mem.find(u8, page, "<tr><td>Cee</td><td></td><td>Thu 2026-11-12 12:00</td><td>Tue 2026-11-17 12:00</td><td>not since this was recorded</td><td>not since this was recorded</td><td>not since this was recorded</td><td>0</td><td>0</td><td>Mon 2026-12-21 12:00 to Wed 2026-12-23 12:00</td><td>Sun 2026-12-20 12:00</td></tr>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "<tr><td>Ann &lt;Bee&gt;</td><td>Corp &amp; Co</td><td>not since this was recorded</td><td>not shared</td><td>not shared</td><td>not shared</td><td>none since recording began</td><td>0</td><td>0</td><td></td><td>none</td></tr>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "<tr><td>Cee</td><td></td><td>Thu 2026-11-12 12:00</td><td>Tue 2026-11-17 12:00</td><td>not since this was recorded</td><td>not since this was recorded</td><td>none since recording began</td><td>0</td><td>0</td><td>Mon 2026-12-21 12:00 to Wed 2026-12-23 12:00</td><td>Sun 2026-12-20 12:00</td></tr>\n") != null);
     // Shared, but no time read yet.
     try testing.expect(std.mem.find(u8, page, "<td>Dee</td><td>D</td><td>Sat 2026-11-21 12:00</td><td>not since this was recorded</td>") != null);
     try testing.expect(std.mem.find(u8, page, " <strong>30 days</strong> <form method=\"get\" action=\"/admin/inactive\"><input type=\"hidden\" name=\"days\" value=\"60\"><input type=\"hidden\" name=\"seen\" value=\"login\"><button type=\"submit\">60 days</button></form>") != null);
@@ -876,7 +876,7 @@ test "inactivity: a check-in button for whoever can get one, and none with email
     const form_start = "<form method=\"post\" action=\"/admin/inactive/checkin\"><input type=\"hidden\" name=\"days\" value=\"60\"><input type=\"hidden\" name=\"seen\" value=\"login\"><input type=\"hidden\" name=\"page\" value=\"1\">";
     try testing.expect(std.mem.find(u8, page, "<th>Last check-in</th><th>Check-in</th></tr>\n") != null);
     try testing.expect(std.mem.find(u8, page, "<td>none</td><td> " ++ form_start ++ "<input type=\"hidden\" name=\"user\" value=\"41\"><button type=\"submit\">Send a check-in</button></form></td></tr>\n") != null);
-    try testing.expect(std.mem.find(u8, page, "<td>Bee</td><td>B</td><td>not since this was recorded</td><td>not shared</td><td>not shared</td><td>not shared</td><td>not since this was recorded</td><td>0</td><td>0</td><td></td><td>none</td><td>can&#39;t be emailed</td></tr>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "<td>Bee</td><td>B</td><td>not since this was recorded</td><td>not shared</td><td>not shared</td><td>not shared</td><td>none since recording began</td><td>0</td><td>0</td><td></td><td>none</td><td>can&#39;t be emailed</td></tr>\n") != null);
     try testing.expect(std.mem.find(u8, page, "Wed 2026-12-23 12:00</td><td>none</td><td></td></tr>\n") != null);
     try testing.expect(std.mem.find(u8, page, "<td>Wed 2026-12-09 12:00</td><td></td></tr>\n") != null);
     try testing.expect(std.mem.find(u8, page, "name=\"user\" value=\"45\"") != null);
