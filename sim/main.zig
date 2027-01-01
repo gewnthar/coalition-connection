@@ -159,7 +159,7 @@ const pinned = struct {
     /// structures' route joined with a group of its own, again with the price routes, and
     /// with the planets routes, with the projects routes, which share a group, and with the
     /// industry jobs route, in a group of its own, and with the mercenary den routes, in two.
-    const esi_limits: Pin = .{ .trace = 0x82b47c49b67562e7, .counts = 0x6f478c7d6b556900 };
+    const esi_limits: Pin = .{ .trace = 0x68b799968c190260, .counts = 0x6f478c7d6b556900 };
     /// The ESI paged-read workload (sim/esi_pages.zig).
     const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
     /// The affiliation sweep workload (sim/affiliation.zig).
@@ -198,7 +198,7 @@ const pinned = struct {
     /// The industry book workload (sim/book.zig).
     const book: Pin = .{ .trace = 0x101d32c2d14e82cf, .counts = 0x8194e115ba2481b7 };
     /// The time in game workload (sim/time_in_game.zig): counts only, as it keeps no trace.
-    const time_in_game_counts: u64 = 0x57fe4bc038c004be;
+    const time_in_game_counts: u64 = 0x312f52a5e175dd56;
     const sde: Pin = .{ .trace = 0xe23af70495a09814, .counts = 0x495f2fc169917ac3 };
     /// The character read workload (sim/character_reads.zig); moved when a full claim of
     /// the sweep came to send the next one at once, and when each read came to ask for the
@@ -650,6 +650,11 @@ fn runReceives(seed: u64) SimError!void {
     std.debug.print("sim: receives drops={d} exhausted={d} cancels={d} missed={d} canceled={d} releases={d}\n", .{ receives.drops, receives.exhausted, receives.cancels, receives.cancels_missed, receives.canceled, receives.releases });
     assert(receives.releases == receives.accepts);
     assert(receives.requests >= receives.complete_clients);
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ receives.exhausted, receives.cancels, receives.canceled, receives.cancels_missed };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
     try checkPinned(seed, "receives", "trace", receives.trace, pinned.receives.trace);
     try checkPinned(seed, "receives", "counts", digest(receives), pinned.receives.counts);
     std.debug.print("sim: receives trace={x:0>16} ok\n", .{receives.trace});

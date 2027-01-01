@@ -10,7 +10,8 @@
 //!
 //!   A route's group is unknown until an answer names it, and remembered from then on.
 //!   Until then only one request for that route is out at a time, and every bucket keeps
-//!   `reserve` tokens aside for each such probe out, since it may land on any of them. A
+//!   `reserve` tokens aside for each such probe out, since it may land on any of them; for
+//!   the same reason a probe goes only while each of its caller's buckets has room for it. A
 //!   2xx or 3xx without a group marks an unknown route as having no bucket; a route
 //!   already known keeps its group when a header goes missing.
 //!
@@ -313,7 +314,7 @@ pub const Limits = struct {
         if (now < self.error_until) return false;
         if (self.waiting(r, caller, now)) return false;
         const group = self.route_group[@backingInt(r)];
-        if (group == route_unknown) return !self.probe_out[@backingInt(r)];
+        if (group == route_unknown) return !self.probe_out[@backingInt(r)] and self.probeRoom(caller, now);
         if (group == route_no_bucket) return true;
         // A bucket not yet in the table has nothing out.
         const slot = self.find(group, caller) orelse return true;
@@ -324,6 +325,23 @@ pub const Limits = struct {
         const need = reserve * (@as(u32, bucket.out) + 1 + self.probes_out);
         if (bucket.estimate < need) return false;
         if (lane == .background and bucket.estimate - need < bucket.limit / 4) return false;
+        return true;
+    }
+
+    /// Whether every bucket of `caller` has room for one more probe: it may land on any of
+    /// them. A bucket whose limit was never read says nothing; one that is empty, or closed
+    /// by a 429, has room again once a whole quiet window has passed.
+    fn probeRoom(self: *Limits, caller: u64, now: u64) bool {
+        assert(self.groups_len <= groups_max);
+        assert(self.probes_out < route_count);
+        for (0..self.groups_len) |group| {
+            const slot = self.find(@intCast(group), caller) orelse continue;
+            const bucket = &self.buckets[slot];
+            // A limit under one reserve never has room, and must not hold probes forever.
+            if (bucket.limit < reserve) continue;
+            refresh(bucket, now);
+            if (bucket.estimate < reserve * (@as(u32, bucket.out) + 1 + self.probes_out)) return false;
+        }
         return true;
     }
 
@@ -1066,4 +1084,26 @@ test "limits: a probe that doesn't say where it was charged costs every bucket o
     l.onAnswer(l.onSend(.ship, 7, 2), .ship, 7, &headed(404, .{}), 2);
     try testing.expectEqual(@as(u32, 10), l.buckets[l.find(0, 7).?].estimate);
     try testing.expectEqual(2, l.buckets[l.find(0, 7).?].active_ns);
+}
+
+test "limits: a probe waits until each of its caller's buckets has room for it" {
+    const l = freshLimits();
+    const low: answer.Headers = .{ .ratelimit_group = "g", .ratelimit_limit = "30/1m", .ratelimit_remaining = "4" };
+    l.onAnswer(l.onSend(.skills, 7, 0), .skills, 7, &headed(200, low), 0);
+    // The unknown route may draw on that bucket, so it waits; another character's may go.
+    try testing.expect(!l.allowed(.ship, 7, .live, 1));
+    try testing.expect(l.allowed(.ship, 8, .live, 1));
+    try testing.expect(!l.allowed(.ship, 7, .live, 60 * s_ns - 1));
+    try testing.expect(l.allowed(.ship, 7, .live, 60 * s_ns));
+    // A 429 empties the bucket: the probe waits for a whole quiet window after it, even
+    // when nothing ever asks the closed bucket's own route again.
+    l.onAnswer(l.onSend(.skills, 7, 60 * s_ns), .skills, 7, &headed(429, .{ .retry_after = "3600" }), 60 * s_ns);
+    try testing.expect(!l.allowed(.ship, 7, .live, 61 * s_ns));
+    try testing.expect(l.allowed(.ship, 7, .live, 120 * s_ns));
+    try testing.expect(!l.allowed(.skills, 7, .live, 120 * s_ns));
+    // A limit too small for one reserve doesn't hold probes back.
+    const tiny: answer.Headers = .{ .ratelimit_group = "tiny", .ratelimit_limit = "3/1m", .ratelimit_remaining = "0" };
+    l.onAnswer(l.onSend(.location, 9, 0), .location, 9, &headed(200, tiny), 0);
+    try testing.expect(l.allowed(.ship, 9, .live, 1));
+    l.checkInvariants();
 }

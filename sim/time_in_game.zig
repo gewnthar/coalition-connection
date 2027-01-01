@@ -217,11 +217,15 @@ fn next(w: *const World) ?struct { index: u32, at: i64 } {
     return .{ .index = index, .at = w.chars[index].due + w.chars[index].late };
 }
 
+/// A read at `now` that failed, came late or said nothing may have missed any session of
+/// the three hours before it, the short and the long: all of them are marked.
 fn markDisturbed(c: *Character, now: i64) void {
     assert(c.count > 0);
-    if (sessionIndex(c, now)) |index| c.disturbed[index] = true;
-    // A read that waited long may have missed the end of the session before.
-    if (sessionIndex(c, now - 3 * 3600)) |index| c.disturbed[index] = true;
+    assert(now >= start_at);
+    for (c.sessions[0..c.count], 0..) |s, index| {
+        if (s.start > now) break;
+        if (s.end >= now - 3 * 3600) c.disturbed[index] = true;
+    }
 }
 
 /// One read of character `index` at `now`, as the sweep and the store do it.
