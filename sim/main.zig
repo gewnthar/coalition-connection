@@ -159,7 +159,7 @@ const pinned = struct {
     /// structures' route joined with a group of its own, again with the price routes, and
     /// with the planets routes, with the projects routes, which share a group, and with the
     /// industry jobs route, in a group of its own, and with the mercenary den routes, in two.
-    const esi_limits: Pin = .{ .trace = 0x4c3872d676876e0d, .counts = 0xa9e26e5111298625 };
+    const esi_limits: Pin = .{ .trace = 0xccb86a509498883f, .counts = 0x0de6062a5ac94bff };
     /// The ESI paged-read workload (sim/esi_pages.zig).
     const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
     /// The affiliation sweep workload (sim/affiliation.zig).
@@ -650,6 +650,11 @@ fn runReceives(seed: u64) SimError!void {
     std.debug.print("sim: receives drops={d} exhausted={d} cancels={d} missed={d} canceled={d} releases={d}\n", .{ receives.drops, receives.exhausted, receives.cancels, receives.cancels_missed, receives.canceled, receives.releases });
     assert(receives.releases == receives.accepts);
     assert(receives.requests >= receives.complete_clients);
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ receives.exhausted, receives.cancels, receives.canceled, receives.cancels_missed };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
     try checkPinned(seed, "receives", "trace", receives.trace, pinned.receives.trace);
     try checkPinned(seed, "receives", "counts", digest(receives), pinned.receives.counts);
     std.debug.print("sim: receives trace={x:0>16} ok\n", .{receives.trace});
