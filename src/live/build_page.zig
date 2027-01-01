@@ -24,6 +24,7 @@ const training_page = @import("training_page.zig");
 const chain_page = @import("build_chain_page.zig");
 const who_page = @import("build_who_page.zig");
 const planner_type = @import("../industry/planner.zig");
+const tree_page = @import("build_tree_page.zig");
 const lists_page = @import("lists_page.zig");
 const shopping = @import("../users/shopping.zig");
 
@@ -289,6 +290,8 @@ fn writeThing(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask
     const made = try writeWorkedOut(writer, book, snapshot, ask, job);
     const planned = if (view.planner) |planner| try chain_page.write(writer, book, ask, job, planner, view.chain_cut) else false;
     try writer.raw(form_end);
+    // The tree's buttons name this form from inside the page's.
+    if (view.planner != null) try writer.raw(tree_page.list_form);
     // The forms to a shopping list stand outside the page's form.
     const headed = if (made) |found| try writeMakingForms(writer, book, recipe, job, &found) else false;
     if (planned) try chain_page.writeListForms(writer, view.planner.?, headed);
