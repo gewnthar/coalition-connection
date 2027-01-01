@@ -551,14 +551,27 @@ const send_start = html.markup("<form method=\"post\" action=\"/lists/do\"><inpu
 const send_middle = html.markup("><button type=\"submit\">");
 const send_end = html.markup("</button></form>\n");
 
+const send_too_long = html.markup("<p>These are too many to send to a list at once: paste the Multibuy box into a list instead.</p>\n");
+/// The most bytes of things a sending form carries. Reason: the whole request, headers
+/// included, must fit `http_request_size_max`.
+pub const send_size_max: u32 = 12 * 1024;
+
+comptime {
+    assert(send_size_max + 2048 <= constants.http_request_size_max);
+}
+
 /// Writes a form that sends `wants` to be added to a list the person then picks, with the
-/// button's words `label`. It is a form of its own: write it outside any other.
+/// button's words `label`, or says they are too many. It is a form of its own: write it
+/// outside any other.
 pub fn writeSendForm(writer: *Writer, comptime label: []const u8, wants: []const shopping.Want) Error!void {
-    assert(wants.len >= 1 and wants.len <= sp.adds_max);
+    assert(wants.len >= 1);
     assert(writer.context == .text);
+    if (wants.len > sp.adds_max) return writer.raw(send_too_long);
     var buffer: [things_size_max]u8 = undefined;
+    const things = writeThings(wants, &buffer);
+    if (things.len > send_size_max) return writer.raw(send_too_long);
     try writer.raw(send_start);
-    try writer.attribute("value", writeThings(wants, &buffer));
+    try writer.attribute("value", things);
     try writer.raw(send_middle);
     try writer.raw(html.markup(label));
     try writer.raw(send_end);
@@ -884,6 +897,15 @@ test "lists page: the choice of list carries the things, and none means make one
     var writer: Writer = .init(buffer);
     try writeSendForm(&writer, "Add to a list", &wants);
     try testing.expectEqualStrings("<form method=\"post\" action=\"/lists/do\"><input type=\"hidden\" name=\"do\" value=\"pick\"><input type=\"hidden\" name=\"things\" value=\"34-28800.35-5400.\"><button type=\"submit\">Add to a list</button></form>\n", writer.written());
+    // Too many to send: it says so, and writes no form.
+    const most = try testing.allocator.alloc(shopping.Want, sp.adds_max + 1);
+    defer testing.allocator.free(most);
+    for (most) |*want| want.* = .{ .type_id = shopping.type_id_max, .quantity = shopping.quantity_max };
+    inline for ([_]usize{ sp.adds_max + 1, sp.adds_max }) |count| {
+        writer = .init(buffer);
+        try writeSendForm(&writer, "Add", most[0..count]);
+        try testing.expect(std.mem.startsWith(u8, writer.written(), "<p>These are too many"));
+    }
     // An add's notice names how it went, as a paste's does.
     try job.init(5, .{ .add = .{ .list = 3, .wants = &wants } });
     job.added = .{ .after = 2, .put = 2, .refusal = null };

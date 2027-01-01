@@ -285,8 +285,10 @@ fn writeThing(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask
     // The form holds the choices and, below, the chain's switches.
     try writeChoices(writer, recipe, ask);
     try writeWorkedOut(writer, book, snapshot, ask, job);
-    if (view.planner) |planner| try chain_page.write(writer, book, ask, job, planner, view.chain_cut);
+    const planned = if (view.planner) |planner| try chain_page.write(writer, book, ask, job, planner, view.chain_cut) else false;
     try writer.raw(form_end);
+    // The chain's forms to a shopping list stand outside the page's form.
+    if (planned) try chain_page.writeListForms(writer, view.planner.?);
     // The training plan's forms stand outside this one: their fields, above, name them.
     try writer.raw(training_page.goal_forms);
 }
@@ -631,6 +633,7 @@ const Fixture = struct {
 
 const static = struct {
     var fixture: Fixture = .{};
+    var planner: planner_type.Planner = .{};
 };
 
 fn has(page: []const u8, text: []const u8) bool {
@@ -665,6 +668,15 @@ test "build page: the Rifter with what is held, whose blueprint, and who can bui
     // The training plan's buttons stand inside the page's form and belong to their own.
     try testing.expect(has(page, " form=\"plan-thing\">") and has(page, "<form id=\"plan-thing\""));
     try testing.expect(!html.layout.formsNest(page));
+    // With the chain worked out, its shopping list goes to a list from forms after the page's.
+    const chained_view: View = .{ .book = &fixture.book, .snapshot = &fixture.snapshot, .job = &fixture.job, .planner = &static.planner };
+    const chained = render(&fixture.buffer, &fixture.ask, &chained_view);
+    const page_form = std.mem.find(u8, chained, "<form method=\"get\" action=\"/build/587\">").?;
+    const page_form_end = std.mem.findPos(u8, chained, page_form, "</form>").?;
+    try testing.expect(std.mem.find(u8, chained, "Work it out").? < page_form_end);
+    try testing.expect(std.mem.find(u8, chained, "<h4>To a shopping list</h4>").? > page_form_end);
+    try testing.expect(has(chained, "Add everything to a list</button>"));
+    try testing.expect(!html.layout.formsNest(chained));
     // A price is missing (Mexallon), so the worth gives no number.
     try testing.expect(has(page, "What it is worth isn&#39;t worked out: a price is missing."));
     try testing.expect(has(page, "What is made: 2,500.00 m³, 3 trips."));
