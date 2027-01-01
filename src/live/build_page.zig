@@ -24,6 +24,8 @@ const training_page = @import("training_page.zig");
 const chain_page = @import("build_chain_page.zig");
 const who_page = @import("build_who_page.zig");
 const planner_type = @import("../industry/planner.zig");
+const lists_page = @import("lists_page.zig");
+const shopping = @import("../users/shopping.zig");
 
 const Book = book_type.Book;
 const Writer = html.Writer;
@@ -284,16 +286,22 @@ fn writeThing(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask
     try writeSource(writer, book, snapshot);
     // The form holds the choices and, below, the chain's switches.
     try writeChoices(writer, recipe, ask);
-    try writeWorkedOut(writer, book, snapshot, ask, job);
+    const made = try writeWorkedOut(writer, book, snapshot, ask, job);
     const planned = if (view.planner) |planner| try chain_page.write(writer, book, ask, job, planner, view.chain_cut) else false;
     try writer.raw(form_end);
-    // The chain's forms to a shopping list stand outside the page's form.
-    if (planned) try chain_page.writeListForms(writer, view.planner.?);
+    // The forms to a shopping list stand outside the page's form.
+    const headed = if (made) |found| try writeMakingForms(writer, book, recipe, job, &found) else false;
+    if (planned) try chain_page.writeListForms(writer, view.planner.?, headed);
     // The training plan's forms stand outside this one: their fields, above, name them.
     try writer.raw(training_page.goal_forms);
 }
 
-fn writeWorkedOut(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask: *const Ask, job: *const mine.Job) Error!void {
+/// What the forms to a shopping list take from the worked-out plan: its runs, the
+/// material efficiency used, and the best blueprint's runs left when it is a copy (else 0).
+const Made = struct { runs: u32, efficiency: u8, left: u32 };
+
+/// Writes what making it takes; null when the amounts don't fit.
+fn writeWorkedOut(writer: *Writer, book: *const Book, snapshot: *const Snapshot, ask: *const Ask, job: *const mine.Job) Error!?Made {
     const recipe = &snapshot.recipe;
     assert(recipe.product == ask.product);
     assert(writer.context == .text);
@@ -301,7 +309,8 @@ fn writeWorkedOut(writer: *Writer, book: *const Book, snapshot: *const Snapshot,
     plan_type.compute(book, snapshot, ask, job, &plan) catch {
         try writer.raw(p_start);
         try writer.text("These amounts don't fit in 64 bits: ask for fewer.");
-        return writer.raw(p_end);
+        try writer.raw(p_end);
+        return null;
     };
     try writeWhere(writer, book, snapshot, ask, job, &plan);
     try writeEfficiency(writer, snapshot, job, &plan);
@@ -311,6 +320,88 @@ fn writeWorkedOut(writer: *Writer, book: *const Book, snapshot: *const Snapshot,
     try who_page.writeWorth(writer, book, snapshot, &plan, invention);
     try who_page.writeTable(writer, snapshot, job);
     try writeHauling(writer, book, snapshot, ask, &plan);
+    const copy_left: u32 = if (plan.from == .own and job.best.?.runs > 0) @intCast(job.best.?.runs) else 0;
+    assert(plan.efficiency <= cost.efficiency_max);
+    return .{ .runs = plan.runs, .efficiency = plan.efficiency, .left = copy_left };
+}
+
+const lists_head = html.markup("<h4>To a shopping list</h4>\n");
+
+/// The forms, each of its own, that send this thing's runs and its invention to a list;
+/// answers whether it wrote the heading. Written after the page's form.
+fn writeMakingForms(writer: *Writer, book: *const Book, recipe: *const book_type.Recipe, job: *const mine.Job, made: *const Made) Error!bool {
+    assert(made.efficiency <= cost.efficiency_max);
+    assert(writer.context == .text);
+    const runs_sent = recipe.activity != .planet and made.runs >= 1 and recipe.product <= shopping.type_id_max;
+    const activity = if (made.runs >= 1) job.activityOf(.invented_from) else null;
+    if (!runs_sent and activity == null) return false;
+    try writer.raw(lists_head);
+    if (runs_sent) try writeRunsForm(writer, recipe.product, made);
+    if (activity) |found| try writeInventForm(writer, book, job, found, made.runs);
+    return true;
+}
+
+const runs_start = html.markup("<form method=\"post\" action=\"/lists/do\"><input type=\"hidden\" name=\"do\" value=\"runs\"><input type=\"hidden\" name=\"product\"");
+const runs_me = html.markup("><input type=\"hidden\" name=\"me\"");
+const runs_left = html.markup("><input type=\"hidden\" name=\"left\"");
+const runs_field = html.markup(std.fmt.comptimePrint("><label>Materials for <input type=\"number\" name=\"runs\" min=\"1\" max=\"{d}\" required", .{lists_page.runs_max}));
+const runs_end = html.markup("> runs</label> <button type=\"submit\">Add materials</button></form>\n");
+
+/// The materials for a number of runs at the efficiency used above, the page's runs at
+/// first; past a copy's runs left is taken, with a note.
+fn writeRunsForm(writer: *Writer, product: u32, made: *const Made) Error!void {
+    assert(product >= 1 and product <= shopping.type_id_max);
+    assert(made.runs >= 1 and made.efficiency <= cost.efficiency_max);
+    var digits: [24]u8 = undefined;
+    try writer.raw(runs_start);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{product}));
+    try writer.raw(runs_me);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{made.efficiency}));
+    try writer.raw(runs_left);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{made.left}));
+    try writer.raw(runs_field);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{@min(made.runs, lists_page.runs_max)}));
+    try writer.raw(runs_end);
+}
+
+const invent_start = html.markup("<form method=\"post\" action=\"/lists/do\"><input type=\"hidden\" name=\"do\" value=\"invent\"><input type=\"hidden\" name=\"things\"");
+const invent_ppm = html.markup("><input type=\"hidden\" name=\"ppm\"");
+const invent_count = html.markup(std.fmt.comptimePrint("><label>Invention for <input type=\"number\" name=\"count\" min=\"1\" max=\"{d}\" required", .{lists_page.tries_max}));
+const invent_by = html.markup("></label> <select name=\"by\"><option value=\"successes\" selected>successes</option><option value=\"tries\">tries</option></select> <label>Decryptor <select name=\"decryptor\"><option value=\"0\" selected>None</option>");
+const invent_end = html.markup("</select></label> <button type=\"submit\">Add invention materials</button></form>\n");
+
+/// Each try's things for a number of tries, or for the successes wanted at the chance
+/// shown above, the copies the runs need at first; a decryptor adds one a try.
+fn writeInventForm(writer: *Writer, book: *const Book, job: *const mine.Job, activity: *const mine.Activity, runs: u32) Error!void {
+    assert(activity.kind == .invented_from and runs >= 1);
+    assert(writer.context == .text);
+    const materials = activity.materialSlice();
+    if (materials.len == 0 or materials.len > shopping.adds_max or activity.chance_ppm == 0 or activity.runs == 0) return;
+    var wants: [mine.inputs_max]shopping.Want = undefined;
+    for (materials, 0..) |material, at| {
+        if (material.type_id > shopping.type_id_max or material.quantity == 0 or material.quantity > shopping.quantity_max) return;
+        wants[at] = .{ .type_id = material.type_id, .quantity = material.quantity };
+    }
+    const best = if (job.mine_ticked) who_page.bestChance(activity, job) else null;
+    const ppm = if (best) |found| found.ppm else activity.chance_ppm;
+    const copies = who_page.inventedFor(book, activity, runs, ppm).copies;
+    var things: [lists_page.things_size_max]u8 = undefined;
+    var digits: [24]u8 = undefined;
+    try writer.raw(invent_start);
+    try writer.attribute("value", lists_page.writeThings(wants[0..materials.len], &things));
+    try writer.raw(invent_ppm);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{ppm}));
+    try writer.raw(invent_count);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{@min(@max(copies, 1), lists_page.tries_max)}));
+    try writer.raw(invent_by);
+    for (&by_hand.decryptors) |*decryptor| {
+        try writer.raw(option_start);
+        try writer.attribute("value", fits.print(&digits, "{d}", .{decryptor.id}));
+        try writer.raw(option_plain);
+        try writer.text(decryptor.name);
+        try writer.raw(option_end);
+    }
+    try writer.raw(invent_end);
 }
 
 fn writeSource(writer: *Writer, book: *const Book, snapshot: *const Snapshot) Error!void {
@@ -668,6 +759,16 @@ test "build page: the Rifter with what is held, whose blueprint, and who can bui
     // The training plan's buttons stand inside the page's form and belong to their own.
     try testing.expect(has(page, " form=\"plan-thing\">") and has(page, "<form id=\"plan-thing\""));
     try testing.expect(!html.layout.formsNest(page));
+    // The runs go to a list at the best blueprint's efficiency, its copy's runs left beside.
+    try testing.expect(std.mem.find(u8, page, "<h4>To a shopping list</h4>").? > std.mem.find(u8, page, "</form>").?);
+    try testing.expect(has(page, "value=\"runs\"><input type=\"hidden\" name=\"product\" value=\"587\"><input type=\"hidden\" name=\"me\" value=\"10\"><input type=\"hidden\" name=\"left\" value=\"4\"><label>Materials for <input type=\"number\" name=\"runs\" min=\"1\" max=\"1000000\" required value=\"1\"> runs</label> <button type=\"submit\">Add materials</button></form>"));
+    try testing.expect(!has(page, "value=\"invent\""));
+    // A price is missing (Mexallon), so the worth gives no number.
+    try testing.expect(has(page, "What it is worth isn&#39;t worked out: a price is missing."));
+    try testing.expect(has(page, "What is made: 2,500.00 m³, 3 trips."));
+    try testing.expect(has(page, "Isogen: its size isn&#39;t known"));
+    try testing.expect(has(page, "Rifter &lt;b&gt;: one is larger than the hold."));
+    try testing.expect(!has(page, "Tick Inventory"));
     // With the chain worked out, its shopping list goes to a list from forms after the page's.
     const chained_view: View = .{ .book = &fixture.book, .snapshot = &fixture.snapshot, .job = &fixture.job, .planner = &static.planner };
     const chained = render(&fixture.buffer, &fixture.ask, &chained_view);
@@ -677,12 +778,9 @@ test "build page: the Rifter with what is held, whose blueprint, and who can bui
     try testing.expect(std.mem.find(u8, chained, "<h4>To a shopping list</h4>").? > page_form_end);
     try testing.expect(has(chained, "Add everything to a list</button>"));
     try testing.expect(!html.layout.formsNest(chained));
-    // A price is missing (Mexallon), so the worth gives no number.
-    try testing.expect(has(page, "What it is worth isn&#39;t worked out: a price is missing."));
-    try testing.expect(has(page, "What is made: 2,500.00 m³, 3 trips."));
-    try testing.expect(has(page, "Isogen: its size isn&#39;t known"));
-    try testing.expect(has(page, "Rifter &lt;b&gt;: one is larger than the hold."));
-    try testing.expect(!has(page, "Tick Inventory"));
+    // One heading above the runs' form and the chain's.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, chained, "<h4>To a shopping list</h4>"));
+    try testing.expect(std.mem.find(u8, chained, "value=\"runs\">").? < std.mem.find(u8, chained, "Add everything to a list").?);
 }
 
 test "build page: without ticks it says what to tick and shows the rest" {
@@ -697,6 +795,33 @@ test "build page: without ticks it says what to tick and shows the rest" {
     try testing.expect(has(page, "2 runs make 6000."));
     try testing.expect(has(page, "Without a solar system the cost index part is left out."));
     try testing.expect(!has(page, "Material efficiency 0"));
+    // A reaction's runs go to a list too, with no efficiency.
+    try testing.expect(has(page, "name=\"product\" value=\"16679\"><input type=\"hidden\" name=\"me\" value=\"0\"><input type=\"hidden\" name=\"left\" value=\"0\"><label>Materials for <input type=\"number\" name=\"runs\" min=\"1\" max=\"1000000\" required value=\"2\">"));
+    try testing.expect(!html.layout.formsNest(page));
+}
+
+test "build page: an invention's tries go to a list from a form of its own, with a decryptor" {
+    const fixture = &static.fixture;
+    fixture.* = .{};
+    try fixture.setUp("/build/587?n=25");
+    const datacores = [_]book_type.Input{ .{ .type_id = 20172, .quantity = 2 }, .{ .type_id = 20424, .quantity = 3 } };
+    const activity = &fixture.job.activities[fixture.job.activity_count];
+    activity.* = .{ .kind = .invented_from, .source = 681, .chance_ppm = 300_000, .runs = 10, .materials = undefined, .materials_len = 2, .skills = undefined, .skills_len = 0 };
+    @memcpy(activity.materials[0..2], &datacores);
+    fixture.job.activity_count += 1;
+    var page = fixture.page(true);
+    // Without the characters' skills, the base chance; 25 runs need 3 copies of 10.
+    try testing.expect(has(page, "value=\"invent\"><input type=\"hidden\" name=\"things\" value=\"20172-2.20424-3.\"><input type=\"hidden\" name=\"ppm\" value=\"300000\"><label>Invention for <input type=\"number\" name=\"count\" min=\"1\" max=\"100000\" required value=\"3\"></label>"));
+    try testing.expect(has(page, "<option value=\"0\" selected>None</option><option value=\"34201\">Accelerant Decryptor</option>"));
+    try testing.expect(has(page, "<option value=\"34206\">Symmetry Decryptor</option></select></label> <button type=\"submit\">Add invention materials</button></form>"));
+    try testing.expect(has(page, "name=\"runs\" min=\"1\" max=\"1000000\" required value=\"25\">"));
+    try testing.expect(!html.layout.formsNest(page));
+    try testing.expect(std.mem.find(u8, page, "value=\"invent\"").? > std.mem.find(u8, page, "</form>").?);
+    // A datacore past what a list holds leaves the form out, never the page.
+    fixture.job.activities[fixture.job.activity_count - 1].materials[1].type_id = shopping.type_id_max + 1;
+    page = fixture.page(true);
+    try testing.expect(!has(page, "value=\"invent\""));
+    try testing.expect(has(page, "value=\"runs\""));
 }
 
 test "build page: a search lists things by name, and refuses what is too short" {

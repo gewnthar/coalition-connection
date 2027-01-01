@@ -97,13 +97,14 @@ pub fn write(writer: *Writer, book: *const Book, ask: *const Ask, job: *const mi
 const lists_head = html.markup("<h4>To a shopping list</h4>\n");
 
 /// Two forms, each of its own, that send the worked-out chain's shopping list to one of
-/// the person's lists: everything, and what is missing. Written after the page's form.
-pub fn writeListForms(writer: *Writer, planner: *const Planner) Error!void {
+/// the person's lists: everything, and what is missing. Written after the page's form,
+/// under the heading unless `headed` says it stands above already.
+pub fn writeListForms(writer: *Writer, planner: *const Planner, headed: bool) Error!void {
     assert(planner.order_count == planner.count);
     assert(writer.context == .text);
     var wants: [planner_type.parts_max]shopping.Want = undefined;
     comptime assert(planner_type.parts_max <= std.math.maxInt(u32));
-    var written = false;
+    var written = headed;
     inline for ([2]bool{ false, true }) |missing_only| {
         var count: u32 = 0;
         for (planner.partsInOrder()) |index| {
@@ -505,7 +506,7 @@ const Fixture = struct {
         try writer.raw(p_start);
         try writer.raw(p_end);
         if (try write(&writer, &fixture.book, &fixture.ask, &fixture.job, &fixture.planner, false)) {
-            try writeListForms(&writer, &fixture.planner);
+            try writeListForms(&writer, &fixture.planner, false);
         }
         return writer.written();
     }
