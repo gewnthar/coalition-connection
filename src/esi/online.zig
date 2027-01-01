@@ -1,5 +1,5 @@
 //! Last time in game and the last login here (roadmap core 69): migration 19, and the
-//! statement by which the daily sweep claims the characters that are due.
+//! statement by which the sweep claims the characters that are due.
 //!
 //! Job:
 //!   Migration 19 lets esi_reads hold this route's rows, and gives users `last_login_at`,
@@ -14,8 +14,9 @@
 //!   and makes the row due at once.
 //!
 //!   `Claim` takes up to $1 due rows, longest due first, through the index, and moves each
-//!   a day on in the same statement, so a second sweep at the same moment skips them and a
-//!   read that fails waits for the next day.
+//!   an hour on in the same statement, so a second sweep at the same moment skips them and a
+//!   read that fails waits an hour. A read that stores sets the next due time: half an hour
+//!   on while the character is online (src/esi/time_in_game.zig).
 //!
 //! Inputs:
 //!   Claimed rows read back (untrusted, decoded with named errors).
@@ -38,8 +39,9 @@ pub const feature_id: u8 = parts.Part.online.feature();
 pub const route_number: u8 = @backingInt(parts.Part.online.routeOf());
 /// Rows one claim takes at most: one a sweep job.
 pub const claim_max: u8 = constants.online_sweep_jobs_max;
-/// Seconds a claimed row moves on: a day.
-pub const due_s: u32 = 86_400;
+/// Seconds a claimed row moves on: an hour, the offline interval of time in game
+/// (src/esi/time_in_game.zig). A read that stores sets the next due time itself.
+pub const due_s: u32 = 3600;
 
 comptime {
     assert(feature_id == 2 and route_number == 8);
@@ -163,9 +165,9 @@ test "online: the migration adds the last login, the time and its triggers" {
     try testing.expect(contains(schema_sql, "AFTER INSERT OR UPDATE OF scopes ON esi_tokens"));
 }
 
-test "online: a claim reads only due rows through the index and moves them a day on" {
+test "online: a claim reads only due rows through the index and moves them an hour on" {
     try testing.expect(contains(Claim.text, "WHERE due_at <= now() ORDER BY due_at, character_id LIMIT $1 FOR UPDATE SKIP LOCKED"));
-    try testing.expect(contains(Claim.text, "SET due_at = now() + interval '86400 seconds'"));
+    try testing.expect(contains(Claim.text, "SET due_at = now() + interval '3600 seconds'"));
     const one = std.mem.toBytes(std.mem.nativeToBig(i64, 7));
     const big = std.mem.toBytes(std.mem.nativeToBig(i64, @as(i64, route.id_max) + 1));
     const zero = std.mem.toBytes(std.mem.nativeToBig(i64, 0));

@@ -567,7 +567,7 @@ const World = struct {
             if (p == contracts_part or p == corp_contracts_part or p == corp_projects_part or p == industry_part or p == @backingInt(parts.Part.dens)) continue;
             if ((p == online_part) != (kind == .sweep) or !w.tickedFor(index, p)) continue;
             if (!grants(c.scopes, p)) continue;
-            const gap: i64 = if (p == inventory_part or p == planets_part) 3_600 else if (p == online_part) 72_000 else if (p == 2 or p == 3) 60 else 300;
+            const gap: i64 = if (p == inventory_part or p == planets_part) 3_600 else if (p == online_part) cc.constants.character_online_gap_s else if (p == 2 or p == 3) 60 else 300;
             const ok = if (c.rows[p]) |row| !row.refused and at >= row.expires_at and at >= row.read_at + gap else true;
             if (ok) due |= @as(u16, 1) << @intCast(p);
         }
@@ -796,12 +796,14 @@ fn inventoryReply(w: *World, index: u32, bytes: []const u8, out: []u8) u32 {
 }
 
 /// ESI's answer about a structure: its name, or a 403 where the character may not dock; in
-/// a storm now and then the error limit used up.
+/// a storm now and then the error limit used up, at least once from half way.
 fn structureReply(w: *World, bytes: []const u8, out: []u8) u32 {
     const id = std.fmt.parseInt(u32, between(bytes, "Bearer tok", "\r\n"), 10) catch unreachable;
     const structure = std.fmt.parseInt(u64, between(bytes, "/universe/structures/", " "), 10) catch unreachable;
     assert(id >= id_base and structure > structure_base);
-    if (w.phase == .storm and w.chance(5)) {
+    // Made to happen by half way when chance hasn't, so every seed sees it.
+    const forced = w.counts.error_limited == 0 and w.tick >= ticks_total / 2;
+    if (w.phase == .storm and (w.chance(5) or forced)) {
         w.counts.error_limited += 1;
         return @intCast((std.fmt.bufPrint(out, "HTTP/1.1 420 Error Limited\r\nX-ESI-Error-Limit-Remain: 0\r\nX-ESI-Error-Limit-Reset: 5\r\nContent-Length: 2\r\n\r\n{{}}", .{}) catch unreachable).len);
     }
@@ -1443,6 +1445,9 @@ fn checkCalmOnline(w: *World) void {
             w.fail("{d}: claimed in a calm, last time in game never read", .{id_base + index});
             continue;
         };
+        // A claim in the calm's last moments may still be in its read: the sweep claims
+        // again an hour after a read now, so one can come that late.
+        if (w.claimed_at[index].? > w.wall() - calm_settle_ticks) continue;
         if (!row.refused and row.read_at < w.claimed_at[index].?) w.fail("{d}: claimed in a calm, not read since", .{id_base + index});
         w.counts.online_checked += 1;
     }

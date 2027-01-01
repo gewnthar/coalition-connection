@@ -62,6 +62,7 @@ const contracts_mod = @import("contracts_walk.zig");
 const projects_mod = @import("projects_walk.zig");
 const dens_mod = @import("dens_walk.zig");
 const industry_jobs = @import("industry_jobs.zig");
+const time_in_game = @import("time_in_game.zig");
 
 pub const running_max = constants.character_reads_running_max;
 pub const waiting_max = constants.character_reads_waiting_max;
@@ -237,7 +238,7 @@ pub const Job = union(enum) {
     ship: struct { meta: Meta, ship: *const parts.Ship },
     wallet: struct { meta: Meta, cents: i64 },
     attributes: struct { meta: Meta, read: parts.Attributes },
-    online: struct { meta: Meta, seen: ?i64 },
+    online: struct { meta: Meta, seen: ?i64, session: ?time_in_game.Session, due_s: u32 },
     jobs: struct { meta: Meta, list: []const industry_jobs.Job },
     unchanged: struct { character_id: u32, part: Part, expires: i64 },
     refused: struct { character_id: u32, user_id: u64, part: Part },
@@ -365,6 +366,19 @@ const mine_bits: u16 = bits: {
 
 comptime {
     assert(mine_bits != 0 and (mine_bits & (@as(u16, 1) << @backingInt(Part.inventory))) == 0);
+}
+
+/// What an online answer stores: its one time, its session (none when the answer can't
+/// give one: each such error is a session unknown, and the time is kept still), and when
+/// the character is due again.
+fn onlineResult(meta: Meta, answer: parts.Online, wall: i64) Job {
+    assert(wall >= 0);
+    assert(meta.character_id >= 1);
+    const session: ?time_in_game.Session = time_in_game.sessionOf(answer, wall) catch |err| switch (err) {
+        error.LoginMissing, error.LoginAhead, error.LogoutMissing, error.LogoutBeforeLogin => null,
+    };
+    const due_s = if (answer.online) time_in_game.online_due_s else time_in_game.offline_due_s;
+    return .{ .online = .{ .meta = meta, .seen = answer.seenAt(wall), .session = session, .due_s = due_s } };
 }
 
 /// Whether the job in `slot` may still read one of My characters' parts: it isn't planned
@@ -905,7 +919,7 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
                 },
                 .wallet => return .{ .wallet = .{ .meta = meta, .cents = try parts.parseWallet(body) } },
                 .attributes => return .{ .attributes = .{ .meta = meta, .read = try parts.parseAttributes(body) } },
-                .online => return .{ .online = .{ .meta = meta, .seen = (try parts.parseOnline(body)).seenAt(wall) } },
+                .online => return onlineResult(meta, try parts.parseOnline(body), wall),
                 .industry_jobs => {
                     slot.data = .{ .jobs = undefined };
                     // Any refusal is the answer's syntax to the caller, which keeps what was
@@ -1223,4 +1237,20 @@ pub fn Reads(comptime Store: type, comptime Refresh: type, comptime Esi: type) t
             }
         }
     };
+}
+
+test "character reads: an online answer is due again in half an hour, an offline one in an hour" {
+    const meta: Meta = .{ .character_id = 7, .user_id = 3, .etag = null, .expires = 0 };
+    const now: i64 = 1_800_000_000;
+    const on = onlineResult(meta, .{ .online = true, .last_login = now - 4000 }, now).online;
+    try std.testing.expectEqual(@as(u32, 1800), on.due_s);
+    try std.testing.expectEqual(time_in_game.Session{ .start = now - 4000, .end = now - 60 }, on.session.?);
+    try std.testing.expectEqual(@as(?i64, now), on.seen);
+    const off = onlineResult(meta, .{ .online = false, .last_login = now - 4000, .last_logout = now - 100 }, now).online;
+    try std.testing.expectEqual(@as(u32, 3600), off.due_s);
+    try std.testing.expectEqual(time_in_game.Session{ .start = now - 4000, .end = now - 100 }, off.session.?);
+    // No logout: the session is unknown, and the time is kept still.
+    const unknown = onlineResult(meta, .{ .online = false, .last_login = now - 4000 }, now).online;
+    try std.testing.expectEqual(@as(?time_in_game.Session, null), unknown.session);
+    try std.testing.expectEqual(@as(?i64, now - 4000), unknown.seen);
 }

@@ -258,7 +258,7 @@ pub const Lists = struct {
 };
 
 const everyone = "a leadership page that lists everyone, a page at a time, in an order no one index holds";
-const unseen = "unseen counts from the later of two times in two tables, so no one index orders the people by it";
+const unseen = "unseen counts from the later of two times, or from a stretch in game, across several tables, so no one index orders the people by it";
 const availability = "the availability page shows every person's hours and main at once, to leadership only";
 const key_check = "runs once at start, to check that every key a stored row is sealed under is configured";
 

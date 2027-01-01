@@ -287,7 +287,24 @@ fn checkOnline(random: std.Random, body: *Body, counts: *Counts, fault: ?Fault) 
     if (got.seenAt(now)) |seen| {
         if (seen > now or (got.online and seen != now)) return error.Mismatch;
     } else if (got.online or got.last_login != null or got.last_logout != null) return error.Mismatch;
+    try checkSession(got, now);
     counts.clean[@backingInt(Kind.online)] += 1;
+}
+
+/// Time in game's session from a parsed answer (src/esi/time_in_game.zig): never ahead of
+/// the clock, from the login, and to ESI's cache time before the clock while online; or the named error its
+/// times call for, the login ahead of the clock told first.
+fn checkSession(online: parts.Online, now: i64) Error!void {
+    const tig = cc.esi.time_in_game;
+    const session = tig.sessionOf(online, now) catch |err| {
+        const login = online.last_login orelse return if (err == error.LoginMissing) {} else error.Mismatch;
+        if (login > now) return if (err == error.LoginAhead) {} else error.Mismatch;
+        if (online.online) return error.Mismatch;
+        const logout = online.last_logout orelse return if (err == error.LogoutMissing) {} else error.Mismatch;
+        return if (err == error.LogoutBeforeLogin and logout < login) {} else error.Mismatch;
+    };
+    if (session.start != online.last_login.? or session.end > now or session.start > session.end) return error.Mismatch;
+    if (online.online and session.end != @max(session.start, now - tig.online_cache_s)) return error.Mismatch;
 }
 
 fn checkShip(random: std.Random, body: *Body, outs: *Outs, counts: *Counts) Error!void {
@@ -393,6 +410,7 @@ fn checkBroken(kind: Kind, bytes: []const u8, outs: *Outs) Error!void {
         .wallet => _ = parts.parseWallet(bytes) catch {},
         .online => if (parts.parseOnline(bytes)) |online| {
             if (online.seenAt(100)) |seen| if (seen > 100 or seen < 0) return error.Mismatch;
+            try checkSession(online, 100);
         } else |_| {},
         .attributes => if (parts.parseAttributes(bytes)) |read| {
             for ([_]u8{ read.charisma, read.intelligence, read.memory, read.perception, read.willpower }) |value| {

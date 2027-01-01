@@ -186,7 +186,7 @@ fn startQuery(exchange: *Exchange, writer: *wire.Writer) Error!query.Query {
         .ship => |s| return query.startExtended(writer, store.StoreShip, &store.shipParameters(s.meta.character_id, s.meta.user_id, s.meta.etag, s.meta.expires, s.ship)),
         .wallet => |w| return query.startExtended(writer, store.StoreWallet, &store.walletParameters(w.meta.character_id, w.meta.user_id, w.meta.etag, w.meta.expires, w.cents)),
         .attributes => |a| return query.startExtended(writer, attributes_store.StoreAttributes, &attributes_store.attributesParameters(a.meta.character_id, a.meta.user_id, a.meta.etag, a.meta.expires, a.read)),
-        .online => |o| return query.startExtended(writer, store.StoreOnline, &store.onlineParameters(o.meta.character_id, o.meta.user_id, o.meta.etag, o.meta.expires, o.seen)),
+        .online => |o| return query.startExtended(writer, store.StoreOnline, &store.onlineParameters(o.meta.character_id, o.meta.user_id, o.meta.expires, o.seen, o.session, o.due_s)),
         .jobs => |j| return query.startExtended(writer, industry_jobs_store.StoreJobs, &industry_jobs_store.jobsParameters(j.meta.character_id, j.meta.user_id, j.meta.etag, j.meta.expires, j.list, &exchange.job_texts)),
         .unchanged => |u| return query.startExtended(writer, store.Unchanged, &store.unchangedParameters(u.character_id, u.part, u.expires)),
         .refused => |r| return query.startExtended(writer, store.Refused, &store.refusedParameters(r.character_id, r.user_id, r.part)),

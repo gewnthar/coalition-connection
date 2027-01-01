@@ -52,6 +52,15 @@ INSERT INTO user_features (user_id, feature)
 SELECT u, f FROM generate_series(1, 25000) AS u, generate_series(1, 2) AS f
 WHERE (u % 3 <> 0) OR (f = 1 AND u % 10 <> 0);
 
+-- Time in game: the tick above made each sharer's row; most have a stretch of hours
+-- within the last month, half of them of two hours or more.
+UPDATE user_time_in_game SET since_at = now() - interval '60 days',
+    stretch_start = now() - (user_id % 30) * interval '1 day' - interval '150 minutes',
+    stretch_end = now() - (user_id % 30) * interval '1 day',
+    hour_end = now() - (user_id % 30) * interval '1 day',
+    two_hours_end = CASE WHEN user_id % 2 = 0 THEN now() - (user_id % 30) * interval '1 day' END
+WHERE user_id % 7 <> 0;
+
 -- A token for every character, under one made-up key.
 INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext, scopes)
 SELECT 90000000 + c, 1, 1, decode(repeat('00', 24), 'hex'), decode(repeat('00', 16), 'hex'),

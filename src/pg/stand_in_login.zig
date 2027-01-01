@@ -168,7 +168,7 @@ fn rowDescription(kind: anytype) []const u8 {
             "coalesce" ++ column ++ "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01" ++
             "label" ++ column ++ text ++ "coalesce" ++ column ++ int8 ++ "features" ++ column ++ int8,
         .read_setup => comptime describe(setup_types),
-        .read_account => "\x00\x02timezone" ++ column ++ text ++ "availability" ++ column ++ text,
+        .read_account => comptime describe(account_types),
         .save_account, .save_leave, .append_audit => "\x00\x01id" ++ column ++ int8,
         .read_leave => "\x00\x03leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text,
         .list_leaves => "\x00\x06name" ++ column ++ text ++ "count" ++ column ++ int8 ++ "leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text ++ "total" ++ column ++ int8,
@@ -563,7 +563,9 @@ pub const industry_job_types = "8228t88";
 pub const setup_types = "tbb8t88";
 /// The column types of who hasn't been seen (src/admin/inactivity.zig, whose stand-in test
 /// checks these against it).
-pub const inactive_types = "tt8b888888b";
+pub const inactive_types = "tt8b888888b888";
+/// `ReadAccount`'s columns (src/users/account.zig): text, int8 or bool.
+pub const account_types = "tt88b8888";
 /// The feature whose tick lets every part be read (src/esi/character_store.zig).
 pub const my_feature_id: u6 = 1;
 /// The feature whose tick lets industry jobs be read (src/esi/industry_jobs_store.zig).

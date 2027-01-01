@@ -18,20 +18,27 @@ const leave_note_size_max = stand_in.leave_note_size_max;
 const leave_seconds_max = stand_in.leave_seconds_max;
 const leave_time_max = stand_in.leave_time_max;
 
-/// `ReadAccount`: the user's timezone and availability, or no row for a user it
-/// doesn't hold.
+/// `ReadAccount`: the user's timezone, availability and what leadership sees, or no row
+/// for a user it doesn't hold.
 pub fn readAccount(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
     assert(self.state == .ready);
     const row = store.userRow(try self.boundId(0)) orelse return null;
     assert(row.id > 0);
     try out.begin('D');
-    try out.int(i16, 2);
+    try out.int(i16, 9);
     for ([_]?[]const u8{ row.timezoneSlice(), row.availabilitySlice() }) |field| {
         if (field) |bytes| {
             try out.int(i32, @intCast(bytes.len));
             try out.bytes(bytes);
         } else try out.int(i32, -1);
     }
+    // What leadership sees: no time in game is recorded here, so only the sign-in, the
+    // check-in and whether Last time in game is ticked.
+    try optionalInt(out, row.last_login);
+    try optionalInt(out, row.last_checkin);
+    try out.int(i32, 1);
+    try out.bytes(&.{@intFromBool((row.features & 4) != 0)});
+    for (0..4) |_| try out.int(i32, -1);
     out.finish();
     return null;
 }
@@ -263,6 +270,9 @@ pub fn listInactive(self: anytype, store: *Users, out: *Output) Error!?*const [5
     if (offset_bytes.len != 8) return error.Malformed;
     const offset = std.mem.readInt(i64, offset_bytes[0..8], .big);
     if (offset < 0) return error.Malformed;
+    // What counts as seen: no time in game is recorded here, so each reads the same.
+    const seen = try self.boundText(3);
+    if (seen.len != 2 or seen[0] != 0 or seen[1] > 2) return error.Malformed;
     if (store.refuse_view) {
         store.refuse_view = false;
         return "57014";
@@ -283,7 +293,7 @@ pub fn listInactive(self: anytype, store: *Users, out: *Output) Error!?*const [5
         const name = store.characterRowConst(row.main).?.nameSlice();
         const on_leave = row.leave_end != null and row.leave_end.? > now;
         try out.begin('D');
-        try out.int(i16, 11);
+        try out.int(i16, 14);
         try out.int(i32, @intCast(name.len));
         try out.bytes(name);
         try out.int(i32, -1);
@@ -299,6 +309,8 @@ pub fn listInactive(self: anytype, store: *Users, out: *Output) Error!?*const [5
         const contact = store.contactRow(row.id);
         try out.int(i32, 1);
         try out.bytes(&.{@intFromBool(if (contact) |found| found.leadership and found.confirmed != null else false)});
+        // No time in game is recorded here: no stretches, nor when recording began.
+        for (0..3) |_| try out.int(i32, -1);
         out.finish();
     }
     return null;

@@ -76,6 +76,7 @@ const den_alerts_workload = @import("den_alerts.zig");
 const sde_workload = @import("sde.zig");
 const industry_workload = @import("industry.zig");
 const book_workload = @import("book.zig");
+const time_in_game_workload = @import("time_in_game.zig");
 const contact_keys_workload = @import("contact_keys.zig");
 const alert_mail_workload = @import("alert_mail.zig");
 const alert_hooks_workload = @import("alert_hooks.zig");
@@ -196,13 +197,16 @@ const pinned = struct {
     const industry: Pin = .{ .trace = 0x77d01fcf9051d88d, .counts = 0x5aa96a7d0ba74dc3 };
     /// The industry book workload (sim/book.zig).
     const book: Pin = .{ .trace = 0x101d32c2d14e82cf, .counts = 0x8194e115ba2481b7 };
+    /// The time in game workload (sim/time_in_game.zig): counts only, as it keeps no trace.
+    const time_in_game_counts: u64 = 0x57fe4bc038c004be;
     const sde: Pin = .{ .trace = 0xe23af70495a09814, .counts = 0x495f2fc169917ac3 };
     /// The character read workload (sim/character_reads.zig); moved when a full claim of
     /// the sweep came to send the next one at once, and when each read came to ask for the
     /// names of the structures its items are in, when planets became a part, and when a
     /// claimed character that has a job came to be read after it, and when projects became
-    /// a part, when industry jobs did, and when mercenary dens did.
-    const character_reads: Pin = .{ .trace = 0x311d931ba037418e, .counts = 0x5f53a3b9ca377b7e };
+    /// a part, when industry jobs did, when mercenary dens did, and when last time in game came
+    /// to be read every half hour to every hour.
+    const character_reads: Pin = .{ .trace = 0x2279b0d4fceab708, .counts = 0xd60dc2d450f2c704 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;
@@ -455,6 +459,7 @@ fn runSeed(seed: u64) SimError!void {
     try runSde(seed);
     try runIndustry(seed);
     try runBook(seed);
+    try runTimeInGame(seed);
     try runContactKeys(seed);
     try runGrants(seed);
     try runCharacterReads(seed);
@@ -944,6 +949,26 @@ fn runBook(seed: u64) SimError!void {
     try checkPinned(seed, "book", "trace", s.trace, pinned.book.trace);
     try checkPinned(seed, "book", "counts", digest(s), pinned.book.counts);
     std.debug.print("sim: book trace={x:0>16} ok\n", .{s.trace});
+}
+
+/// Runs the time in game workload (sim/time_in_game.zig) and prints what it did.
+fn runTimeInGame(seed: u64) SimError!void {
+    const s = time_in_game_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the time in game workload\n", .{seed});
+        return switch (err) {
+            error.InvariantBroken => error.InvariantBroken,
+            error.OutOfBounds => error.InvariantBroken,
+        };
+    };
+    std.debug.print("sim: time in game sessions={d} reads={d} failures={d} busy={d} unknown={d} bound checks={d} credited logout={d} relog={d} disturbed={d} hour dates={d} two hour dates={d}\n", .{
+        s.sessions, s.reads, s.failures, s.busy, s.unknown, s.bound_checks, s.credited_logout, s.credited_relog, s.disturbed, s.hour_dates, s.two_hour_dates,
+    });
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ s.failures, s.busy, s.unknown, s.credited_logout, s.credited_relog, s.disturbed, s.two_hour_dates };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "time in game", "counts", digest(s), pinned.time_in_game_counts);
 }
 
 /// Runs the alert email workload (sim/alert_mail.zig) and prints what it did.

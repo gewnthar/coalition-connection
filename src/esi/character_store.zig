@@ -34,6 +34,7 @@ const features = @import("../users/features.zig");
 const route = @import("route.zig");
 const parts = @import("character_parts.zig");
 const names = @import("names.zig");
+const time_in_game = @import("time_in_game.zig");
 
 const Part = parts.Part;
 const id_max = route.id_max;
@@ -303,15 +304,17 @@ pub const Unchanged = query.Statement(
     &.{.int8},
 );
 
-/// Last time in game: the one time kept, $4 (Unix seconds, null when ESI knows none). Its
-/// row is there already (src/esi/online.zig's triggers add it); one that isn't comes due
-/// a day on.
+/// Last time in game: the one time kept, $4 (Unix seconds, null when ESI knows none), and
+/// the character's next read due in $8 seconds (src/esi/time_in_game.zig: sooner while it
+/// is online). Its row is there already (src/esi/online.zig's triggers add it). Session $6
+/// to $7 (null when unknown) joins the person's time in game. No ETag is kept, so a read
+/// of a character still online gets a whole answer, whose time is now.
 pub const StoreOnline = query.Statement(
     guard(5, scopeOf(.online), featureOf(.online)) ++ "seen AS (INSERT INTO character_online (character_id, seen_at, due_at) " ++
-        std.fmt.comptimePrint("SELECT character_id, to_timestamp($4), now() + interval '{d} seconds' FROM ok ", .{@import("online.zig").due_s}) ++
-        "ON CONFLICT (character_id) DO UPDATE SET seen_at = EXCLUDED.seen_at), " ++
-        vouch(@backingInt(Part.online.routeOf())) ++ vouched_count,
-    &.{ .int8, .text, .int8, .int8, .int8 },
+        "SELECT character_id, to_timestamp($4), now() + make_interval(secs => $8) FROM ok " ++
+        "ON CONFLICT (character_id) DO UPDATE SET seen_at = EXCLUDED.seen_at, due_at = EXCLUDED.due_at), " ++
+        time_in_game.mergeSql(5, 6, 7) ++ vouch(@backingInt(Part.online.routeOf())) ++ vouched_count,
+    &.{ .int8, .text, .int8, .int8, .int8, .int8, .int8, .int4 },
     &.{.int8},
 );
 
@@ -547,10 +550,14 @@ pub fn walletParameters(character_id: u32, user_id: u64, etag: ?[]const u8, expi
     return .{ h[0], h[1], h[2], .{ .int8 = cents }, userValue(user_id) };
 }
 
-pub fn onlineParameters(character_id: u32, user_id: u64, etag: ?[]const u8, expires: i64, seen: ?i64) StoreOnline.Parameters {
+pub fn onlineParameters(character_id: u32, user_id: u64, expires: i64, seen: ?i64, session: ?time_in_game.Session, due_s: u32) StoreOnline.Parameters {
     assert(seen == null or seen.? >= 0);
-    const h = head(character_id, etag, expires);
-    return .{ h[0], h[1], h[2], if (seen) |time| .{ .int8 = time } else null, userValue(user_id) };
+    assert(due_s == time_in_game.online_due_s or due_s == time_in_game.offline_due_s);
+    assert(session == null or session.?.start <= session.?.end);
+    const h = head(character_id, null, expires);
+    const start: ?query.Value = if (session) |span| .{ .int8 = span.start } else null;
+    const end: ?query.Value = if (session) |span| .{ .int8 = span.end } else null;
+    return .{ h[0], h[1], h[2], if (seen) |time| .{ .int8 = time } else null, userValue(user_id), start, end, .{ .int4 = @intCast(due_s) } };
 }
 
 pub fn unchangedParameters(character_id: u32, part: Part, expires: i64) Unchanged.Parameters {
@@ -624,10 +631,19 @@ test "character store: only a stored station goes into eve_names, and only the g
 }
 
 test "character store: last time in game stores its time, or null when ESI knows none" {
-    const known = onlineParameters(9, 4, "\"e\"", 30, 1_797_940_800);
+    const known = onlineParameters(9, 4, 30, 1_797_940_800, .{ .start = 1_797_930_000, .end = 1_797_940_800 }, 1800);
     try testing.expectEqual(@as(i64, 1_797_940_800), known[3].?.int8);
     try testing.expectEqual(@as(i64, 4), known[4].?.int8);
-    try testing.expectEqual(@as(?query.Value, null), onlineParameters(9, 4, null, 30, null)[3]);
+    try testing.expectEqual(@as(?query.Value, null), known[1]);
+    try testing.expectEqual(@as(i64, 1_797_930_000), known[5].?.int8);
+    try testing.expectEqual(@as(i64, 1_797_940_800), known[6].?.int8);
+    try testing.expectEqual(@as(i32, 1800), known[7].?.int4);
+    const unknown = onlineParameters(9, 4, 30, null, null, 3600);
+    try testing.expectEqual(@as(?query.Value, null), unknown[3]);
+    try testing.expectEqual(@as(?query.Value, null), unknown[5]);
+    try testing.expectEqual(@as(i32, 3600), unknown[7].?.int4);
+    try testing.expect(contains(StoreOnline.text, "played AS (INSERT INTO user_time_in_game"));
+    try testing.expect(contains(StoreOnline.text, "due_at = EXCLUDED.due_at"));
     const refused = refusedParameters(9, 4, .online);
     try testing.expectEqual(@as(i16, 8), refused[1].?.int2);
     try testing.expectEqual(@as(i64, 32), refused[3].?.int8);
