@@ -46,6 +46,7 @@ const checked = .{
     .{ "fat_join", app.users.fats.Join },
     .{ "fat_sweep", app.users.fats.Sweep },
     .{ "fat_mine", app.users.fats.Mine },
+    .{ "fat_page", app.users.fats_page.Page },
     .{ "alerts_claim", watch.Claim },
     .{ "planet_alerts_claim", app.alerts.planets_watch.Claim },
     .{ "contract_alerts_claim", app.alerts.contracts_watch.ClaimOwn },

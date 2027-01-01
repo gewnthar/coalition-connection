@@ -209,6 +209,7 @@ const plain = blk: {
         entry("src/users/fats.zig Join", "users.fats.Join", u.fats.Join),
         entry("src/users/fats.zig Sweep", "users.fats.Sweep", u.fats.Sweep),
         entry("src/users/fats.zig Mine", "users.fats.Mine", u.fats.Mine),
+        entry("src/users/fats_page.zig Page", "users.fats_page.Page", u.fats_page.Page),
         entry("src/users/training.zig AddPlan", "users.training.AddPlan", u.training.AddPlan),
         entry("src/users/training.zig RemovePlan", "users.training.RemovePlan", u.training.RemovePlan),
         entry("src/users/training.zig Plan", "users.training.Plan", u.training.Plan),

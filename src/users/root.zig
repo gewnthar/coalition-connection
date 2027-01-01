@@ -88,6 +88,7 @@ pub const industry = @import("industry.zig");
 /// What needs the pilot now: the front page's one read across their characters.
 pub const today = @import("today.zig");
 pub const fats = @import("fats.zig");
+pub const fats_page = @import("fats_page.zig");
 /// Training plans: migration 36's table, the statements that add, remove and read a plan,
 /// and the order and times worked out from it.
 pub const training = @import("training.zig");
@@ -615,6 +616,7 @@ test {
     _ = industry;
     _ = today;
     _ = fats;
+    _ = fats_page;
     _ = training;
     _ = notifications;
     _ = choose;

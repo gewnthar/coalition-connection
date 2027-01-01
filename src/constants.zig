@@ -994,6 +994,14 @@ pub const fleet_ask_wait_s: u32 = 120;
 /// months, said on the privacy page.
 pub const fleet_kept_months: u32 = 24;
 
+/// Fleet records the fleets page lists, the newest first. Reason: a commander looks back
+/// at the week's fleets to take someone off or remove one; twenty cover several a day.
+pub const fleet_records_shown_max: u32 = 20;
+
+/// Bytes of the first admins' character IDs joined by commas, as the fleet statements
+/// take them. Reason: `admin_first_admins_max` IDs of at most 19 digits and a comma each.
+pub const fleet_admins_size_max: u32 = admin_first_admins_max * 20;
+
 /// Mercenary dens kept for one character. Reason: EVE lets a character run a handful of
 /// dens, as many as its skills allow; sixteen leave room, and more is refused by name.
 pub const dens_max: u8 = 16;

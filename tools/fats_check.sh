@@ -117,9 +117,10 @@ test "$(q 'SELECT outcome FROM fleet_asks ORDER BY character_id')" = "$(printf '
 
 # Taking someone off and removing a record: the record's commander or an admin, logged.
 record=$(q 'SELECT min(id) FROM fleet_records')
-test "$(run fat_remove_person "3, $admins, $record, 4")" -eq 0
-test "$(run fat_remove_person "1, $admins, $record, 4")" -eq 1
-test "$(run fat_remove_person "1, $admins, $record, 4")" -eq 0
+test "$(run fat_remove_person "3, $admins, $record, 'Pilot 400'")" -eq 0
+test "$(run fat_remove_person "1, $admins, $record, 'Nobody'")" -eq 0
+test "$(run fat_remove_person "1, $admins, $record, 'Pilot 400'")" -eq 1
+test "$(run fat_remove_person "1, $admins, $record, 'Pilot 800'")" -eq 0
 test "$(q "SELECT count(*) FROM audit_log WHERE action = 'fat.person_removed' AND subject_user_id = 4 AND detail = 'fleet $record: Home defense'")" -eq 1
 second=$(q 'SELECT max(id) FROM fleet_records WHERE fleet_id = 5000000001')
 test "$(run fat_remove_record "1, '', $second")" -eq 0
@@ -181,6 +182,18 @@ test "$(q "SELECT count(*) FROM fleet_records WHERE recorded_at < to_timestamp($
 test "$(q "SELECT count(*) FROM fleet_members m WHERE NOT EXISTS (SELECT 1 FROM fleet_records r WHERE r.id = m.record_id)")" -eq 0
 run fat_sweep "$((t + 90000))" > /dev/null
 test "$(q 'SELECT count(*) FROM fleet_asks') $(q 'SELECT count(*) FROM fleet_claims') $(q 'SELECT count(*) FROM fleet_links')" = "0 0 0"
+# The fleets page's read (src/users/fats_page.zig): the permission, the person's characters
+# with their scope and last ask, and the records they may change, newest first, at most 20;
+# an admin sees everyone's.
+run fat_page "1, $admins, $t" > "$work/page.out"
+test "$(head -n 1 "$work/page.out")" = "0 1 0 0 0 "
+grep -q '^1 91000001 1 ' "$work/page.out"
+test "$(grep -c '^2 ' "$work/page.out")" -le 20
+test "$(run fat_page "3, $admins, $t" | head -n 1)" = "0 0 0 0 0 "
+test "$(run fat_page "3, $admins, $t" | grep -c '^2 ')" -eq 0
+test "$(run fat_page "2, $admins, $t" | head -n 1)" = "0 1 1 0 0 "
+test "$(run fat_page "2, $admins, $t" | grep -c '^2 ')" -eq 20
+
 # A read job's plan (src/esi/character_store.zig) keeps fleet participation's tick, bit 9,
 # only while an ask of the character waits: none, a waiting one, an ended one, a stale one.
 q "INSERT INTO user_features (user_id, feature) VALUES (1, 1), (1, 9)" > /dev/null

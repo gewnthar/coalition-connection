@@ -230,15 +230,17 @@ pub fn storeParameters(
 /// The record $3 as person $1 (first admins $2) may change it: theirs, or any for an admin.
 const allowed_sql = "allowed AS (SELECT r.id, r.name FROM fleet_records r WHERE r.id = $3 AND (r.recorded_by = $1 OR " ++ admin_sql ++ "))";
 
-/// Person $1 (first admins $2) takes person $4 off record $3, with an audit entry naming
-/// the record. Answers how many were taken off: 0 or 1.
+/// Person $1 (first admins $2) takes the person whose character is named $4 off record $3,
+/// with an audit entry naming the record; the name is looked up through its index. Answers
+/// how many were taken off: 0 or 1.
 pub const RemovePerson = query.Statement(
     "WITH " ++ allowed_sql ++ ", " ++
-        "gone AS (DELETE FROM fleet_members m USING allowed a WHERE m.record_id = a.id AND m.user_id = $4 RETURNING m.record_id), " ++
+        "who AS (SELECT user_id FROM characters WHERE name = $4 LIMIT 1), " ++
+        "gone AS (DELETE FROM fleet_members m USING allowed a, who w WHERE m.record_id = a.id AND m.user_id = w.user_id RETURNING m.record_id, m.user_id), " ++
         "logged AS (INSERT INTO audit_log (actor_user_id, action, subject_user_id, detail) " ++
-        "SELECT $1, 'fat.person_removed', $4, 'fleet ' || a.id || ': ' || a.name FROM allowed a WHERE EXISTS (SELECT 1 FROM gone)) " ++
+        "SELECT $1, 'fat.person_removed', g.user_id, 'fleet ' || a.id || ': ' || a.name FROM allowed a JOIN gone g ON g.record_id = a.id) " ++
         "SELECT count(*) FROM gone",
-    &.{ .int8, .text, .int8, .int8 },
+    &.{ .int8, .text, .int8, .text },
     &.{.int8},
 );
 
