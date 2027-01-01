@@ -6,6 +6,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const stand_in = @import("stand_in.zig");
 const stand_in_account = @import("stand_in_account.zig");
+const stand_in_shopping = @import("stand_in_shopping.zig");
 
 const Error = stand_in.Error;
 const Output = stand_in.Output;
@@ -132,6 +133,7 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .fleets_page => try fleetsPage(self, store, out),
         .fleets_ask => try fleetsAsk(self, store, out),
         .fleets_commander => try fleetsCommander(self, store, out),
+        .shopping_lists, .shopping_make, .shopping_copy, .shopping_rename, .shopping_delete, .shopping_amount, .shopping_remove, .shopping_add_types, .shopping_add_named, .shopping_head, .shopping_things => try stand_in_shopping.answer(self, &store.shopping, out, kind),
         // Nothing read and no plans: an add or a remove names the person's character.
         .my_detail, .my_plan, .inventory_rows, .inventory_sums, .planets_lines, .dens_lines, .industry_jobs, .contract_rows, .project_rows => null,
         .plan_add, .plan_remove => try nameOwned(self, store, out),
@@ -175,6 +177,7 @@ fn rowDescription(kind: anytype) []const u8 {
         .fleets_page => comptime describe("88888t"),
         .fleets_ask => comptime describe("bbbb"),
         .fleets_commander => comptime describe("8"),
+        .shopping_lists, .shopping_make, .shopping_copy, .shopping_rename, .shopping_delete, .shopping_amount, .shopping_remove, .shopping_add_types, .shopping_add_named, .shopping_head, .shopping_things => stand_in_shopping.rowDescription(kind),
         .read_account => comptime describe(account_types),
         .save_account, .save_leave, .append_audit => "\x00\x01id" ++ column ++ int8,
         .read_leave => "\x00\x03leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text,
@@ -596,7 +599,7 @@ pub const my_feature_id: u6 = 1;
 pub const industry_feature_id: u6 = 7;
 
 /// A RowDescription for `types`, each column named "c", in binary format.
-fn describe(comptime types: []const u8) []const u8 {
+pub fn describe(comptime types: []const u8) []const u8 {
     var bytes: []const u8 = &.{ 0, @intCast(types.len) };
     for (types) |letter| {
         const oid: i32, const size: i16 = switch (letter) {
