@@ -317,7 +317,7 @@ const Check = struct {
 
     fn runAll(check: *Check) u8 {
         assert(check.started > 0);
-        assert(steps.len == 11);
+        assert(steps.len == 12);
         check.waitReady() catch |err| {
             std.debug.print("live-check: the server never served: {t}\n", .{err});
             return 1;
