@@ -115,7 +115,7 @@ test "$(run shop_add_named "1, $one, E'$names\\nTritanium\\nHammerhead II', '$am
 paste_ms=$(($(now_ms) - started))
 echo "a paste of 500 lines among 50,000 types on tables without statistics: ${paste_ms} ms"
 test "$paste_ms" -lt 3000
-test "$(run shop_add_types "1, $one, '34,150000', '1,1'")" = "501 0 "
+test "$(run shop_add_types "1, $one, '34,150000', '1,1'")" = "-1 0 "
 test "$(run shop_add_types "1, $one, '34', '1'")" = "500 1 "
 
 # Two adds at once, each of a new thing, to a list of 499: one is put, the other refused.
@@ -126,7 +126,7 @@ sleep 0.7
 second=$(run shop_add_types "1, $one, '149002', '1'")
 wait
 test "$(tr -d '\n' < "$work/first")" = "500 1 "
-test "$second" = "501 0 "
+test "$second" = "-1 0 "
 test "$(q "SELECT count(*) FROM shopping_things WHERE list_id = $one")" -eq 500
 
 # The list at its most, with 100,000 items held, on tables without statistics.

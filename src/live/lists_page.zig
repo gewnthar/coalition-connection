@@ -169,17 +169,17 @@ pub const FormError = forms.FormError || error{
 };
 
 /// The form `body` holds: `do`, then the fields that form names. Others are ignored. A
-/// paste is decoded into `paste_buffer`.
-pub fn parseForm(body: []const u8, paste_buffer: *[sp.paste_size_max]u8) FormError!Form {
+/// paste is decoded into `paste_buffer`. Parsed in place: a form is some 8 KiB.
+pub fn parseForm(body: []const u8, paste_buffer: *[sp.paste_size_max]u8, result: *Form) FormError!void {
     assert(body.len <= constants.http_request_size_max);
-    var result: Form = .{ .do = try forms.choiceField(Do, body, "do") };
+    result.* = .{ .do = try forms.choiceField(Do, body, "do") };
     if (result.do == .runs or result.do == .invent) {
-        try parseMaking(body, &result);
-        return result;
+        try parseMaking(body, result);
+        return;
     }
     if (result.do != .make and result.do != .pick) result.list = try forms.idField(body, "list");
     switch (result.do) {
-        .make, .copy, .rename => try nameField(body, &result),
+        .make, .copy, .rename => try nameField(body, result),
         .delete => {},
         .amount, .remove => {
             const id = try forms.idField(body, "type");
@@ -201,7 +201,6 @@ pub fn parseForm(body: []const u8, paste_buffer: *[sp.paste_size_max]u8) FormErr
     }
     assert(result.do == .make or result.do == .pick or result.list >= 1);
     assert(result.paste.len <= sp.paste_size_max);
-    return result;
 }
 
 /// A blueprint's runs (`product`, `me`, `runs`, `left`) or an invention's tries or
@@ -949,6 +948,14 @@ fn writeLine(writer: *Writer, job: *const Job, line: *const paste_mod.Line) Erro
 
 const testing = std.testing;
 
+/// Whether `body` is refused, parsed into a form of the test's own.
+fn refuses(body: []const u8, paste_buffer: *[sp.paste_size_max]u8) FormError!void {
+    assert(body.len > 0);
+    var parsed: Form = undefined;
+    try parseForm(body, paste_buffer, &parsed);
+    assert(parsed.do != .runs or parsed.note.runs >= 1);
+}
+
 test "lists page: only its own paths are its targets, and a view is read strictly" {
     try testing.expectEqual(Target.lists, targetOf("/lists").?);
     try testing.expectEqual(Target.lists, targetOf("/lists?x=1").?);
@@ -964,19 +971,25 @@ test "lists page: only its own paths are its targets, and a view is read strictl
 
 test "lists page: each form is read by name, and its fields checked" {
     var paste: [sp.paste_size_max]u8 = undefined;
-    const made = try parseForm("do=make&name=+Rorqual+fuel+", &paste);
+    var made_form: Form = undefined;
+    try parseForm("do=make&name=+Rorqual+fuel+", &paste, &made_form);
+    const made = &made_form;
     try testing.expectEqualStrings("Rorqual fuel", made.nameSlice());
-    const amount = try parseForm("do=amount&list=3&type=34&amount=1000", &paste);
+    var amount_form: Form = undefined;
+    try parseForm("do=amount&list=3&type=34&amount=1000", &paste, &amount_form);
+    const amount = &amount_form;
     try testing.expectEqual(@as(u64, 1000), amount.action().amount.quantity);
-    const pasted = try parseForm("do=paste&list=3&paste=Tritanium%0910%0D%0APyerite+x+3", &paste);
+    var pasted_form: Form = undefined;
+    try parseForm("do=paste&list=3&paste=Tritanium%0910%0D%0APyerite+x+3", &paste, &pasted_form);
+    const pasted = &pasted_form;
     try testing.expectEqualStrings("Tritanium\t10\r\nPyerite x 3", pasted.action().paste.text);
-    try testing.expectError(error.NameInvalid, parseForm("do=make&name=+", &paste));
-    try testing.expectError(error.NameInvalid, parseForm("do=make&name=a%09b", &paste));
-    try testing.expectError(error.AmountInvalid, parseForm("do=amount&list=3&type=34&amount=0", &paste));
-    try testing.expectError(error.AmountInvalid, parseForm("do=amount&list=3&type=34&amount=1000000000001", &paste));
-    try testing.expectError(error.AmountInvalid, parseForm("do=remove&list=3&type=2147483648", &paste));
-    try testing.expectError(error.FieldInvalid, parseForm("do=delete", &paste));
-    try testing.expectError(error.ChoiceInvalid, parseForm("do=drop&list=3", &paste));
+    try testing.expectError(error.NameInvalid, refuses("do=make&name=+", &paste));
+    try testing.expectError(error.NameInvalid, refuses("do=make&name=a%09b", &paste));
+    try testing.expectError(error.AmountInvalid, refuses("do=amount&list=3&type=34&amount=0", &paste));
+    try testing.expectError(error.AmountInvalid, refuses("do=amount&list=3&type=34&amount=1000000000001", &paste));
+    try testing.expectError(error.AmountInvalid, refuses("do=remove&list=3&type=2147483648", &paste));
+    try testing.expectError(error.FieldInvalid, refuses("do=delete", &paste));
+    try testing.expectError(error.ChoiceInvalid, refuses("do=drop&list=3", &paste));
 }
 
 fn testThing(job: *Job, type_id: u32, name: []const u8, quantity: u64, held: u64, volume: ?u64, price: ?u64) void {
@@ -1073,21 +1086,25 @@ test "lists page: the lists, and a paste's notice shows back every line it didn'
 
 test "lists page: things from another page are read strictly, and written back the same" {
     var paste: [sp.paste_size_max]u8 = undefined;
-    const picked = try parseForm("do=pick&things=34-1000.35-5.34-2.", &paste);
+    var picked_form: Form = undefined;
+    try parseForm("do=pick&things=34-1000.35-5.34-2.", &paste, &picked_form);
+    const picked = &picked_form;
     const wants = picked.action().pick;
     try testing.expectEqual(@as(usize, 3), wants.len);
     try testing.expectEqual(@as(u32, 35), wants[1].type_id);
     try testing.expectEqual(@as(u64, 2), wants[2].quantity);
-    const added = try parseForm("do=add&list=7&things=34-1000", &paste);
+    var added_form: Form = undefined;
+    try parseForm("do=add&list=7&things=34-1000", &paste, &added_form);
+    const added = &added_form;
     try testing.expectEqual(@as(u64, 7), added.action().add.list);
     try testing.expectEqual(@as(u64, 1000), added.action().add.wants[0].quantity);
     // An add names its list; a pick doesn't need one.
-    try testing.expectError(error.FieldInvalid, parseForm("do=add&things=34-1", &paste));
+    try testing.expectError(error.FieldInvalid, refuses("do=add&things=34-1", &paste));
     var out: [sp.adds_max]shopping.Want = undefined;
     for ([_][]const u8{ "", ".", "34", "34-", "-5", "34-0", "0-5", "34-5..35-1", "34-5-6", "2147483648-1", "34-1000000000001", "34-+5", "34-05" }) |bad| {
         try testing.expectError(error.ThingsInvalid, parseThings(bad, &out));
     }
-    try testing.expectError(error.ThingsInvalid, parseForm("do=pick", &paste));
+    try testing.expectError(error.ThingsInvalid, refuses("do=pick", &paste));
     // The most things, then one more.
     var many: [things_size_max + 16]u8 = undefined;
     var len: usize = 0;
@@ -1157,11 +1174,13 @@ test "lists page: a blueprint's runs are its materials at its efficiency, with a
     const book = &making.book;
     book.clear();
     _ = try book.addRecipe(&.{ .product = 587, .source = 688, .activity = .manufacturing, .per_run = 1, .time = 60, .inputs = "34:32000,35:6000,38:1", .skills = "" });
-    var f = try parseForm("do=runs&product=587&me=10&left=5&runs=7", &making.paste);
+    var f_form: Form = undefined;
+    try parseForm("do=runs&product=587&me=10&left=5&runs=7", &making.paste, &f_form);
+    const f = &f_form;
     try testing.expectEqual(Do.runs, f.do);
     // The book isn't filled yet: nothing is known of the product.
-    try testing.expectError(error.RecipeUnknown, expand(&f, null));
-    try expand(&f, book);
+    try testing.expectError(error.RecipeUnknown, expand(f, null));
+    try expand(f, book);
     try testing.expectEqual(Do.pick, f.do);
     try testing.expectEqual(@as(u16, 3), f.wants_count);
     try testing.expectEqual(shopping.Want{ .type_id = 34, .quantity = 201_600 }, f.wants[0]);
@@ -1178,51 +1197,65 @@ test "lists page: a blueprint's runs are its materials at its efficiency, with a
     try testing.expect(std.mem.find(u8, page, "The materials for 7 runs, at the blueprint&#39;s material efficiency") != null);
     try testing.expect(std.mem.find(u8, page, "Note: this copy has only 5 runs left.") != null);
     // Within the copy's runs, or an original: no note.
-    var within = try parseForm("do=runs&product=587&me=0&left=0&runs=7", &making.paste);
-    try expand(&within, book);
+    var within_form: Form = undefined;
+    try parseForm("do=runs&product=587&me=0&left=0&runs=7", &making.paste, &within_form);
+    const within = &within_form;
+    try expand(within, book);
     try testing.expectEqual(@as(u64, 224_000), within.wants[0].quantity);
     const plain = renderPick(buffer, job, &within.note);
     try testing.expect(std.mem.find(u8, plain, "Note:") == null);
     // What nothing makes, or a form past its limits, is refused.
-    var unknown = try parseForm("do=runs&product=999&me=0&left=0&runs=1", &making.paste);
-    try testing.expectError(error.RecipeUnknown, expand(&unknown, book));
-    try testing.expectError(error.AmountInvalid, parseForm("do=runs&product=587&me=11&left=0&runs=1", &making.paste));
-    try testing.expectError(error.AmountInvalid, parseForm("do=runs&product=587&me=0&left=0&runs=0", &making.paste));
-    try testing.expectError(error.AmountInvalid, parseForm("do=runs&product=587&me=0&left=0&runs=1000001", &making.paste));
-    try testing.expectError(error.AmountInvalid, parseForm("do=runs&product=587&me=-1&left=0&runs=1", &making.paste));
-    try testing.expectError(error.FieldInvalid, parseForm("do=runs&product=587&me=0&runs=1", &making.paste));
+    var unknown_form: Form = undefined;
+    try parseForm("do=runs&product=999&me=0&left=0&runs=1", &making.paste, &unknown_form);
+    const unknown = &unknown_form;
+    try testing.expectError(error.RecipeUnknown, expand(unknown, book));
+    try testing.expectError(error.AmountInvalid, refuses("do=runs&product=587&me=11&left=0&runs=1", &making.paste));
+    try testing.expectError(error.AmountInvalid, refuses("do=runs&product=587&me=0&left=0&runs=0", &making.paste));
+    try testing.expectError(error.AmountInvalid, refuses("do=runs&product=587&me=0&left=0&runs=1000001", &making.paste));
+    try testing.expectError(error.AmountInvalid, refuses("do=runs&product=587&me=-1&left=0&runs=1", &making.paste));
+    try testing.expectError(error.FieldInvalid, refuses("do=runs&product=587&me=0&runs=1", &making.paste));
     // Too many runs for a list's amount.
     _ = try book.addRecipe(&.{ .product = 588, .source = 689, .activity = .manufacturing, .per_run = 1, .time = 60, .inputs = "34:2000000", .skills = "" });
-    var huge = try parseForm("do=runs&product=588&me=0&left=0&runs=1000000", &making.paste);
-    try testing.expectError(error.AmountInvalid, expand(&huge, book));
+    var huge_form: Form = undefined;
+    try parseForm("do=runs&product=588&me=0&left=0&runs=1000000", &making.paste, &huge_form);
+    const huge = &huge_form;
+    try testing.expectError(error.AmountInvalid, expand(huge, book));
 }
 
 test "lists page: an invention's tries or successes take each try's things, and a decryptor each" {
-    var tries = try parseForm("do=invent&things=20410-2.20411-2.&ppm=340000&count=5&by=tries&decryptor=0", &making.paste);
-    try expand(&tries, null);
+    var tries_form: Form = undefined;
+    try parseForm("do=invent&things=20410-2.20411-2.&ppm=340000&count=5&by=tries&decryptor=0", &making.paste, &tries_form);
+    const tries = &tries_form;
+    try expand(tries, null);
     try testing.expectEqual(Do.pick, tries.do);
     try testing.expectEqual(@as(u16, 2), tries.wants_count);
     try testing.expectEqual(@as(u64, 10), tries.wants[0].quantity);
     try testing.expectEqual(@as(u32, 5), tries.note.tries);
     // Ten successes at 34%: 29.4 tries on average, so 30.
-    var wanted = try parseForm("do=invent&things=20410-2.20411-2.&ppm=340000&count=10&by=successes&decryptor=0", &making.paste);
-    try expand(&wanted, null);
+    var wanted_form: Form = undefined;
+    try parseForm("do=invent&things=20410-2.20411-2.&ppm=340000&count=10&by=successes&decryptor=0", &making.paste, &wanted_form);
+    const wanted = &wanted_form;
+    try expand(wanted, null);
     try testing.expectEqual(@as(u32, 30), wanted.note.tries);
     try testing.expectEqual(@as(u64, 60), wanted.wants[1].quantity);
     // An Attainment Decryptor makes it 61.2%: 16.3 tries, so 17, and one decryptor each.
-    var decrypted = try parseForm("do=invent&things=20410-2.20411-2.&ppm=340000&count=10&by=successes&decryptor=34202", &making.paste);
-    try expand(&decrypted, null);
+    var decrypted_form: Form = undefined;
+    try parseForm("do=invent&things=20410-2.20411-2.&ppm=340000&count=10&by=successes&decryptor=34202", &making.paste, &decrypted_form);
+    const decrypted = &decrypted_form;
+    try expand(decrypted, null);
     try testing.expectEqual(@as(u32, 17), decrypted.note.tries);
     try testing.expectEqual(@as(u16, 3), decrypted.wants_count);
     try testing.expectEqual(shopping.Want{ .type_id = 34202, .quantity = 17 }, decrypted.wants[2]);
     try testing.expectEqual(@as(u64, 34), decrypted.wants[0].quantity);
     // A chance can't pass certainty: a Parity Decryptor on 80% is one try a success.
-    var certain = try parseForm("do=invent&things=20410-1.&ppm=800000&count=3&by=successes&decryptor=34204", &making.paste);
-    try expand(&certain, null);
+    var certain_form: Form = undefined;
+    try parseForm("do=invent&things=20410-1.&ppm=800000&count=3&by=successes&decryptor=34204", &making.paste, &certain_form);
+    const certain = &certain_form;
+    try expand(certain, null);
     try testing.expectEqual(@as(u32, 3), certain.note.tries);
     // What isn't a decryptor, a missing choice, and no chance are refused.
-    try testing.expectError(error.ThingsInvalid, parseForm("do=invent&things=20410-1.&ppm=1&count=1&by=tries&decryptor=34", &making.paste));
-    try testing.expectError(error.FieldInvalid, parseForm("do=invent&things=20410-1.&ppm=1&count=1&by=both&decryptor=0", &making.paste));
-    try testing.expectError(error.AmountInvalid, parseForm("do=invent&things=20410-1.&ppm=0&count=1&by=tries&decryptor=0", &making.paste));
-    try testing.expectError(error.AmountInvalid, parseForm("do=invent&things=20410-1.&ppm=1&count=100001&by=tries&decryptor=0", &making.paste));
+    try testing.expectError(error.ThingsInvalid, refuses("do=invent&things=20410-1.&ppm=1&count=1&by=tries&decryptor=34", &making.paste));
+    try testing.expectError(error.FieldInvalid, refuses("do=invent&things=20410-1.&ppm=1&count=1&by=both&decryptor=0", &making.paste));
+    try testing.expectError(error.AmountInvalid, refuses("do=invent&things=20410-1.&ppm=0&count=1&by=tries&decryptor=0", &making.paste));
+    try testing.expectError(error.AmountInvalid, refuses("do=invent&things=20410-1.&ppm=1&count=100001&by=tries&decryptor=0", &making.paste));
 }

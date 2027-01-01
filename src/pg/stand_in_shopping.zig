@@ -64,7 +64,7 @@ pub const starts = .{
     .{ lock_and_room ++ "source AS", .shopping_copy },
     .{ "WITH done AS (UPDATE shopping_lists", .shopping_rename },
     .{ "WITH done AS (DELETE FROM shopping_lists", .shopping_delete },
-    .{ "WITH done AS (UPDATE shopping_things", .shopping_amount },
+    .{ "WITH own AS (SELECT id FROM shopping_lists WHERE id = $2 AND user_id = $1 FOR UPDATE), done AS (UPDATE shopping_things", .shopping_amount },
     .{ "WITH done AS (DELETE FROM shopping_things", .shopping_remove },
     .{ "WITH want AS (SELECT x.o, t.id", .shopping_add_types },
     .{ "WITH want AS (SELECT x.o, m.id", .shopping_add_named },
@@ -321,7 +321,7 @@ fn linesOf(self: anytype, named: bool, lines: *[shopping.adds_max]Line) Error!u3
 }
 
 /// What `shopping_room` answers: the things the list would hold, or -1 when an amount
-/// would pass the limit.
+/// or the count of things would pass its limit.
 fn room(store: *const Store, list: i64, lines: []const Line) i64 {
     assert(list > 0);
     assert(lines.len <= shopping.adds_max);
@@ -343,7 +343,7 @@ fn room(store: *const Store, list: i64, lines: []const Line) i64 {
         if (held +| total > shopping.quantity_max) return -1;
         after += @intFromBool(held == 0);
     }
-    return after;
+    return if (after > shopping.things_max) -1 else after;
 }
 
 fn add(self: anytype, store: *Store, out: *Output, user: i64, named: bool) Error!?*const [5]u8 {
@@ -513,6 +513,18 @@ test "stand-in shopping: the room counts new types once and refuses an amount pa
     try testing.expectEqual(@as(i64, 2), distinctKnown(&lines));
     const big = [_]Line{.{ .type_id = 34, .amount = shopping.quantity_max }};
     try testing.expectEqual(@as(i64, -1), room(&store, 7, &big));
+}
+
+test "stand-in shopping: a full list refuses a new thing and still adds to a known one" {
+    var store: Store = .{};
+    var type_id: i32 = 1000;
+    while (type_id < 1000 + @as(i32, shopping.things_max)) : (type_id += 1) {
+        try testing.expect(putThing(&store, 7, type_id, 1));
+    }
+    const held = [_]Line{.{ .type_id = 1000, .amount = 1 }};
+    try testing.expectEqual(@as(i64, shopping.things_max), room(&store, 7, &held));
+    const new = [_]Line{ .{ .type_id = 1000, .amount = 1 }, .{ .type_id = 5, .amount = 1 } };
+    try testing.expectEqual(@as(i64, -1), room(&store, 7, &new));
 }
 
 test "stand-in shopping: names sort bytewise, then by type" {

@@ -336,8 +336,9 @@ pub const Job = struct {
         const refusal: ?shopping.Refusal = if (after < 0) std.enums.fromInt(shopping.Refusal, after) orelse return error.ValueInvalid else null;
         // A refused add puts nothing.
         if (refusal != null and put != 0) return error.ValueInvalid;
+        // Every thing put is on the list after it.
+        if (refusal == null and after < put) return error.ValueInvalid;
         job.added = .{ .after = after, .put = @intCast(put), .refusal = refusal };
-        assert(job.added.?.put <= job.sent_count);
     }
 
     fn fail(job: *Job, err: Error) error{ExchangeFailed} {

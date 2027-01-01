@@ -76,11 +76,12 @@ pub const schema_sql = std.fmt.comptimePrint(
     \\$lists$;
     \\CREATE FUNCTION shopping_room(l int8, ids int4[], amounts int8[]) RETURNS int8 LANGUAGE sql VOLATILE AS $room$
     \\    WITH w AS (SELECT x.id, sum(x.a) AS a FROM unnest(ids, amounts) AS x (id, a) GROUP BY x.id)
-    \\    SELECT CASE WHEN coalesce(bool_or(coalesce(t.quantity, 0) + w.a > {[quantity]d}), false) THEN -1
-    \\        ELSE (SELECT count(*) FROM shopping_things s WHERE s.list_id = l) + count(*) FILTER (WHERE t.type_id IS NULL) END
-    \\    FROM w LEFT JOIN shopping_things t ON t.list_id = l AND t.type_id = w.id
+    \\    , j AS (SELECT coalesce(bool_or(coalesce(t.quantity, 0) + w.a > {[quantity]d}), false) AS over,
+    \\        (SELECT count(*) FROM shopping_things s WHERE s.list_id = l) + count(*) FILTER (WHERE t.type_id IS NULL) AS after
+    \\        FROM w LEFT JOIN shopping_things t ON t.list_id = l AND t.type_id = w.id)
+    \\    SELECT CASE WHEN over OR after > {[things]d} THEN -1 ELSE after END FROM j
     \\$room$
-, .{ .name = name_size_max, .quantity = quantity_max });
+, .{ .name = name_size_max, .quantity = quantity_max, .things = things_max });
 
 /// Person $1's lists, the oldest first: ID, name, how many things. One row past the limit
 /// is asked for, so a list too many shows as a fault, never silently.
@@ -134,8 +135,9 @@ pub const Delete = query.Statement(
 /// Person $1 sets how many of thing $3 their list $2 wants to $4, from 1 to
 /// `quantity_max`. Answers how many things changed: 0 or 1.
 pub const SetAmount = query.Statement(
-    "WITH done AS (UPDATE shopping_things t SET quantity = $4 FROM shopping_lists l " ++
-        "WHERE l.id = $2 AND l.user_id = $1 AND t.list_id = l.id AND t.type_id = $3 RETURNING 1) SELECT count(*) FROM done",
+    "WITH own AS (SELECT id FROM shopping_lists WHERE id = $2 AND user_id = $1 FOR UPDATE), " ++
+        "done AS (UPDATE shopping_things t SET quantity = $4 FROM own " ++
+        "WHERE t.list_id = own.id AND t.type_id = $3 RETURNING 1) SELECT count(*) FROM done",
     &.{ .int8, .int8, .int4, .int8 },
     &.{.int8},
 );
@@ -339,10 +341,9 @@ test "shopping: every statement is limited to the person's own lists" {
     for ([_][]const u8{ Rename.text, Delete.text, Head.text }) |text| {
         try testing.expect(std.mem.find(u8, text, "WHERE id = $2 AND user_id = $1") != null);
     }
-    for ([_][]const u8{ SetAmount.text, Remove.text }) |text| {
-        try testing.expect(std.mem.find(u8, text, "l.id = $2 AND l.user_id = $1 AND t.list_id = l.id AND t.type_id = $3") != null);
-    }
-    for ([_][]const u8{ AddTypes.text, AddNamed.text, Things.text, Copy.text }) |text| {
+    try testing.expect(std.mem.find(u8, Remove.text, "l.id = $2 AND l.user_id = $1 AND t.list_id = l.id AND t.type_id = $3") != null);
+    try testing.expect(std.mem.find(u8, SetAmount.text, "WHERE t.list_id = own.id AND t.type_id = $3") != null);
+    for ([_][]const u8{ AddTypes.text, AddNamed.text, Things.text, Copy.text, SetAmount.text }) |text| {
         try testing.expect(std.mem.find(u8, text, "FROM shopping_lists WHERE id = $2 AND user_id = $1") != null);
     }
     try testing.expect(std.mem.find(u8, Lists.text, "WHERE l.user_id = $1 ORDER BY l.id LIMIT 51") != null);
@@ -362,7 +363,10 @@ test "shopping: the limits are counted after the lock, and an add is whole or no
         try testing.expect(std.mem.find(u8, text, "SET quantity = shopping_things.quantity + excluded.quantity") != null);
         try testing.expect(std.mem.find(u8, text, "'{}'") != null);
     }
-    try testing.expect(std.mem.find(u8, schema_sql, "w.a > 1000000000000), false) THEN -1") != null);
+    try testing.expect(std.mem.find(u8, schema_sql, "w.a > 1000000000000), false) AS over,") != null);
+    try testing.expect(std.mem.find(u8, schema_sql, "CASE WHEN over OR after > 500 THEN -1 ELSE after END") != null);
+    // A new amount waits for an add to the same list, so the add's check still holds.
+    try testing.expect(std.mem.find(u8, SetAmount.text, "user_id = $1 FOR UPDATE), done AS (UPDATE") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "LANGUAGE sql VOLATILE") != null);
     try testing.expect(std.mem.find(u8, AddNamed.text, "lower(t.name) = lower(x.n) AND t.published ORDER BY t.id LIMIT 1") != null);
     try testing.expect(std.mem.find(u8, schema_sql, "ON sde_types (lower(name))") != null);
@@ -402,8 +406,8 @@ test "shopping: a paste sends its readable lines, and maps each back" {
     try testing.expectEqual(@as(u16, 0), sent[0]);
     try testing.expectEqual(@as(u16, 2), sent[1]);
     // The longest paste's names, each with its newline, fit.
-    const long = paste_mod.testRepeat("aaaaaaaaaaaaaaaaaaaaaaa\n", constants.shopping_paste_size_max / 24);
-    try paste_mod.parse(long[0 .. paste_mod.lines_max * 24], &paste);
+    const long = paste_mod.testRepeat("aaaaaaaaaaaaaaa\n", constants.shopping_paste_size_max / 16);
+    try paste_mod.parse(long[0 .. paste_mod.lines_max * 16], &paste);
     const full = try addNamedParameters(7, 9, long, &paste, &names, &amounts, &sent, &sent_count);
     try testing.expectEqual(@as(u16, paste_mod.lines_max), sent_count);
     try testing.expect(full[2].?.text.len <= names_size_max);

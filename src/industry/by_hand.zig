@@ -297,7 +297,7 @@ pub const decryptors = [_]Decryptor{
 
 /// The decryptor with type `id`, or null for any other type.
 pub fn decryptorOf(id: u32) ?*const Decryptor {
-    assert(decryptors.len <= 16);
+    assert(id <= std.math.maxInt(i32));
     for (&decryptors) |*decryptor| {
         if (decryptor.id == id) {
             assert(decryptor.chance_bp > 0);
@@ -314,7 +314,8 @@ pub const red_frog_highsec_m3: u64 = 845_000;
 pub const red_frog_highsec_collateral_isk: u64 = 1_500_000_000;
 
 comptime {
-    assert(red_frog_highsec_m3 > 0 and red_frog_highsec_collateral_isk > red_frog_highsec_m3);
+    // The list's page compares them in millionths of m³ and in cents.
+    assert(red_frog_highsec_m3 * 1_000_000 <= std.math.maxInt(u64) and red_frog_highsec_collateral_isk * 100 <= std.math.maxInt(u64));
     assert(scc_surcharge_bp < whole_bp and tax_max_bp < whole_bp and npc_tax_bp <= tax_max_bp);
     assert(rig_saving_max_bp < whole_bp);
     for (std.enums.values(Structure)) |structure| {

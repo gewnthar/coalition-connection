@@ -7,7 +7,7 @@
 //! grouped by thousands with each separator the parser names. Lines may start with
 //! spaces, end with a carriage return, or be blank. A copied line may carry one fault: an
 //! amount of zero, one past the limit, a group of the wrong size, an empty name, a name one
-//! byte too long, or a control byte in the name; each must be kept as unreadable, never
+//! byte too long, a control byte or a byte that isn't UTF-8 in the name; each must be kept as unreadable, never
 //! dropped. Every line's number, name and amount are checked against the model. A paste
 //! at exactly the line limit is read whole; one line more, or one byte past the size
 //! limit, is refused by name.
@@ -28,7 +28,7 @@ const name_max = paste_mod.name_size_max;
 pub const Error = error{ Mismatch, LimitMissed };
 
 const Form = enum(u8) { tab, tab_empty, typed_end, typed_x, typed_x_space, typed_start, typed_start_x, typed_alone };
-const Fault = enum(u8) { zero, over, bad_group, empty_name, long_name, control };
+const Fault = enum(u8) { zero, over, bad_group, empty_name, long_name, control, bad_utf8 };
 const Mode = enum(u8) { normal, full, too_many, too_long };
 
 /// What one line should give: its number, its name's place in the text, its amount (0
@@ -125,6 +125,12 @@ fn writeFault(random: std.Random, paste: *Paste, fault: Fault) Expect {
     if (len > 0) start = writeName(random, paste, len);
     if (fault == .control) {
         paste.add(&.{if (random.boolean()) 0x01 else 0x7f});
+        len += 1;
+    }
+    if (fault == .bad_utf8) {
+        // A lone byte past ASCII: a continuation, a lead with nothing after, or never valid.
+        const bytes = [_]u8{ 0x80, 0xc3, 0xff };
+        paste.add(&.{bytes[random.uintLessThan(usize, bytes.len)]});
         len += 1;
     }
     paste.add("\t");

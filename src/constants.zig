@@ -1051,8 +1051,16 @@ pub const shopping_name_size_max: u32 = 64;
 pub const shopping_quantity_max: u64 = 1_000_000_000_000;
 
 /// Bytes of a pasted list. Reason: it comes in one form, inside `http_request_size_max`
-/// with the form's encoding; a longer list is pasted in parts.
-pub const shopping_paste_size_max: u32 = 12 * 1024;
+/// with the form's encoding. A copied line (a name, a tab, an amount) of some 25 bytes is
+/// sent as about 34, the tab as %09 and the line's end as %0D%0A, so 8 KiB of such lines,
+/// some 330, fit beside a browser's headers. A longer list, or one whose names take
+/// several bytes a letter, is pasted in parts.
+pub const shopping_paste_size_max: u32 = 8 * 1024;
+
+comptime {
+    // Sent at four thirds of its size, with 4 KiB for the head and the form's other fields.
+    assert(shopping_paste_size_max / 3 * 4 + 4 * 1024 <= http_request_size_max);
+}
 
 /// Lines of a pasted list. Reason: the same thing twice adds up, so a paste may name each
 /// of `shopping_things_max` things once; more is refused by name.

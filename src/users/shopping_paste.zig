@@ -113,7 +113,7 @@ fn readLine(line: []const u8, offset: u32, number: u16) Line {
         name = typed.name;
         amount = typed.amount;
     }
-    if (name.len == 0 or name.len > name_size_max or hasControl(name)) amount = 0;
+    if (name.len == 0 or name.len > name_size_max or hasControl(name) or !std.unicode.utf8ValidateSlice(name)) amount = 0;
     const name_start: u32 = offset + @as(u32, @intCast(name.ptr - line.ptr));
     return .{ .start = @intCast(name_start), .len = @intCast(name.len), .number = number, .amount = amount };
 }
@@ -260,6 +260,9 @@ test "shopping_paste: an amount that can't be read keeps the line, as unreadable
     const long = testRepeat("A", name_size_max + 1);
     try expectLine(long, long, 0);
     try expectLine("Trit\x01anium", "Trit\x01anium", 0);
+    try expectLine("Trit\xffanium\t10", "Trit\xffanium", 0);
+    try expectLine("Trit\xc3 10", "Trit\xc3", 0);
+    try expectLine("Tritanium\xc3\xa9\t10", "Tritanium\xc3\xa9", 10);
     try testing.expectEqual(@as(?u64, quantity_max), parseAmount("1,000,000,000,000"));
     try testing.expectEqual(@as(?u64, null), parseAmount(""));
     try testing.expectEqual(@as(?u64, null), parseAmount("1,"));

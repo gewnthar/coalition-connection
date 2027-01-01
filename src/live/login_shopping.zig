@@ -80,8 +80,7 @@ pub fn startShoppingDo(self: anytype, index: u32, request: *const http_request.R
     const held = &self.shopping[slot];
     held.owned = true;
     wait.shopping = @intCast(slot);
-    if (page.parseForm(body, &held.paste)) |parsed| {
-        held.form = parsed;
+    if (page.parseForm(body, &held.paste, &held.form)) |_| {
         // A blueprint's runs or an invention's tries become the things they take.
         if (page.expand(&held.form, login_build.bookOf(self))) |_| {
             held.form_valid = true;
