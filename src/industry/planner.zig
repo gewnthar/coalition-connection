@@ -4,7 +4,9 @@
 //!
 //!   A part is made when the person owns a blueprint or formula for it, and bought
 //!   otherwise; or every part is made, or every part bought; and each part the person
-//!   switched goes the other way. A part without a recipe is bought. The product itself
+//!   switched goes the other way. Or each part goes the way the build tree found cheaper
+//!   (src/industry/tree.zig), given as the sorted list of parts to make. A part without a
+//!   recipe is bought. The product itself
 //!   is always made, and what the person holds of it is never used.
 //!
 //!   Parents come before their parts. A part's need is the sum over every job that takes
@@ -59,7 +61,7 @@ pub const Error = cost.Error || error{
 };
 
 /// Which way every part goes before the person's switches.
-pub const Mode = enum(u8) { owned, make_all, buy_all };
+pub const Mode = enum(u8) { owned, make_all, buy_all, cheaper };
 pub const How = enum(u8) { bought, made };
 pub const Why = enum(u8) {
     /// The thing asked for.
@@ -86,6 +88,8 @@ pub const Ask = struct {
     mode: Mode = .owned,
     /// Parts that go the other way from the mode, sorted.
     switched: []const u32 = &.{},
+    /// For `Mode.cheaper`: the parts to make, sorted; every other is bought.
+    cheaper_made: []const u32 = &.{},
     /// The person's best blueprints and formulas, sorted by source.
     owned: []const Owned = &.{},
     /// What the person holds, sorted by type.
@@ -197,6 +201,16 @@ pub const Planner = struct {
         return &planner.parts[planner.slots[at]];
     }
 
+    /// The part's index in `parts`, or null when the chain doesn't name it.
+    pub fn indexOf(planner: *const Planner, type_id: u32) ?u16 {
+        assert(type_id > 0);
+        assert(planner.count <= parts_max);
+        const at = planner.slotOf(type_id);
+        if (planner.slots[at] == none) return null;
+        assert(planner.slots[at] < planner.count);
+        return planner.slots[at];
+    }
+
     fn slotOf(planner: *const Planner, type_id: u32) u32 {
         assert(type_id > 0);
         assert(planner.count <= parts_max);
@@ -285,6 +299,7 @@ pub const Planner = struct {
             .owned => owned,
             .make_all => true,
             .buy_all => false,
+            .cheaper => std.sort.binarySearch(u32, ask.cheaper_made, type_id, orderU32) != null,
         };
         const switched = std.sort.binarySearch(u32, ask.switched, type_id, orderU32) != null;
         if (by_mode == switched) return planner.add(type_id, recipe_at, .bought, .chosen);
@@ -707,6 +722,13 @@ test "planner: owned parts are made, others bought, and a switch turns one aroun
     try testing.expectEqual(How.bought, planner.partOf(2).?.how);
     try testing.expectEqual(How.made, planner.partOf(3).?.how);
     try testing.expectEqual(How.made, planner.partOf(1).?.how);
+    // The cheaper way: only the listed parts are made, and a switch still turns one.
+    try planner.plan(book, &.{ .product = 1, .quantity = 1, .mode = .cheaper, .cheaper_made = &.{3} });
+    try testing.expectEqual(How.bought, planner.partOf(2).?.how);
+    try testing.expectEqual(How.made, planner.partOf(3).?.how);
+    try planner.plan(book, &.{ .product = 1, .quantity = 1, .mode = .cheaper, .cheaper_made = &.{ 2, 3 }, .switched = &.{2} });
+    try testing.expectEqual(How.bought, planner.partOf(2).?.how);
+    try testing.expectEqual(How.made, planner.partOf(3).?.how);
 }
 
 test "planner: loops of one, two and three are broken by buying the part that closes them" {

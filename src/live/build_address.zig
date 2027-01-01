@@ -34,7 +34,7 @@ pub const cargo_max: u32 = 100_000_000;
 pub const switched_max: u32 = 64;
 pub const Mode = planner.Mode;
 /// The three buttons' and `make`'s values, in `Mode`'s order.
-pub const mode_names = [_][]const u8{ "own", "all", "buy" };
+pub const mode_names = [_][]const u8{ "own", "all", "buy", "cheap" };
 
 comptime {
     assert(mode_names.len == std.enums.values(Mode).len);
@@ -176,7 +176,7 @@ fn parseChainField(ask: *Ask, name: []const u8, value: []const u8) void {
 
 fn modeOf(value: []const u8) ?Mode {
     assert(value.len <= constants.http_request_size_max);
-    assert(mode_names.len == 3);
+    assert(mode_names.len == 4);
     for (mode_names, 0..) |mode_name, at| {
         if (std.mem.eql(u8, value, mode_name)) return @fromBackingInt(@intCast(at));
     }
@@ -325,6 +325,9 @@ test "build address: the chain's fields read, and a button drops the switches" {
     try testing.expectEqual(Mode.owned, ask.mode);
     try testing.expect(ask.mode_set);
     try testing.expectEqual(@as(usize, 0), ask.switchedSlice().len);
+    parse("/build/587?sw=34&set=cheap", &ask);
+    try testing.expectEqual(Mode.cheaper, ask.mode);
+    try testing.expect(ask.mode_set and ask.switchedSlice().len == 0);
     parse("/build/587?make=x&ume=11&held=use&set=y", &ask);
     try testing.expectEqual(Mode.owned, ask.mode);
     try testing.expect(!ask.mode_set and ask.use_held);

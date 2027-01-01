@@ -7,6 +7,7 @@
 //!   shelf.zig    the book's two copies: pages read one while the other fills
 //!   mine.zig     the Postgres job that reads what one person has for the page
 //!   planner.zig  the whole chain of one thing, down to the raw materials
+//!   tree.zig     the build tree: make or buy for each part, and its places
 //!   planets.zig  the planet planners: tiers, factories, and what planets can make
 //!   slots.zig    industry slots and planets: what skills allow, what a job holds
 
@@ -17,6 +18,7 @@ pub const fill = @import("fill.zig");
 pub const shelf = @import("shelf.zig");
 pub const mine = @import("mine.zig");
 pub const planner = @import("planner.zig");
+pub const tree = @import("tree.zig");
 pub const planets = @import("planets.zig");
 pub const slots = @import("slots.zig");
 
@@ -28,6 +30,7 @@ test {
     _ = shelf;
     _ = mine;
     _ = planner;
+    _ = tree;
     _ = planets;
     _ = slots;
 }
