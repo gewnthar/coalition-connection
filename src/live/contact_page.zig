@@ -554,7 +554,10 @@ const privacy_page = html.markup(
     \\the character asked, the fleet's name, when and how it ended, for a day; each fleet's ID and last record's
     \\time are kept for 30 minutes to an hour and a half, so one fleet isn't counted twice. Records are deleted 24 months after they
     \\were made, by a sweep each hour. The commander who recorded a fleet and the admins see it on the fleets
-    \\page, and you see your own last fleet and a count for each of the last 12 months on your account page.</li>
+    \\page, and you see your own last fleet and a count for each of the last 12 months on your account page.
+    \\Admins see each person's last fleet and their counts for this month and last on the list of who hasn't
+    \\been seen. Who holds the fleet commander permission, and when an admin gave it, is kept until an admin takes
+    \\it; giving and taking it go in the audit log.</li>
     \\<li>For each character read for Inventory, the player structures its items are in: once a read is shown, up
     \\to 20 of them are asked about, one at a time, with that character's token. EVE gives a structure's name and
     \\solar system only to a character that may dock there, and refuses the rest. For each structure asked about

@@ -587,7 +587,7 @@ pub const today_types = "8t8tttttttttb";
 pub const setup_types = "tbb8t88";
 /// The column types of who hasn't been seen (src/admin/inactivity.zig, whose stand-in test
 /// checks these against it).
-pub const inactive_types = "tt8b888888b888";
+pub const inactive_types = "tt8b888888b8888888";
 /// `ReadAccount`'s columns (src/users/account.zig): text, int8 or bool.
 pub const account_types = "tt88b88888t";
 /// The feature whose tick lets every part be read (src/esi/character_store.zig).

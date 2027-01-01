@@ -294,7 +294,7 @@ pub fn listInactive(self: anytype, store: *Users, out: *Output) Error!?*const [5
         const name = store.characterRowConst(row.main).?.nameSlice();
         const on_leave = row.leave_end != null and row.leave_end.? > now;
         try out.begin('D');
-        try out.int(i16, 14);
+        try out.int(i16, 18);
         try out.int(i32, @intCast(name.len));
         try out.bytes(name);
         try out.int(i32, -1);
@@ -312,6 +312,9 @@ pub fn listInactive(self: anytype, store: *Users, out: *Output) Error!?*const [5
         try out.bytes(&.{@intFromBool(if (contact) |found| found.leadership and found.confirmed != null else false)});
         // No time in game is recorded here: no stretches, nor when recording began.
         for (0..3) |_| try out.int(i32, -1);
+        // The stand-in keeps no fleets: no last one, no start of recording, none counted.
+        for (0..2) |_| try out.int(i32, -1);
+        for (0..2) |_| try optionalInt(out, 0);
         out.finish();
     }
     return null;

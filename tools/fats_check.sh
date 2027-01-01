@@ -8,7 +8,8 @@
 # record. Taking someone off and removing a record are the record's commander's or an
 # admin's, each logged. A link counts a pilot once, and not after its 20 minutes. Two
 # years of fleets: a person's last fleet and months read through the index, and the sweep
-# deletes what is past 24 months. A read job's plan ticks the fleet only while an ask waits.
+# deletes what is past 24 months. Who hasn't been seen reads each person's last fleet and
+# months the same way. A read job's plan ticks the fleet only while an ask waits.
 # The store is timed with the most members the app
 # allows, on tables without statistics.
 #
@@ -185,6 +186,34 @@ test "$(q "SELECT count(*) FROM fleet_records WHERE recorded_at < to_timestamp($
 test "$(q "SELECT count(*) FROM fleet_members m WHERE NOT EXISTS (SELECT 1 FROM fleet_records r WHERE r.id = m.record_id)")" -eq 0
 run fat_sweep "$((t + 90000))" > /dev/null
 test "$(q 'SELECT count(*) FROM fleet_asks') $(q 'SELECT count(*) FROM fleet_claims') $(q 'SELECT count(*) FROM fleet_links')" = "0 0 0"
+# Who hasn't been seen, by a FAT (src/admin/inactivity.zig): each person with a main is
+# listed, with their last fleet, when recording began, and their fleets this month and last
+# in EVE time, each as the members table says (a join counts at its record's time); by a FAT, someone with none counts from when
+# recording began. The reads go through the members' index.
+q "UPDATE users SET main_character_id = 91000000 + id WHERE id BETWEEN 1 AND 3" > /dev/null
+inactive() {
+    # shellcheck disable=SC2086
+    { grep '^PREPARE time_inactive ' "$sql"; printf 'EXECUTE time_inactive(%s);\n' "$1"; } | $psql -X -q -tA -F '|' -v ON_ERROR_STOP=1
+}
+now=$((t + 5000))
+inactive "$now, 60, 0, 3" | cut -d '|' -f 1,10,15-18 > "$work/inactive.out"
+test "$(wc -l < "$work/inactive.out")" -eq 3
+month="date_trunc('month', to_timestamp($now) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
+last="(date_trunc('month', to_timestamp($now) AT TIME ZONE 'UTC') - interval '1 month') AT TIME ZONE 'UTC'"
+q "SELECT c.name || '|' || u.id || '|' || coalesce(extract(epoch FROM (SELECT max(recorded_at) FROM fleet_members m WHERE m.user_id = u.id))::int8::text, '') || '|' ||
+    (SELECT extract(epoch FROM min(recorded_at))::int8 FROM fleet_records) || '|' ||
+    (SELECT count(*) FROM fleet_members m WHERE m.user_id = u.id AND m.recorded_at >= $month) || '|' ||
+    (SELECT count(*) FROM fleet_members m WHERE m.user_id = u.id AND m.recorded_at >= $last AND m.recorded_at < $month)
+    FROM users u JOIN characters c ON c.character_id = u.main_character_id ORDER BY u.id" | sort > "$work/expected.out"
+test "$(sort "$work/inactive.out")" = "$(cat "$work/expected.out")"
+grep -q "^Lead 3|3|$((t + 4000))|" "$work/inactive.out"
+{ grep '^PREPARE time_inactive ' "$sql"; printf 'EXPLAIN EXECUTE time_inactive(%s, 60, 0, 3);\n' "$now"; } | $psql -X -q -tA > "$work/plan.out"
+grep -q 'fleet_members_user' "$work/plan.out"
+if grep -q 'Seq Scan on fleet_members' "$work/plan.out"; then
+    echo "FAILED: who hasn't been seen read the whole members table" >&2
+    exit 1
+fi
+
 # The fleets page's read (src/users/fats_page.zig): the permission, the person's characters
 # with their scope and last ask, and the records they may change, newest first, at most 20;
 # an admin sees everyone's.

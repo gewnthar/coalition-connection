@@ -500,6 +500,9 @@ const text_never = ", not seen there or in the game since this was recorded.";
 /// recording began while there is none.
 const text_hour = ", with no hour in the game recorded there in the last {d} days.";
 const text_two_hours = ", with no two hours in the game recorded there in the last {d} days.";
+/// By a FAT: the days since the last fleet a commander counted them in, no longer than
+/// `text_two_hours`, which the bound above counts.
+const text_fat = ", with no fleet recorded there in the last {d} days.";
 const text_login = "\n\nIf you are still around, log in to show it:\n";
 const text_leave = "\n\nIf you are taking a break, set a leave of absence on your account page, so nobody removes you by mistake:\n";
 const text_tail = "\n";
@@ -527,6 +530,7 @@ pub fn writeText(out: *[text_size_max]u8, origin: []const u8, candidate: *const 
     comptime assert(text_head.len + 3 * constants.sso_callback_url_size_max + text_about.len + users.name_size_max +
         @max(fits.longest(text_two_hours, struct { i64 }), text_never.len) + text_login.len + login_path.len + text_leave.len +
         account_path.len + text_tail.len <= text_size_max);
+    comptime assert(text_fat.len <= text_two_hours.len);
     var writer: std.Io.Writer = .fixed(out);
     writer.print(text_head ++ "{s}" ++ text_about ++ "{s}", .{ origin, candidate.nameSlice() }) catch unreachable;
     if (candidate.seen) |time| {
@@ -535,6 +539,7 @@ pub fn writeText(out: *[text_size_max]u8, origin: []const u8, candidate: *const 
             .login => writer.print(text_days, .{days}) catch unreachable,
             .hour => writer.print(text_hour, .{days}) catch unreachable,
             .two_hours => writer.print(text_two_hours, .{days}) catch unreachable,
+            .fat => writer.print(text_fat, .{days}) catch unreachable,
         }
     } else writer.writeAll(text_never) catch unreachable;
     writer.print(text_login ++ "{s}" ++ login_path ++ text_leave ++ "{s}" ++ account_path ++ text_tail, .{ origin, origin }) catch unreachable;
