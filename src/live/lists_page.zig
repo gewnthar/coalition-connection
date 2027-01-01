@@ -547,6 +547,7 @@ fn writeList(writer: *Writer, job: *const Job, hide_held: bool) Error!void {
         try writeIsk(writer, sums.missing_worth);
         try writer.raw(missing_end);
         if (sums.unpriced) try writer.raw(unknown_note);
+        try writeHauling(writer, &sums);
         try writeMultibuy(writer, job);
     }
     try writeListForms(writer, list.id);
@@ -659,6 +660,50 @@ fn writeIsk(writer: *Writer, cents: u128) Error!void {
     assert(writer.len > 0);
     try writeHundredths(writer, cents);
     try writer.text(" ISK");
+}
+
+const hauling_head = html.markup("<h3>Hauling</h3>\n<p>To copy into a hauler&#39;s form: m³ rounded up to whole, and worth in whole ISK, as the sums above read.</p>\n");
+const hauling_row = html.markup("<p><label>m³ <input readonly size=\"14\"");
+const hauling_worth = html.markup("></label> <label>Worth, ISK <input readonly size=\"18\"");
+const hauling_row_end = html.markup("></label></p>\n");
+const hauling_links = html.markup(
+    \\<p>Haulers: <a href="https://red-frog.org" rel="noreferrer">Red Frog Freight</a> and
+    \\<a href="https://www.pushx.net" rel="noreferrer">PushX</a>. These are only links: the app
+    \\sends them nothing.</p>
+    \\
+);
+const over_start = html.markup("<p class=\"note\">");
+const over_end = html.markup(std.fmt.comptimePrint(": a high-sec contract there takes at most {d} m³ and {d} ISK of collateral, as its site gave them on 2026-12-31.</p>\n", .{ by_hand.red_frog_highsec_m3, by_hand.red_frog_highsec_collateral_isk }));
+
+/// The sums of m³ and worth ready to copy, for everything and for what is missing, beside
+/// links to the haulers, and a note where either is over Red Frog's limits.
+fn writeHauling(writer: *Writer, sums: *const Sums) Error!void {
+    assert(sums.missing_volume <= sums.volume and sums.missing_worth <= sums.worth);
+    assert(writer.len > 0);
+    try writer.raw(hauling_head);
+    inline for (.{ "Everything", "What is missing" }, .{ false, true }) |label, missing| {
+        const micro = if (missing) sums.missing_volume else sums.volume;
+        const cents = if (missing) sums.missing_worth else sums.worth;
+        // Rounded up, so a hauler is never told less than there is.
+        const m3 = micro / 1_000_000 + @intFromBool(micro % 1_000_000 != 0);
+        const isk = cents / 100 + @intFromBool(cents % 100 != 0);
+        var digits: [48]u8 = undefined;
+        try writer.raw(html.markup("<p>" ++ label ++ ":</p>\n"));
+        try writer.raw(hauling_row);
+        try writer.attribute("value", fits.print(&digits, "{d}", .{m3}));
+        try writer.raw(hauling_worth);
+        try writer.attribute("value", fits.print(&digits, "{d}", .{isk}));
+        try writer.raw(hauling_row_end);
+        const over_m3 = m3 > by_hand.red_frog_highsec_m3;
+        const over_isk = isk > by_hand.red_frog_highsec_collateral_isk;
+        if (over_m3 or over_isk) {
+            try writer.raw(over_start);
+            try writer.text(label);
+            try writer.text(if (over_m3 and over_isk) " is over Red Frog's limits in m³ and in worth" else if (over_m3) " is over Red Frog's limit in m³" else " is over Red Frog's limit in worth");
+            try writer.raw(over_end);
+        }
+    }
+    try writer.raw(hauling_links);
 }
 
 /// Millionths of a m³ as m³ with two decimals, rounded up so a size is never shown as 0,
@@ -961,11 +1006,39 @@ test "lists page: a list's sums, its switch, Multibuy and its forms, none nested
     try testing.expect(std.mem.find(u8, page, "Tritanium\t1000\nOdd&lt;i&gt;\t2\n</textarea>") != null);
     try testing.expect(std.mem.find(u8, page, "Multibuy<br><textarea readonly rows=\"6\" cols=\"40\">Tritanium\t400\n</textarea>") != null);
     try testing.expect(std.mem.find(u8, page, "the sums leave it out") != null);
+    // Hauling: whole m³ and ISK rounded up, links that send nothing, and no limit passed.
+    try testing.expect(std.mem.find(u8, page, "<p>Everything:</p>\n<p><label>m³ <input readonly size=\"14\" value=\"10\"></label> <label>Worth, ISK <input readonly size=\"18\" value=\"4500\">") != null);
+    try testing.expect(std.mem.find(u8, page, "<p>What is missing:</p>\n<p><label>m³ <input readonly size=\"14\" value=\"4\"></label> <label>Worth, ISK <input readonly size=\"18\" value=\"1800\">") != null);
+    try testing.expect(std.mem.find(u8, page, "<a href=\"https://red-frog.org\" rel=\"noreferrer\">") != null);
+    try testing.expect(std.mem.find(u8, page, "<a href=\"https://www.pushx.net\" rel=\"noreferrer\">") != null);
+    try testing.expect(std.mem.find(u8, page, "high-sec contract there") == null);
     try testing.expect(!html.layout.formsNest(page));
     try testing.expect(std.mem.find(u8, page, html.layout.nav) != null);
     const hidden = renderList(buffer, job, true);
     try testing.expect(std.mem.find(u8, hidden, "Odd&lt;i&gt;</td>") == null);
     try testing.expect(std.mem.find(u8, hidden, "<a href=\"?\">Show everything</a>") != null);
+}
+
+test "lists page: hauling says when a list is over Red Frog's limits, by each, rounded up" {
+    var buffer: [4096]u8 = undefined;
+    var writer: Writer = .init(&buffer);
+    try writer.raw(p_start);
+    // 845,000 m³ and a millionth over; 1.5 billion ISK exactly is within.
+    const limit_micro: u128 = @as(u128, by_hand.red_frog_highsec_m3) * 1_000_000;
+    const limit_cents: u128 = @as(u128, by_hand.red_frog_highsec_collateral_isk) * 100;
+    const sums: Sums = .{ .volume = limit_micro + 1, .worth = limit_cents + 1, .missing_volume = limit_micro, .missing_worth = limit_cents };
+    try writeHauling(&writer, &sums);
+    const text = writer.written();
+    try testing.expect(std.mem.find(u8, text, "value=\"845001\"></label> <label>Worth, ISK <input readonly size=\"18\" value=\"1500000001\">") != null);
+    try testing.expect(std.mem.find(u8, text, "Everything is over Red Frog&#39;s limits in m³ and in worth: a high-sec contract there takes at most 845000 m³ and 1500000000 ISK of collateral") != null);
+    try testing.expect(std.mem.find(u8, text, "What is missing is over") == null);
+    try testing.expect(std.mem.find(u8, text, "value=\"845000\"></label> <label>Worth, ISK <input readonly size=\"18\" value=\"1500000000\">") != null);
+    // Over one limit alone names only that one.
+    var only: Writer = .init(&buffer);
+    try only.raw(p_start);
+    try writeHauling(&only, &.{ .volume = 1, .worth = limit_cents + 100 });
+    try testing.expect(std.mem.find(u8, only.written(), "Everything is over Red Frog&#39;s limit in worth:") != null);
+    try testing.expect(std.mem.find(u8, only.written(), "value=\"1\"></label>") != null);
 }
 
 test "lists page: the lists, and a paste's notice shows back every line it didn't use" {

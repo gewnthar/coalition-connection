@@ -307,7 +307,14 @@ pub fn decryptorOf(id: u32) ?*const Decryptor {
     return null;
 }
 
+/// Checked on 2026-12-31 on Red Frog Freight's own site (red-frog.org): the most one of
+/// its high-sec contracts takes, in m³ and in ISK of collateral. PushX's own site gives
+/// no limit, so none is kept for it.
+pub const red_frog_highsec_m3: u64 = 845_000;
+pub const red_frog_highsec_collateral_isk: u64 = 1_500_000_000;
+
 comptime {
+    assert(red_frog_highsec_m3 > 0 and red_frog_highsec_collateral_isk > red_frog_highsec_m3);
     assert(scc_surcharge_bp < whole_bp and tax_max_bp < whole_bp and npc_tax_bp <= tax_max_bp);
     assert(rig_saving_max_bp < whole_bp);
     for (std.enums.values(Structure)) |structure| {
