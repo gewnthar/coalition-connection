@@ -1111,6 +1111,7 @@ test {
     _ = @import("fleets_page.zig");
     _ = @import("login_fleets.zig");
     _ = @import("login_fleets_test.zig");
+    _ = @import("lists_page.zig");
     _ = @import("login_industry.zig");
     _ = @import("industry_page.zig");
     _ = @import("login_industry_test.zig");
