@@ -147,6 +147,11 @@ jobs:
           docker exec groups-race createdb -h 127.0.0.1 -U postgres time_in_game
           PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d time_in_game" \
             sh tools/time_in_game_check.sh "$RUNNER_TEMP/groups.sql"
+          # Fleet participation's statements at their limits, in a database of their own.
+          shellcheck tools/fats_check.sh
+          docker exec groups-race createdb -h 127.0.0.1 -U postgres fats
+          PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d fats" \
+            sh tools/fats_check.sh "$RUNNER_TEMP/groups.sql"
 
       - name: The app's image starts as its unit runs it, on epoll under the default seccomp
         run: |

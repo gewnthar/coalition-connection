@@ -488,3 +488,16 @@ WHERE w.kind = 7 AND o.state = 1;
 INSERT INTO alerts (user_id, character_id, kind, event, about_at, about_id, made_at)
 SELECT c.user_id, w.character_id, 7, 16 + w.character_id % 4, now() + interval '1 day', 40000001, now() - interval '2 hours'
 FROM alert_watches w JOIN characters c ON c.character_id = w.character_id WHERE w.kind = 7 AND w.character_id % 10 = 0;
+
+-- Fleet participation: 50 commanders, two fleets a day for two years, each with 200 of
+-- the 25,000 people; a few asks waiting, claims and links of the last hour.
+INSERT INTO fleet_commanders (user_id) SELECT u FROM generate_series(1, 50) AS u;
+INSERT INTO fleet_records (fleet_id, name, recorded_at, recorded_by, unknown)
+SELECT 7000000000 + n, 'Fleet ' || n, now() - n * interval '12 hours', 1 + n % 50, n % 20 FROM generate_series(1, 1460) AS n;
+INSERT INTO fleet_members (record_id, user_id, recorded_at, characters)
+SELECT r.id, 1 + (r.id * 97 + k * 125) % 25000, r.recorded_at, 1 + k % 3 FROM fleet_records r, generate_series(1, 200) AS k;
+INSERT INTO fleet_claims (fleet_id, recorded_at) SELECT fleet_id, recorded_at FROM fleet_records ORDER BY recorded_at DESC LIMIT 2;
+INSERT INTO fleet_links (record_id, key_hash, expires_at)
+SELECT id, sha256(id::text::bytea), recorded_at + interval '20 minutes' FROM fleet_records ORDER BY recorded_at DESC LIMIT 2;
+INSERT INTO fleet_asks (character_id, user_id, name, confirm, asked_at)
+SELECT c.character_id, c.user_id, 'Fleet', false, now() FROM characters c WHERE c.user_id <= 20 AND c.character_id % 3 = 0;
