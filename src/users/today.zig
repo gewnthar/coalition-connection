@@ -43,7 +43,6 @@ const by_hand = @import("../industry/by_hand.zig");
 const character_store = @import("../esi/character_store.zig");
 const jobs_store = @import("../esi/industry_jobs_store.zig");
 const account = @import("account.zig");
-const label = @import("label.zig");
 const pl = @import("planets.zig");
 const contracts_type = @import("contracts.zig");
 
@@ -201,6 +200,22 @@ pub const Row = struct {
     colonies: bool,
 };
 
+/// What every row repeats: the person's ticks of My characters (which reads skills and
+/// the queue) and Industry jobs, and their timezone.
+pub const Head = struct {
+    skills_ticked: bool = false,
+    jobs_ticked: bool = false,
+    timezone: account.Timezone = .{},
+
+    /// Whether this row's are the ones read before.
+    pub fn same(head: *const Head, skills_ticked: bool, jobs_ticked: bool, timezone: *const account.Timezone) bool {
+        assert(head.timezone.len <= head.timezone.bytes.len);
+        assert(timezone.len <= timezone.bytes.len);
+        return head.skills_ticked == skills_ticked and head.jobs_ticked == jobs_ticked and
+            std.mem.eql(u8, head.timezone.slice(), timezone.slice());
+    }
+};
+
 pub const Error = ind.Error || error{
     /// The planets page's job failed.
     PlanetsFailed,
@@ -216,7 +231,7 @@ pub const Job = struct {
     query: query.Query = undefined,
     rows: [who_max]Row = undefined,
     count: u32 = 0,
-    head: ind.WhoHead = .{},
+    head: Head = .{},
     /// The colonies, read by the planets page's own job when any character has some.
     planets: pl.Job = undefined,
     planets_exchange: driver.Exchange = undefined,
@@ -321,7 +336,7 @@ pub const Job = struct {
         assert(row.taken == 0 and row.columns == needs_columns.len);
         if (job.count == who_max) return error.RowsTooMany;
         const out = &job.rows[job.count];
-        var head: ind.WhoHead = .{};
+        var head: Head = .{};
         try decodeHead(out, &head, row);
         // The statement reads the ticks and the timezone once for every row.
         if (job.count > 0 and !head.same(job.head.skills_ticked, job.head.jobs_ticked, &job.head.timezone)) return error.ValueInvalid;
@@ -342,7 +357,7 @@ pub const Job = struct {
 const count_max: u64 = std.math.maxInt(u16);
 
 /// The character, its name and token, and the person's ticks and timezone.
-fn decodeHead(out: *Row, head: *ind.WhoHead, row: *query.Row) Error!void {
+fn decodeHead(out: *Row, head: *Head, row: *query.Row) Error!void {
     assert(row.taken == 0);
     assert(row.columns == needs_columns.len);
     const who = &out.who;

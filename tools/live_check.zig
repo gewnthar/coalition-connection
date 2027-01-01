@@ -64,6 +64,7 @@ const steps = [_]Step{
     .{ .name = "five b: the contracts and projects pages show what was read", .run = stepPages },
     .{ .name = "six: an industry job done, told once", .run = stepIndustry },
     .{ .name = "seven: a mercenary den reinforced, told once", .run = stepDens },
+    .{ .name = "seven b: the front page lists what needs the pilot", .run = stepToday },
     .{ .name = "eight: a character leaves its corporation", .run = stepLeaves },
     .{ .name = "nine: an hour in game, on the account page", .run = stepTimeInGame },
     .{ .name = "ten: the ticks go one by one", .run = stepUnticks },
@@ -1111,6 +1112,22 @@ fn denShown(check: *Check) !bool {
     assert(check.one.session_len > 0);
     const page = (try check.page(&check.one, "GET", "/dens", "")).body;
     return std.mem.find(u8, page, "paused, 120 infomorphs") != null and std.mem.find(u8, page, "Operation available") != null;
+}
+
+/// The front page lists the den reinforced in step seven and its operation open, as the
+/// dens page judges them, for the first pilot, from what is stored: nothing waits here.
+fn stepToday(check: *Check) !void {
+    assert(check.one.session_len > 0);
+    try check.waitFor("the front page's list of what needs the pilot", todayShown);
+}
+
+fn todayShown(check: *Check) !bool {
+    assert(check.one.session_len > 0);
+    const page = (try check.page(&check.one, "GET", "/", "")).body;
+    const list = std.mem.find(u8, page, "<h2>What needs you</h2>") orelse return false;
+    const den = std.mem.find(u8, page, "<a href=\"/dens\">Dens reinforced</a>: <strong>Live Pilot One</strong>: 1 den, until ") orelse return false;
+    const operation = std.mem.find(u8, page, "<a href=\"/dens\">Den operations open</a>") orelse return false;
+    return list < den and den < operation;
 }
 
 const too_many_notice = "run to more pages at EVE than this site reads at once (5 for contracts";
