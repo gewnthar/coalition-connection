@@ -89,3 +89,22 @@ test "login: the fleets forms take only POST from the site, and a bad form is re
     try testing.expectEqual(http_response.Status.see_other, try f.ask(0, "GET /fleets HTTP/1.1\r\nHost: a\r\n\r\n"));
     try testing.expectEqualStrings("/", f.field("Location: ").?);
 }
+
+test "login: only a first admin gives the fleet commander permission, and its page leads back" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    // Not a first admin: the statement refuses, and the page says so.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, post("/fleets/do", "do=commander&user=7&change=give")));
+    try testing.expect(has(&f, "Only an admin may give or take the fleet commander permission."));
+    try testing.expect(has(&f, "name=\"id\" value=\"7\">Back to their page"));
+    f.login.settings.first_admins = try admin.FirstAdmins.parse("90000001");
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, post("/fleets/do", "do=commander&user=7&change=give")));
+    try testing.expect(has(&f, "They may record fleets now."));
+    // The stand-in keeps no commanders' rows: a take finds nothing to take.
+    try testing.expectEqual(http_response.Status.ok, try f.ask(2, post("/fleets/do", "do=commander&user=7&change=take")));
+    try testing.expect(has(&f, "It was so already, so nothing changed."));
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(3, post("/fleets/do", "do=commander&user=7&change=maybe")));
+    for (f.login.fleets) |*held| try testing.expect(held.free());
+}

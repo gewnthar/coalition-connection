@@ -10,6 +10,8 @@
 //!   ends the ask. A join link's key is drawn here and only its hash is stored. The answer
 //!   is a page that says what the form did. `/fleets/join?key=<hex>` shows a signed-in
 //!   pilot the button that counts them: opening it reads and stores nothing.
+//!   The admin person page's commander form posts to `/fleets/do` too: its statement
+//!   gives or takes the permission only for a first admin, and its page leads back.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -100,12 +102,14 @@ pub fn onFound(self: anytype, index: u32, now: u64) void {
 fn actionOf(form: *const page.Form) fp.Action {
     assert(form.record_id == 0 or form.do == .remove_person or form.do == .remove_record);
     assert(form.character_id == 0 or form.do == .record);
+    assert(form.user_id == 0 or form.do == .commander);
     return switch (form.do) {
         .record => .{ .record = .{ .character_id = form.character_id, .confirm = form.confirm, .name = form.textSlice() } },
         .link => .{ .link = .{ .name = form.textSlice(), .key_hash = page.keyHash(&form.key) } },
         .remove_person => .{ .remove_person = .{ .record_id = form.record_id, .character_name = form.textSlice() } },
         .remove_record => .{ .remove_record = .{ .record_id = form.record_id } },
         .join => .{ .join = .{ .key_hash = page.keyHash(&form.key) } },
+        .commander => .{ .commander = .{ .user = form.user_id, .give = form.give } },
     };
 }
 
@@ -193,6 +197,11 @@ fn noticeOf(self: anytype, job: *const fp.Job, form: *const page.Form, user: u64
         .join => {
             if (job.number == null) return .link_dead;
             return if (job.joined) .joined else .already_joined;
+        },
+        .commander => |c| {
+            const number = job.number orelse return .{ .commander = .{ .user = c.user, .said = .not_admin } };
+            const said: page.Said = if (number < 0) .not_admin else if (number == 0) .already else if (c.give) .given else .taken;
+            return .{ .commander = .{ .user = c.user, .said = said } };
         },
     }
 }

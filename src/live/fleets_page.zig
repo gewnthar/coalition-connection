@@ -21,6 +21,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const constants = @import("../constants.zig");
+const fits = @import("../fits.zig");
 const html = @import("../html/root.zig");
 const civil = @import("../tz/civil.zig");
 const forms = @import("../admin/group_forms.zig");
@@ -53,13 +54,19 @@ comptime {
 
 // ---- The form ----------------------------------------------------------------------------
 
-pub const Do = enum(u8) { record, link, remove_person, remove_record, join };
+pub const Do = enum(u8) { record, link, remove_person, remove_record, join, commander };
+
+/// What the admin person page's commander form asks (src/admin/user_pages.zig).
+pub const Change = enum(u8) { give, take };
 
 pub const Form = struct {
     do: Do,
     character_id: u32 = 0,
     confirm: bool = false,
     record_id: u64 = 0,
+    /// The person whose fleet commander permission changes, and whether it is given.
+    user_id: u64 = 0,
+    give: bool = false,
     text_len: u8 = 0,
     /// The fleet's name, or the character's name to take off.
     text: [fats.name_size_max]u8 = undefined,
@@ -99,6 +106,10 @@ pub fn parseForm(body: []const u8) FormError!Form {
         },
         .remove_record => result.record_id = try forms.idField(body, "record"),
         .join => result.key = try keyOf((form.value(body, "key") catch return error.FieldInvalid) orelse return error.FieldInvalid),
+        .commander => {
+            result.user_id = try forms.idField(body, "user");
+            result.give = try forms.choiceField(Change, body, "change") == .give;
+        },
     }
     assert(result.do != .record or result.character_id > 0);
     assert(result.do != .remove_person or result.record_id > 0);
@@ -136,6 +147,9 @@ pub fn keyHash(key: *const [fats.key_hash_size]u8) [fats.key_hash_size]u8 {
     return hash;
 }
 
+/// What a commander form came to.
+pub const Said = enum(u8) { given, taken, already, not_admin };
+
 /// What a fleets page form did, in the words its page says.
 pub const Notice = union(enum) {
     /// The ask is in: the page says how it went in a moment.
@@ -151,6 +165,8 @@ pub const Notice = union(enum) {
     joined,
     already_joined,
     link_dead,
+    /// The commander form (`Do.commander`): what changed for person `user`.
+    commander: struct { user: u64, said: Said },
     /// The read job's queue is full: the ask waits, but nothing reads it yet.
     busy,
 };
@@ -223,6 +239,9 @@ const off_end = html.markup("><label>Take off the person with the character <inp
 const remove_start = html.markup("<form method=\"post\" action=\"/fleets/do\"><input type=\"hidden\" name=\"do\" value=\"remove_record\"><input type=\"hidden\" name=\"record\"");
 const remove_end = html.markup("><button type=\"submit\">Remove this record</button></form>\n");
 const back = html.markup("<p><a href=\"/fleets\">Back to fleets</a></p>\n");
+// Their page opens as the admin pages open a person's: a button that names them.
+const back_person = html.markup("<form method=\"get\" action=\"/admin/user\"><button type=\"submit\" name=\"id\"");
+const back_person_end = html.markup(">Back to their page</button></form>\n");
 
 fn askText(character: *const fp.Character, now: i64) []const u8 {
     assert(character.id >= 1);
@@ -405,6 +424,12 @@ fn noticeText(notice: *const Notice) []const u8 {
         .joined => "You were counted in the fleet.",
         .already_joined => "You were counted in this fleet already.",
         .link_dead => "That link doesn't work: it is past its 20 minutes, or it was never made.",
+        .commander => |c| switch (c.said) {
+            .given => "They may record fleets now.",
+            .taken => "They may no longer record fleets.",
+            .already => "It was so already, so nothing changed.",
+            .not_admin => "Only an admin may give or take the fleet commander permission.",
+        },
     };
     assert(result.len > 0 and result.len * 2 <= sentence_size_max);
     assert(result[result.len - 1] == '.');
@@ -441,7 +466,17 @@ fn writeNotice(writer: *html.Writer, notice: *const Notice, name: []const u8) ht
         try writer.text(encoded);
         try writer.raw(link_end);
     }
-    try writer.raw(back);
+    switch (notice.*) {
+        .commander => |c| {
+            var digits: [fits.decimalMax(u64)]u8 = undefined;
+            comptime assert(fits.decimalMax(u64) <= digits.len);
+            const id = std.fmt.bufPrint(&digits, "{d}", .{c.user}) catch unreachable;
+            try writer.raw(back_person);
+            try writer.attribute("value", id);
+            try writer.raw(back_person_end);
+        },
+        else => try writer.raw(back),
+    }
     try writer.raw(body_end);
     assert(writer.len > 0);
 }
@@ -599,4 +634,20 @@ test "fleets page: a made link shows its path, and a join names its fleet escape
     try testing.expect(has(renderNotice(&buffer, &made, ""), "<code>/fleets/join?key=" ++ "0101010101010101010101010101010101010101010101010101010101010101" ++ "</code>"));
     const joined: Notice = .joined;
     try testing.expect(has(renderNotice(&buffer, &joined, "A<b>"), "You were counted in the fleet. Fleet: A&lt;b&gt;"));
+}
+
+test "fleets page: the commander form names a person and a change, and its notice leads back to them" {
+    const give = try parseForm("do=commander&user=42&change=give");
+    try testing.expectEqual(@as(u64, 42), give.user_id);
+    try testing.expect(give.give);
+    try testing.expect(!(try parseForm("do=commander&user=42&change=take")).give);
+    try testing.expectError(error.ChoiceInvalid, parseForm("do=commander&user=42&change=keep"));
+    try testing.expectError(error.FieldInvalid, parseForm("do=commander&change=give"));
+    try testing.expectError(error.IdInvalid, parseForm("do=commander&user=0&change=give"));
+    var buffer: [notice_size_max]u8 = undefined;
+    const refused: Notice = .{ .commander = .{ .user = 42, .said = .not_admin } };
+    const page = renderNotice(&buffer, &refused, "");
+    try testing.expect(has(page, "Only an admin may give or take"));
+    try testing.expect(has(page, "action=\"/admin/user\"><button type=\"submit\" name=\"id\" value=\"42\">Back to their page"));
+    try testing.expect(!has(page, "Back to fleets"));
 }

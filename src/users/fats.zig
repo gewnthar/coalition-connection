@@ -256,18 +256,19 @@ pub const RemoveRecord = query.Statement(
     &.{.int8},
 );
 
-/// Person $1, who holds the users permission as the caller read it on this request, gives
-/// ($3 true) or takes the fleet commander permission of person $2, with an audit entry.
-/// Answers how many rows changed: 0 when it was already so.
+/// Person $1 (first admins $2), who must be a first admin, gives ($4 true) or takes the
+/// fleet commander permission of person $3, with an audit entry. Answers how many rows
+/// changed, 0 when it was already so, or -1 when $1 isn't a first admin.
 pub const SetCommander = query.Statement(
-    "WITH added AS (INSERT INTO fleet_commanders (user_id) SELECT u.id FROM users u WHERE u.id = $2 AND $3 " ++
+    "WITH ok AS (SELECT " ++ admin_sql ++ " AS admin), " ++
+        "added AS (INSERT INTO fleet_commanders (user_id) SELECT u.id FROM users u, ok WHERE u.id = $3 AND $4 AND ok.admin " ++
         "ON CONFLICT (user_id) DO NOTHING RETURNING user_id), " ++
-        "removed AS (DELETE FROM fleet_commanders WHERE user_id = $2 AND NOT $3 RETURNING user_id), " ++
+        "removed AS (DELETE FROM fleet_commanders fc USING ok WHERE fc.user_id = $3 AND NOT $4 AND ok.admin RETURNING fc.user_id), " ++
         "logged AS (INSERT INTO audit_log (actor_user_id, action, subject_user_id, detail) " ++
-        "SELECT $1, CASE WHEN $3 THEN 'fleet_commander.given' ELSE 'fleet_commander.taken' END, x.user_id, '' " ++
+        "SELECT $1, CASE WHEN $4 THEN 'fleet_commander.given' ELSE 'fleet_commander.taken' END, x.user_id, '' " ++
         "FROM (SELECT user_id FROM added UNION ALL SELECT user_id FROM removed) x) " ++
-        "SELECT (SELECT count(*) FROM added) + (SELECT count(*) FROM removed)",
-    &.{ .int8, .int8, .bool },
+        "SELECT CASE WHEN ok.admin THEN (SELECT count(*) FROM added) + (SELECT count(*) FROM removed) ELSE -1 END FROM ok",
+    &.{ .int8, .text, .int8, .bool },
     &.{.int8},
 );
 
@@ -340,6 +341,9 @@ test "fats: every statement that needs the permission checks it in SQL, with the
         try testing.expect(std.mem.find(u8, text, "fleet_commanders") == null);
     }
     try testing.expect(std.mem.find(u8, SetCommander.text, "'fleet_commander.given'") != null);
+    // Giving the permission is a first admin's alone, checked by the statement itself.
+    try testing.expect(std.mem.startsWith(u8, SetCommander.text, "WITH ok AS (SELECT " ++ admin_sql ++ " AS admin)"));
+    try testing.expect(std.mem.find(u8, SetCommander.text, "ELSE -1 END FROM ok") != null);
 }
 
 test "fats: the members go as one text of IDs, and a member of 0 is refused by name" {

@@ -119,6 +119,9 @@ pub const Action = union(enum) {
     remove_person: struct { record_id: u64, character_name: []const u8 },
     remove_record: struct { record_id: u64 },
     join: struct { key_hash: [fats.key_hash_size]u8 },
+    /// Give (`give`) or take the fleet commander permission of person `user`: a first
+    /// admin's alone.
+    commander: struct { user: users.UserId, give: bool },
 };
 
 /// `fats.Ask`'s answer: each check in order, and whether the ask was put.
@@ -161,7 +164,7 @@ pub const Job = struct {
             .record => |r| r.name,
             .link => |l| l.name,
             .remove_person => |r| r.character_name,
-            .page, .remove_record, .join => "",
+            .page, .remove_record, .join, .commander => "",
         };
         assert(text.len <= job.text.len);
         @memcpy(job.text[0..text.len], text);
@@ -195,6 +198,7 @@ pub const Job = struct {
             .remove_person => |r| query.startExtended(writer, fats.RemovePerson, &.{ user, admins, .{ .int8 = @intCast(r.record_id) }, text }),
             .remove_record => |r| query.startExtended(writer, fats.RemoveRecord, &.{ user, admins, .{ .int8 = @intCast(r.record_id) } }),
             .join => |*j| query.startExtended(writer, fats.Join, &.{ user, .{ .bytea = &j.key_hash }, .{ .int8 = job.now } }),
+            .commander => |c| query.startExtended(writer, fats.SetCommander, &.{ user, admins, .{ .int8 = @intCast(c.user) }, .{ .bool = c.give } }),
         };
     }
 
@@ -240,6 +244,11 @@ pub const Job = struct {
             .link, .remove_person, .remove_record => {
                 if (job.rows > 0) return error.RowsTooMany;
                 job.number = try intOf(try row.field(), 0, std.math.maxInt(i64));
+            },
+            .commander => {
+                if (job.rows > 0) return error.RowsTooMany;
+                // -1: not a first admin; else the rows changed, at most one.
+                job.number = try intOf(try row.field(), -1, 1);
             },
             .join => {
                 if (job.rows > 0) return error.RowsTooMany;
@@ -481,4 +490,18 @@ test "fats page: an action copies its text and reads its one answer" {
     try feed(&join, &.{ .{ .text = "Sunday defense" }, .{ .flag = false } });
     try testing.expectEqualStrings("Sunday defense", join.text[0..join.text_len]);
     try testing.expect(!join.joined and join.number.? == 1);
+}
+
+test "fats page: giving the permission reads -1, 0 or 1, and nothing else" {
+    var job: Job = undefined;
+    job.init(5, "91000002", 1_800_000_000, .{ .commander = .{ .user = 9, .give = true } });
+    try testing.expectEqual(@as(u8, 0), job.text_len);
+    try feed(&job, &.{.{ .int = -1 }});
+    try testing.expectEqual(@as(?i64, -1), job.number);
+    try testing.expectError(error.RowsTooMany, feed(&job, &.{.{ .int = 1 }}));
+    for ([_]i64{ -2, 2 }) |bad| {
+        var other: Job = undefined;
+        other.init(5, "", 1_800_000_000, .{ .commander = .{ .user = 9, .give = false } });
+        try testing.expectError(error.ValueInvalid, feed(&other, &.{.{ .int = bad }}));
+    }
 }

@@ -131,6 +131,7 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .today_needs => try listToday(self, store, out),
         .fleets_page => try fleetsPage(self, store, out),
         .fleets_ask => try fleetsAsk(self, store, out),
+        .fleets_commander => try fleetsCommander(self, store, out),
         // Nothing read and no plans: an add or a remove names the person's character.
         .my_detail, .my_plan, .inventory_rows, .inventory_sums, .planets_lines, .dens_lines, .industry_jobs, .contract_rows, .project_rows => null,
         .plan_add, .plan_remove => try nameOwned(self, store, out),
@@ -173,6 +174,7 @@ fn rowDescription(kind: anytype) []const u8 {
         .read_setup => comptime describe(setup_types),
         .fleets_page => comptime describe("88888t"),
         .fleets_ask => comptime describe("bbbb"),
+        .fleets_commander => comptime describe("8"),
         .read_account => comptime describe(account_types),
         .save_account, .save_leave, .append_audit => "\x00\x01id" ++ column ++ int8,
         .read_leave => "\x00\x03leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text,
@@ -685,6 +687,25 @@ fn fleetsAsk(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
     }
     out.finish();
     assert(character >= 0);
+    return null;
+}
+
+/// The admin person page's commander form (src/users/fats.zig `SetCommander`): -1 unless
+/// the person is a first admin. The stand-in keeps no commanders' rows, so a give changes
+/// one and a take none.
+fn fleetsCommander(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const user = try self.boundId(0);
+    const subject = try self.boundId(2);
+    const give = try self.boundBool(3);
+    assert(user > 0 and subject > 0);
+    const admin = try firstAdmin(self, store, user, 1);
+    const answer: i64 = if (!admin) -1 else @intFromBool(give);
+    try out.begin('D');
+    try out.int(i16, 1);
+    try out.int(i32, 8);
+    try out.int(i64, answer);
+    out.finish();
     return null;
 }
 

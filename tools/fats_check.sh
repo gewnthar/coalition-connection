@@ -129,10 +129,13 @@ test "$(q "SELECT count(*) FROM audit_log WHERE action = 'fat.record_removed'")"
 test "$(q "SELECT count(*) FROM fleet_members WHERE record_id = $second")" -eq 0
 
 # Giving and taking the permission, logged once each way.
-test "$(run fat_set_commander "2, 3, true")" -eq 1
-test "$(run fat_set_commander "2, 3, true")" -eq 0
-test "$(run fat_set_commander "2, 3, false")" -eq 1
-test "$(run fat_set_commander "2, 999999, true")" -eq 0
+# Only a first admin may: a commander who isn't one changes nothing and is told so.
+test "$(run fat_set_commander "1, $admins, 3, true")" -eq -1
+test "$(run fat_set_commander "2, $admins, 3, true")" -eq 1
+test "$(run fat_set_commander "2, $admins, 3, true")" -eq 0
+test "$(run fat_set_commander "1, $admins, 3, false")" -eq -1
+test "$(run fat_set_commander "2, $admins, 3, false")" -eq 1
+test "$(run fat_set_commander "2, $admins, 999999, true")" -eq 0
 test "$(q "SELECT string_agg(action, ' ' ORDER BY id) FROM audit_log WHERE action LIKE 'fleet_commander.%'")" = "fleet_commander.given fleet_commander.taken"
 
 # A link: only a commander makes one; a pilot is counted once, and not after 20 minutes.
