@@ -144,33 +144,33 @@ cat > "$work/want.txt" <<'WANT'
 90000002
 90000002
 -- every row of Ann
-3465 | Large Secure Container | Secure Cargo Container |  | 90000001 | 7 | 0 |  | 3465 | Large Secure Container |  | f |  |  |  | f | 2 | 2 | 15
-3465 | Large Secure Container | Secure Cargo Container |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container | 箱 | t |  |  |  | f | 1 | 1 | 15
-3465 | Large Secure Container | Secure Cargo Container |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container |  | t |  |  |  | f | 1 | 1 | 15
-3465 | Large Secure Container | Secure Cargo Container | Ящик «один» | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f |  |  |  | f | 1 | 1 | 15
-3465 | Large Secure Container | Secure Cargo Container | 箱 | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container | Ящик «один» | f |  |  |  | f | 1 | 1 | 15
-587 | Rifter | Frigate | Rifter <b> | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f |  |  |  | f | 1 | 1 | 15
-691 | Rifter Blueprint | Frigate Blueprint |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container | Ящик «один» | f | -1 | 10 | 20 | f | 1 | 1 | 15
-691 | Rifter Blueprint | Frigate Blueprint |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f | 10 | 4 | 8 | t | 1 | 1 | 15
-34 | Tritanium | Mineral |  | 90000001 | 4 | 1035466617946 |  | 0 |  |  | f |  |  |  | f | 4 | 1 | 15
-34 | Tritanium | Mineral |  | 90000001 | 7 | 0 |  | 3465 | Large Secure Container |  | f |  |  |  | f | 7 | 1 | 15
-34 | Tritanium | Mineral |  | 90000001 | 3 | 0 |  | 0 |  |  | f |  |  |  | f | 3 | 1 | 15
-34 | Tritanium | Mineral |  | 90000001 | 2 | 30000142 | Jita | 0 |  |  | f |  |  |  | f | 1 | 1 | 15
-34 | Tritanium | Mineral |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container |  | t |  |  |  | f | 100 | 1 | 15
-34 | Tritanium | Mineral |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f |  |  |  | f | 11 | 2 | 15
-34 | Tritanium | Mineral |  | 90000001 | 5 | 0 |  | 0 |  |  | f |  |  |  | f | 4 | 3 | 15
+3465 | Large Secure Container | Secure Cargo Container |  | 90000001 | 7 | 0 |  | 3465 | Large Secure Container |  | f |  |  |  | f | 2 | 2 | 0 |  |  | 15
+3465 | Large Secure Container | Secure Cargo Container |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container | 箱 | t |  |  |  | f | 1 | 1 | 0 |  |  | 15
+3465 | Large Secure Container | Secure Cargo Container |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container |  | t |  |  |  | f | 1 | 1 | 0 |  |  | 15
+3465 | Large Secure Container | Secure Cargo Container | Ящик «один» | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f |  |  |  | f | 1 | 1 | 0 |  |  | 15
+3465 | Large Secure Container | Secure Cargo Container | 箱 | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container | Ящик «один» | f |  |  |  | f | 1 | 1 | 0 |  |  | 15
+587 | Rifter | Frigate | Rifter <b> | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f |  |  |  | f | 1 | 1 | 0 |  |  | 15
+691 | Rifter Blueprint | Frigate Blueprint |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container | Ящик «один» | f | -1 | 10 | 20 | f | 1 | 1 | 0 |  |  | 15
+691 | Rifter Blueprint | Frigate Blueprint |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f | 10 | 4 | 8 | t | 1 | 1 | 0 |  |  | 15
+34 | Tritanium | Mineral |  | 90000001 | 4 | 1035466617946 |  | 0 |  |  | f |  |  |  | f | 4 | 1 | 0 |  |  | 15
+34 | Tritanium | Mineral |  | 90000001 | 7 | 0 |  | 3465 | Large Secure Container |  | f |  |  |  | f | 7 | 1 | 0 |  |  | 15
+34 | Tritanium | Mineral |  | 90000001 | 3 | 0 |  | 0 |  |  | f |  |  |  | f | 3 | 1 | 0 |  |  | 15
+34 | Tritanium | Mineral |  | 90000001 | 2 | 30000142 | Jita | 0 |  |  | f |  |  |  | f | 1 | 1 | 0 |  |  | 15
+34 | Tritanium | Mineral |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container |  | t |  |  |  | f | 100 | 1 | 0 |  |  | 15
+34 | Tritanium | Mineral |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f |  |  |  | f | 11 | 2 | 0 |  |  | 15
+34 | Tritanium | Mineral |  | 90000001 | 5 | 0 |  | 0 |  |  | f |  |  |  | f | 4 | 3 | 0 |  |  | 15
 -- Bob's character, asked for by Ann
 -- a search in other alphabets and any case, by place, and copies
-691 | Rifter Blueprint | Frigate Blueprint |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container | Ящик «один» | f | -1 | 10 | 20 | f | 1 | 1 | 1
-691 | Rifter Blueprint | Frigate Blueprint |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container | Ящик «один» | f | -1 | 10 | 20 | f | 1 | 1 | 2
-691 | Rifter Blueprint | Frigate Blueprint |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f | 10 | 4 | 8 | t | 1 | 1 | 2
-691 | Rifter Blueprint | Frigate Blueprint |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f | 10 | 4 | 8 | t | 1 | 1 | 1
+691 | Rifter Blueprint | Frigate Blueprint |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container | Ящик «один» | f | -1 | 10 | 20 | f | 1 | 1 | 0 |  |  | 1
+691 | Rifter Blueprint | Frigate Blueprint |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container | Ящик «один» | f | -1 | 10 | 20 | f | 1 | 1 | 0 |  |  | 2
+691 | Rifter Blueprint | Frigate Blueprint |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f | 10 | 4 | 8 | t | 1 | 1 | 0 |  |  | 2
+691 | Rifter Blueprint | Frigate Blueprint |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f | 10 | 4 | 8 | t | 1 | 1 | 0 |  |  | 1
 -- the second page
-34 | Tritanium | Mineral |  | 90000001 | 3 | 0 |  | 0 |  |  | f |  |  |  | f | 3 | 1 | 15
-34 | Tritanium | Mineral |  | 90000001 | 2 | 30000142 | Jita | 0 |  |  | f |  |  |  | f | 1 | 1 | 15
-34 | Tritanium | Mineral |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container |  | t |  |  |  | f | 100 | 1 | 15
-34 | Tritanium | Mineral |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f |  |  |  | f | 11 | 2 | 15
-34 | Tritanium | Mineral |  | 90000001 | 5 | 0 |  | 0 |  |  | f |  |  |  | f | 4 | 3 | 15
+34 | Tritanium | Mineral |  | 90000001 | 3 | 0 |  | 0 |  |  | f |  |  |  | f | 3 | 1 | 0 |  |  | 15
+34 | Tritanium | Mineral |  | 90000001 | 2 | 30000142 | Jita | 0 |  |  | f |  |  |  | f | 1 | 1 | 0 |  |  | 15
+34 | Tritanium | Mineral |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 3465 | Large Secure Container |  | t |  |  |  | f | 100 | 1 | 0 |  |  | 15
+34 | Tritanium | Mineral |  | 90000001 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f |  |  |  | f | 11 | 2 | 0 |  |  | 15
+34 | Tritanium | Mineral |  | 90000001 | 5 | 0 |  | 0 |  |  | f |  |  |  | f | 4 | 3 | 0 |  |  | 15
 -- characters
 90000001 | Ann Bee | 448 | t
 -- structures: Ann is given the name, Bob in the same one is refused and never sees it
@@ -183,10 +183,10 @@ cat > "$work/want.txt" <<'WANT'
 -- Ann's second character there is asked nothing, and her page names it in both
 90000003
 90000003
-34 | Tritanium | Mineral |  | 90000001 | 4 | 1035466617946 | Fort «Ann» | 0 |  |  | f |  |  |  | f | 4 | 1 | 2
-34 | Tritanium | Mineral |  | 90000003 | 4 | 1035466617946 | Fort «Ann» | 0 |  |  | f |  |  |  | f | 9 | 1 | 2
-34 | Tritanium | Mineral |  | 90000002 | 4 | 1035466617946 |  | 0 |  |  | f |  |  |  | f | 7 | 1 | 2
-34 | Tritanium | Mineral |  | 90000002 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f |  |  |  | f | 50 | 1 | 2
+34 | Tritanium | Mineral |  | 90000001 | 4 | 1035466617946 | Fort «Ann» | 0 |  |  | f |  |  |  | f | 4 | 1 | 0 |  |  | 2
+34 | Tritanium | Mineral |  | 90000003 | 4 | 1035466617946 | Fort «Ann» | 0 |  |  | f |  |  |  | f | 9 | 1 | 0 |  |  | 2
+34 | Tritanium | Mineral |  | 90000002 | 4 | 1035466617946 |  | 0 |  |  | f |  |  |  | f | 7 | 1 | 0 |  |  | 2
+34 | Tritanium | Mineral |  | 90000002 | 1 | 60003760 | Jita IV - Moon 4 - Caldari Navy Assembly Plant | 0 |  |  | f |  |  |  | f | 50 | 1 | 0 |  |  | 2
 -- a refusal is asked again after a week, a name after 30 days
 1035466617946
 1035466617946

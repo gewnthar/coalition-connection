@@ -194,6 +194,7 @@ const plain = blk: {
         entry("src/users/my_characters.zig Detail", "users.my_characters.Detail", u.my_characters.Detail),
         entry("src/users/inventory.zig WhoList", "users.inventory.WhoList", u.inventory.WhoList),
         entry("src/users/inventory.zig Rows", "users.inventory.Rows", u.inventory.Rows),
+        entry("src/users/inventory_value.zig Sums", "users.inventory_value.Sums", u.inventory_value.Sums),
         entry("src/users/planets.zig WhoList", "users.planets.WhoList", u.planets.WhoList),
         entry("src/users/planets.zig Lines", "users.planets.Lines", u.planets.Lines),
         entry("src/users/industry.zig WhoList", "users.industry.WhoList", u.industry.WhoList),

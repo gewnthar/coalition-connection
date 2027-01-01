@@ -16,6 +16,7 @@ const http_request = @import("http_request.zig");
 const pg_driver = @import("../pg/driver.zig");
 const inv = @import("../users/inventory.zig");
 const page = @import("inventory_page.zig");
+const blueprints_page = @import("blueprints_page.zig");
 const login = @import("login.zig");
 
 const Wait = login.Wait;
@@ -46,10 +47,11 @@ pub const InventoryHeld = struct {
     }
 };
 
-/// Whether `target`'s path is the page's.
+/// Whether `target`'s path is the inventory's or the blueprint library's: both read the
+/// same job.
 pub fn matches(target: []const u8) bool {
     const end = std.mem.findScalar(u8, target, '?') orelse target.len;
-    return std.mem.eql(u8, target[0..end], path);
+    return std.mem.eql(u8, target[0..end], path) or std.mem.eql(u8, target[0..end], blueprints_page.path);
 }
 
 /// `/inventory`: the question is parsed now into the wait; then the session's lookup, for
@@ -60,7 +62,8 @@ pub fn startInventory(self: anytype, index: u32, request: *const http_request.Re
     assert(request.method == .get or request.method == .head);
     const end = std.mem.findScalar(u8, request.target, '?') orelse request.target.len;
     const query = if (end < request.target.len) request.target[end + 1 ..] else "";
-    wait.inventory_refused = page.parseQuery(query, &wait.inventory_ask);
+    const blueprints = std.mem.eql(u8, request.target[0..end], blueprints_page.path);
+    wait.inventory_refused = if (blueprints) blueprints_page.parseQuery(query, &wait.inventory_ask) else page.parseQuery(query, &wait.inventory_ask);
     self.startUserLookup(index, request, now);
     assert(wait.step == .looking_up or wait.step == .answered);
 }
@@ -154,6 +157,7 @@ pub fn inventoryPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     self.headers[1] = .{ .name = "Content-Type", .value = "text/html; charset=utf-8" };
     count.* = 2;
     const view: page.View = .{ .now = held.now, .held = &held.held, .refused = held.refused };
+    if (held.ask.page == .blueprints) return blueprints_page.render(self.characters_buffer, &held.job, &held.ask, &view);
     return page.render(self.characters_buffer, &held.job, &held.ask, &view);
 }
 
@@ -169,5 +173,7 @@ test "inventory: only the page's own path is the page's" {
     try testing.expect(matches("/inventory?q=ore&start=500"));
     try testing.expect(!matches("/inventory/"));
     try testing.expect(!matches("/inventoryx"));
+    try testing.expect(matches("/blueprints?filter=copies"));
+    try testing.expect(!matches("/blueprints/"));
     try testing.expect(!matches("/my-characters"));
 }

@@ -1004,9 +1004,23 @@ fn projectsNoted(check: *Check) !bool {
 
 /// The pages read what the alerts' reads stored: the corporation's contract from step
 /// three and the project half done, through the first pilot, who is in the corporation.
+/// And what the inventory read stored, at the prices read: the Rifter's value, the
+/// blueprint original in the library, and the items beside each wallet.
 fn stepPages(check: *Check) !void {
     assert(check.one.session_len > 0);
     try check.waitFor("the contracts and projects pages", pagesShown);
+    try check.waitFor("the inventory's values, the blueprint library and My characters' items", valuesShown);
+}
+
+fn valuesShown(check: *Check) !bool {
+    assert(check.one.session_len > 0);
+    const inventory = (try check.page(&check.one, "GET", "/inventory", "")).body;
+    if (std.mem.find(u8, inventory, "<td>512,000.50 ISK</td>") == null) return false;
+    if (std.mem.find(u8, inventory, "Worth of these rows: ") == null) return false;
+    const blueprints = (try check.page(&check.one, "GET", "/blueprints", "")).body;
+    if (std.mem.find(u8, blueprints, "<td>Original</td><td>10</td><td>20</td><td>Unlimited</td>") == null) return false;
+    const mine = (try check.page(&check.one, "GET", "/my-characters", "")).body;
+    return std.mem.find(u8, mine, "<br><small>Items: ") != null;
 }
 
 fn pagesShown(check: *Check) !bool {

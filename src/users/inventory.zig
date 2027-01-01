@@ -40,6 +40,7 @@ const inventory = @import("../esi/inventory.zig");
 const names = @import("../esi/names.zig");
 const structures_store = @import("../esi/structures_store.zig");
 const mine_type = @import("my_characters.zig");
+const sums = @import("inventory_value.zig");
 
 pub const who_max = users.characters_per_user_max;
 pub const rows_max = constants.inventory_list_rows_max;
@@ -69,10 +70,20 @@ pub const Error = users.Error || query.Error || error{
     QueryRefused,
 };
 
-/// What the table shows: everything, or blueprints of either kind or one.
-pub const Filter = enum(u8) { all = 0, blueprints = 1, originals = 2, copies = 3 };
-/// What the table is sorted by first.
-pub const Sort = enum(u8) { item = 0, character = 1, place = 2 };
+/// What the table shows: everything, or blueprints of either kind or one, or originals
+/// with research left to do.
+pub const Filter = enum(u8) { all = 0, blueprints = 1, originals = 2, copies = 3, researching = 4 };
+/// What the table is sorted by first: the blueprints page sorts by what a blueprint makes.
+pub const Sort = enum(u8) { item = 0, character = 1, place = 2, product = 3 };
+/// Which page asks: both read the same rows; the blueprints page groups them by product.
+pub const Page = enum(u8) { inventory = 0, blueprints = 1 };
+/// The efficiencies of a fully researched original.
+pub const material_full: u8 = 10;
+pub const time_full: u8 = 20;
+/// The highest unit price counted, in whole ISK: past it a price reads as missing. Reason:
+/// past anything sold in EVE, and its cents times the most of one item a person can hold
+/// still fit an i128 summed over every row (`inventory_value.worth_max`).
+pub const price_isk_max: u64 = constants.inventory_price_isk_max;
 
 /// One page's question, as the page parsed it from its query string.
 pub const Ask = struct {
@@ -87,6 +98,7 @@ pub const Ask = struct {
     /// One character, or 0 for all.
     character: u32 = 0,
     sort: Sort = .item,
+    page: Page = .inventory,
     /// The first row shown, counted from 0.
     start: u32 = 0,
 
@@ -179,12 +191,25 @@ pub const Row = struct {
     in_job: bool,
     quantity: i64,
     stacks: u32,
+    /// What a blueprint makes, by type and name; 0 for anything else or unknown.
+    product_id: u32,
+    product_name: EveName,
+    /// EVE's average price of one, in cents; null without one, and for a copy.
+    unit_cents: ?i64,
+
+    /// What the row is worth in cents, or null without a price.
+    pub fn worth(row: *const Row) ?i128 {
+        assert(row.quantity >= 1);
+        assert(row.unit_cents == null or row.unit_cents.? >= 0);
+        const cents = row.unit_cents orelse return null;
+        return @as(i128, row.quantity) * cents;
+    }
 };
 
 const who_columns = [_]query.Type{ .int8, .text, .int8, .bool, .int8, .int8, .bool, .int8, .int2 };
 const row_columns = [_]query.Type{
     .int8, .text, .text, .text, .int8, .int2, .int8, .text, .int8, .text, .text, .bool,
-    .int8, .int2, .int2, .bool, .int8, .int8, .int8,
+    .int8, .int2, .int2, .bool, .int8, .int8, .int8, .text, .int8, .int8,
 };
 
 /// Person $1's characters, by name, with how their inventory reads went.
@@ -223,22 +248,44 @@ fn wordMatch(comptime n: u8) []const u8 {
         "OR strpos(lower(n.who || ' ' || n.spot), lower(${[n]d})) > 0) ", .{ .n = n });
 }
 
+/// The first product of a blueprint's manufacturing, or else of its reaction, from the
+/// static data; NULL for anything else, and for a type ID that isn't one.
+const product_of = "coalesce(bp.activities->'manufacturing'->'products'->0->>'type_id', " ++
+    "bp.activities->'reaction'->'products'->0->>'type_id')";
+const product_text = "CASE WHEN " ++ product_of ++ " ~ '^[1-9][0-9]{0,8}$' THEN " ++ product_of ++ "::int8 END";
+/// A reaction formula: it can't be researched, so it never has research left to do.
+const formula_text = "coalesce(bp.activities ? 'reaction' AND NOT bp.activities ? 'manufacturing', false)";
+/// EVE's average price in cents, from the prices read last; none for a copy or past the cap.
+pub const cents_text = std.fmt.comptimePrint("CASE WHEN r.runs >= 0 THEN NULL WHEN pr.average_price < {d} " ++
+    "THEN round(pr.average_price * 100)::int8 END", .{price_isk_max});
+
+/// Person $1's rows that match: character $2 or all (0), words $3 to $7, `Filter` $8; `m`
+/// holds them, each with what it makes, its unit price and how many match in all. Both the
+/// rows and the totals read it, so they never disagree.
+pub const matched_sql = "WITH " ++ structures_store.personNames("$1") ++ ", n AS (SELECT r.*, c.name AS who, st.name AS station_name, sn.name AS structure_name, " ++ place_text ++ " AS spot, " ++
+    product_text ++ " AS product, " ++ cents_text ++ " AS cents, " ++ formula_text ++ " AS formula FROM characters c " ++
+    "JOIN character_inventory i ON i.character_id = c.character_id " ++
+    "JOIN character_item_rows r ON r.character_id = c.character_id AND r.read = i.shown " ++
+    std.fmt.comptimePrint("LEFT JOIN eve_names st ON r.place = {d} AND st.id = r.place_id ", .{@backingInt(Place.station)}) ++
+    std.fmt.comptimePrint("LEFT JOIN sn ON r.place = {d} AND sn.structure_id = r.place_id ", .{@backingInt(Place.structure)}) ++
+    "LEFT JOIN sde_blueprints bp ON r.runs IS NOT NULL AND bp.id = r.type_id " ++
+    "LEFT JOIN eve_prices pr ON pr.answer_id = (SELECT answer_id FROM industry_reads WHERE name = 'prices') AND pr.type_id = r.type_id " ++
+    "WHERE c.user_id = $1 AND ($2 = 0 OR c.character_id = $2) AND ($8 = 0 OR ($8 = 1 AND r.runs IS NOT NULL) " ++
+    std.fmt.comptimePrint("OR ($8 = 2 AND r.runs = -1) OR ($8 = 3 AND r.runs >= 0) OR ($8 = 4 AND r.runs = -1 AND NOT " ++ formula_text ++ " AND " ++
+        "(r.material_efficiency < {d} OR r.time_efficiency < {d})))), ", .{ material_full, time_full }) ++
+    "m AS (SELECT n.*, count(*) OVER () AS matched FROM n WHERE true " ++
+    wordMatch(3) ++ wordMatch(4) ++ wordMatch(5) ++ wordMatch(6) ++ wordMatch(7) ++ ")";
+
 /// A page of person $1's rows: character $2 or all (0), words $3 to $7, `Filter` $8,
 /// `Sort` $9, from row $10; each with how many rows match in all.
 pub const Rows = query.Statement(
-    "WITH " ++ structures_store.personNames("$1") ++ ", n AS (SELECT r.*, c.name AS who, st.name AS station_name, sn.name AS structure_name, " ++ place_text ++ " AS spot FROM characters c " ++
-        "JOIN character_inventory i ON i.character_id = c.character_id " ++
-        "JOIN character_item_rows r ON r.character_id = c.character_id AND r.read = i.shown " ++
-        std.fmt.comptimePrint("LEFT JOIN eve_names st ON r.place = {d} AND st.id = r.place_id ", .{@backingInt(Place.station)}) ++
-        std.fmt.comptimePrint("LEFT JOIN sn ON r.place = {d} AND sn.structure_id = r.place_id ", .{@backingInt(Place.structure)}) ++
-        "WHERE c.user_id = $1 AND ($2 = 0 OR c.character_id = $2) AND ($8 = 0 OR ($8 = 1 AND r.runs IS NOT NULL) " ++
-        "OR ($8 = 2 AND r.runs = -1) OR ($8 = 3 AND r.runs >= 0))), " ++
-        "m AS (SELECT n.*, count(*) OVER () AS matched FROM n WHERE true " ++
-        wordMatch(3) ++ wordMatch(4) ++ wordMatch(5) ++ wordMatch(6) ++ wordMatch(7) ++ ") " ++
+    matched_sql ++ " " ++
         std.fmt.comptimePrint("SELECT type_id::int8, type_name, group_name, own_name, character_id, place, place_id, " ++
             "CASE place WHEN {d} THEN station_name WHEN {d} THEN system_name WHEN {d} THEN structure_name END, coalesce(holder_type, 0)::int8, holder_type_name, " ++
-            "holder_name, deeper, runs::int8, material_efficiency, time_efficiency, in_job, quantity, stacks::int8, matched FROM m " ++
+            "holder_name, deeper, runs::int8, material_efficiency, time_efficiency, in_job, quantity, stacks::int8, " ++
+            "coalesce(product, 0), pt.name, cents, matched FROM m LEFT JOIN sde_types pt ON pt.id = m.product " ++
             "ORDER BY CASE WHEN $9 = 1 THEN who END COLLATE \"C\", CASE WHEN $9 = 2 THEN spot END COLLATE \"C\", " ++
+            "CASE WHEN $9 = 3 THEN pt.name END COLLATE \"C\" NULLS LAST, CASE WHEN $9 = 3 THEN product END, " ++
             "type_name COLLATE \"C\", own_name COLLATE \"C\" NULLS FIRST, who COLLATE \"C\", spot COLLATE \"C\", " ++
             "holder_type_name COLLATE \"C\", holder_name COLLATE \"C\", runs, first_id LIMIT {d} OFFSET $10", .{ @backingInt(Place.station), @backingInt(Place.system), @backingInt(Place.structure), rows_max }),
     &.{ .int8, .int8, .text, .text, .text, .text, .text, .int2, .int2, .int8 },
@@ -250,7 +297,7 @@ comptime {
     assert(Rows.parameter_types.len == 10);
 }
 
-pub const Phase = enum(u8) { who, rows };
+pub const Phase = enum(u8) { who, rows, totals };
 
 pub const Job = struct {
     user: users.UserId,
@@ -265,6 +312,8 @@ pub const Job = struct {
     count: u32 = 0,
     /// How many rows match in all; 0 when no row came back.
     total: u64 = 0,
+    /// What the matching rows are worth, by character and by place, read after the rows.
+    totals: sums.Totals = .{},
     done: bool = false,
     sqlstate: ?[5]u8 = null,
     failure: ?Error = null,
@@ -303,6 +352,15 @@ pub const Job = struct {
         };
     }
 
+    pub fn totalsParameters(job: *const Job) sums.Sums.Parameters {
+        assert(job.phase == .totals);
+        const rows = job.rowsParameters();
+        var parameters: sums.Sums.Parameters = undefined;
+        @memcpy(&parameters, rows[0..parameters.len]);
+        assert(parameters[7].?.int2 == @backingInt(job.ask.filter));
+        return parameters;
+    }
+
     fn start(context: *anyopaque, writer: *wire.Writer) error{ExchangeFailed}!void {
         const job: *Job = @ptrCast(@alignCast(context));
         assert(!job.done and job.who_count == 0 and job.phase == .who);
@@ -319,7 +377,11 @@ pub const Job = struct {
             .pending => return .pending,
             .row => |row| {
                 var fields = row;
-                const taken = if (job.phase == .who) job.takeWho(&fields) else job.takeRow(&fields);
+                const taken = switch (job.phase) {
+                    .who => job.takeWho(&fields),
+                    .rows => job.takeRow(&fields),
+                    .totals => job.totals.take(&fields, job.who[0..job.who_count]),
+                };
                 taken catch |err| return job.fail(err);
                 return .pending;
             },
@@ -333,6 +395,11 @@ pub const Job = struct {
                 if (job.phase == .who and job.with_rows) {
                     job.phase = .rows;
                     job.query = query.startExtended(writer, Rows, &job.rowsParameters()) catch |err| return job.fail(err);
+                    return .pending;
+                }
+                if (job.phase == .rows) {
+                    job.phase = .totals;
+                    job.query = query.startExtended(writer, sums.Sums, &job.totalsParameters()) catch |err| return job.fail(err);
                     return .pending;
                 }
                 job.done = true;
@@ -386,6 +453,7 @@ pub const Job = struct {
         try decodeBlueprint(out, row);
         out.quantity = try intOf(i64, try row.field());
         const stacks = try intOf(i64, try row.field());
+        try decodeProduct(out, row);
         const total = try intOf(i64, try row.field());
         if (out.quantity < 1 or stacks < 1 or stacks > std.math.maxInt(u32) or total < 1) return error.ValueInvalid;
         if (job.count > 0 and total != job.total) return error.ValueInvalid;
@@ -417,6 +485,22 @@ fn decodePlace(out: *Row, row: *query.Row) Error!void {
     try decodeEveName(&out.place_name, try row.field());
     if (out.place_name.len > 0 and out.place != .station and out.place != .system and out.place != .structure) return error.ValueInvalid;
     assert(row.taken == 8);
+}
+
+/// What a blueprint makes and the row's unit price: a product only for a blueprint, a
+/// price never for a copy, and never one past the cap.
+fn decodeProduct(out: *Row, row: *query.Row) Error!void {
+    assert(row.taken == 18);
+    out.product_id = try optionalId(try row.field());
+    try decodeEveName(&out.product_name, try row.field());
+    if (out.runs == null and out.product_id != 0) return error.ValueInvalid;
+    if (out.product_id == 0 and out.product_name.len > 0) return error.ValueInvalid;
+    out.unit_cents = try optionalInt(try row.field());
+    if (out.unit_cents) |cents| {
+        if (cents < 0 or cents > sums.unit_cents_max) return error.ValueInvalid;
+        if (out.runs != null and out.runs.? >= 0) return error.ValueInvalid;
+    }
+    assert(row.taken == 21);
 }
 
 /// Runs and both efficiencies, all null for anything but a blueprint; and whether it may
@@ -455,7 +539,7 @@ fn failureOf(bytes: []const u8) Error!Failure {
     return error.ValueInvalid;
 }
 
-fn decodeEveName(name: *EveName, field: ?[]const u8) Error!void {
+pub fn decodeEveName(name: *EveName, field: ?[]const u8) Error!void {
     assert(field == null or field.?.len <= constants.postgres_message_size_max);
     const bytes = field orelse {
         name.len = 0;
@@ -481,17 +565,17 @@ fn decodeOwnName(name: *OwnName, field: ?[]const u8) Error!void {
     assert(name.slice().ptr == &name.bytes);
 }
 
-fn intOf(comptime T: type, field: ?[]const u8) Error!T {
+pub fn intOf(comptime T: type, field: ?[]const u8) Error!T {
     const bytes = field orelse return error.ValueInvalid;
     return query.decodeInt(T, bytes) catch return error.ValueInvalid;
 }
 
-fn optionalInt(field: ?[]const u8) Error!?i64 {
+pub fn optionalInt(field: ?[]const u8) Error!?i64 {
     const bytes = field orelse return null;
     return query.decodeInt(i64, bytes) catch return error.ValueInvalid;
 }
 
-fn idOf(field: ?[]const u8) Error!u32 {
+pub fn idOf(field: ?[]const u8) Error!u32 {
     const value = try intOf(i64, field);
     if (value < 1 or value > id_max) return error.ValueInvalid;
     assert(field.?.len == 8);
@@ -499,7 +583,7 @@ fn idOf(field: ?[]const u8) Error!u32 {
 }
 
 /// An ID, or 0 for 0.
-fn optionalId(field: ?[]const u8) Error!u32 {
+pub fn optionalId(field: ?[]const u8) Error!u32 {
     const value = try intOf(i64, field);
     if (value == 0) return 0;
     return idOf(field);
@@ -533,6 +617,11 @@ pub fn testWhoRow(out: *TestRow, id: i64, name: []const u8, shown_at: ?i64, fail
 /// A row of 3 stacks of type 34 in a crate at a station, or a copy in a job when
 /// `blueprint`.
 pub fn testRow(out: *TestRow, character: i64, blueprint: bool, total: i64) void {
+    testPricedRow(out, character, blueprint, total, if (blueprint) null else 500);
+}
+
+/// As `testRow`, with the unit price in cents given.
+fn testPricedRow(out: *TestRow, character: i64, blueprint: bool, total: i64, cents: ?i64) void {
     assert(character >= 0 and character <= id_max);
     assert(total >= 0);
     out.* = .{};
@@ -561,6 +650,14 @@ pub fn testRow(out: *TestRow, character: i64, blueprint: bool, total: i64) void 
     }
     out.int(i64, 1200);
     out.int(i64, 3);
+    if (blueprint) {
+        out.int(i64, 587);
+        out.text("Rifter");
+    } else {
+        out.int(i64, 0);
+        out.null_();
+    }
+    if (cents) |value| out.int(i64, value) else out.null_();
     out.int(i64, total);
     assert(out.columns == row_columns.len);
 }
@@ -620,6 +717,24 @@ test "inventory: bad values are named, and a row of another character than asked
     row = buffer.row();
     try testing.expectError(error.ValueInvalid, job.takeWho(&row));
     try testing.expectEqual(@as(u32, 0), job.who_count);
+}
+
+test "inventory: a copy with a price, or a price past the cap, is refused" {
+    var ask: Ask = .{};
+    var job: Job = undefined;
+    job.init(7, &ask, true);
+    job.phase = .rows;
+    var buffer: TestRow = undefined;
+    testPricedRow(&buffer, 90000001, true, 1, 100);
+    var row = buffer.row();
+    try testing.expectError(error.ValueInvalid, job.takeRow(&row));
+    testPricedRow(&buffer, 90000001, false, 1, sums.unit_cents_max + 1);
+    row = buffer.row();
+    try testing.expectError(error.ValueInvalid, job.takeRow(&row));
+    testPricedRow(&buffer, 90000001, false, 1, sums.unit_cents_max);
+    row = buffer.row();
+    try job.takeRow(&row);
+    try testing.expectEqual(@as(?i128, @as(i128, 1200) * sums.unit_cents_max), job.rows[0].worth());
 }
 
 test "inventory: a station row without its ID, or a name for a place that has none, is refused" {

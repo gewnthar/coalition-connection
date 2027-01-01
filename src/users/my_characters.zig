@@ -43,6 +43,8 @@ const store = @import("../esi/character_store.zig");
 const structures_store = @import("../esi/structures_store.zig");
 const names = @import("../esi/names.zig");
 const industry_store = @import("../esi/industry_jobs_store.zig");
+const inventory = @import("inventory.zig");
+const inventory_value = @import("inventory_value.zig");
 
 pub const rows_max = users.characters_per_user_max;
 pub const skills_max = parts.skills_max;
@@ -115,6 +117,9 @@ pub const Mine = struct {
     scopes: ?u64,
     stored: [parts.mine.len]parts.Stored,
     industry: Industry,
+    /// What the shown inventory read is worth in cents at EVE's average prices, copies and
+    /// unpriced rows left out; null with no read shown (src/users/inventory_value.zig).
+    inventory_cents: ?u128,
 
     pub fn nameSlice(mine: *const Mine) []const u8 {
         assert(mine.name_len > 0 and mine.name_len <= users.name_size_max);
@@ -144,6 +149,8 @@ pub const Industry = struct {
 /// Columns of a list row after the parts': the jobs running and done, the next end, the
 /// tick of Industry jobs and the jobs' esi_reads row.
 const industry_columns: u16 = 7;
+/// And after those: the inventory's worth.
+const worth_columns: u16 = 1;
 
 pub const Skill = struct { id: u32, name: EveName, trained: u8, active: u8, points: i64 };
 pub const Queued = struct { id: u32, name: EveName, level: u8, position: u16, starts: ?i64, finishes: ?i64 };
@@ -216,7 +223,7 @@ pub const List = query.Statement(
             "LEFT JOIN " ++ structures_store.personName("c.user_id", "s.structure_id", "s.structure_id IS NOT NULL") ++ " nsk ON true" ++
             readsLateral() ++ industry_store.card_lateral;
         for (parts.mine) |part| columns = columns ++ partColumns(part);
-        columns = columns ++ ", " ++ industry_store.card_columns ++ ", uf.jobs" ++ partColumns(.industry_jobs);
+        columns = columns ++ ", " ++ industry_store.card_columns ++ ", uf.jobs" ++ partColumns(.industry_jobs) ++ ", " ++ worth_column;
         break :blk columns ++ joins ++ std.fmt.comptimePrint(" WHERE c.user_id = $1 AND ($2 = 0 OR c.character_id = $2) " ++
             "ORDER BY c.label NULLS LAST, c.name, c.character_id LIMIT {d}", .{rows_max + 1});
     },
@@ -224,16 +231,24 @@ pub const List = query.Statement(
     &listTypes(),
 );
 
-fn listTypes() [head_columns + part_columns * parts.mine.len + industry_columns]query.Type {
-    var types: [head_columns + part_columns * parts.mine.len + industry_columns]query.Type = undefined;
+fn listTypes() [head_columns + part_columns * parts.mine.len + industry_columns + worth_columns]query.Type {
+    var types: [head_columns + part_columns * parts.mine.len + industry_columns + worth_columns]query.Type = undefined;
     types[0..head_columns].* = .{
         .int8, .text, .text, .int8, .text, .int8, .text, .int8, .int8, .int8, .text, .int2, .int8, .int8,
         .int8, .text, .int8, .text, .bool, .int8, .text, .text, .int8, .int8, .bool, .text,
     };
     for (0..parts.mine.len) |index| types[head_columns + index * part_columns ..][0..part_columns].* = .{ .int8, .int8, .bool };
-    types[head_columns + part_columns * parts.mine.len ..].* = .{ .int8, .int8, .int8, .bool, .int8, .int8, .bool };
+    types[head_columns + part_columns * parts.mine.len ..].* = .{ .int8, .int8, .int8, .bool, .int8, .int8, .bool, .text };
     return types;
 }
+
+/// What a character's shown inventory read is worth, as the inventory's totals count it
+/// (src/users/inventory_value.zig): no group, so NULL, without a read shown. Its rows are
+/// read through their key.
+const worth_column = "(SELECT coalesce(sum(r.quantity::numeric * " ++ inventory.cents_text ++ "), 0)::text " ++
+    "FROM character_inventory i LEFT JOIN character_item_rows r ON r.character_id = i.character_id AND r.read = i.shown " ++
+    "LEFT JOIN eve_prices pr ON pr.answer_id = (SELECT answer_id FROM industry_reads WHERE name = 'prices') AND pr.type_id = r.type_id " ++
+    "WHERE i.character_id = c.character_id AND i.shown > 0 GROUP BY i.character_id)";
 
 /// Character $2's skills (kind 1) and queue (kind 2) when it is person $1's, with names.
 /// A skill's two levels are trained and active; a queue entry's are its level and its
@@ -255,7 +270,7 @@ pub const Detail = query.Statement(
 );
 
 comptime {
-    assert(List.column_types.len == head_columns + part_columns * parts.mine.len + industry_columns);
+    assert(List.column_types.len == head_columns + part_columns * parts.mine.len + industry_columns + worth_columns);
 }
 
 pub const Phase = enum(u8) { listing, detailing, planning };
@@ -369,6 +384,8 @@ pub const Job = struct {
         const timezone = try account.decodeTimezone(try row.field());
         for (&mine.stored) |*stored| stored.* = try decodeStored(row);
         try decodeIndustry(&mine.industry, row);
+        const worth = try row.field();
+        mine.inventory_cents = if (worth == null) null else try inventory_value.characterCentsOf(worth);
         // The statement reads the tick and the timezone once for every row.
         if (job.count > 0 and (ticked != job.ticked or !std.mem.eql(u8, timezone.slice(), job.timezone.slice())))
             return error.ValueInvalid;
@@ -477,7 +494,7 @@ fn decodeHead(mine: *Mine, row: *query.Row) Error!void {
 
 fn decodeIndustry(industry: *Industry, row: *query.Row) Error!void {
     assert(row.taken == head_columns + part_columns * parts.mine.len);
-    assert(row.columns == row.taken + industry_columns);
+    assert(row.columns == row.taken + industry_columns + worth_columns);
     industry.running = try countOf(try row.field());
     industry.done = try countOf(try row.field());
     industry.next = try optionalInt(try row.field());
@@ -653,6 +670,7 @@ pub fn testListRow(out: *TestRow, id: i64, name: []const u8, wallet: ?i64, read_
         out.null_();
     }
     out.boolean(false);
+    out.text("1234");
 }
 
 test "my characters: a row's industry jobs decode, and counts past one read's are refused" {
@@ -696,6 +714,7 @@ test "my characters: a list row decodes every column it carries" {
     try testing.expectEqualStrings("Jita", mine.system.slice());
     try testing.expect(mine.in_structure);
     try testing.expectEqual(@as(?i64, 12345), mine.wallet_cents);
+    try testing.expectEqual(@as(?u128, 1234), mine.inventory_cents);
     try testing.expectEqual(@as(?u64, 0b111), mine.scopes);
     try testing.expectEqual(@as(?i64, 1_700_000_000), mine.stored[4].read_at);
     try testing.expect(job.ticked);

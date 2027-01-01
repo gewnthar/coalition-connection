@@ -80,6 +80,7 @@ pub const pages = [_]Page{
     },
     .{ .name = "inventory", .method = "GET", .target = "/inventory", .status = 200, .connections = busy(constants.login_inventories_max) },
     .{ .name = "inventory-search", .method = "GET", .target = "/inventory?q=box+type&sort=place", .status = 200, .connections = busy(constants.login_inventories_max) },
+    .{ .name = "blueprints", .method = "GET", .target = "/blueprints", .status = 200, .connections = busy(constants.login_inventories_max) },
     .{ .name = "industry", .method = "GET", .target = "/industry", .status = 200, .connections = busy(constants.login_industry_max) },
     .{ .name = "contracts", .method = "GET", .target = "/contracts", .status = 200, .connections = busy(constants.login_contracts_max) },
 };

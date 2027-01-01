@@ -129,7 +129,7 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .inventory_who, .planets_who, .dens_who, .contracts_who, .projects_who => try listInventoryWho(self, store, out, whoFeature(kind)),
         .industry_who => try listIndustryWho(self, store, out),
         // Nothing read and no plans: an add or a remove names the person's character.
-        .my_detail, .my_plan, .inventory_rows, .planets_lines, .dens_lines, .industry_jobs, .contract_rows, .project_rows => null,
+        .my_detail, .my_plan, .inventory_rows, .inventory_sums, .planets_lines, .dens_lines, .industry_jobs, .contract_rows, .project_rows => null,
         .plan_add, .plan_remove => try nameOwned(self, store, out),
         .notes_read => try readNotes(self, store, out),
         .alerts_choose => try chooseAlerts(self, store, out),
@@ -181,6 +181,7 @@ fn rowDescription(kind: anytype) []const u8 {
         .contract_rows => comptime describe(contract_row_types),
         .project_rows => comptime describe(project_row_types),
         .inventory_rows => comptime describe(inventory_row_types),
+        .inventory_sums => comptime describe(inventory_sums_types),
         .planets_lines => comptime describe(planets_line_types),
         .industry_who => comptime describe(industry_who_types),
         .industry_jobs => comptime describe(industry_job_types),
@@ -533,14 +534,16 @@ fn featuresAudit(store: *Users, user: i64, action: []const u8, count: u32) void 
 /// The column types of the My characters statements (src/users/my_characters.zig, whose
 /// tests check these against them), one letter each: b bool, 2 int2, 8 int8, t text. The
 /// stand-in is built on its own, so it can't import them.
-pub const my_list_types = "8tt8t8t888t2888t8tb8tt88bt" ++ "88b" ++ "88b" ++ "88b" ++ "88b" ++ "88b" ++ "888b" ++ "88b";
+pub const my_list_types = "8tt8t8t888t2888t8tb8tt88bt" ++ "88b" ++ "88b" ++ "88b" ++ "88b" ++ "88b" ++ "888b" ++ "88b" ++ "t";
 pub const my_detail_types = "28t22888";
 /// The column types of a training plan's read (src/users/training.zig `Plan`).
 pub const my_plan_types = "828222" ++ "2ttt22222";
 /// The column types of the inventory page's statements (src/users/inventory.zig, whose
 /// tests check these against them).
 pub const inventory_who_types = "8t8b88b82";
-pub const inventory_row_types = "8ttt828t8ttb822b888";
+pub const inventory_row_types = "8ttt828t8ttb822b888t88";
+/// And of its totals (src/users/inventory_value.zig).
+pub const inventory_sums_types = "28tt88888";
 /// The column types of the notifications page's read (src/users/notifications.zig, whose
 /// tests check these against it).
 pub const notes_read_types = "2t8888t2288";
@@ -786,6 +789,8 @@ pub fn listMine(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 
         try out.int(i32, -1);
         try out.int(i32, 1);
         try out.bytes(&.{0});
+        // No inventory read shown.
+        try out.int(i32, -1);
         out.finish();
     }
     return null;

@@ -274,9 +274,10 @@ pub const training_plan_levels_max: u32 = 150;
 pub const training_goal_skills_max: u32 = build_skills_max;
 
 /// The login routes' copy of one inventory page job: 256 characters, and 500 rows with
-/// every name at its longest, and the page's question. Reason: they come to under 704 KiB;
+/// every name at its longest with what each blueprint makes, the page's question, and the
+/// totals by character and place. Reason: they come to under 832 KiB;
 /// src/live/login_inventory.zig checks it at compile time.
-pub const login_inventory_size_max: u32 = 704 * 1024;
+pub const login_inventory_size_max: u32 = 832 * 1024;
 
 /// Notifications page jobs the login routes hold at once (src/live/login.zig): one per page
 /// read or form saved. Reason: as the inventory page's, a page holds one only for its one
@@ -987,6 +988,15 @@ pub const dens_lines_max: u32 = 1_000;
 /// Rows one inventory page shows (src/live/inventory_page.zig). Reason: 500 rows of names
 /// at their longest fit the page's buffer and the job's copy; the page links to the next.
 pub const inventory_list_rows_max: u32 = 500;
+
+/// The highest unit price the inventory's values count, in whole ISK; past it a price
+/// reads as missing. Reason: past anything sold in EVE (a titan's blueprint is some 10^11),
+/// and its cents times the most a person can hold, summed, still fit an i128.
+pub const inventory_price_isk_max: u64 = 10_000_000_000_000;
+
+/// Places the inventory's totals name, those worth the most. Reason: a short table a
+/// pilot reads at a glance; the search narrows it to any other place.
+pub const inventory_places_shown_max: u32 = 10;
 
 /// Contracts one page of /contracts shows in each of its parts, the pilot's own and their
 /// corporations'. Reason: a page a browser shows at once; the rest is a page further on.
