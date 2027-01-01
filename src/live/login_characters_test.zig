@@ -84,6 +84,7 @@ test "login: the home page links the characters page, which lists a new user's o
     try testing.expect(std.mem.find(u8, body(&f), "<h2>Pages</h2>\n<p><a href=\"/characters\">Your characters</a></p>\n" ++
         "<p><a href=\"/my-characters\">My characters: skills, places, ships and wallets</a></p>\n" ++
         "<p><a href=\"/inventory\">Inventory: everything your characters own, and where</a></p>\n" ++
+        "<p><a href=\"/blueprints\">Blueprints: every original and copy you own, and its research</a></p>\n" ++
         "<p><a href=\"/build\">Build: can I build it, and what does it take</a></p>\n" ++
         "<p><a href=\"/industry\">Industry: slots, planets, jobs and colonies of every character</a></p>\n" ++
         "<p><a href=\"/planets\">Planets: your colonies, and the planners</a></p>\n" ++

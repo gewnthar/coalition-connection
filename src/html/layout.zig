@@ -26,6 +26,7 @@ pub const style =
     \\nav a{padding:.25rem 0}
     \\table{display:block;max-width:100%;overflow-x:auto;border-collapse:collapse;overflow-wrap:normal}
     \\th,td{padding:.35rem .6rem;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+    \\td:last-child:not(:first-child){min-width:12ch}
     \\td:first-child{white-space:nowrap}
     \\th{white-space:nowrap;background:var(--soft)}
     \\input,select,button,textarea{font:inherit;max-width:100%}

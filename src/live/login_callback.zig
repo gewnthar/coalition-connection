@@ -661,6 +661,7 @@ const page_links = html.markup(
     \\<p><a href="/characters">Your characters</a></p>
     \\<p><a href="/my-characters">My characters: skills, places, ships and wallets</a></p>
     \\<p><a href="/inventory">Inventory: everything your characters own, and where</a></p>
+    \\<p><a href="/blueprints">Blueprints: every original and copy you own, and its research</a></p>
     \\<p><a href="/build">Build: can I build it, and what does it take</a></p>
     \\<p><a href="/industry">Industry: slots, planets, jobs and colonies of every character</a></p>
     \\<p><a href="/planets">Planets: your colonies, and the planners</a></p>
