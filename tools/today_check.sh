@@ -38,7 +38,9 @@ FROM generate_series(1, 260) n, generate_series(0, 2) k WHERE n % 4 <> 0 AND NOT
 INSERT INTO training_plans (character_id, skill_id, level, goal_kind)
 SELECT 90000000 + n, CASE WHEN n % 4 = 2 THEN 3300 ELSE 3399 END, l, 1 FROM generate_series(1, 260) n, generate_series(1, 3) l;
 -- Per character: one it issued ending within the hour, one waiting for it from someone
--- else, one it issued that is finished, and 200 more finished.
+-- else, one it issued that is finished, and 200 more finished; and each of the first ten
+-- gets one from the next of the person's own, which counts only as the issuer's, and one
+-- that expired last week, still outstanding, which counts as nothing.
 INSERT INTO contract_lists (corporation, owner_id, latest, shown, shown_at)
 SELECT false, 90000000 + n, 1, 1, now() FROM generate_series(1, 260) n;
 INSERT INTO contracts (corporation, owner_id, contract_id, read, type, status, availability, issuer_id, issuer_corporation_id,
@@ -49,6 +51,12 @@ SELECT false, 90000000 + n, n * 1000 + k, 1, 1, CASE WHEN k < 2 THEN 0 ELSE 4 EN
     'Contract ' || k, 100, 0, 0, 1, 0, now() - interval '1 day',
     CASE WHEN k = 0 THEN now() + interval '1 hour' WHEN k = 1 THEN now() + interval '2 days' ELSE now() - interval '1 hour' END, now()
 FROM generate_series(1, 260) n, generate_series(0, 202) k;
+INSERT INTO contracts (corporation, owner_id, contract_id, read, type, status, availability, issuer_id, issuer_corporation_id,
+    for_corporation, assignee_id, acceptor_id, title, price_cents, reward_cents, collateral_cents, volume, days_to_complete,
+    issued_at, expires_at, seen_at)
+SELECT false, 90000000 + n, 900000 + n * 10 + k, 1, 1, 0, 1, 90000000 + n + 1 - k, 98000001, false, 90000000 + n, 0, 'Own ' || k,
+    100, 0, 0, 1, 0, now() - interval '8 days', CASE WHEN k = 0 THEN now() + interval '3 hours' ELSE now() - interval '7 days' END, now()
+FROM generate_series(1, 10) n, generate_series(0, 1) k;
 -- Every fifth character has a den reinforced for the hour and one that isn't; each has
 -- an operation open and one completed.
 INSERT INTO character_dens (character_id, den_id, planet_id, reinforced_until)
@@ -90,8 +98,10 @@ field 90000005 11 | grep -qx '1,[0-9]*'
 test "$(field 90000006 11)" = "0,"
 field 90000004 5 | grep -qx '0,0,1,[0-9]*'
 test "$(field 90000004 7)" = "0,0,0,0,0,0,0,0,"
+# The own contract and the expired one count as nothing for the assignee.
+test "$(field 90000003 10 | cut -d, -f3)" = "1"
 # Every character: one contract ending, one waiting, one operation open, no colonies.
 test "$(awk -F '|' '$10 ~ /^1,[0-9]+,1,[0-9]+$/ && $12 ~ /^1,[0-9]+$/ && $13 == "f"' "$work/ann.txt" | wc -l)" -eq 256
 grep '^Time: ' "$work/timing.txt"
-awk '/^Time: / { if ($2 + 0 > 500) bad = 1 } END { exit bad }' "$work/timing.txt"
+awk '/^Time: / { if ($2 + 0 > 100) bad = 1 } END { exit bad }' "$work/timing.txt"
 echo "The list reads each character's needs by key, within the limits, for the person alone."

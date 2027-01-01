@@ -69,11 +69,16 @@ const routes = std.fmt.comptimePrint("{d}, {d}, {d}, {d}, {d}, {d}", .{
     dens_store.route_number,                         contracts_store.character_route,
 });
 
-const ending_where = "ct.issuer_id = c.character_id AND ct.expires_at <= to_timestamp($2 + " ++
+/// An offer still outstanding, not yet past its end: an accepted courier's end is its
+/// delivery's, not the offer's, so it counts in neither kind.
+const offered = std.fmt.comptimePrint("ct.status = {d} AND ct.expires_at > to_timestamp($2)", .{@backingInt(contracts.Status.outstanding)});
+/// One the character made that ends within a day.
+const ending_where = offered ++ " AND ct.issuer_id = c.character_id AND ct.expires_at <= to_timestamp($2 + " ++
     std.fmt.comptimePrint("{d}", .{soon_s}) ++ ")";
-const waiting_where = std.fmt.comptimePrint("ct.status = {d} AND ct.assignee_id = c.character_id AND ct.issuer_id <> c.character_id", .{
-    @backingInt(contracts.Status.outstanding),
-});
+/// One made for the character by someone else: not by another of the person's own, whose
+/// copy already counts it as ending.
+const waiting_where = offered ++ " AND ct.assignee_id = c.character_id AND ct.issuer_id NOT IN " ++
+    "(SELECT m.character_id FROM characters m WHERE m.user_id = $1)";
 
 /// A number as text for `concat`, empty for NULL.
 fn part(comptime sql: []const u8) []const u8 {
@@ -379,11 +384,9 @@ fn decodeHead(out: *Row, head: *Head, row: *query.Row) Error!void {
 }
 
 fn flagOf(byte: u8) Error!bool {
-    assert(byte != ',' or true);
     if (byte != '0' and byte != '1') return error.ValueInvalid;
-    const result = byte == '1';
-    assert(result == (byte == '1'));
-    return result;
+    assert(byte == '0' or byte == '1');
+    return byte == '1';
 }
 
 /// The rest of the row: each column's numbers, checked, into `out`. A part's read is
@@ -485,7 +488,6 @@ fn countIn(value: ?i64, max: u64) Error!u64 {
     assert(max <= std.math.maxInt(i64));
     const known = value orelse return error.ValueInvalid;
     if (known < 0 or known > max) return error.ValueInvalid;
-    assert(known >= 0);
     return @intCast(known);
 }
 
@@ -493,15 +495,15 @@ fn countIn(value: ?i64, max: u64) Error!u64 {
 const time_max: i64 = 253_402_300_799;
 
 fn timeIn(value: ?i64) Error!?i64 {
+    comptime assert(time_max > 0);
     const known = value orelse return null;
     if (known < 0 or known > time_max) return error.ValueInvalid;
-    assert(known <= time_max);
     return known;
 }
 
 fn pairCheck(count: u16, first: ?i64) Error!void {
-    assert(count <= count_max);
     assert(first == null or first.? >= 0);
+    assert(first == null or first.? <= time_max);
     if ((count == 0) != (first == null)) return error.ValueInvalid;
 }
 

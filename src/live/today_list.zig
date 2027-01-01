@@ -2,10 +2,10 @@
 //! read (src/users/today.zig).
 //!
 //!   One list across all of a signed-in pilot's characters, the most urgent kind first:
-//!   access lost, extractors stopped, dens reinforced, a skill queue empty or paused, jobs
+//!   no access (no token), extractors stopped, dens reinforced, a skill queue empty or paused, jobs
 //!   done and not delivered, storage full, contracts waiting for them or ending within a
 //!   day, a queue ending within a day, den operations open, industry slots free, a
-//!   training plan's next step not in the queue, and the setup checklist's open steps.
+//!   training plan with none of its levels in the queue, and the setup checklist's open steps.
 //!   Each line says what, who and since or until when, and links to the page that deals
 //!   with it; lines of one kind fold together with a count, in details and summary.
 //!
@@ -159,7 +159,7 @@ const contracts_link = html.markup("<a href=\"/contracts\">");
 
 /// By kind, in `Kind`'s order. An empty `one` writes no count.
 const words = [_]Words{
-    .{ .title = "Access lost", .link = characters_link, .one = "", .many = "", .at = "", .note = ": log in with it again to read it" },
+    .{ .title = "No access", .link = characters_link, .one = "", .many = "", .at = "", .note = ": no token is kept, so nothing of it is read; log in with it to grant access" },
     .{ .title = "Extractors stopped", .link = planets_link, .one = " colony", .many = " colonies", .at = ", since " },
     .{ .title = "Dens reinforced", .link = dens_link, .one = " den", .many = " dens", .at = ", until " },
     .{ .title = "Skill queue empty", .link = mine_link, .one = "", .many = "", .at = "", .note = ": nothing training" },
@@ -171,7 +171,7 @@ const words = [_]Words{
     .{ .title = "Skill queue ends within a day", .link = mine_link, .one = "", .many = "", .at = "", .note = ": the last skill ends " },
     .{ .title = "Den operations open", .link = dens_link, .one = " operation", .many = " operations", .at = ", the first until " },
     .{ .title = "Industry slots free", .link = industry_link, .one = " slot", .many = " slots", .at = "" },
-    .{ .title = "Training plan: next step not in the queue", .link = mine_link, .one = " level left", .many = " levels left", .at = "" },
+    .{ .title = "Training plan: none of it in the queue", .link = mine_link, .one = " level left", .many = " levels left", .at = "" },
 };
 
 comptime {
@@ -499,7 +499,7 @@ test "today list: every kind alone says what, who and when, links its page, and 
         try testing.expect(!has(text, "Nothing needs you"));
         try testing.expect(!has(text, "<details>"));
     }
-    try testing.expect(has(testWrite(&test_buffer, &test_job, null), "<a href=\"/my-characters\">Training plan: next step"));
+    try testing.expect(has(testWrite(&test_buffer, &test_job, null), "<a href=\"/my-characters\">Training plan: none of it"));
 }
 
 test "today list: the words of each line" {
@@ -511,7 +511,7 @@ test "today list: the words of each line" {
     try testing.expect(has(testWrite(&test_buffer, &test_job, null), "<strong>Pilot 1</strong>: the last skill ends 2027-01-15 09:00"));
     testJob(&test_job, 1);
     testNeed(&test_job, &test_job.rows[0], .access_lost);
-    try testing.expect(has(testWrite(&test_buffer, &test_job, null), "<strong>Pilot 1</strong>: log in with it again to read it</p>"));
+    try testing.expect(has(testWrite(&test_buffer, &test_job, null), "<strong>Pilot 1</strong>: no token is kept, so nothing of it is read; log in with it to grant access</p>"));
     testJob(&test_job, 1);
     testNeed(&test_job, &test_job.rows[0], .den_operations);
     try testing.expect(has(testWrite(&test_buffer, &test_job, null), "<strong>Pilot 1</strong>: 1 operation</p>"));
@@ -537,8 +537,8 @@ test "today list: every kind together, the most urgent first, folded with a coun
     try testing.expect(std.mem.find(u8, text, "Setup</a>: 2 of 6 done").? > last);
     try testing.expect(has(text, "Dens reinforced</a>: 256 characters</summary>"));
     try testing.expect(has(text, "<li>and 236 more</li>"));
-    try testing.expect(has(text, "Access lost</a>: 20 characters</summary>"));
-    try testing.expect(has(text, "<li><strong>Pilot 14</strong>: log in with it again to read it</li>"));
+    try testing.expect(has(text, "No access</a>: 20 characters</summary>"));
+    try testing.expect(has(text, "<li><strong>Pilot 14</strong>: no token is kept, so nothing of it is read; log in with it to grant access</li>"));
     try testing.expect(!has(text, "Nothing needs you"));
     try testing.expect(text.len <= size_max);
 }
