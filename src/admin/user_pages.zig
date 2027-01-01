@@ -203,6 +203,17 @@ const leave_until = html.markup(" until ");
 const leave_times_end = html.markup(", EVE time (UTC).</p>\n");
 const leave_note = html.markup("<p>Note: ");
 const leave_note_end = html.markup("</p>\n");
+// The fleet commander permission (src/users/fats.zig), given and taken here; its form posts
+// to the fleets page's address, whose statement lets only a first admin change it.
+const commander_title = html.markup("<h2>Fleet commander</h2>\n");
+const commander_yes = html.markup("<p>May record fleets. Admins always may.</p>\n");
+const commander_no = html.markup("<p>May not record fleets, unless an admin. Admins always may.</p>\n");
+const commander_form = html.markup("<form method=\"post\" action=\"/fleets/do\"><input type=\"hidden\" name=\"do\" value=\"commander\">" ++
+    "<input type=\"hidden\" name=\"user\"");
+const commander_take = html.markup("><input type=\"hidden\" name=\"change\" value=\"take\"><button type=\"submit\">Take the permission</button></form>\n");
+const commander_give = html.markup("><input type=\"hidden\" name=\"change\" value=\"give\"><button type=\"submit\">Give the permission</button></form>\n");
+const commander_size_max: u32 = commander_title.trusted_bytes.len + @max(commander_yes.trusted_bytes.len, commander_no.trusted_bytes.len) +
+    commander_form.trusted_bytes.len + value_attribute + fits.decimalMax(u64) + @max(commander_take.trusted_bytes.len, commander_give.trusted_bytes.len);
 
 const character_row_size_max: u32 = character_row_start.trusted_bytes.len + users.name_size_max * escape +
     character_main.trusted_bytes.len + label.size_max * escape + row_end.trusted_bytes.len;
@@ -217,7 +228,7 @@ pub const user_page_size_max: u32 = user_start.trusted_bytes.len + users.name_si
     reads.characters_max * character_row_size_max + table_end.trusted_bytes.len + groups_title.trusted_bytes.len +
     groups_none.trusted_bytes.len + groups_table_start.trusted_bytes.len + reads.groups_max * group_row_size_max +
     table_end.trusted_bytes.len + leave_title.trusted_bytes.len + @max(leave_none.trusted_bytes.len, leave_size_max) +
-    page_end.trusted_bytes.len;
+    commander_size_max + page_end.trusted_bytes.len;
 
 /// Writes one person's page from its read, which found them. A group's name opens its page
 /// only when the viewer holds the groups permission (`link_groups`).
@@ -245,11 +256,27 @@ pub fn renderUser(buffer: []u8, job: *const reads.UserJob, link_groups: bool) ht
     for (groups) |*group| try groupRow(&writer, group, link_groups);
     if (groups.len > 0) try writer.raw(table_end);
     try leaveOf(&writer, job.leave);
+    try commanderOf(&writer, job.user, job.commander);
     try writer.raw(page_end);
     const written = writer.written();
     assert(std.mem.endsWith(u8, written, "</html>\n"));
     assert(written.len <= user_page_size_max);
     return written;
+}
+
+/// Whether they may record fleets, and the one button that changes it.
+fn commanderOf(writer: *html.Writer, user: u64, commander: bool) html.render.Error!void {
+    assert(user > 0);
+    const before = writer.len;
+    var digits: [fits.decimalMax(u64)]u8 = undefined;
+    comptime assert(fits.decimalMax(u64) <= digits.len);
+    const id = std.fmt.bufPrint(&digits, "{d}", .{user}) catch unreachable;
+    try writer.raw(commander_title);
+    if (commander) try writer.raw(commander_yes) else try writer.raw(commander_no);
+    try writer.raw(commander_form);
+    try writer.attribute("value", id);
+    if (commander) try writer.raw(commander_take) else try writer.raw(commander_give);
+    assert(writer.len - before <= commander_size_max);
 }
 
 fn groupRow(writer: *html.Writer, group: *const reads.GroupRow, link: bool) html.render.Error!void {
@@ -388,5 +415,14 @@ test "user pages: the list keeps its search, and a person's groups link only for
     const plain = try renderUser(&buffer, &person, false);
     try testing.expect(std.mem.find(u8, plain, "<tr><td>Caps &lt;1&gt;</td><td>yes</td></tr>") != null);
     try testing.expect(std.mem.find(u8, plain, "/admin/group\"") == null);
-    try testing.expect(std.mem.find(u8, plain, "<form") == null);
+    // The commander form is the only one left without the groups permission.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, plain, "<form"));
+    try testing.expect(std.mem.find(u8, plain, "<p>May not record fleets, unless an admin.") != null);
+    try testing.expect(std.mem.find(u8, plain, "name=\"user\" value=\"9\"><input type=\"hidden\" name=\"change\" value=\"give\">") != null);
+    try testing.expect(!html.layout.formsNest(plain));
+    person.commander = true;
+    const given = try renderUser(&buffer, &person, false);
+    try testing.expect(std.mem.find(u8, given, "<p>May record fleets.") != null);
+    try testing.expect(std.mem.find(u8, given, "value=\"take\"><button type=\"submit\">Take the permission</button>") != null);
+    try testing.expect(std.mem.find(u8, given, "value=\"give\"") == null);
 }

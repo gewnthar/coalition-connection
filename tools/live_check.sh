@@ -71,7 +71,7 @@ chmod 0644 "$work/host.pem" "$work/host-key.pem"
 openssl genrsa -out "$work/sso-key.pem" 2048 2> /dev/null
 openssl rsa -in "$work/sso-key.pem" -noout -modulus | sed 's/^Modulus=//' > "$work/sso-modulus.hex"
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
-scopes='"publicData","esi-skills.read_skills.v1","esi-skills.read_skillqueue.v1","esi-location.read_location.v1","esi-location.read_ship_type.v1","esi-wallet.read_character_wallet.v1","esi-location.read_online.v1","esi-assets.read_assets.v1","esi-characters.read_blueprints.v1","esi-universe.read_structures.v1","esi-planets.manage_planets.v1","esi-contracts.read_character_contracts.v1","esi-contracts.read_corporation_contracts.v1","esi-corporations.read_projects.v1","esi-industry.read_character_jobs.v1","esi-structures.read_character.v1","esi-activities.read_character.v1"'
+scopes='"publicData","esi-skills.read_skills.v1","esi-skills.read_skillqueue.v1","esi-location.read_location.v1","esi-location.read_ship_type.v1","esi-wallet.read_character_wallet.v1","esi-location.read_online.v1","esi-assets.read_assets.v1","esi-characters.read_blueprints.v1","esi-universe.read_structures.v1","esi-planets.manage_planets.v1","esi-contracts.read_character_contracts.v1","esi-contracts.read_corporation_contracts.v1","esi-corporations.read_projects.v1","esi-industry.read_character_jobs.v1","esi-structures.read_character.v1","esi-activities.read_character.v1","esi-fleets.read_fleet.v1"'
 now=$(date +%s)
 mkdir "$work/tokens"
 # The characters, as tools/live_check.zig names them: ID and name.

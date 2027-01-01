@@ -1111,6 +1111,7 @@ fn Serving(comptime IO: type) type {
         const IndustryStore = cc.esi.industry_store.Store(Server.Storage);
         const Industry = cc.esi.industry_sweep.Sweep(IndustryStore, Esi);
         const Shelf = cc.industry.shelf.Shelf(Server.Storage);
+        const FleetSweep = cc.users.fats_sweep.Sweeper(Server.Storage);
         const Refresher = cc.tokens.refresh.Refresher(IO, Outgoing);
         const ReadsStore = cc.esi.character_reads_store.Store(Server.Storage);
         const Reads = cc.esi.character_reads.Reads(ReadsStore, Refresher, Esi);
@@ -1179,6 +1180,7 @@ fn Serving(comptime IO: type) type {
         /// Works out whole chains: the fill's survey and the Build page share it.
         planner: *cc.industry.planner.Planner,
         shelf: Shelf,
+        fleet_sweep: FleetSweep,
         /// Read jobs for pilots' own characters, their refreshes and their store, asked for
         /// by the My characters pages.
         refresher: Refresher,
@@ -1285,6 +1287,7 @@ fn Serving(comptime IO: type) type {
             self.sde_stream.init();
             self.sde.init(&outbound.outgoing, &self.sde_store, &self.sde_stream, self.io.now());
             self.shelf.init(&self.storage, self.books, self.planner, self.io.now());
+            self.fleet_sweep.init(&self.storage, self.io.now());
             self.login.attachBooks(.{ .context = self, .book = currentBook, .planner = self.planner });
             self.login.attachReads(.{ .context = self, .request = readsRequest, .holds = readsHolds, .busy = readsBusy });
             self.server.attachStorageJobs(self.storageJobs());
@@ -1314,6 +1317,7 @@ fn Serving(comptime IO: type) type {
             assert(self.industry.phase == .idle);
             assert(self.sde.phase == .idle);
             assert(!self.shelf.filling);
+            assert(!self.fleet_sweep.out);
             return .{ .context = self, .tick = tickJobs, .done = doneJobs };
         }
 
@@ -1395,6 +1399,7 @@ fn Serving(comptime IO: type) type {
             self.den_alerts.tick(now);
             self.sde.tick(now);
             self.shelf.tick(now);
+            self.fleet_sweep.tick(now, self.login.unixNow(now));
         }
 
         fn doneJobs(context: *anyopaque, done: cc.pg.driver.Done, now: u64) void {
@@ -1408,7 +1413,8 @@ fn Serving(comptime IO: type) type {
                 done.tag == cc.esi.online_sweep.projects_spec.job_tag or done.tag == cc.esi.online_sweep.industry_spec.job_tag or
                 done.tag == cc.esi.online_sweep.dens_spec.job_tag or
                 done.tag == cc.sde.store.job_tag or done.tag == cc.alerts.mail_sweep.job_tag or
-                done.tag == cc.alerts.hook_sweep.job_tag or done.tag == cc.industry.shelf.job_tag);
+                done.tag == cc.alerts.hook_sweep.job_tag or done.tag == cc.industry.shelf.job_tag or
+                done.tag == cc.users.fats_sweep.job_tag);
             if (cc.esi.character_reads_store.isJobTag(done.tag)) {
                 const ended = self.reads_store.onDone(done);
                 self.reads.onStored(ended.slot, ended.result, now, self.login.unixNow(now));
@@ -1440,6 +1446,8 @@ fn Serving(comptime IO: type) type {
                 self.sde.onStored(self.sde_store.onDone(done), now);
             } else if (done.tag == cc.industry.shelf.job_tag) {
                 self.shelf.onDone(done, now);
+            } else if (done.tag == cc.users.fats_sweep.job_tag) {
+                self.fleet_sweep.onDone(done, now);
             } else if (done.tag == cc.alerts.hook_sweep.job_tag) {
                 self.alert_hooks.onDone(done, now);
             } else if (done.tag == cc.alerts.mail_sweep.job_tag) {

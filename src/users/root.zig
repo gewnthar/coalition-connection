@@ -87,6 +87,9 @@ pub const colony_state = @import("colony_state.zig");
 pub const industry = @import("industry.zig");
 /// What needs the pilot now: the front page's one read across their characters.
 pub const today = @import("today.zig");
+pub const fats = @import("fats.zig");
+pub const fats_page = @import("fats_page.zig");
+pub const fats_sweep = @import("fats_sweep.zig");
 /// Training plans: migration 36's table, the statements that add, remove and read a plan,
 /// and the order and times worked out from it.
 pub const training = @import("training.zig");
@@ -613,6 +616,9 @@ test {
     _ = colony_state;
     _ = industry;
     _ = today;
+    _ = fats;
+    _ = fats_page;
+    _ = fats_sweep;
     _ = training;
     _ = notifications;
     _ = choose;
@@ -853,7 +859,7 @@ test "decodeScopes, decodeFeatures: a token's scopes and a user's features read 
     // Features must all be the table's.
     std.mem.writeInt(i64, &field, 0b10, .big);
     try testing.expectEqual(@as(u64, 0b10), try decodeFeatures(&field));
-    std.mem.writeInt(i64, &field, 0b10_0000_0000, .big);
+    std.mem.writeInt(i64, &field, 0b100_0000_0000, .big);
     try testing.expectError(error.FeaturesInvalid, decodeFeatures(&field));
     try testing.expectError(error.FeaturesInvalid, decodeFeatures(null));
     try testing.expectEqual(@as(u64, 0), try decodeScopes(&zero));

@@ -177,7 +177,7 @@ fn enqueueOne(wl: *Workload) Error!void {
     const params: esi.route.Params = .{
         .route = chosen,
         .subject = if (row.subject != .none) 90000000 + w.draw(1000) else 0,
-        .structure = if (row.subject == .structure or row.subject == .den) @as(u64, 1_035_466_617_946) + w.draw(1000) else 0,
+        .structure = if (row.subject == .structure or row.subject == .den or row.subject == .fleet) @as(u64, 1_035_466_617_946) + w.draw(1000) else 0,
         .planet = if (row.subject == .colony) 40_000_001 + w.draw(1000) else 0,
         .page = if (row.paged) @intCast(1 + w.draw(esi.route.pages_max)) else 0,
         .ids = if (row.body and !row.items) ids[0 .. 1 + w.draw(ids.len)] else &.{},

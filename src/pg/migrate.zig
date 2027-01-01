@@ -81,6 +81,7 @@ pub const schema = [_]Migration{
     .{ .version = 35, .sql = @import("../alerts/watch.zig").regrant_sql },
     .{ .version = 36, .sql = @import("../sde/store.zig").skills_sql ++ ";\n" ++ @import("../esi/attributes_store.zig").schema_sql ++ ";\n" ++ @import("../users/training.zig").schema_sql },
     .{ .version = 37, .sql = @import("../esi/time_in_game.zig").schema_sql },
+    .{ .version = 38, .sql = @import("../users/fats.zig").schema_sql },
 };
 
 /// Most bytes one migration's SQL may hold: far more than a schema change needs, and well

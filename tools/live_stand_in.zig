@@ -96,6 +96,8 @@ const routes = [_]Route{
     .{ .host = "esi.evetech.net", .method = "GET", .path = "/characters/{}/structures/mercenary-dens/{}", .handler = live.mercenaryDen },
     .{ .host = "esi.evetech.net", .method = "GET", .path = "/characters/{}/mercenary-tactical-operations", .handler = live.denOperations },
     .{ .host = "esi.evetech.net", .method = "GET", .path = "/characters/{}/mercenary-tactical-operations/{}", .handler = live.denOperation },
+    .{ .host = "esi.evetech.net", .method = "GET", .path = "/characters/{}/fleet", .handler = live.fleet },
+    .{ .host = "esi.evetech.net", .method = "GET", .path = "/fleets/{}/members", .handler = live.fleetMembers },
     .{ .host = "sde.evetech.net", .method = "GET", .path = "/tranquility/latest/", .handler = live.staticData },
     .{ .host = "discord.com", .method = "POST", .path = "/api/webhooks/{}/{}", .handler = live.discordPost },
     .{ .host = "127.0.0.1", .method = "POST", .path = "/_control", .handler = live.control },

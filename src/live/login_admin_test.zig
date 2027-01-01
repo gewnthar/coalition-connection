@@ -420,9 +420,11 @@ test "login: a person's page writes its entry naming them, then shows their char
     // The viewer holds the groups permission too: the group's name opens its page.
     try testing.expect(std.mem.find(u8, page, "name=\"id\" value=\"1\">Caps</button></form></td><td>yes</td></tr>") != null);
     try testing.expect(std.mem.find(u8, page, "<p>Away from Fri 2025-12-05 05:46 until Tue 2025-12-09 05:46, EVE time (UTC).</p>\n<p>Note: Moving house</p>") != null);
-    // Never an owner hash, a token or a form that changes anything.
+    // Never an owner hash or a token; the one form that changes anything is the fleet
+    // commander permission's, whose statement lets only a first admin change it.
     try testing.expect(std.mem.find(u8, page, "hash") == null);
-    try testing.expect(std.mem.find(u8, page, "method=\"post\"") == null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, page, "method=\"post\""));
+    try testing.expect(std.mem.find(u8, page, "<form method=\"post\" action=\"/fleets/do\"><input type=\"hidden\" name=\"do\" value=\"commander\">") != null);
     // Someone who isn't there: the entry is still written first, then the page isn't found.
     try testing.expectEqual(http_response.Status.not_found, try f.ask(0, groupGet("/admin/user?id=77")));
     try testing.expectEqual(audits + 2, f.world.users.audits);
@@ -478,9 +480,9 @@ test "login: who hasn't been seen writes its entry with the filter, then lists t
     f.world.users.userRow(fay).?.last_login = vectors.now - 29 * day;
     try testing.expectEqual(http_response.Status.ok, try f.ask(0, inactiveGet("")));
     const page = body(&f);
-    const eve = "<tr><td>Eve Gee</td><td></td><td>not since this was recorded</td><td>not shared</td><td>not shared</td><td>not shared</td><td></td><td>none</td></tr>\n";
-    const cee_row = "<tr><td>Cee Dee</td><td></td><td>Wed 2025-10-22 05:46</td><td>not shared</td><td>not shared</td><td>not shared</td><td></td><td>none</td></tr>\n";
-    const dee_row = "<tr><td>Dee Eff</td><td></td><td>Wed 2025-11-05 05:46</td><td>not since this was recorded</td><td>not since this was recorded</td><td>not since this was recorded</td><td>Fri 2025-12-05 05:46 to Tue 2025-12-09 05:46</td><td>none</td></tr>\n";
+    const eve = "<tr><td>Eve Gee</td><td></td><td>not since this was recorded</td><td>not shared</td><td>not shared</td><td>not shared</td><td>none since recording began</td><td>0</td><td>0</td><td></td><td>none</td></tr>\n";
+    const cee_row = "<tr><td>Cee Dee</td><td></td><td>Wed 2025-10-22 05:46</td><td>not shared</td><td>not shared</td><td>not shared</td><td>none since recording began</td><td>0</td><td>0</td><td></td><td>none</td></tr>\n";
+    const dee_row = "<tr><td>Dee Eff</td><td></td><td>Wed 2025-11-05 05:46</td><td>not since this was recorded</td><td>not since this was recorded</td><td>not since this was recorded</td><td>none since recording began</td><td>0</td><td>0</td><td>Fri 2025-12-05 05:46 to Tue 2025-12-09 05:46</td><td>none</td></tr>\n";
     try testing.expect(std.mem.find(u8, page, eve ++ cee_row ++ dee_row ++ "</table>\n") != null);
     try testing.expect(std.mem.find(u8, page, "Fay Hu") == null);
     try testing.expect(std.mem.find(u8, page, "Ann Bee") == null);
