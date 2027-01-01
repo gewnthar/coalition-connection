@@ -171,6 +171,19 @@ SELECT n, 30, jsonb_build_object('manufacturing', jsonb_build_object('time', 600
     'products', jsonb_build_array(jsonb_build_object('type_id', 1 + n % 50000, 'quantity', 1)),
     'skills', '[{"type_id":3380,"level":1}]'::jsonb)), '1'
 FROM generate_series(1, 5200) AS n;
+-- The largest chain a Build page draws ("build-tree" in tools/speed.zig): one product of
+-- 30 parts and a raw material, each part of 16 raw materials, 512 different items in all,
+-- as many as the planner takes. Nothing else makes any of them.
+INSERT INTO sde_blueprints (id, max_production_limit, activities, release)
+SELECT 45000 + n, 30, jsonb_build_object('manufacturing', jsonb_build_object('time', 3600,
+    'materials', CASE WHEN n = 1
+        THEN (SELECT jsonb_agg(jsonb_build_object('type_id', 14000 + p, 'quantity', 1000)) FROM generate_series(2, 31) AS p)
+            || '[{"type_id":10600,"quantity":7}]'::jsonb
+        ELSE (SELECT jsonb_agg(jsonb_build_object('type_id', 10000 + n * 16 + r, 'quantity', 1 + r)) FROM generate_series(0, 15) AS r) END,
+    'products', jsonb_build_array(jsonb_build_object('type_id', 14000 + n, 'quantity', CASE WHEN n = 1 THEN 1 ELSE 10 END)),
+    'skills', '[{"type_id":3380,"level":1}]'::jsonb)), '1'
+FROM generate_series(1, 31) AS n;
+UPDATE sde_types SET published = true WHERE id BETWEEN 45001 AND 45031;
 -- Skills' dogma: 500 skills, each needing the one before at level 3.
 INSERT INTO sde_skills (id, rank, primary_attribute, secondary_attribute, requires, release)
 SELECT 3300 + n, 1 + n % 16, 165, 166, CASE WHEN n = 1 THEN '[]'::jsonb
