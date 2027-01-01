@@ -4,8 +4,9 @@
 //!   The structures a job can be put in, what each saves, and what each may build; the
 //!   tax at an NPC station and the most a structure may charge; the SCC surcharge; and the
 //!   groups whose ships need a particular shipyard, by the group's English name.
-//!   The raw materials each kind of planet has, by their English names.
-//!   tools/static_data_check.sh fails when one of those groups, raw materials or slot skills is gone
+//!   The raw materials each kind of planet has, by their English names. The decryptors'
+//!   effects on invention.
+//!   tools/static_data_check.sh fails when one of those groups, raw materials, slot skills or decryptors is gone
 //!   from the export.
 //!
 //! Units: savings and rates in basis points (1/100 of a percent), so 1% is 100.
@@ -268,6 +269,44 @@ pub const slot_skills = [_]SlotSkill{
     .{ .id = 2495, .name = "Interplanetary Consolidation" },
 };
 
+/// A decryptor: what it does to an invention's chance (as a multiplier in basis points),
+/// the invented copy's runs, and its material and time efficiency.
+pub const Decryptor = struct {
+    id: u32,
+    name: []const u8,
+    chance_bp: u32,
+    runs: i8,
+    material: i8,
+    time: i8,
+};
+
+/// Checked on 2027-01-01 against EVE University's wiki, "Invention"
+/// (wiki.eveuniversity.org/Invention), for the effects, and the static data's type names
+/// for the IDs, checked again by name in tools/static_data_check.sh. The export this app
+/// loads carries no type attributes, so the effects are kept here.
+pub const decryptors = [_]Decryptor{
+    .{ .id = 34201, .name = "Accelerant Decryptor", .chance_bp = 12_000, .runs = 1, .material = 2, .time = 10 },
+    .{ .id = 34202, .name = "Attainment Decryptor", .chance_bp = 18_000, .runs = 4, .material = -1, .time = 4 },
+    .{ .id = 34203, .name = "Augmentation Decryptor", .chance_bp = 6_000, .runs = 9, .material = -2, .time = 2 },
+    .{ .id = 34207, .name = "Optimized Attainment Decryptor", .chance_bp = 19_000, .runs = 2, .material = 1, .time = -2 },
+    .{ .id = 34208, .name = "Optimized Augmentation Decryptor", .chance_bp = 9_000, .runs = 7, .material = 2, .time = 0 },
+    .{ .id = 34204, .name = "Parity Decryptor", .chance_bp = 15_000, .runs = 3, .material = 1, .time = -2 },
+    .{ .id = 34205, .name = "Process Decryptor", .chance_bp = 11_000, .runs = 0, .material = 3, .time = 6 },
+    .{ .id = 34206, .name = "Symmetry Decryptor", .chance_bp = 10_000, .runs = 2, .material = 1, .time = 8 },
+};
+
+/// The decryptor with type `id`, or null for any other type.
+pub fn decryptorOf(id: u32) ?*const Decryptor {
+    assert(decryptors.len <= 16);
+    for (&decryptors) |*decryptor| {
+        if (decryptor.id == id) {
+            assert(decryptor.chance_bp > 0);
+            return decryptor;
+        }
+    }
+    return null;
+}
+
 comptime {
     assert(scc_surcharge_bp < whole_bp and tax_max_bp < whole_bp and npc_tax_bp <= tax_max_bp);
     assert(rig_saving_max_bp < whole_bp);
@@ -283,9 +322,25 @@ comptime {
     for (slot_skills, 0..) |skill, at| {
         for (slot_skills[at + 1 ..]) |other| assert(skill.id != other.id);
     }
+    // The decryptors are distinct, and none makes a chance more than doubled or nil.
+    for (decryptors, 0..) |decryptor, at| {
+        assert(decryptor.chance_bp > 0 and decryptor.chance_bp <= 2 * whole_bp);
+        for (decryptors[at + 1 ..]) |other| assert(decryptor.id != other.id);
+    }
 }
 
 const testing = std.testing;
+
+test "by hand: a decryptor is found by its type, and no other type is one" {
+    const parity = decryptorOf(34204).?;
+    try testing.expectEqualStrings("Parity Decryptor", parity.name);
+    try testing.expectEqual(@as(u32, 15_000), parity.chance_bp);
+    try testing.expectEqual(@as(i8, 3), parity.runs);
+    try testing.expectEqual(@as(i8, -2), decryptorOf(34203).?.material);
+    try testing.expect(decryptorOf(34200) == null);
+    try testing.expect(decryptorOf(34209) == null);
+    try testing.expect(decryptorOf(0) == null);
+}
 
 test "by hand: each structure saves what the game says" {
     try testing.expectEqual(@as(u32, 0), Structure.npc_station.materialSavingBp());
