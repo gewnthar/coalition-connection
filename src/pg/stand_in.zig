@@ -220,6 +220,8 @@ const Extended = enum(u8) {
     today_needs,
     dens_who,
     dens_lines,
+    fleets_page,
+    fleets_ask,
     contracts_who,
     projects_who,
     contract_rows,
@@ -280,6 +282,8 @@ const pages_known = [_]Known{
     .{ .start = "SELECT c.character_id, c.name, tok.scopes AS project_held, EXISTS", .kind = .projects_who },
     .{ .start = "WITH mine AS (SELECT character_id, name, corporation_id FROM characters WHERE user_id = $1", .kind = .contract_rows },
     .{ .start = "SELECT p.corporation_id, (SELECT n.name FROM eve_names n WHERE n.id = p.corporation_id), p.name", .kind = .project_rows },
+    .{ .start = "WITH me AS (SELECT EXISTS (SELECT 1 FROM fleet_commanders fc WHERE fc.user_id = $1) AS row_given", .kind = .fleets_page },
+    .{ .start = "WITH me AS (SELECT (EXISTS (SELECT 1 FROM fleet_commanders fc", .kind = .fleets_ask },
 };
 
 /// What the Parse with SQL `text` asks, by the statement's opening words.
@@ -1044,7 +1048,7 @@ pub const StandIn = struct {
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .my_plan, .plan_add, .plan_remove, .inventory_who, .inventory_rows, .inventory_sums, .planets_who, .planets_lines, .industry_who, .industry_jobs, .today_needs, .dens_who, .dens_lines, .contracts_who, .projects_who, .contract_rows, .project_rows, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .my_plan, .plan_add, .plan_remove, .inventory_who, .inventory_rows, .inventory_sums, .planets_who, .planets_lines, .industry_who, .industry_jobs, .today_needs, .dens_who, .dens_lines, .fleets_page, .fleets_ask, .contracts_who, .projects_who, .contract_rows, .project_rows, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
                     .store_token => try stand_in_login.bindToken(self, whole[5..]),
                     .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => try stand_in_contact.bindContact(self, whole[5..]),
                     .checkin_candidates, .checkin_queue => try stand_in_checkin.bindCheckin(self, whole[5..]),
@@ -1059,7 +1063,7 @@ pub const StandIn = struct {
                     .migration_read => self.read(out),
                     .role_check => self.roleCheck(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch, .due_affiliations, .due_names, .due_hooks => self.tokens(out),
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .my_plan, .plan_add, .plan_remove, .inventory_who, .inventory_rows, .inventory_sums, .planets_who, .planets_lines, .industry_who, .industry_jobs, .today_needs, .dens_who, .dens_lines, .contracts_who, .projects_who, .contract_rows, .project_rows, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability => stand_in_login.login(self, out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .my_plan, .plan_add, .plan_remove, .inventory_who, .inventory_rows, .inventory_sums, .planets_who, .planets_lines, .industry_who, .industry_jobs, .today_needs, .dens_who, .dens_lines, .fleets_page, .fleets_ask, .contracts_who, .projects_who, .contract_rows, .project_rows, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability => stand_in_login.login(self, out),
                     .store_token => stand_in_login.storeToken(self, out),
                     .group_change => stand_in_groups.groupChange(self, out),
                     .group_read => stand_in_groups.groupRead(self, out),
