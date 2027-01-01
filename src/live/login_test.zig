@@ -1109,6 +1109,7 @@ test {
     _ = @import("contracts_page.zig");
     _ = @import("dens_page.zig");
     _ = @import("fleets_page.zig");
+    _ = @import("login_fleets.zig");
     _ = @import("login_industry.zig");
     _ = @import("industry_page.zig");
     _ = @import("login_industry_test.zig");

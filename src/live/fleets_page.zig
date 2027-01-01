@@ -32,6 +32,9 @@ const users = @import("../users/root.zig");
 
 pub const path = "/fleets";
 pub const join_path = "/fleets/join";
+/// Where every form of the page posts.
+pub const do_path = "/fleets/do";
+pub const name_size_max = fats.name_size_max;
 /// Hex digits of a join link's key: 32 random bytes.
 pub const key_hex_size: u32 = fats.key_hash_size * 2;
 
@@ -173,7 +176,7 @@ const record_start = html.markup(
     \\<h2>Record a fleet</h2>
     \\<p>Pick the character that is the fleet's boss and name the fleet. The app asks EVE once
     \\who is in it, and counts each person once.</p>
-    \\<form method="post" action="/fleets"><input type="hidden" name="do" value="record">
+    \\<form method="post" action="/fleets/do"><input type="hidden" name="do" value="record">
     \\<p><label>Boss <select name="character">
     \\
 );
@@ -196,14 +199,14 @@ const grant_start = html.markup(std.fmt.comptimePrint(
 ));
 const grant_end = html.markup("> <button type=\"submit\">Grant fleet access</button> (log in with this character on EVE's page)</form>");
 const confirm_start = html.markup(
-    " <form method=\"post\" action=\"/fleets\"><input type=\"hidden\" name=\"do\" value=\"record\"><input type=\"hidden\" name=\"confirm\" value=\"1\"><input type=\"hidden\" name=\"character\"",
+    " <form method=\"post\" action=\"/fleets/do\"><input type=\"hidden\" name=\"do\" value=\"record\"><input type=\"hidden\" name=\"confirm\" value=\"1\"><input type=\"hidden\" name=\"character\"",
 );
 const confirm_middle = html.markup("><label>Fleet name <input name=\"name\" maxlength=\"64\" required></label> <button type=\"submit\">Record it again</button></form>");
 const link_form = html.markup(
     \\<h2>When the fleet can't be read</h2>
     \\<p>Make a link that works for 20 minutes. Each signed-in pilot who opens it and presses its
     \\button is counted once; opening it alone counts nobody.</p>
-    \\<form method="post" action="/fleets"><input type="hidden" name="do" value="link">
+    \\<form method="post" action="/fleets/do"><input type="hidden" name="do" value="link">
     \\<p><label>Fleet name <input name="name" maxlength="64" required></label>
     \\<button type="submit">Make a link</button></p></form>
     \\
@@ -215,9 +218,9 @@ const record_item_end = html.markup("</h3>\n<p>");
 const people_end = html.markup(" people counted");
 const unknown_start = html.markup(", and ");
 const unknown_end = html.markup(" characters the app doesn't know, whose IDs aren't kept");
-const off_start = html.markup(".</p>\n<form method=\"post\" action=\"/fleets\"><input type=\"hidden\" name=\"do\" value=\"remove_person\"><input type=\"hidden\" name=\"record\"");
+const off_start = html.markup(".</p>\n<form method=\"post\" action=\"/fleets/do\"><input type=\"hidden\" name=\"do\" value=\"remove_person\"><input type=\"hidden\" name=\"record\"");
 const off_end = html.markup("><label>Take off the person with the character <input name=\"character_name\" maxlength=\"37\" required></label> <button type=\"submit\">Take off</button></form>\n");
-const remove_start = html.markup("<form method=\"post\" action=\"/fleets\"><input type=\"hidden\" name=\"do\" value=\"remove_record\"><input type=\"hidden\" name=\"record\"");
+const remove_start = html.markup("<form method=\"post\" action=\"/fleets/do\"><input type=\"hidden\" name=\"do\" value=\"remove_record\"><input type=\"hidden\" name=\"record\"");
 const remove_end = html.markup("><button type=\"submit\">Remove this record</button></form>\n");
 const back = html.markup("<p><a href=\"/fleets\">Back to fleets</a></p>\n");
 
@@ -379,7 +382,7 @@ fn writeTime(writer: *html.Writer, time: i64) html.render.Error!void {
 const notice_head = html.markup(head("Fleets"));
 const join_start = html.markup(head("Join a fleet") ++
     "<p>Press the button to be counted in this fleet. Only you are counted, once.</p>\n" ++
-    "<form method=\"post\" action=\"/fleets\"><input type=\"hidden\" name=\"do\" value=\"join\"><input type=\"hidden\" name=\"key\"");
+    "<form method=\"post\" action=\"/fleets/do\"><input type=\"hidden\" name=\"do\" value=\"join\"><input type=\"hidden\" name=\"key\"");
 const join_end = html.markup("><button type=\"submit\">Count me in</button></form>\n");
 const link_start = html.markup("<p>The link works for 20 minutes. Share it in fleet chat: <code>");
 const link_end = html.markup("</code></p>\n");
