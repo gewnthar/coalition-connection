@@ -3,27 +3,20 @@
 // seconds a run, on GitHub's runner with the images the units pin). A run fails when it
 // is three times worse than these. Write a new one with BASELINE=none sh tools/speed.sh,
 // which prints it after the table, when a change makes the app faster or slower on
-// purpose. These are from GitHub's runner, after the people list paged by name and My
-// characters planned less. The industry row is scaled from a sandbox run by how much
-// slower GitHub's runner was there for My characters, until a run on the runner replaces it.
-// The contracts row copies the industry row, the slowest page with a job of its size, until
-// a run on the runner replaces it.
-// The blueprints row copies the inventory search's: it reads the same three statements, and
-// ran faster than the search in the sandbox, until a run on the runner replaces it.
-// The home row is from a sandbox run once the signed-in front page read its list of what
-// needs the pilot (the sandbox ran the old home page at 2,009 a second, near the runner's
-// 1,833), until a run on the runner replaces it.
+// purpose. These are from GitHub's runner. The front page reads its list of what needs the
+// pilot, the held run asks for that page, and the inventory's three pages add up what
+// things are worth: all of them, with industry and contracts, were measured there after that.
 .{ .pages = .{
-    .{ .name = "home", .requests_per_second = 250, .p50_us = 12799, .p99_us = 19455 },
+    .{ .name = "home", .requests_per_second = 526, .p50_us = 11263, .p99_us = 14335 },
     .{ .name = "account", .requests_per_second = 1698, .p50_us = 5631, .p99_us = 6911 },
     .{ .name = "my-characters", .requests_per_second = 330, .p50_us = 4607, .p99_us = 6911 },
     .{ .name = "people", .requests_per_second = 585, .p50_us = 5887, .p99_us = 7679 },
     .{ .name = "people-search", .requests_per_second = 308, .p50_us = 9215, .p99_us = 10751 },
     .{ .name = "account-save", .requests_per_second = 4631, .p50_us = 2559, .p99_us = 4351 },
-    .{ .name = "inventory", .requests_per_second = 479, .p50_us = 6143, .p99_us = 7935 },
-    .{ .name = "inventory-search", .requests_per_second = 454, .p50_us = 6911, .p99_us = 8703 },
-    .{ .name = "blueprints", .requests_per_second = 454, .p50_us = 6911, .p99_us = 8703 },
-    .{ .name = "industry", .requests_per_second = 150, .p50_us = 7935, .p99_us = 10751 },
-    .{ .name = "contracts", .requests_per_second = 150, .p50_us = 7935, .p99_us = 10751 },
-    .{ .name = "held-4000", .requests_per_second = 200, .p50_us = 3583, .p99_us = 5375 },
+    .{ .name = "inventory", .requests_per_second = 301, .p50_us = 10751, .p99_us = 13311 },
+    .{ .name = "inventory-search", .requests_per_second = 293, .p50_us = 11263, .p99_us = 17407 },
+    .{ .name = "blueprints", .requests_per_second = 356, .p50_us = 9727, .p99_us = 11775 },
+    .{ .name = "industry", .requests_per_second = 183, .p50_us = 8703, .p99_us = 10751 },
+    .{ .name = "contracts", .requests_per_second = 260, .p50_us = 6655, .p99_us = 8703 },
+    .{ .name = "held-4000", .requests_per_second = 200, .p50_us = 6143, .p99_us = 13823 },
 } }
