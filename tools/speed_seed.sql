@@ -502,7 +502,11 @@ SELECT id, sha256(id::text::bytea), recorded_at + interval '20 minutes' FROM fle
 INSERT INTO fleet_asks (character_id, user_id, name, confirm, asked_at)
 SELECT c.character_id, c.user_id, 'Fleet', false, now() FROM characters c WHERE c.user_id <= 20 AND c.character_id % 3 = 0;
 
--- Shopping lists: every tenth person keeps three lists of 40 things each.
-INSERT INTO shopping_lists (user_id, name) SELECT u, 'List ' || k FROM generate_series(10, 25000, 10) AS u, generate_series(1, 3) AS k;
+-- Shopping lists: every person keeps two lists of 20 things each, so each of the load's
+-- sessions reads lists of its own on /lists; every tenth person keeps a third of 40.
+INSERT INTO shopping_lists (user_id, name) SELECT u, 'List ' || k FROM generate_series(1, 25000) AS u, generate_series(1, 2) AS k;
+INSERT INTO shopping_lists (user_id, name) SELECT u, 'List 3' FROM generate_series(10, 25000, 10) AS u;
 INSERT INTO shopping_things (list_id, type_id, quantity)
-SELECT l.id, 34 + k, 1 + k * 100 FROM shopping_lists l, generate_series(1, 40) AS k;
+SELECT l.id, 34 + k, 1 + k * 100 FROM shopping_lists l, generate_series(1, 20) AS k;
+INSERT INTO shopping_things (list_id, type_id, quantity)
+SELECT l.id, 54 + k, 1 + k * 100 FROM shopping_lists l, generate_series(1, 20) AS k WHERE l.name = 'List 3';
