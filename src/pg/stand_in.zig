@@ -316,7 +316,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "SELECT l.kind::int2, col.character_id, col.planet_id", .kind = .planets_lines },
         .{ .start = "SELECT c.character_id, c.name, c.label, tok.scopes, u.timezone, uf.reads, uf.jobs", .kind = .industry_who },
         .{ .start = "SELECT j.character_id, j.activity, j.status, coalesce(j.product_type_id", .kind = .industry_jobs },
-        .{ .start = "SELECT tq.ends, tq.unfinished, tq.paused, ", .kind = .today_needs },
+        .{ .start = "SELECT c.character_id, c.name, tok.scopes, (SELECT concat(EXISTS", .kind = .today_needs },
         .{ .start = "SELECT c.character_id, c.name, tok.scopes AS den_held, EXISTS", .kind = .dens_who },
         .{ .start = "SELECT l.kind::int2, l.character_id, l.den_id", .kind = .dens_lines },
         .{ .start = "SELECT 0::int2, u.timezone, u.alerts_seen_id", .kind = .notes_read },

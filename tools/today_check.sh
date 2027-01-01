@@ -15,8 +15,9 @@ trap 'rm -rf "$work"' EXIT
 
 grep -v '^PREPARE ' "$sql" | $psql -X -q -v ON_ERROR_STOP=1 > /dev/null
 
-queue_route=$(grep '^PREPARE today_needs ' "$sql" | sed 's/.*max(x\.read_at) FILTER (WHERE x\.route = \([0-9]*\)))::int8 AS q_read.*/\1/')
-test -n "$queue_route"
+# The queue's route: the third read the statement counts, right before the oldest read.
+queue_route=$(grep '^PREPARE today_needs ' "$sql" | sed "s/.*x\.route = \([0-9]*\) AND x\.refused_at IS NULL), ',', coalesce.*/\1/")
+test "$queue_route" -gt 0 2> /dev/null
 
 cat > "$work/fill.sql" <<'SQL'
 SET client_min_messages = warning;
@@ -72,21 +73,25 @@ run 2 'EXECUTE today_needs(:person, :now);' > "$work/bob.txt"
 run 1 '\timing on
 EXECUTE today_needs(:person, :now);' > "$work/timing.txt"
 
-# Fields: 1 queue end, 2 unfinished, 3 paused, 4-6 the queue's read, 7 oldest read, 8
-# first job done, 9 plan levels queued, 10-11 ending, 12-13 waiting, 14-15 reinforced,
-# 16-17 operations, 18 colonies, 19 the character.
-field() { awk -F '|' -v id="$1" -v f="$2" '$19 == id { print $f }' "$work/ann.txt"; }
+# Fields: 1 the character, 2 name, 3 scopes, 4 ticks and timezone, 5 reads (skills, jobs,
+# queue, oldest), 6 slot skill levels, 7 jobs held and done per class and the first done,
+# 8 plan (left, queued), 9 queue (end, unfinished, paused), 10 contracts (ending, first,
+# waiting, first), 11 dens (reinforced, until), 12 operations (open, first), 13 colonies.
+field() { awk -F '|' -v id="$1" -v f="$2" '$1 == id { print $f }' "$work/ann.txt"; }
 test "$(wc -l < "$work/ann.txt")" -eq 256
 test "$(wc -l < "$work/bob.txt")" -eq 4
-if grep -q '|9000025[7-9]|\||90000260|' "$work/ann.txt"; then echo "FAILED: another person's characters"; exit 1; fi
-test "$(field 90000004 1)" = "" && test "$(field 90000004 2)" = "0" && test "$(field 90000004 3)" = "f"
-test "$(field 90000005 2)" = "2" && test "$(field 90000005 3)" = "t" && test "$(field 90000005 1)" = ""
-test "$(field 90000006 2)" = "3" && test -n "$(field 90000006 1)" && test "$(field 90000006 9)" = "1"
-test "$(field 90000007 9)" = "0" && test "$(field 90000007 2)" = "3"
-test "$(field 90000005 14)" = "1" && test "$(field 90000006 14)" = "0" && test -z "$(field 90000006 15)"
-test -n "$(field 90000004 6)" && test -n "$(field 90000004 7)"
+if grep -q '^9000025[7-9]|\|^90000260|' "$work/ann.txt"; then echo "FAILED: another person's characters"; exit 1; fi
+test "$(field 90000004 4)" = "1,1,"
+test "$(field 90000004 9)" = ",0,0"
+field 90000005 9 | grep -qx ',2,2'
+field 90000006 9 | grep -qx '[0-9]*,3,0'
+test "$(field 90000006 8)" = "3,1" && test "$(field 90000007 8)" = "3,0" && test "$(field 90000007 9 | cut -d, -f2)" = "3"
+field 90000005 11 | grep -qx '1,[0-9]*'
+test "$(field 90000006 11)" = "0,"
+field 90000004 5 | grep -qx '0,0,1,[0-9]*'
+test "$(field 90000004 7)" = "0,0,0,0,0,0,0,0,"
 # Every character: one contract ending, one waiting, one operation open, no colonies.
-test "$(awk -F '|' '$10 == 1 && $12 == 1 && $16 == 1 && $18 == "f"' "$work/ann.txt" | wc -l)" -eq 256
+test "$(awk -F '|' '$10 ~ /^1,[0-9]+,1,[0-9]+$/ && $12 ~ /^1,[0-9]+$/ && $13 == "f"' "$work/ann.txt" | wc -l)" -eq 256
 grep '^Time: ' "$work/timing.txt"
 awk '/^Time: / { if ($2 + 0 > 500) bad = 1 } END { exit bad }' "$work/timing.txt"
 echo "The list reads each character's needs by key, within the limits, for the person alone."

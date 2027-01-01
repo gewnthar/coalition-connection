@@ -2,14 +2,16 @@
 //! the front page, the most urgent first.
 //!
 //! Job:
-//!   Read, for one person, one row a character: the industry overview's own columns
-//!   (src/users/industry.zig: token, ticks, reads, slot skills, jobs and plan, through the
-//!   same SQL and the same decoder), and beside them, each through its table's key, the
-//!   skill queue's end, the earliest end of a job done, the plan's levels in the queue,
-//!   the contracts ending within a day or waiting for the character, the dens reinforced,
-//!   the operations open, and the oldest read behind it all. Then, only when a character
-//!   has colonies shown, the planets page's own job (src/users/planets.zig) reads them.
-//!   Nothing here reads EVE.
+//!   Read, for one person, one row a character, each column after its token one subquery
+//!   through its table's key with its numbers joined by commas, so the statement plans
+//!   and runs in about a millisecond: the person's ticks and timezone, whether the
+//!   skills, the jobs and the queue were read and not refused, the oldest read behind
+//!   it all, the slot skills' levels, the jobs holding slots and the done ones per class
+//!   (the industry overview's own `classWhere` and `done_where`), the training plan's
+//!   levels left and queued, the queue's end, the contracts ending within a day or
+//!   waiting for the character, the dens reinforced and the operations open. Then, only
+//!   when a character has colonies shown, the planets page's own job
+//!   (src/users/planets.zig) reads them. Nothing here reads EVE.
 //!
 //!   Judging stays with the pages (src/live/today_list.zig), so two pages never disagree;
 //!   the statement takes the contracts page's open states and the dens' open operations
@@ -36,6 +38,12 @@ const planets_store = @import("../esi/planets_store.zig");
 const dens_store = @import("../esi/dens_store.zig");
 const contracts_store = @import("../esi/contracts_store.zig");
 const ind = @import("industry.zig");
+const slots = @import("../industry/slots.zig");
+const by_hand = @import("../industry/by_hand.zig");
+const character_store = @import("../esi/character_store.zig");
+const jobs_store = @import("../esi/industry_jobs_store.zig");
+const account = @import("account.zig");
+const label = @import("label.zig");
 const pl = @import("planets.zig");
 const contracts_type = @import("contracts.zig");
 
@@ -68,54 +76,106 @@ const waiting_where = std.fmt.comptimePrint("ct.status = {d} AND ct.assignee_id 
     @backingInt(contracts.Status.outstanding),
 });
 
-/// The columns read before the industry overview's.
-const extra_select = "tq.ends, tq.unfinished, tq.paused, rq.q_read, rq.q_expires, rq.q_refused, rq.oldest, td.first, tpq.queued, " ++
-    "tc.ending, tc.ending_first, tc.waiting, tc.waiting_first, tdn.reinforced, tdn.until, top.open, top.first, " ++
-    "EXISTS (SELECT 1 FROM character_planets p WHERE p.character_id = c.character_id AND p.shown > 0), ";
+/// A number as text for `concat`, empty for NULL.
+fn part(comptime sql: []const u8) []const u8 {
+    return "coalesce((" ++ sql ++ ")::int8::text, '')";
+}
 
-const extra_types = [_]query.Type{
-    .int8, .int8, .bool, .int8, .int8, .bool, .int8, .int8, .int8,
-    .int8, .int8, .int8, .int8, .int8, .int8, .int8, .int8, .bool,
+/// The slot skills' active levels, in by_hand.slot_skills' order, read through the key.
+const levels_sql = blk: {
+    @setEvalBranchQuota(20_000);
+    var columns: []const u8 = "";
+    var ids: []const u8 = "";
+    for (by_hand.slot_skills, 0..) |skill, at| {
+        const comma = if (at == 0) "" else ", ',', ";
+        columns = columns ++ comma ++ part(std.fmt.comptimePrint("max(k.active_level) FILTER (WHERE k.skill_id = {d})", .{skill.id}));
+        ids = ids ++ (if (at == 0) "" else ", ") ++ std.fmt.comptimePrint("{d}", .{skill.id});
+    }
+    break :blk "(SELECT concat(" ++ columns ++ ") FROM character_skills k WHERE k.character_id = c.character_id AND k.skill_id IN (" ++ ids ++ "))";
 };
 
-/// Each of the extra columns' relations, through its table's key; `$2` is now.
-const extra_from = " CROSS JOIN LATERAL (SELECT extract(epoch FROM max(q.finishes_at) FILTER (WHERE q.finishes_at > to_timestamp($2)))::int8 AS ends, " ++
-    "count(*) FILTER (WHERE q.finishes_at IS NULL OR q.finishes_at > to_timestamp($2)) AS unfinished, " ++
-    "coalesce(bool_or(q.finishes_at IS NULL), false) AS paused FROM character_queue q WHERE q.character_id = c.character_id) tq" ++
-    " CROSS JOIN LATERAL (SELECT " ++ ind.storedAggregates(.skillqueue, "q") ++ ", extract(epoch FROM min(x.read_at))::int8 AS oldest " ++
-    "FROM esi_reads x WHERE x.route IN (" ++ routes ++ ") AND x.subject = c.character_id AND x.page = 0) rq" ++
-    " CROSS JOIN LATERAL (SELECT extract(epoch FROM min(j.ends_at))::int8 AS first FROM character_industry_jobs j " ++
-    "WHERE j.character_id = c.character_id AND j.status IN (" ++ ind.holding ++ ") AND " ++ ind.done_where ++ ") td" ++
-    " CROSS JOIN LATERAL (SELECT count(*) AS queued FROM training_plans p LEFT JOIN character_skills cs " ++
-    "ON cs.character_id = p.character_id AND cs.skill_id = p.skill_id WHERE p.character_id = c.character_id " ++
-    "AND p.level > coalesce(cs.trained_level, 0) AND EXISTS (SELECT 1 FROM character_queue q WHERE q.character_id = p.character_id " ++
-    "AND q.skill_id = p.skill_id AND q.level >= p.level)) tpq" ++
-    " CROSS JOIN LATERAL (SELECT count(*) FILTER (WHERE " ++ ending_where ++ ") AS ending, " ++
-    "extract(epoch FROM min(ct.expires_at) FILTER (WHERE " ++ ending_where ++ "))::int8 AS ending_first, " ++
-    "count(*) FILTER (WHERE " ++ waiting_where ++ ") AS waiting, " ++
-    "extract(epoch FROM min(ct.expires_at) FILTER (WHERE " ++ waiting_where ++ "))::int8 AS waiting_first " ++
-    "FROM contracts ct WHERE NOT ct.corporation AND ct.owner_id = c.character_id AND ct." ++ contracts_type.open_sql ++ ") tc" ++
-    " CROSS JOIN LATERAL (SELECT count(*) AS reinforced, extract(epoch FROM min(x.reinforced_until))::int8 AS until " ++
-    "FROM character_dens x WHERE x.character_id = c.character_id AND x.reinforced_until > to_timestamp($2)) tdn" ++
-    " CROSS JOIN LATERAL (SELECT count(*) AS open, extract(epoch FROM min(o.expires_at))::int8 AS first " ++
-    "FROM character_den_operations o WHERE o.character_id = c.character_id AND o.state IN (" ++ open_operations ++ ") " ++
-    "AND (o.expires_at IS NULL OR o.expires_at > to_timestamp($2))) top";
+/// Per class of slot the jobs holding one, then of those the done ones, as the industry
+/// overview counts them (its `classWhere` and `done_where`), then the first done's end.
+const jobs_sql = blk: {
+    @setEvalBranchQuota(20_000);
+    var held: []const u8 = "";
+    var done: []const u8 = "";
+    for (slots.classes) |class| {
+        held = held ++ "count(*) FILTER (WHERE " ++ ind.classWhere(class) ++ "), ',', ";
+        done = done ++ "count(*) FILTER (WHERE " ++ ind.classWhere(class) ++ " AND " ++ ind.done_where ++ "), ',', ";
+    }
+    break :blk "(SELECT concat(" ++ held ++ done ++ part("extract(epoch FROM min(j.ends_at) FILTER (WHERE " ++ ind.done_where ++ "))") ++
+        ") FROM character_industry_jobs j WHERE j.character_id = c.character_id AND j.status IN (" ++ ind.holding ++ "))";
+};
 
-const needs_columns = extra_types ++ ind.who_columns;
+/// Whether each part's read is there and not refused: the skills, the jobs and the queue;
+/// then the oldest read behind the list.
+const reads_sql = blk: {
+    @setEvalBranchQuota(20_000);
+    break :blk std.fmt.comptimePrint("(SELECT concat(count(*) FILTER (WHERE x.route = {[skills]d} AND x.refused_at IS NULL), ',', " ++
+        "count(*) FILTER (WHERE x.route = {[jobs]d} AND x.refused_at IS NULL), ',', count(*) FILTER (WHERE x.route = {[queue]d} AND x.refused_at IS NULL), ',', ", .{
+        .skills = @backingInt(parts.Part.skills.routeOf()),
+        .jobs = @backingInt(parts.Part.industry_jobs.routeOf()),
+        .queue = @backingInt(parts.Part.skillqueue.routeOf()),
+    }) ++ part("extract(epoch FROM min(x.read_at))") ++ ") FROM esi_reads x WHERE x.route IN (" ++ routes ++ ") AND x.subject = c.character_id AND x.page = 0)";
+};
 
-/// Person $1's characters at Unix second $2, in the industry overview's order, with what
-/// each needs.
+/// The plan's levels above what is trained, then how many of those are in the queue.
+const plan_sql = "(SELECT concat(count(*), ',', count(*) FILTER (WHERE EXISTS (SELECT 1 FROM character_queue q " ++
+    "WHERE q.character_id = p.character_id AND q.skill_id = p.skill_id AND q.level >= p.level))) FROM training_plans p " ++
+    "LEFT JOIN character_skills cs ON cs.character_id = p.character_id AND cs.skill_id = p.skill_id " ++
+    "WHERE p.character_id = c.character_id AND p.level > coalesce(cs.trained_level, 0))";
+
+/// The queue's last end, its entries not finished, and how many of those are paused.
+const queue_sql = "(SELECT concat(" ++ part("extract(epoch FROM max(q.finishes_at))") ++ ", ',', count(*), ',', " ++
+    "count(*) FILTER (WHERE q.finishes_at IS NULL)) FROM character_queue q WHERE q.character_id = c.character_id " ++
+    "AND (q.finishes_at IS NULL OR q.finishes_at > to_timestamp($2)))";
+
+/// The character's open contracts ending within a day, and those waiting for it, each with
+/// the first end.
+const contracts_sql = "(SELECT concat(count(*) FILTER (WHERE " ++ ending_where ++ "), ',', " ++
+    part("extract(epoch FROM min(ct.expires_at) FILTER (WHERE " ++ ending_where ++ "))") ++ ", ',', count(*) FILTER (WHERE " ++
+    waiting_where ++ "), ',', " ++ part("extract(epoch FROM min(ct.expires_at) FILTER (WHERE " ++ waiting_where ++ "))") ++
+    ") FROM contracts ct WHERE NOT ct.corporation AND ct.owner_id = c.character_id AND ct." ++ contracts_type.open_sql ++ ")";
+
+const dens_sql = "(SELECT concat(count(*), ',', " ++ part("extract(epoch FROM min(x.reinforced_until))") ++
+    ") FROM character_dens x WHERE x.character_id = c.character_id AND x.reinforced_until > to_timestamp($2))";
+
+const operations_sql = "(SELECT concat(count(*), ',', " ++ part("extract(epoch FROM min(o.expires_at))") ++
+    ") FROM character_den_operations o WHERE o.character_id = c.character_id AND o.state IN (" ++ open_operations ++ ") " ++
+    "AND (o.expires_at IS NULL OR o.expires_at > to_timestamp($2)))";
+
+/// The person's ticks of My characters (which reads skills and the queue) and Industry
+/// jobs, and their timezone: read once, for every row.
+const head_sql = blk: {
+    @setEvalBranchQuota(20_000);
+    break :blk std.fmt.comptimePrint("(SELECT concat(EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = $1 AND f.feature = {[reads]d})::int, ',', " ++
+        "EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = $1 AND f.feature = {[jobs]d})::int, ',', u.timezone) FROM users u WHERE u.id = $1)", .{
+        .reads = character_store.feature_id,
+        .jobs = jobs_store.feature_id,
+    });
+};
+
+const needs_columns = [_]query.Type{ .int8, .text, .int8, .text, .text, .text, .text, .text, .text, .text, .text, .text, .bool };
+
+/// Person $1's characters at Unix second $2, by name byte for byte, with what each needs:
+/// each column after the token one subquery through its table's key, its numbers joined
+/// by commas, so the statement plans and runs in a fraction of a millisecond.
 pub const Needs = query.Statement(
     blk: {
         @setEvalBranchQuota(60_000);
-        break :blk "SELECT " ++ extra_select ++ ind.who_select ++ ind.who_from ++ extra_from ++ ind.who_where;
+        break :blk "SELECT c.character_id, c.name, tok.scopes, " ++ head_sql ++ ", " ++ reads_sql ++ ", " ++ levels_sql ++ ", " ++
+            jobs_sql ++ ", " ++ plan_sql ++ ", " ++ queue_sql ++ ", " ++ contracts_sql ++ ", " ++ dens_sql ++ ", " ++ operations_sql ++
+            ", EXISTS (SELECT 1 FROM character_planets p WHERE p.character_id = c.character_id AND p.shown > 0) " ++
+            "FROM characters c LEFT JOIN esi_tokens tok ON tok.character_id = c.character_id WHERE c.user_id = $1 " ++
+            std.fmt.comptimePrint("ORDER BY c.name COLLATE \"C\", c.character_id LIMIT {d}", .{who_max + 1});
     },
     &.{ .int8, .int8 },
     &needs_columns,
 );
 
 comptime {
-    assert(Needs.column_types.len == extra_types.len + ind.who_columns.len);
+    assert(Needs.column_types.len == needs_columns.len);
     assert(open_operations.len > 0 and std.mem.count(u8, routes, ",") == 5);
 }
 
@@ -261,12 +321,12 @@ pub const Job = struct {
         assert(row.taken == 0 and row.columns == needs_columns.len);
         if (job.count == who_max) return error.RowsTooMany;
         const out = &job.rows[job.count];
-        try decodeExtra(out, row);
         var head: ind.WhoHead = .{};
-        try ind.decodeWho(&out.who, &head, row);
+        try decodeHead(out, &head, row);
         // The statement reads the ticks and the timezone once for every row.
         if (job.count > 0 and !head.same(job.head.skills_ticked, job.head.jobs_ticked, &job.head.timezone)) return error.ValueInvalid;
         job.head = head;
+        try decodeNeeds(out, job.now, row);
         job.count += 1;
         assert(row.taken == needs_columns.len);
     }
@@ -281,31 +341,147 @@ pub const Job = struct {
 
 const count_max: u64 = std.math.maxInt(u16);
 
-fn decodeExtra(out: *Row, row: *query.Row) Error!void {
+/// The character, its name and token, and the person's ticks and timezone.
+fn decodeHead(out: *Row, head: *ind.WhoHead, row: *query.Row) Error!void {
     assert(row.taken == 0);
-    assert(row.columns >= extra_types.len);
-    out.queue_ends = try ind.optionalTime(try row.field());
-    out.queue_unfinished = @intCast(try ind.countOf(try row.field(), count_max));
-    out.queue_paused = try ind.boolOf(try row.field());
-    out.queue = try ind.decodeStored(row);
-    out.oldest = try ind.optionalTime(try row.field());
-    out.first_done = try ind.optionalTime(try row.field());
-    out.plan_queued = @intCast(try ind.countOf(try row.field(), count_max));
-    out.ending = @intCast(try ind.countOf(try row.field(), count_max));
-    out.ending_first = try ind.optionalTime(try row.field());
-    out.waiting = @intCast(try ind.countOf(try row.field(), count_max));
-    out.waiting_first = try ind.optionalTime(try row.field());
-    out.reinforced = @intCast(try ind.countOf(try row.field(), count_max));
-    out.reinforced_first = try ind.optionalTime(try row.field());
-    out.operations = @intCast(try ind.countOf(try row.field(), count_max));
-    out.operations_first = try ind.optionalTime(try row.field());
+    assert(row.columns == needs_columns.len);
+    const who = &out.who;
+    who.id = try ind.idOf(try row.field());
+    const name = try users.decodeName(try row.field());
+    @memcpy(who.name[0..name.len], name);
+    who.name_len = @intCast(name.len);
+    who.label = .{};
+    const held = try row.field();
+    who.scopes = if (held) |bytes| try users.decodeScopes(bytes) else null;
+    const text = (try row.field()) orelse return error.ValueInvalid;
+    // "<reads tick>,<jobs tick>,<timezone>": each tick 0 or 1.
+    if (text.len < 4 or text[1] != ',' or text[3] != ',') return error.ValueInvalid;
+    head.skills_ticked = try flagOf(text[0]);
+    head.jobs_ticked = try flagOf(text[2]);
+    const zone = text[4..];
+    head.timezone = try account.decodeTimezone(if (zone.len == 0) null else zone);
+    assert(row.taken == 4);
+}
+
+fn flagOf(byte: u8) Error!bool {
+    assert(byte != ',' or true);
+    if (byte != '0' and byte != '1') return error.ValueInvalid;
+    const result = byte == '1';
+    assert(result == (byte == '1'));
+    return result;
+}
+
+/// The rest of the row: each column's numbers, checked, into `out`. A part's read is
+/// known only as there and not refused: it stands at `now` for the pages' statuses.
+fn decodeNeeds(out: *Row, now: i64, row: *query.Row) Error!void {
+    assert(row.taken == 4);
+    assert(now > 0);
+    const who = &out.who;
+    var reads: [4]?i64 = undefined;
+    try numbers(try row.field(), &reads);
+    const present: parts.Stored = .{ .read_at = now, .expires_at = now, .refused = false };
+    who.skills = if (try countIn(reads[0], 1) == 1) present else .{};
+    who.jobs = if (try countIn(reads[1], 1) == 1) present else .{};
+    out.queue = if (try countIn(reads[2], 1) == 1) present else .{};
+    out.oldest = try timeIn(reads[3]);
+    var levels: [by_hand.slot_skills.len]?i64 = undefined;
+    try numbers(try row.field(), &levels);
+    for (&who.levels, levels) |*level, value| level.* = @intCast(if (value) |known| try countIn(known, slots.level_max) else 0);
+    try decodeJobs(out, row);
+    var plan: [2]?i64 = undefined;
+    try numbers(try row.field(), &plan);
+    who.plan_left = @intCast(try countIn(plan[0], training_levels_max));
+    out.plan_queued = @intCast(try countIn(plan[1], who.plan_left));
+    var queue: [3]?i64 = undefined;
+    try numbers(try row.field(), &queue);
+    out.queue_ends = try timeIn(queue[0]);
+    out.queue_unfinished = @intCast(try countIn(queue[1], count_max));
+    out.queue_paused = try countIn(queue[2], out.queue_unfinished) > 0;
+    if (out.queue_unfinished == 0 and out.queue_ends != null) return error.ValueInvalid;
+    try decodeRest(out, row);
+    assert(row.taken == needs_columns.len);
+}
+
+/// The jobs' counts per class, as the industry overview's row holds them.
+fn decodeJobs(out: *Row, row: *query.Row) Error!void {
+    assert(row.taken == 6);
+    const who = &out.who;
+    var jobs: [2 * slots.classes.len + 1]?i64 = undefined;
+    try numbers(try row.field(), &jobs);
+    var total: u32 = 0;
+    for (&who.held, &who.done, jobs[0..slots.classes.len], jobs[slots.classes.len .. 2 * slots.classes.len]) |*held, *done, h, d| {
+        held.* = @intCast(try countIn(h, jobs_store.jobs_max));
+        done.* = @intCast(try countIn(d, held.*));
+        total += held.*;
+    }
+    // No more jobs than one read keeps.
+    if (total > jobs_store.jobs_max) return error.ValueInvalid;
+    out.first_done = try timeIn(jobs[2 * slots.classes.len]);
+    var any_done = false;
+    for (who.done) |done| any_done = any_done or done > 0;
+    if (any_done != (out.first_done != null)) return error.ValueInvalid;
+    assert(row.taken == 7);
+}
+
+/// The contracts, the dens and operations, and the colonies.
+fn decodeRest(out: *Row, row: *query.Row) Error!void {
+    assert(row.taken == 9);
+    var contract: [4]?i64 = undefined;
+    try numbers(try row.field(), &contract);
+    out.ending = @intCast(try countIn(contract[0], count_max));
+    out.ending_first = try timeIn(contract[1]);
+    out.waiting = @intCast(try countIn(contract[2], count_max));
+    out.waiting_first = try timeIn(contract[3]);
+    var den: [2]?i64 = undefined;
+    try numbers(try row.field(), &den);
+    out.reinforced = @intCast(try countIn(den[0], count_max));
+    out.reinforced_first = try timeIn(den[1]);
+    var operation: [2]?i64 = undefined;
+    try numbers(try row.field(), &operation);
+    out.operations = @intCast(try countIn(operation[0], count_max));
+    out.operations_first = try timeIn(operation[1]);
     out.colonies = try ind.boolOf(try row.field());
     // A count without its time, or a time without its count, can't be read back.
     try pairCheck(out.ending, out.ending_first);
     try pairCheck(out.waiting, out.waiting_first);
     try pairCheck(out.reinforced, out.reinforced_first);
-    if (out.queue_unfinished == 0 and (out.queue_paused or out.queue_ends != null)) return error.ValueInvalid;
-    assert(row.taken == extra_types.len);
+    if (out.operations == 0 and out.operations_first != null) return error.ValueInvalid;
+    assert(row.taken == needs_columns.len);
+}
+
+const training_levels_max: u64 = @import("training.zig").levels_max;
+
+/// Splits `field` at its commas into exactly `out.len` numbers, each empty for NULL.
+fn numbers(field: ?[]const u8, out: []?i64) Error!void {
+    assert(out.len > 0 and out.len <= 16);
+    const text = field orelse return error.ValueInvalid;
+    if (text.len > 24 * out.len) return error.ValueInvalid;
+    var pieces = std.mem.splitScalar(u8, text, ',');
+    for (out) |*slot| {
+        const piece = pieces.next() orelse return error.ValueInvalid;
+        slot.* = if (piece.len == 0) null else std.fmt.parseInt(i64, piece, 10) catch return error.ValueInvalid;
+    }
+    if (pieces.next() != null) return error.ValueInvalid;
+    assert(pieces.index == null);
+}
+
+/// A count from 0 to `max`; a missing one is refused.
+fn countIn(value: ?i64, max: u64) Error!u64 {
+    assert(max <= std.math.maxInt(i64));
+    const known = value orelse return error.ValueInvalid;
+    if (known < 0 or known > max) return error.ValueInvalid;
+    assert(known >= 0);
+    return @intCast(known);
+}
+
+/// The last second of the year 9999: past any time the tables hold.
+const time_max: i64 = 253_402_300_799;
+
+fn timeIn(value: ?i64) Error!?i64 {
+    const known = value orelse return null;
+    if (known < 0 or known > time_max) return error.ValueInvalid;
+    assert(known <= time_max);
+    return known;
 }
 
 fn pairCheck(count: u16, first: ?i64) Error!void {
@@ -332,10 +508,11 @@ const testing = std.testing;
 
 test "today: the statement reads through keys, filters on the person, and keeps the overview's columns" {
     const text = Needs.text;
-    try testing.expect(std.mem.startsWith(u8, text, "SELECT tq.ends, tq.unfinished, tq.paused, "));
-    try testing.expect(std.mem.find(u8, text, ind.who_select) != null);
-    try testing.expect(std.mem.endsWith(u8, text, ind.who_where));
+    try testing.expect(std.mem.startsWith(u8, text, "SELECT c.character_id, c.name, tok.scopes, (SELECT concat(EXISTS"));
+    try testing.expect(std.mem.find(u8, text, " WHERE c.user_id = $1 ORDER BY c.name COLLATE \"C\", c.character_id LIMIT 257") != null);
     try testing.expect(std.mem.find(u8, text, "WHERE q.character_id = c.character_id") != null);
+    try testing.expect(std.mem.find(u8, text, "WHERE k.character_id = c.character_id AND k.skill_id IN (") != null);
+    try testing.expect(std.mem.find(u8, text, "WHERE j.character_id = c.character_id AND j.status IN (") != null);
     try testing.expect(std.mem.find(u8, text, "NOT ct.corporation AND ct.owner_id = c.character_id") != null);
     try testing.expect(std.mem.find(u8, text, "WHERE x.character_id = c.character_id AND x.reinforced_until") != null);
     try testing.expect(std.mem.find(u8, text, "WHERE o.character_id = c.character_id AND o.state IN (1, 2)") != null);
@@ -356,4 +533,103 @@ test "today: the stand-in Postgres describes the statement's columns as they are
         };
         try testing.expectEqual(expected, letter);
     }
+}
+
+const TestRow = @import("my_characters.zig").TestRow;
+
+/// A row of `Needs` with the given columns after the character, name and token.
+fn testRow(out: *TestRow, columns: []const []const u8, colonies: bool) void {
+    assert(columns.len == needs_columns.len - 4);
+    out.* = .{};
+    out.int(i64, 90000001);
+    out.text("Ann Bee");
+    out.int(i64, 63);
+    for (columns) |column| out.text(column);
+    out.boolean(colonies);
+}
+
+const good = [_][]const u8{
+    "1,0,UTC",        "1,0,1,1800000000",          "5,4,3,2,1,0,", "3,1,0,0,2,0,0,0,1799999000", "4,1",
+    "1800050000,6,0", "2,1800001000,1,1800090000", "1,1800003600", "2,",
+};
+
+test "today: a row decodes into the character's needs, the same for the pages' judging" {
+    var job: Job = undefined;
+    job.init(7, 1_800_000_000);
+    var row: TestRow = .{};
+    testRow(&row, &good, false);
+    var fields = row.row();
+    try job.take(&fields);
+    const out = &job.rows[0];
+    try testing.expectEqual(@as(u32, 90000001), out.who.id);
+    try testing.expectEqualStrings("Ann Bee", out.who.nameSlice());
+    try testing.expect(job.head.skills_ticked and !job.head.jobs_ticked);
+    try testing.expectEqualStrings("UTC", job.head.timezone.slice());
+    try testing.expect(out.who.skills.read_at != null and out.who.jobs.read_at == null and out.queue.read_at != null);
+    try testing.expectEqual(@as(?i64, 1_800_000_000), out.oldest);
+    try testing.expectEqual(@as(u8, 5), out.who.levels[0]);
+    try testing.expectEqual(@as(u8, 0), out.who.levels[6]);
+    try testing.expectEqual(@as(u16, 3), out.who.held[0]);
+    try testing.expectEqual(@as(u16, 2), out.who.done[0]);
+    try testing.expectEqual(@as(?i64, 1_799_999_000), out.first_done);
+    try testing.expectEqual(@as(u16, 4), out.who.plan_left);
+    try testing.expectEqual(@as(u16, 1), out.plan_queued);
+    try testing.expectEqual(@as(?i64, 1_800_050_000), out.queue_ends);
+    try testing.expectEqual(@as(u16, 6), out.queue_unfinished);
+    try testing.expect(!out.queue_paused);
+    try testing.expectEqual(@as(u16, 2), out.ending);
+    try testing.expectEqual(@as(?i64, 1_800_090_000), out.waiting_first);
+    try testing.expectEqual(@as(u16, 1), out.reinforced);
+    try testing.expectEqual(@as(u16, 2), out.operations);
+    try testing.expectEqual(@as(?i64, null), out.operations_first);
+    try testing.expectEqual(@as(u32, 1), job.count);
+}
+
+test "today: values the tables can't hold are refused by name" {
+    const cases = [_]struct { at: usize, text: []const u8 }{
+        .{ .at = 0, .text = "2,0,UTC" }, // A tick past 1.
+        .{ .at = 1, .text = "1,0,1" }, // A number missing.
+        .{ .at = 1, .text = "1,0,1,1,9" }, // One too many.
+        .{ .at = 1, .text = "2,0,1,1" }, // A read counted twice.
+        .{ .at = 2, .text = "6,,,,,," }, // A level past 5.
+        .{ .at = 3, .text = "1,0,0,0,2,0,0,0,1" }, // More done than held.
+        .{ .at = 3, .text = "0,0,0,0,0,0,0,0,1" }, // A first done with none done.
+        .{ .at = 3, .text = "65,0,0,0,0,0,0,0," }, // More jobs than one read keeps.
+        .{ .at = 4, .text = "1,2" }, // More queued than left.
+        .{ .at = 5, .text = "1800000000,0,0" }, // An end with nothing in the queue.
+        .{ .at = 5, .text = ",1,x" }, // Not a number.
+        .{ .at = 6, .text = "1,,0," }, // A count without its time.
+        .{ .at = 7, .text = "0,1800000000" }, // A time without its count.
+        .{ .at = 8, .text = "-1," }, // A negative count.
+        .{ .at = 8, .text = "0,1800000000" }, // An operation's time with none open.
+    };
+    for (cases) |case| {
+        var columns = good;
+        columns[case.at] = case.text;
+        var job: Job = undefined;
+        job.init(7, 1_800_000_000);
+        var row: TestRow = .{};
+        testRow(&row, &columns, false);
+        var fields = row.row();
+        try testing.expectError(error.ValueInvalid, job.take(&fields));
+    }
+    // A timezone with a byte no name has.
+    var job: Job = undefined;
+    job.init(7, 1_800_000_000);
+    var row: TestRow = .{};
+    var zoned = good;
+    zoned[0] = "1,0,UT C";
+    testRow(&row, &zoned, false);
+    var fields = row.row();
+    try testing.expectError(error.TimezoneInvalid, job.take(&fields));
+    // The ticks and the timezone are the person's: a row that differs is refused.
+    job.init(7, 1_800_000_000);
+    testRow(&row, &good, false);
+    fields = row.row();
+    try job.take(&fields);
+    var columns = good;
+    columns[0] = "1,1,UTC";
+    testRow(&row, &columns, false);
+    fields = row.row();
+    try testing.expectError(error.ValueInvalid, job.take(&fields));
 }
