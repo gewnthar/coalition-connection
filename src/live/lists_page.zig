@@ -28,6 +28,9 @@ const form = @import("form.zig");
 const shopping = @import("../users/shopping.zig");
 const sp = @import("../users/shopping_page.zig");
 const paste_mod = @import("../users/shopping_paste.zig");
+const book_type = @import("../industry/book.zig");
+const by_hand = @import("../industry/by_hand.zig");
+const cost = @import("../industry/cost.zig");
 
 pub const path = "/lists";
 /// Where every form of the pages posts.
@@ -85,7 +88,22 @@ pub fn viewOf(target: []const u8) error{QueryInvalid}!View {
 
 /// `pick` carries things from another page and answers a choice of list; `add` puts them
 /// on the list chosen.
-pub const Do = enum(u8) { make, copy, rename, delete, amount, remove, paste, pick, add };
+pub const Do = enum(u8) { make, copy, rename, delete, amount, remove, paste, pick, add, runs, invent };
+
+/// The most runs one form asks materials for, and the most tries or successes of an
+/// invention. Reason: far past any job a pilot starts, and every amount stays in 64 bits.
+pub const runs_max: u32 = 1_000_000;
+pub const tries_max: u32 = 100_000;
+
+/// What the choice of list says about where its things came from: a blueprint's runs
+/// beyond a copy's runs left, or an invention's tries.
+pub const Note = struct {
+    runs: u32 = 0,
+    /// A copy's runs left, or 0 for an original.
+    left: u32 = 0,
+    tries: u32 = 0,
+    decryptor: u32 = 0,
+};
 
 /// Bytes of a form's `things`: each thing's type, a dash, its amount and a dot. Only
 /// digits, dashes and dots, so a browser sends them as they are.
@@ -103,6 +121,15 @@ pub const Form = struct {
     /// A pick's or an add's things.
     wants_count: u16 = 0,
     wants: [sp.adds_max]shopping.Want = undefined,
+    /// A blueprint's runs: the thing it makes and its material efficiency.
+    product: u32 = 0,
+    material: u8 = 0,
+    /// An invention's chance in parts per million, how many, and whether they are
+    /// successes rather than tries; its things are those of one try.
+    ppm: u32 = 0,
+    count: u32 = 0,
+    successes: bool = false,
+    note: Note = .{},
 
     pub fn nameSlice(f: *const Form) []const u8 {
         assert(f.name_len <= f.name.len);
@@ -115,6 +142,7 @@ pub const Form = struct {
         assert(f.list >= 1 or f.do == .make or f.do == .pick);
         assert(f.type_id >= 1 or (f.do != .amount and f.do != .remove));
         assert(f.wants_count >= 1 or (f.do != .pick and f.do != .add));
+        assert(f.do != .runs and f.do != .invent);
         return switch (f.do) {
             .make => .{ .make = f.nameSlice() },
             .copy => .{ .copy = .{ .list = f.list, .name = f.nameSlice() } },
@@ -125,6 +153,8 @@ pub const Form = struct {
             .paste => .{ .paste = .{ .list = f.list, .text = f.paste } },
             .pick => .{ .pick = f.wants[0..f.wants_count] },
             .add => .{ .add = .{ .list = f.list, .wants = f.wants[0..f.wants_count] } },
+            // `expand` makes these a pick before any job is asked.
+            .runs, .invent => unreachable,
         };
     }
 };
@@ -143,6 +173,10 @@ pub const FormError = forms.FormError || error{
 pub fn parseForm(body: []const u8, paste_buffer: *[sp.paste_size_max]u8) FormError!Form {
     assert(body.len <= constants.http_request_size_max);
     var result: Form = .{ .do = try forms.choiceField(Do, body, "do") };
+    if (result.do == .runs or result.do == .invent) {
+        try parseMaking(body, &result);
+        return result;
+    }
     if (result.do != .make and result.do != .pick) result.list = try forms.idField(body, "list");
     switch (result.do) {
         .make, .copy, .rename => try nameField(body, &result),
@@ -158,6 +192,7 @@ pub fn parseForm(body: []const u8, paste_buffer: *[sp.paste_size_max]u8) FormErr
             }
         },
         .paste => result.paste = try forms.textField(body, "paste", paste_buffer),
+        .runs, .invent => unreachable,
         .pick, .add => {
             var buffer: [things_size_max]u8 = undefined;
             const text = forms.textField(body, "things", &buffer) catch return error.ThingsInvalid;
@@ -167,6 +202,109 @@ pub fn parseForm(body: []const u8, paste_buffer: *[sp.paste_size_max]u8) FormErr
     assert(result.do == .make or result.do == .pick or result.list >= 1);
     assert(result.paste.len <= sp.paste_size_max);
     return result;
+}
+
+/// A blueprint's runs (`product`, `me`, `runs`, `left`) or an invention's tries or
+/// successes (`things` for one try, `ppm`, `count`, `by`, `decryptor`).
+fn parseMaking(body: []const u8, out: *Form) FormError!void {
+    assert(out.do == .runs or out.do == .invent);
+    assert(out.wants_count == 0);
+    if (out.do == .runs) {
+        const product = try forms.idField(body, "product");
+        if (product > shopping.type_id_max) return error.AmountInvalid;
+        out.product = @intCast(product);
+        out.material = @intCast(try numberField(body, "me", cost.efficiency_max));
+        out.note.runs = @intCast(try numberField(body, "runs", runs_max));
+        out.note.left = @intCast(try numberField(body, "left", std.math.maxInt(i32)));
+        if (out.note.runs == 0) return error.AmountInvalid;
+    } else {
+        var buffer: [things_size_max]u8 = undefined;
+        const text = forms.textField(body, "things", &buffer) catch return error.ThingsInvalid;
+        out.wants_count = try parseThings(text, &out.wants);
+        out.ppm = @intCast(try numberField(body, "ppm", 1_000_000));
+        out.count = @intCast(try numberField(body, "count", tries_max));
+        out.note.decryptor = @intCast(try numberField(body, "decryptor", shopping.type_id_max));
+        const by = (form.value(body, "by") catch return error.FieldInvalid) orelse return error.FieldInvalid;
+        out.successes = std.mem.eql(u8, by, "successes");
+        if (!out.successes and !std.mem.eql(u8, by, "tries")) return error.FieldInvalid;
+        if (out.ppm == 0 or out.count == 0) return error.AmountInvalid;
+        if (out.note.decryptor != 0 and by_hand.decryptorOf(out.note.decryptor) == null) return error.ThingsInvalid;
+    }
+    assert(out.do != .runs or out.note.runs >= 1);
+    assert(out.do != .invent or out.wants_count >= 1);
+}
+
+/// A field of plain digits, 0 allowed, at most `max`.
+fn numberField(body: []const u8, comptime name: []const u8, max: u64) FormError!u64 {
+    assert(max >= 1 and max <= std.math.maxInt(i64));
+    const text = (form.value(body, name) catch return error.FieldInvalid) orelse return error.FieldInvalid;
+    if (text.len == 0 or text.len > 19) return error.AmountInvalid;
+    for (text) |byte| if (!std.ascii.isDigit(byte)) return error.AmountInvalid;
+    const value = std.fmt.parseUnsigned(u64, text, 10) catch return error.AmountInvalid;
+    if (value > max) return error.AmountInvalid;
+    assert(value <= max);
+    return value;
+}
+
+pub const ExpandError = error{
+    /// The book isn't filled yet, or makes nothing of the product.
+    RecipeUnknown,
+    /// An amount past what a list takes, or more things than one add.
+    AmountInvalid,
+};
+
+/// Makes a blueprint's runs or an invention's tries the pick of their things: the
+/// materials at the blueprint's efficiency from `book`, or each try's things, and a
+/// decryptor for each, times the tries. Any other form is left as it is.
+pub fn expand(f: *Form, book: ?*const book_type.Book) ExpandError!void {
+    assert(f.wants_count <= sp.adds_max);
+    if (f.do == .runs) try expandRuns(f, book orelse return error.RecipeUnknown);
+    if (f.do == .invent) try expandTries(f);
+    assert(f.do != .runs and f.do != .invent);
+}
+
+fn expandRuns(f: *Form, book: *const book_type.Book) ExpandError!void {
+    assert(f.do == .runs and f.note.runs >= 1);
+    assert(f.material <= cost.efficiency_max);
+    const recipe = book.recipeOf(f.product) orelse return error.RecipeUnknown;
+    if (recipe.activity == .planet) return error.RecipeUnknown;
+    const inputs = book.inputsOf(recipe);
+    if (inputs.len > sp.adds_max) return error.AmountInvalid;
+    var count: u16 = 0;
+    for (inputs) |input| {
+        const amount = cost.materialAmount(f.note.runs, input.quantity, .{ .efficiency = f.material }) catch
+            return error.AmountInvalid;
+        if (amount == 0) continue;
+        if (amount > shopping.quantity_max or input.type_id > shopping.type_id_max) return error.AmountInvalid;
+        f.wants[count] = .{ .type_id = input.type_id, .quantity = amount };
+        count += 1;
+    }
+    if (count == 0) return error.RecipeUnknown;
+    f.wants_count = count;
+    f.do = .pick;
+}
+
+fn expandTries(f: *Form) ExpandError!void {
+    assert(f.do == .invent and f.wants_count >= 1);
+    assert(f.ppm >= 1 and f.ppm <= 1_000_000 and f.count >= 1);
+    var ppm: u64 = f.ppm;
+    if (by_hand.decryptorOf(f.note.decryptor)) |decryptor| {
+        ppm = @min(1_000_000, @max(1, ppm * decryptor.chance_bp / by_hand.whole_bp));
+    }
+    // Successes at the chance: the tries they take on average, rounded up.
+    const tries: u64 = if (f.successes) (@as(u64, f.count) * 1_000_000 + ppm - 1) / ppm else f.count;
+    if (tries > std.math.maxInt(u32)) return error.AmountInvalid;
+    for (f.wants[0..f.wants_count]) |*want| {
+        want.quantity = std.math.mul(u64, want.quantity, tries) catch return error.AmountInvalid;
+        if (want.quantity > shopping.quantity_max) return error.AmountInvalid;
+    }
+    if (f.note.decryptor != 0) {
+        if (f.wants_count == sp.adds_max or tries > shopping.quantity_max) return error.AmountInvalid;
+        f.wants[f.wants_count] = .{ .type_id = f.note.decryptor, .quantity = tries };
+        f.wants_count += 1;
+    }
+    f.note.tries = @intCast(tries);
+    f.do = .pick;
 }
 
 /// Reads `text`, things as `writeThings` writes them, into `out`; answers how many. The
@@ -578,24 +716,25 @@ pub fn writeSendForm(writer: *Writer, comptime label: []const u8, wants: []const
 }
 
 /// Renders the choice of list for things another page sent.
-pub fn renderPick(buffer: []u8, job: *const Job) []const u8 {
+pub fn renderPick(buffer: []u8, job: *const Job, note: *const Note) []const u8 {
     assert(buffer.len >= notice_size_max);
     assert(job.done and job.failure == null and job.action == .pick);
     var writer: Writer = .init(buffer);
     // Fifty escaped names and the things fit.
     comptime assert(pick_head.trusted_bytes.len + sp.lists_max * (sp.name_size_max * 6 + 64) + things_size_max + 1024 <= notice_size_max);
-    writePick(&writer, job) catch unreachable;
+    writePick(&writer, job, note) catch unreachable;
     return writer.written();
 }
 
-fn writePick(writer: *Writer, job: *const Job) Error!void {
+fn writePick(writer: *Writer, job: *const Job, note: *const Note) Error!void {
     assert(writer.len == 0);
     assert(job.wants_count >= 1);
-    var digits: [64]u8 = undefined;
+    var digits: [128]u8 = undefined;
     try writer.raw(pick_head);
     try writer.raw(p_start);
     try writer.text(fits.print(&digits, "{d} things to add. The same thing twice adds up.", .{job.wants_count}));
     try writer.raw(p_end);
+    try writeNote(writer, note);
     if (job.lists_count == 0) {
         try writer.raw(pick_none);
         return writer.raw(body_end);
@@ -614,6 +753,28 @@ fn writePick(writer: *Writer, job: *const Job) Error!void {
     }
     try writer.raw(pick_end);
     try writer.raw(body_end);
+}
+
+/// Where the things came from: a blueprint's runs, and whether the copy has that many
+/// left; or an invention's tries, with a decryptor for each.
+fn writeNote(writer: *Writer, note: *const Note) Error!void {
+    assert(writer.context == .text);
+    assert(note.runs == 0 or note.tries == 0);
+    var digits: [160]u8 = undefined;
+    if (note.runs > 0) {
+        try writer.raw(p_start);
+        try writer.text(fits.print(&digits, "The materials for {d} runs, at the blueprint's material efficiency, with no structure's saving.", .{note.runs}));
+        if (note.left > 0 and note.runs > note.left) {
+            try writer.text(fits.print(&digits, " Note: this copy has only {d} runs left.", .{note.left}));
+        }
+        try writer.raw(p_end);
+    }
+    if (note.tries > 0) {
+        try writer.raw(p_start);
+        try writer.text(fits.print(&digits, "What {d} tries at inventing take", .{note.tries}));
+        try writer.text(if (note.decryptor != 0) ", with a decryptor for each." else ".");
+        try writer.raw(p_end);
+    }
 }
 
 pub fn renderNotice(buffer: []u8, job: *const Job) []const u8 {
@@ -881,14 +1042,14 @@ test "lists page: the choice of list carries the things, and none means make one
     const wants = [_]shopping.Want{ .{ .type_id = 34, .quantity = 28_800 }, .{ .type_id = 35, .quantity = 5_400 } };
     try job.init(5, .{ .pick = &wants });
     job.done = true;
-    const none = renderPick(buffer, job);
+    const none = renderPick(buffer, job, &.{});
     try testing.expect(std.mem.find(u8, none, "2 things to add.") != null);
     try testing.expect(std.mem.find(u8, none, "<a href=\"/lists\">Make one</a>") != null);
     try testing.expect(std.mem.endsWith(u8, none, "</html>\n"));
     job.lists[0] = .{ .id = 3, .things = 2, .name_len = 6, .name = undefined };
     @memcpy(job.lists[0].name[0..6], "<Fuel>");
     job.lists_count = 1;
-    const page = renderPick(buffer, job);
+    const page = renderPick(buffer, job, &.{});
     try testing.expect(std.mem.find(u8, page, "value=\"add\"><input type=\"hidden\" name=\"things\" value=\"34-28800.35-5400.\">") != null);
     try testing.expect(std.mem.find(u8, page, "<option value=\"3\">&lt;Fuel&gt; (2 things)</option>") != null);
     try testing.expect(std.mem.find(u8, page, html.layout.nav) != null);
@@ -912,4 +1073,83 @@ test "lists page: the choice of list carries the things, and none means make one
     job.sent_count = 2;
     job.done = true;
     try testing.expect(std.mem.find(u8, renderNotice(buffer, job), "Added to the list.") != null);
+}
+
+const making = struct {
+    var book: book_type.Book = .{};
+    var paste: [sp.paste_size_max]u8 = undefined;
+};
+
+test "lists page: a blueprint's runs are its materials at its efficiency, with a note past a copy's runs" {
+    const book = &making.book;
+    book.clear();
+    _ = try book.addRecipe(&.{ .product = 587, .source = 688, .activity = .manufacturing, .per_run = 1, .time = 60, .inputs = "34:32000,35:6000,38:1", .skills = "" });
+    var f = try parseForm("do=runs&product=587&me=10&left=5&runs=7", &making.paste);
+    try testing.expectEqual(Do.runs, f.do);
+    // The book isn't filled yet: nothing is known of the product.
+    try testing.expectError(error.RecipeUnknown, expand(&f, null));
+    try expand(&f, book);
+    try testing.expectEqual(Do.pick, f.do);
+    try testing.expectEqual(@as(u16, 3), f.wants_count);
+    try testing.expectEqual(shopping.Want{ .type_id = 34, .quantity = 201_600 }, f.wants[0]);
+    try testing.expectEqual(shopping.Want{ .type_id = 35, .quantity = 37_800 }, f.wants[1]);
+    // Never less than one a run.
+    try testing.expectEqual(shopping.Want{ .type_id = 38, .quantity = 7 }, f.wants[2]);
+    const job = try testing.allocator.create(Job);
+    defer testing.allocator.destroy(job);
+    const buffer = try testing.allocator.alloc(u8, notice_size_max);
+    defer testing.allocator.free(buffer);
+    try job.init(5, f.action());
+    job.done = true;
+    const page = renderPick(buffer, job, &f.note);
+    try testing.expect(std.mem.find(u8, page, "The materials for 7 runs, at the blueprint&#39;s material efficiency") != null);
+    try testing.expect(std.mem.find(u8, page, "Note: this copy has only 5 runs left.") != null);
+    // Within the copy's runs, or an original: no note.
+    var within = try parseForm("do=runs&product=587&me=0&left=0&runs=7", &making.paste);
+    try expand(&within, book);
+    try testing.expectEqual(@as(u64, 224_000), within.wants[0].quantity);
+    const plain = renderPick(buffer, job, &within.note);
+    try testing.expect(std.mem.find(u8, plain, "Note:") == null);
+    // What nothing makes, or a form past its limits, is refused.
+    var unknown = try parseForm("do=runs&product=999&me=0&left=0&runs=1", &making.paste);
+    try testing.expectError(error.RecipeUnknown, expand(&unknown, book));
+    try testing.expectError(error.AmountInvalid, parseForm("do=runs&product=587&me=11&left=0&runs=1", &making.paste));
+    try testing.expectError(error.AmountInvalid, parseForm("do=runs&product=587&me=0&left=0&runs=0", &making.paste));
+    try testing.expectError(error.AmountInvalid, parseForm("do=runs&product=587&me=0&left=0&runs=1000001", &making.paste));
+    try testing.expectError(error.AmountInvalid, parseForm("do=runs&product=587&me=-1&left=0&runs=1", &making.paste));
+    try testing.expectError(error.FieldInvalid, parseForm("do=runs&product=587&me=0&runs=1", &making.paste));
+    // Too many runs for a list's amount.
+    _ = try book.addRecipe(&.{ .product = 588, .source = 689, .activity = .manufacturing, .per_run = 1, .time = 60, .inputs = "34:2000000", .skills = "" });
+    var huge = try parseForm("do=runs&product=588&me=0&left=0&runs=1000000", &making.paste);
+    try testing.expectError(error.AmountInvalid, expand(&huge, book));
+}
+
+test "lists page: an invention's tries or successes take each try's things, and a decryptor each" {
+    var tries = try parseForm("do=invent&things=20410-2.20411-2.&ppm=340000&count=5&by=tries&decryptor=0", &making.paste);
+    try expand(&tries, null);
+    try testing.expectEqual(Do.pick, tries.do);
+    try testing.expectEqual(@as(u16, 2), tries.wants_count);
+    try testing.expectEqual(@as(u64, 10), tries.wants[0].quantity);
+    try testing.expectEqual(@as(u32, 5), tries.note.tries);
+    // Ten successes at 34%: 29.4 tries on average, so 30.
+    var wanted = try parseForm("do=invent&things=20410-2.20411-2.&ppm=340000&count=10&by=successes&decryptor=0", &making.paste);
+    try expand(&wanted, null);
+    try testing.expectEqual(@as(u32, 30), wanted.note.tries);
+    try testing.expectEqual(@as(u64, 60), wanted.wants[1].quantity);
+    // An Attainment Decryptor makes it 61.2%: 16.3 tries, so 17, and one decryptor each.
+    var decrypted = try parseForm("do=invent&things=20410-2.20411-2.&ppm=340000&count=10&by=successes&decryptor=34202", &making.paste);
+    try expand(&decrypted, null);
+    try testing.expectEqual(@as(u32, 17), decrypted.note.tries);
+    try testing.expectEqual(@as(u16, 3), decrypted.wants_count);
+    try testing.expectEqual(shopping.Want{ .type_id = 34202, .quantity = 17 }, decrypted.wants[2]);
+    try testing.expectEqual(@as(u64, 34), decrypted.wants[0].quantity);
+    // A chance can't pass certainty: a Parity Decryptor on 80% is one try a success.
+    var certain = try parseForm("do=invent&things=20410-1.&ppm=800000&count=3&by=successes&decryptor=34204", &making.paste);
+    try expand(&certain, null);
+    try testing.expectEqual(@as(u32, 3), certain.note.tries);
+    // What isn't a decryptor, a missing choice, and no chance are refused.
+    try testing.expectError(error.ThingsInvalid, parseForm("do=invent&things=20410-1.&ppm=1&count=1&by=tries&decryptor=34", &making.paste));
+    try testing.expectError(error.FieldInvalid, parseForm("do=invent&things=20410-1.&ppm=1&count=1&by=both&decryptor=0", &making.paste));
+    try testing.expectError(error.AmountInvalid, parseForm("do=invent&things=20410-1.&ppm=0&count=1&by=tries&decryptor=0", &making.paste));
+    try testing.expectError(error.AmountInvalid, parseForm("do=invent&things=20410-1.&ppm=1&count=100001&by=tries&decryptor=0", &making.paste));
 }

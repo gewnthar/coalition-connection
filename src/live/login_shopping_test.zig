@@ -169,3 +169,17 @@ test "login: things another page sends are added to the list the pilot picks" {
     try testing.expectEqual(http_response.Status.bad_request, try f.ask(1, post("/lists/do", "do=add&list=1&things=34-0.")));
     try allFree(&f);
 }
+
+test "login: an invention's tries come to the choice of list; a blueprint's runs wait for the book" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    _ = try plantUser(&f);
+    try testing.expectEqual(http_response.Status.ok, try f.ask(0, post("/lists/do", "do=make&name=T2")));
+    try testing.expectEqual(http_response.Status.ok, try f.ask(1, post("/lists/do", "do=invent&things=20410-2.&ppm=340000&count=10&by=successes&decryptor=34202")));
+    try testing.expect(has(&f, "What 17 tries at inventing take, with a decryptor for each."));
+    try testing.expect(has(&f, "name=\"things\" value=\"20410-34.34202-17.\""));
+    // Before the first fill of the book, no blueprint's materials are known.
+    try testing.expectEqual(http_response.Status.bad_request, try f.ask(2, post("/lists/do", "do=runs&product=587&me=10&left=0&runs=1")));
+    try allFree(&f);
+}

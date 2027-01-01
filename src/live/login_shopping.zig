@@ -18,6 +18,7 @@ const pg_driver = @import("../pg/driver.zig");
 const sp = @import("../users/shopping_page.zig");
 const page = @import("lists_page.zig");
 const login = @import("login.zig");
+const login_build = @import("login_build.zig");
 
 const Wait = login.Wait;
 const index_mask = login.index_mask;
@@ -81,7 +82,12 @@ pub fn startShoppingDo(self: anytype, index: u32, request: *const http_request.R
     wait.shopping = @intCast(slot);
     if (page.parseForm(body, &held.paste)) |parsed| {
         held.form = parsed;
-        held.form_valid = true;
+        // A blueprint's runs or an invention's tries become the things they take.
+        if (page.expand(&held.form, login_build.bookOf(self))) |_| {
+            held.form_valid = true;
+        } else |_| {
+            held.form_valid = false;
+        }
     } else |_| {
         held.form_valid = false;
     }
@@ -200,7 +206,7 @@ pub fn shoppingPage(self: anytype, wait: *const Wait, count: *u32) []const u8 {
     return switch (wait.route) {
         .shopping_lists => page.renderIndex(self.characters_buffer, &held.job),
         .shopping_list => page.renderList(self.characters_buffer, &held.job, wait.shopping_view.hide_held),
-        .shopping_do => if (held.job.action == .pick) page.renderPick(self.characters_buffer, &held.job) else page.renderNotice(self.characters_buffer, &held.job),
+        .shopping_do => if (held.job.action == .pick) page.renderPick(self.characters_buffer, &held.job, &held.form.note) else page.renderNotice(self.characters_buffer, &held.job),
         else => unreachable,
     };
 }

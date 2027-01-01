@@ -282,8 +282,8 @@ pub const Decryptor = struct {
 
 /// Checked on 2027-01-01 against EVE University's wiki, "Invention"
 /// (wiki.eveuniversity.org/Invention), for the effects, and the static data's type names
-/// for the IDs, checked again by name in tools/static_data_check.sh. The export this app
-/// loads carries no type attributes, so the effects are kept here.
+/// for the IDs, checked again by name in tools/static_data_check.sh. The export's typeDogma
+/// has the effects too, but the app keeps its attributes only for skills (sde_skills).
 pub const decryptors = [_]Decryptor{
     .{ .id = 34201, .name = "Accelerant Decryptor", .chance_bp = 12_000, .runs = 1, .material = 2, .time = 10 },
     .{ .id = 34202, .name = "Attainment Decryptor", .chance_bp = 18_000, .runs = 4, .material = -1, .time = 4 },
