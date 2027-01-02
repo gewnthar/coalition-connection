@@ -4,8 +4,8 @@
 //! what buying it costs at EVE's average price, which is cheaper and by how much, the
 //! time, and the m³ to haul either way (src/industry/tree.zig works them out).
 //!
-//!   The tree stands inside the page's form, so its buttons to a shopping list name the
-//!   empty form written after the page's own, `list_form`, with form=.
+//!   The tree stands inside the page's form, so its buttons to a shopping list or to a
+//!   stockpile name the empty forms written after the page's own, `list_form`, with form=.
 //!
 //! Limits: `places_max` places and `tree_bytes_max` bytes; past either the tree stops,
 //! says so, and the list by steps below still has every part.
@@ -55,12 +55,15 @@ const leaf_start = html.markup("<li>");
 const leaf_end = html.markup("</li>\n");
 const p_start = html.markup("<p>");
 const p_end = html.markup("</p>\n");
-const button_start = html.markup(" <button type=\"submit\" form=\"tree-list\" name=\"things\"");
+const list_button_start = html.markup(" <button type=\"submit\" form=\"tree-list\" name=\"things\"");
+const pile_button_start = html.markup(" <button type=\"submit\" form=\"tree-pile\" name=\"things\"");
 const button_middle = html.markup(">");
 const button_end = html.markup("</button>");
 
-/// The empty form the tree's buttons name, written after the page's own form.
-pub const list_form = html.markup("<form id=\"tree-list\" method=\"post\" action=\"/lists/do\"><input type=\"hidden\" name=\"do\" value=\"pick\"></form>\n");
+/// The empty forms the tree's buttons name, a shopping list's and a stockpile's, written
+/// after the page's own form.
+pub const list_form = html.markup("<form id=\"tree-list\" method=\"post\" action=\"/lists/do\"><input type=\"hidden\" name=\"do\" value=\"pick\"></form>\n" ++
+    "<form id=\"tree-pile\" method=\"post\" action=\"/stockpiles/do\"><input type=\"hidden\" name=\"do\" value=\"pick\"></form>\n");
 
 /// Works out the chain with every part made into `planner` and `values`, and writes its
 /// tree; false, with the reason, when it can't be worked out.
@@ -178,7 +181,7 @@ fn writeClose(writer: *Writer, book: *const Book, planner: *const Planner, value
         }
         assert(count <= planner.count);
         try writer.raw(p_start);
-        try writeButton(writer, "Add everything to buy below it to a list", wants[0..count]);
+        try writeButton(writer, .list, "Add everything to buy below it to a list", wants[0..count]);
         try writer.raw(p_end);
     }
     try writer.raw(close_end);
@@ -273,7 +276,8 @@ fn writePartButton(writer: *Writer, planner: *const Planner, event: *const Event
     assert(event.kind != .close);
     assert(event.part < planner.count);
     const want = [1]shopping.Want{.{ .type_id = planner.parts[event.part].type_id, .quantity = event.amount }};
-    try writeButton(writer, "Add it to a list", &want);
+    try writeButton(writer, .list, "Add it to a list", &want);
+    try writeButton(writer, .pile, "Add it to a stockpile", &want);
 }
 
 fn writeMaterialsButton(writer: *Writer, book: *const Book, planner: *const Planner, event: *const Event) Error!void {
@@ -291,19 +295,21 @@ fn writeMaterialsButton(writer: *Writer, book: *const Book, planner: *const Plan
         count += 1;
     }
     assert(count <= inputs.len);
-    try writeButton(writer, "Add its materials to a list", wants[0..count]);
+    try writeButton(writer, .list, "Add its materials to a list", wants[0..count]);
 }
 
-/// A button to a shopping list; when a list couldn't take what it sends, words that say so.
-fn writeButton(writer: *Writer, comptime label: []const u8, wants: []const shopping.Want) Error!void {
+/// A button to a shopping list or a stockpile, which take the same things; when one
+/// couldn't take what it sends, words that say so.
+fn writeButton(writer: *Writer, comptime to: enum { list, pile }, comptime label: []const u8, wants: []const shopping.Want) Error!void {
     assert(label.len > 0);
     assert(writer.context == .text);
     if (wants.len == 0) return;
-    if (!listTakes(wants)) return writer.text(" " ++ label ++ ": too many or too much for one list.");
+    const too_much = " " ++ label ++ (if (to == .list) ": too many or too much for one list." else ": too many or too much for one stockpile.");
+    if (!listTakes(wants)) return writer.text(too_much);
     var buffer: [lists_page.things_size_max]u8 = undefined;
     const things = lists_page.writeThings(wants, &buffer);
-    if (things.len > lists_page.send_size_max) return writer.text(" " ++ label ++ ": too many or too much for one list.");
-    try writer.raw(button_start);
+    if (things.len > lists_page.send_size_max) return writer.text(too_much);
+    try writer.raw(if (to == .list) list_button_start else pile_button_start);
     try writer.attribute("value", things);
     try writer.raw(button_middle);
     try writer.raw(html.markup(label));
@@ -380,6 +386,10 @@ test "build tree page: each place says make or buy, its share and total, and its
     try testing.expect(has(text, "Buy: no average price; to haul size not known."));
     try testing.expect(has(text, "form=\"tree-list\" name=\"things\" value=\"3-6.\">Add it to a list</button>"));
     try testing.expect(has(text, "value=\"9-3.\">Add its materials to a list</button>"));
+    // A part also goes to a stockpile, through a form of its own after the page's.
+    try testing.expect(has(text, "value=\"3-6.\">Add it to a list</button> <button type=\"submit\" form=\"tree-pile\" name=\"things\" value=\"3-6.\">Add it to a stockpile</button>"));
+    try testing.expect(has(text, "</form>\n<form id=\"tree-list\" method=\"post\" action=\"/lists/do\">"));
+    try testing.expect(has(text, "<form id=\"tree-pile\" method=\"post\" action=\"/stockpiles/do\"><input type=\"hidden\" name=\"do\" value=\"pick\"></form>"));
     // Below the product every part is made its way, so only ore is bought.
     try testing.expect(has(text, "value=\"9-7.\">Add everything to buy below it to a list</button></p>\n</details></li>\n</ul>\n</form>"));
     try testing.expect(has(text, "below 5 percent it reads about the same"));
