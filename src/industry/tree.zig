@@ -401,6 +401,21 @@ test "tree: the choice turns when a blueprint's efficiency changes" {
     try testing.expectEqual(@as(u8, 7), verdictOf(9_000, 9_700).percent);
 }
 
+test "tree: a tie between making and buying is bought, and reads about the same" {
+    // Part 2 takes 100 of 9 at 1 ISK: 100 ISK to make, and it sells for 100.
+    try testBook(&static.book, &.{
+        .{ .product = 1, .inputs = "2:1" },
+        .{ .product = 2, .inputs = "9:100" },
+    }, &.{ .{ 1, 100_000 }, .{ 2, 10_000 }, .{ 9, 100 } });
+    try planAll(1, 1, &.{});
+    try testing.expectEqual(@as(?u64, 10_000), valueOfType(2).make_cents);
+    try testing.expectEqual(Cheaper.buy, valueOfType(2).cheaper);
+    try testing.expectEqualSlices(u32, &.{1}, static.values.madeSlice());
+    const verdict = verdictOf(10_000, 10_000);
+    try testing.expectEqual(@as(u64, 0), verdict.difference);
+    try testing.expect(verdict.about_same);
+}
+
 test "tree: a missing price is never called cheaper, and makes a parent's cost unknown" {
     try testBook(&static.book, &.{
         .{ .product = 1, .inputs = "2:1,3:1" },
