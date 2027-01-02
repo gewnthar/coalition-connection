@@ -26,6 +26,7 @@ const wire = @import("../pg/wire.zig");
 const query = @import("../pg/query.zig");
 const driver = @import("../pg/driver.zig");
 const online = @import("online.zig");
+const character_reads = @import("character_reads.zig");
 const watch = @import("../alerts/watch.zig");
 const planets_watch = @import("../alerts/planets_watch.zig");
 const contracts_watch = @import("../alerts/contracts_watch.zig");
@@ -50,6 +51,10 @@ pub const Spec = struct {
     Claim: type,
     /// The claim also judges up to `watch.judge_max` rows, so it goes with a limit of 0 too.
     judges: bool,
+    /// Its claims start read jobs, so it shares the sweep jobs' room. One that never asks
+    /// for a read (it only judges what other reads stored) claims with a limit of 0 and
+    /// leaves the room alone: its part need not be a sweep's.
+    reads: bool = true,
 };
 
 /// Last times in game (src/esi/online.zig).
@@ -71,7 +76,7 @@ pub const industry_spec: Spec = .{ .name = "industry job alerts sweep", .part = 
 pub const dens_spec: Spec = .{ .name = "mercenary den alerts sweep", .part = .dens, .job_tag = 0x0a18, .Claim = dens_watch.Claim, .judges = true };
 /// Alerts' stockpiles (src/alerts/stockpiles_watch.zig): it only judges, on the
 /// inventory's own reads, and claims nothing to read.
-pub const stockpiles_spec: Spec = .{ .name = "stockpile alerts sweep", .part = .inventory, .job_tag = 0x0a19, .Claim = stockpiles_watch.Claim, .judges = true };
+pub const stockpiles_spec: Spec = .{ .name = "stockpile alerts sweep", .part = .inventory, .job_tag = 0x0a19, .Claim = stockpiles_watch.Claim, .judges = true, .reads = false };
 /// The online claim's tag, as before.
 pub const job_tag: u64 = online_spec.job_tag;
 
@@ -79,6 +84,8 @@ comptime {
     for (.{ online_spec, alerts_spec, planets_spec, contracts_spec, corp_contracts_spec, projects_spec, industry_spec, dens_spec, stockpiles_spec }) |spec| {
         assert(spec.job_tag < 1 << 16);
         assert(spec.Claim.column_types.len == @as(usize, if (spec.judges) 3 else 2));
+        assert(spec.reads or spec.judges);
+        assert(spec.reads == character_reads.isSweepPart(spec.part));
         for (.{
             @import("../tokens/sweep.zig").job_tag,
             @import("../mail/sender.zig").job_tag,
@@ -270,13 +277,13 @@ pub fn Sweep(comptime TheStore: type, comptime Reads: type) type {
         pub fn tick(self: *Self, now: u64) void {
             assert(self.counts.started + self.counts.skipped == self.counts.claimed);
             if (self.claiming or now < self.next_ns) return;
-            const room = self.reads.sweepRoom(spec.part);
+            const room: u32 = if (spec.reads) self.reads.sweepRoom(spec.part) else 0;
             assert(room <= claim_max);
             if (room == 0 and !spec.judges) return;
             self.store.submit(&self.claimed, @intCast(room), now) catch |err| switch (err) {
                 error.Busy => return,
             };
-            self.reads.sweepClaiming(spec.part, room);
+            if (spec.reads) self.reads.sweepClaiming(spec.part, room);
             self.limit = @intCast(room);
             self.claiming = true;
             self.counts.claims += 1;
@@ -289,7 +296,7 @@ pub fn Sweep(comptime TheStore: type, comptime Reads: type) type {
             self.claiming = false;
             self.next_ns = now +| interval_ns;
             // The room the claim held is free again: its jobs start now or never.
-            self.reads.sweepClaimed(spec.part, self.limit);
+            if (spec.reads) self.reads.sweepClaimed(spec.part, self.limit);
             const claim = result catch {
                 self.counts.claim_failed += 1;
                 return;
@@ -412,6 +419,26 @@ test "online sweep: claims as many as could start, once an interval, and starts 
     sweep.onClaimed(error.StoreFailed, 3 * interval_ns, 100);
     try testing.expectEqual(@as(u64, 1), sweep.counts.claim_failed);
     try testing.expectEqual(@as(u32, 2), reads.count);
+}
+
+test "online sweep: one that never reads judges with a limit of 0 and leaves the room alone" {
+    var store: FakeStore(stockpiles_spec) = .{};
+    // The fake's part is another sweep's: any call for the room would fail its assertion.
+    var reads: FakeReads = .{ .room = 4, .part = .online };
+    var sweep: Sweep(FakeStore(stockpiles_spec), FakeReads) = undefined;
+    sweep.init(&store, &reads, 1);
+    sweep.tick(1 + interval_ns);
+    try testing.expectEqual(@as(u32, 1), store.submits);
+    try testing.expectEqual(@as(u8, 0), store.limit);
+    store.out = null;
+    sweep.onClaimed(.{ .rows = 0, .full = true }, 2 * interval_ns, 100);
+    try testing.expectEqual(@as(u64, 1), sweep.counts.full);
+    sweep.tick(2 * interval_ns);
+    try testing.expectEqual(@as(u32, 2), store.submits);
+    store.out = null;
+    sweep.onClaimed(error.StoreFailed, 2 * interval_ns, 100);
+    try testing.expectEqual(@as(u32, 0), reads.claiming + reads.claimed + reads.count);
+    try testing.expect(!character_reads.isSweepPart(stockpiles_spec.part) and !stockpiles_spec.reads);
 }
 
 test "online sweep: a full claim makes the next go at once, and a judging one goes without room" {
