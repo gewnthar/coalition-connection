@@ -100,6 +100,14 @@ pub const all = [_]Kind{
         .scope = parts.Part.dens.scope(),
         .part = .dens,
     },
+    .{
+        .id = 8,
+        .name = "Stockpiles",
+        .tells = "When a thing in a stockpile you ticked for alerts falls below what is wanted, or below its lower level; the next only once it was full again.",
+        .feature = parts.Part.inventory.feature(),
+        .scope = parts.Part.inventory.scope(),
+        .part = .inventory,
+    },
 };
 
 /// Kind 1's number, which the judging statement knows.
@@ -116,6 +124,8 @@ pub const projects_corp: u6 = 5;
 pub const industry_jobs_done: u6 = 6;
 /// Kind 7, a character's mercenary dens (src/alerts/dens_watch.zig).
 pub const mercenary_dens: u6 = 7;
+/// Kind 8, a person's stockpiles (src/alerts/stockpiles_watch.zig).
+pub const stockpiles_short: u6 = 8;
 
 /// What happened, as stored in an alert's event: a queue or extractor ending soon or
 /// stopped (kinds 1 and 2), or what became of a contract (kinds 3 and 4).
@@ -151,12 +161,15 @@ pub const Event = enum(u8) {
     den_gone = 18,
     /// A den offers an operation not told before: its time is when the operation expires.
     den_operation = 19,
+    /// Things of a stockpile fell below what is wanted, or below their lower level.
+    stockpile_short = 20,
 };
 
 /// Whether an alert of `kind` may say `event`, a number read back from storage.
 pub fn eventFits(kind: u6, event: i64) bool {
     assert(kind >= 1 and kind <= all.len);
-    assert(@backingInt(Event.den_operation) < 32);
+    assert(@backingInt(Event.stockpile_short) < 32);
+    if (kind == stockpiles_short) return event == @backingInt(Event.stockpile_short);
     if (kind == mercenary_dens) return event >= @backingInt(Event.den_reinforced) and event <= @backingInt(Event.den_operation);
     if (kind == industry_jobs_done) return event == @backingInt(Event.jobs_done);
     if (isContracts(kind)) return event >= @backingInt(Event.new) and event <= @backingInt(Event.courier_due);
@@ -175,7 +188,8 @@ pub fn isContracts(kind: u6) bool {
 pub fn hasWords(kind: u6) bool {
     assert(kind >= 1);
     assert(kind <= all.len);
-    return kind == planet_extractors or isContracts(kind) or kind == projects_corp or kind == industry_jobs_done or kind == mercenary_dens;
+    return kind == planet_extractors or isContracts(kind) or kind == projects_corp or kind == industry_jobs_done or kind == mercenary_dens or
+        kind == stockpiles_short;
 }
 
 /// What a contract alert says before the contract's words, by event; an expiring or due
@@ -263,7 +277,7 @@ pub fn writeWords(writer: *std.Io.Writer, kind: u6, event: Event, about: ?[]cons
             try writer.print("{s}" ++ contract_at_end, .{about orelse queue_ending_unknown});
         }
         try writer.writeAll(planet);
-    } else if (kind == industry_jobs_done) {
+    } else if (kind == industry_jobs_done or kind == stockpiles_short) {
         // The words from storage say it all: how many, which, and how many more.
         try writer.writeAll(planet);
     } else if (kind == projects_corp) {
@@ -356,7 +370,7 @@ pub fn wordsSql(comptime a: []const u8) []const u8 {
         const result = std.fmt.comptimePrint("CASE WHEN {[a]s}.kind = {[kind]d} THEN coalesce((SELECT coalesce(left(sy.name, {[chars]d}), 'System ' || pc.system_id) || ', ' || " ++
             "{[types]s} END || ' planet' FROM character_planets cp JOIN planet_colonies pc ON pc.character_id = cp.character_id " ++
             "AND pc.read = cp.shown AND pc.planet_id = {[a]s}.about_id LEFT JOIN sde_systems sy ON sy.id = pc.system_id " ++
-            "WHERE cp.character_id = {[a]s}.character_id), 'Planet ' || {[a]s}.about_id) " ++ contractWordsSql(a) ++ " " ++ projectWordsSql(a) ++ " " ++ jobsWordsSql(a) ++ " " ++ densWordsSql(a) ++ " END", .{ .a = a, .kind = planet_extractors, .types = types, .chars = planet_system_chars_max });
+            "WHERE cp.character_id = {[a]s}.character_id), 'Planet ' || {[a]s}.about_id) " ++ contractWordsSql(a) ++ " " ++ projectWordsSql(a) ++ " " ++ jobsWordsSql(a) ++ " " ++ densWordsSql(a) ++ " " ++ stockpileWordsSql(a) ++ " END", .{ .a = a, .kind = planet_extractors, .types = types, .chars = planet_system_chars_max });
         assert(result.len > a.len);
         break :words result;
     };
@@ -451,6 +465,38 @@ fn projectWordsSql(comptime a: []const u8) []const u8 {
 /// one's product (or blueprint, with none) by its name in the static data, its activity
 /// but for manufacturing and one EVE hasn't named, its runs, and how many more. The name is
 /// cut to what the line leaves, so the numbers always show.
+/// The WHEN of `wordsSql` for a stockpile's alert, from the words kept with it: the
+/// stockpile's name, how many things, the first one's type and its held and wanted
+/// amounts. The name and the type are cut to what the line leaves, so the numbers show.
+fn stockpileWordsSql(comptime a: []const u8) []const u8 {
+    return comptime words: {
+        assert(a.len > 0);
+        const number = "'FM999,999,999,999,990'";
+        const result = std.fmt.comptimePrint("WHEN {[a]s}.kind = {[kind]d} THEN left(coalesce((SELECT 'Stockpile ' || " ++
+            "CASE WHEN octet_length(left(w.name, {[name]d})) <= {[name]d} THEN left(w.name, {[name]d}) ELSE left(w.name, {[name]d} / 4) END || ': ' || " ++
+            "CASE WHEN octet_length(left(n.name, q.room)) <= q.room THEN left(n.name, q.room) ELSE left(n.name, q.room / 4) END || q.tail " ++
+            "FROM stockpile_alert_words w LEFT JOIN sde_types st ON st.id = w.type_id, LATERAL (SELECT coalesce(st.name, 'Type ' || w.type_id) AS name) n, " ++
+            "LATERAL (SELECT ', ' || to_char(w.held, {[number]s}) || ' of ' || to_char(w.wanted, {[number]s}) || " ++
+            "CASE WHEN w.things > 1 THEN ', and ' || (w.things - 1) || ' more short' ELSE ' short' END AS tail) h, " ++
+            "LATERAL (SELECT h.tail, greatest(0, {[bytes]d} - {[head]d} - octet_length(h.tail)) AS room) q " ++
+            "WHERE w.alert_id = {[a]s}.id), 'A stockpile is short'), {[chars]d})", .{
+            .a = a,
+            .kind = stockpiles_short,
+            .number = number,
+            // "Stockpile " and ": " around a name of at most `name` bytes.
+            .name = stockpile_name_bytes_max,
+            .head = stockpile_name_bytes_max + 12,
+            .bytes = about_words_size_max,
+            .chars = contract_words_chars_max,
+        });
+        assert(result.len > a.len);
+        break :words result;
+    };
+}
+
+/// Bytes of a stockpile's name its alert keeps, so the thing and the numbers fit too.
+pub const stockpile_name_bytes_max: u32 = 32;
+
 fn jobsWordsSql(comptime a: []const u8) []const u8 {
     return comptime words: {
         assert(a.len > 0);
@@ -508,8 +554,13 @@ comptime {
         // Numbered from 1 with no gaps, never 63: every set is a positive int8.
         assert(kind.id == index + 1 and kind.id <= 62);
         assert(kind.name.len > 0 and kind.tells.len > 0);
-        // The scope is the part's and its feature's: one, or both of Mercenary dens'.
-        assert(@popCount(kind.scope) == @as(u8, if (kind.part == .dens) 2 else 1) and kind.scope == kind.part.scope());
+        // The scope is the part's and its feature's: one, both of Mercenary dens', or the
+        // Inventory's three.
+        assert(@popCount(kind.scope) == @as(u8, switch (kind.part) {
+            .dens => 2,
+            .inventory => 3,
+            else => 1,
+        }) and kind.scope == kind.part.scope());
         const feature = features.byId(kind.feature) catch unreachable;
         assert((feature.scopes & kind.scope) != 0 and kind.feature == kind.part.feature());
         // Names and sentences go into a page's markup as they are.
@@ -572,8 +623,9 @@ test "kinds: the table maps numbers to features and parts, and unknown numbers a
     try testing.expectEqual(@as(Set, 30), try setOf(30));
     try testing.expectEqual(@as(Set, 126), try setOf(126));
     try testing.expectEqual(@as(Set, 254), try setOf(254));
-    try testing.expectError(error.KindUnknown, setOf(256));
-    try testing.expectEqualStrings("CASE kind WHEN 1 THEN 'Skill queues' WHEN 2 THEN 'Planet extractors' WHEN 3 THEN 'Contracts' WHEN 4 THEN 'Corporation contracts' WHEN 5 THEN 'Corporation projects' WHEN 6 THEN 'Industry jobs' WHEN 7 THEN 'Mercenary dens' ELSE 'kind ' || kind END", nameCase("kind"));
+    try testing.expectEqual(@as(Set, 510), try setOf(510));
+    try testing.expectError(error.KindUnknown, setOf(512));
+    try testing.expectEqualStrings("CASE kind WHEN 1 THEN 'Skill queues' WHEN 2 THEN 'Planet extractors' WHEN 3 THEN 'Contracts' WHEN 4 THEN 'Corporation contracts' WHEN 5 THEN 'Corporation projects' WHEN 6 THEN 'Industry jobs' WHEN 7 THEN 'Mercenary dens' WHEN 8 THEN 'Stockpiles' ELSE 'kind ' || kind END", nameCase("kind"));
     const extractors = try byId(2);
     try testing.expectEqual(parts.Part.planets, extractors.part);
     try testing.expectEqual(@as(u6, 4), extractors.feature);
@@ -612,6 +664,20 @@ test "kinds: an industry jobs alert says its words from storage, and only event 
     // Manufacturing and an activity EVE hasn't named say none; the others say theirs.
     try testing.expect(std.mem.find(u8, words, "CASE w.activity WHEN 3 THEN ', time research' WHEN 4 THEN ', material research' WHEN 5 THEN ', copying' " ++
         "WHEN 8 THEN ', invention' WHEN 9 THEN ', reaction' WHEN 11 THEN ', reaction' ELSE '' END") != null);
+}
+
+test "kinds: a stockpile alert says its words from storage, and only event 20 fits" {
+    var buffer: [words_size_max]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try writeWords(&writer, stockpiles_short, .stockpile_short, null, "Stockpile Doctrine: Tritanium, 10 of 1,000, and 2 more short");
+    try testing.expectEqualStrings("Stockpile Doctrine: Tritanium, 10 of 1,000, and 2 more short", writer.buffered());
+    try testing.expect(eventFits(stockpiles_short, 20) and !eventFits(stockpiles_short, 19) and !eventFits(mercenary_dens, 20));
+    try testing.expect(hasWords(stockpiles_short) and !isContracts(stockpiles_short));
+    try testing.expectEqual(parts.Part.inventory, all[stockpiles_short - 1].part);
+    const words = wordsSql("a");
+    try testing.expect(std.mem.find(u8, words, "WHEN a.kind = 8 THEN") != null);
+    try testing.expect(std.mem.find(u8, words, "FROM stockpile_alert_words w") != null);
+    try testing.expect(std.mem.find(u8, words, "greatest(0, 112 - 44 - octet_length(h.tail))") != null);
 }
 
 test "kinds: a den alert says its event, a reinforcement's or operation's time, and only events 16 to 19 fit" {

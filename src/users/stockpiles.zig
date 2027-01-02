@@ -38,6 +38,7 @@ const constants = @import("../constants.zig");
 const query = @import("../pg/query.zig");
 const shopping = @import("shopping.zig");
 const jobs_store = @import("../esi/industry_jobs_store.zig");
+const kinds = @import("../alerts/kinds.zig");
 
 pub const stockpiles_max = constants.stockpiles_max;
 pub const things_max = constants.stockpile_things_max;
@@ -127,12 +128,16 @@ pub const SetPlace = query.Statement(
     &.{.int8},
 );
 
-/// Person $1 turns their stockpile $2's alerts on or off ($3). Answers how many changed.
-pub const SetAlerts = query.Statement(
-    "WITH done AS (UPDATE stockpiles SET alerts = $3 WHERE id = $2 AND user_id = $1 RETURNING 1) SELECT count(*) FROM done",
-    &.{ .int8, .int8, .bool },
-    &.{.int8},
-);
+/// Person $1 turns their stockpile $2's alerts on or off ($3). Turning them on also
+/// chooses the Stockpiles kind of alert (src/alerts/kinds.zig), whose watches judge them;
+/// email and Discord stay as the person chose them on the notifications page. Answers how
+/// many changed.
+pub const SetAlerts = query.Statement(std.fmt.comptimePrint(
+    "WITH done AS (UPDATE stockpiles SET alerts = $3 WHERE id = $2 AND user_id = $1 RETURNING user_id), " ++
+        "chose AS (INSERT INTO alert_choices (user_id, kind) SELECT user_id, {d} FROM done WHERE $3 ON CONFLICT DO NOTHING) " ++
+        "SELECT count(*) FROM done",
+    .{kinds.stockpiles_short},
+), &.{ .int8, .int8, .bool }, &.{.int8});
 
 /// Person $1's stockpile $2 counts every character of theirs ($3), or only those of
 /// theirs among the IDs $4 (comma list). Rows are deleted only where no longer counted,
@@ -215,7 +220,7 @@ pub const AddList = query.Statement(addSql(
 
 /// After `piles`: `wanted`, their things, looked up stockpile by stockpile through the
 /// key, which the LIMIT makes Postgres do, never a scan of every stockpile's things.
-const wanted_sql = std.fmt.comptimePrint(
+pub const wanted_sql = std.fmt.comptimePrint(
     "wanted AS (SELECT t.stockpile_id, t.type_id, t.wanted, t.low, t.told FROM piles p CROSS JOIN LATERAL " ++
         "(SELECT x.* FROM stockpile_things x WHERE x.stockpile_id = p.id LIMIT {d}) t), ",
     .{things_max},
@@ -223,8 +228,15 @@ const wanted_sql = std.fmt.comptimePrint(
 
 /// Whether character `c` counts for stockpile `p`: it is the person $1's, and the
 /// stockpile counts every character or ticked this one.
-const counts = "c.user_id = $1 AND (p.every OR EXISTS (SELECT 1 FROM stockpile_characters k " ++
-    "WHERE k.stockpile_id = p.id AND k.character_id = c.character_id))";
+const counts = countsOf("$1");
+
+/// As `counts`, for the person `user` names.
+pub fn countsOf(comptime user: []const u8) []const u8 {
+    comptime assert(user.len > 0 and user.len <= 16);
+    comptime assert(std.mem.findScalar(u8, user, ' ') == null);
+    return "c.user_id = " ++ user ++ " AND (p.every OR EXISTS (SELECT 1 FROM stockpile_characters k " ++
+        "WHERE k.stockpile_id = p.id AND k.character_id = c.character_id))";
+}
 
 /// After `piles (id, place_id, every)`, the person $1's stockpiles to look at, and
 /// `wanted (stockpile_id, type_id, wanted, low, told)`, their things: `held`, each
@@ -233,10 +245,17 @@ const counts = "c.user_id = $1 AND (p.every OR EXISTS (SELECT 1 FROM stockpile_c
 /// adds, never a join of the rows with the things: the planner expects about one row of
 /// either and may compare every row with every thing (seconds for 30 stockpiles and
 /// 100,000 items on tables without statistics).
-const held_sql = "held AS (SELECT w.stockpile_id, w.type_id, coalesce((SELECT sum(r.quantity) FROM characters c " ++
-    "JOIN character_inventory i ON i.character_id = c.character_id JOIN character_item_rows r ON r.character_id = c.character_id " ++
-    "AND r.read = i.shown AND r.type_id = w.type_id WHERE " ++ counts ++ " AND NOT r.in_job " ++
-    "AND (p.place_id IS NULL OR r.place_id = p.place_id)), 0) AS n FROM wanted w JOIN piles p ON p.id = w.stockpile_id)";
+const held_sql = heldSql("$1");
+
+/// As `held_sql`, for the person `user` names (a column of `piles`, in the judge).
+pub fn heldSql(comptime user: []const u8) []const u8 {
+    comptime assert(user.len > 0);
+    comptime assert(countsOf(user).len > user.len);
+    return "held AS (SELECT w.stockpile_id, w.type_id, coalesce((SELECT sum(r.quantity) FROM characters c " ++
+        "JOIN character_inventory i ON i.character_id = c.character_id JOIN character_item_rows r ON r.character_id = c.character_id " ++
+        "AND r.read = i.shown AND r.type_id = w.type_id WHERE " ++ countsOf(user) ++ " AND NOT r.in_job " ++
+        "AND (p.place_id IS NULL OR r.place_id = p.place_id)), 0) AS n FROM wanted w JOIN piles p ON p.id = w.stockpile_id)";
+}
 
 /// After `held_sql`: `jobs`, what the running jobs of each thing's counting characters
 /// will add of it, and the soonest end, each thing looking up each character's jobs.
@@ -253,7 +272,7 @@ const jobs_sql = std.fmt.comptimePrint(
 );
 
 /// A held or coming amount as an int8, capped at `quantity_max` and one more.
-fn capped(comptime column: []const u8) []const u8 {
+pub fn capped(comptime column: []const u8) []const u8 {
     comptime assert(column.len > 0 and column.len <= 32);
     comptime assert(quantity_max < std.math.maxInt(i64));
     return std.fmt.comptimePrint("least({s}, {d})::int8", .{ column, quantity_max + 1 });
@@ -340,6 +359,8 @@ test "stockpiles: every statement is limited to the person's own stockpiles" {
     try testing.expect(std.mem.find(u8, SetCharacters.text, "WHERE NOT $3 AND c.user_id = $1") != null);
     try testing.expect(std.mem.find(u8, Stockpiles.text, "WHERE user_id = $1 ORDER BY id LIMIT 31") != null);
     try testing.expect(std.mem.find(u8, Things.text, "LIMIT 201") != null);
+    // Ticking a stockpile's alerts chooses their kind, and only ticking does.
+    try testing.expect(std.mem.find(u8, SetAlerts.text, "SELECT user_id, 8 FROM done WHERE $3 ON CONFLICT DO NOTHING") != null);
 }
 
 test "stockpiles: the limits are counted after the lock, and an add is whole or nothing" {

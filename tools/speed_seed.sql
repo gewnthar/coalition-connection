@@ -537,3 +537,16 @@ INSERT INTO stockpile_things (stockpile_id, type_id, wanted)
 SELECT s.id, 34 + k, 1000 + k * 100 FROM stockpiles s, generate_series(1, 20) AS k WHERE s.every;
 INSERT INTO stockpile_things (stockpile_id, type_id, wanted, low)
 SELECT s.id, 54 + k, 1000 + k * 100, 500 FROM stockpiles s, generate_series(1, 20) AS k WHERE NOT s.every;
+-- Their alerts: the counted character watched for kind 8, spread over the judge's gap,
+-- half the things told, half the stockpiles judged, and ten alerts each with their words.
+INSERT INTO alert_watches (character_id, kind, due_at)
+SELECT k.character_id, 8, now() + (k.character_id % 600) * interval '1 second' FROM stockpile_characters k
+ON CONFLICT DO NOTHING;
+UPDATE stockpile_things t SET told = true FROM stockpiles s WHERE s.id = t.stockpile_id AND s.alerts AND t.type_id % 2 = 0;
+UPDATE stockpiles SET judged_at = now() - interval '1 hour' WHERE alerts AND id % 2 = 0;
+WITH made AS (INSERT INTO alerts (user_id, character_id, kind, event, about_id, made_at)
+    SELECT s.user_id, k.character_id, 8, 20, s.id, now() - interval '2 hours'
+    FROM stockpiles s JOIN stockpile_characters k ON k.stockpile_id = s.id CROSS JOIN generate_series(1, 10)
+    RETURNING id, about_id)
+INSERT INTO stockpile_alert_words (alert_id, name, things, type_id, held, wanted)
+SELECT id, 'Staging', 1 + about_id % 20, 56, 100, 1200 FROM made;

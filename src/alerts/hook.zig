@@ -586,7 +586,7 @@ comptime {
 }
 
 fn writeLine(out: *[line_size_max]u8, alert: *const mail.Listed, zone: ?*const tz.Zone) []const u8 {
-    comptime assert(kinds.all.len == 7);
+    comptime assert(kinds.all.len == 8);
     // A time, the name escaped to twice its size, and the words with the planet's escaped.
     comptime assert(tz.minute_text_size + between.len + 2 * users.name_size_max + colon.len +
         kinds.wordsSize(2 * kinds.about_words_size_max) + 1 <= line_size_max);

@@ -96,6 +96,7 @@ const checked = .{
     .{ "industry_alerts_claim", app.alerts.industry_watch.Claim },
     .{ "industry_jobs_store", app.esi.industry_jobs_store.StoreJobs },
     .{ "den_alerts_claim", app.alerts.dens_watch.Claim },
+    .{ "stockpile_alerts_claim", app.alerts.stockpiles_watch.Claim },
     .{ "dens_begin", app.esi.dens_store.Begin },
     .{ "dens_storelist", app.esi.dens_store.StoreList },
     .{ "dens_duedens", app.esi.dens_store.DueDens },

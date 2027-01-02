@@ -396,7 +396,7 @@ test "notifications: rows decode with named errors" {
     try testing.expectError(error.ValueInvalid, job.takeRow(&bad_character));
     var bad_row = testRow(&buffer, &.{ &int(i16, 4), null, &int(i64, 9), null, null, null, null, null, null, null, null });
     try testing.expectError(error.ValueInvalid, job.takeRow(&bad_row));
-    var other = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 256), &int(i64, 2), &int(i64, 0), null, &int(i16, 0), &int(i16, 0), &int(i64, 0), null });
+    var other = testRow(&buffer, &.{ &int(i16, 0), null, &int(i64, 3), &int(i64, 512), &int(i64, 2), &int(i64, 0), null, &int(i16, 0), &int(i16, 0), &int(i64, 0), null });
     var fresh: Job = undefined;
     fresh.init(5, .read, 0, 0, 0, 0);
     try testing.expectError(error.KindUnknown, fresh.takeRow(&other));

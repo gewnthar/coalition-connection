@@ -198,6 +198,80 @@ list_ms=$(($(now_ms) - started))
 echo "30 stockpiles of 200 things, 100,000 items held, on tables without statistics: ${list_ms} ms"
 test "$list_ms" -lt 3000
 
+# Alerts (src/alerts/stockpiles_watch.zig): judged only when every character counted has
+# a whole, unrefused read newer than the last judgment; a thing told once, and again only
+# after it was full; the things told at once are one alert.
+watched=$(run pile_make "1, 'Watched'")
+q "INSERT INTO stockpile_things (stockpile_id, type_id, wanted) VALUES ($watched, 34, 2000), ($watched, 35, 10), ($watched, 2185, 3)"
+test "$(run pile_alerts "1, $watched, true")" -eq 1
+test "$(q 'SELECT count(*) FROM alert_choices WHERE user_id = 1 AND kind = 8')" -eq 1
+q "INSERT INTO alert_watches (character_id, kind) VALUES (91000001, 8), (91000004, 8) ON CONFLICT DO NOTHING"
+due() {
+    q "UPDATE alert_watches SET due_at = now() - interval '1 second' WHERE kind = 8" > /dev/null
+}
+told() {
+    q "SELECT count(*) FROM alerts WHERE kind = 8 AND about_id = $watched"
+}
+# Baker's read was given up: nothing is judged, and the watches wait their gap.
+q "UPDATE character_inventory SET failure = 1 WHERE character_id = 91000004"
+due
+test "$(run stockpile_alerts_claim 5)" = "  2"
+test "$(told)" -eq 0
+test "$(q "SELECT count(*) FROM alert_watches WHERE kind = 8 AND due_at > now() + interval '590 seconds'")" -eq 2
+test "$(q "SELECT judged_at IS NULL FROM stockpiles WHERE id = $watched")" = t
+# Refused by EVE since: still nothing.
+q "UPDATE character_inventory SET failure = NULL WHERE character_id = 91000004"
+q "INSERT INTO esi_reads (route, subject, page, read_at, expires_at, refused_at) VALUES (9, 91000004, 0, now(), now(), now())"
+due
+run stockpile_alerts_claim 5 > /dev/null
+test "$(told)" -eq 0
+q "DELETE FROM esi_reads WHERE route = 9 AND subject = 91000004"
+# Both read whole: Tritanium (1,100 of 2,000) and Pyerite (none of 10) in one alert.
+due
+test "$(run stockpile_alerts_claim 0)" = "  2"
+test "$(told)" -eq 1
+test "$(q "SELECT w.things, w.type_id, w.held, w.wanted, w.name FROM alerts a JOIN stockpile_alert_words w ON w.alert_id = a.id WHERE a.about_id = $watched")" = "2 34 1100 2000 Watched"
+test "$(q "SELECT character_id, event FROM alerts WHERE about_id = $watched")" = "91000001 20"
+test "$(q "SELECT string_agg(type_id || ':' || told, ',' ORDER BY type_id) FROM stockpile_things WHERE stockpile_id = $watched")" = "34:true,35:true,2185:false"
+# No newer read: not judged again. A newer one: told already, so nothing new.
+due
+run stockpile_alerts_claim 5 > /dev/null
+q "UPDATE character_inventory SET shown_at = now() WHERE character_id IN (91000001, 91000004)"
+due
+run stockpile_alerts_claim 5 > /dev/null
+test "$(told)" -eq 1
+# Tritanium full again (wanted 1,000), then short again: told anew, alone.
+q "UPDATE stockpile_things SET wanted = 1000 WHERE stockpile_id = $watched AND type_id = 34"
+q "UPDATE character_inventory SET shown_at = now() WHERE character_id IN (91000001, 91000004)"
+due
+run stockpile_alerts_claim 5 > /dev/null
+test "$(q "SELECT told FROM stockpile_things WHERE stockpile_id = $watched AND type_id = 34")" = f
+test "$(told)" -eq 1
+q "UPDATE stockpile_things SET wanted = 2000, low = 1500 WHERE stockpile_id = $watched AND type_id = 34"
+q "UPDATE character_inventory SET shown_at = now() WHERE character_id IN (91000001, 91000004)"
+due
+run stockpile_alerts_claim 5 > /dev/null
+test "$(told)" -eq 2
+test "$(q "SELECT w.things, w.type_id FROM alerts a JOIN stockpile_alert_words w ON w.alert_id = a.id WHERE a.about_id = $watched ORDER BY a.id DESC LIMIT 1")" = "1 34"
+# Alerts off: never judged.
+test "$(run pile_alerts "1, $watched, false")" -eq 1
+q "UPDATE stockpile_things SET told = false WHERE stockpile_id = $watched"
+q "UPDATE character_inventory SET shown_at = now() WHERE character_id IN (91000001, 91000004)"
+due
+run stockpile_alerts_claim 5 > /dev/null
+test "$(told)" -eq 2
+# The 30 stockpiles of 200 things each short, with 100,000 items held, judged at once.
+q "UPDATE stockpiles SET alerts = true WHERE user_id = 3"
+q "INSERT INTO alert_watches (character_id, kind) VALUES (91000003, 8) ON CONFLICT DO NOTHING"
+q "UPDATE stockpile_things t SET wanted = 1000000 FROM stockpiles s WHERE s.id = t.stockpile_id AND s.user_id = 3"
+due
+started=$(now_ms)
+run stockpile_alerts_claim 5 > /dev/null
+judge_ms=$(($(now_ms) - started))
+echo "30 stockpiles of 200 things judged, 100,000 items held, on tables without statistics: ${judge_ms} ms"
+test "$judge_ms" -lt 3000
+test "$(q "SELECT count(*), sum(w.things) FROM alerts a JOIN stockpile_alert_words w ON w.alert_id = a.id JOIN stockpiles s ON s.id = a.about_id WHERE s.user_id = 3")" = "30 6000"
+
 # Deleting a stockpile takes its things and ticks; another's stay.
 test "$(run pile_delete "2, $one")" -eq 0
 test "$(run pile_delete "1, $one")" -eq 1

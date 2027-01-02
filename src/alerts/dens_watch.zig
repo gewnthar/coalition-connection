@@ -54,11 +54,15 @@ pub const next_s: u32 = constants.dens_read_gap_s - constants.alerts_judge_wait_
 
 comptime {
     assert(kinds.all[kind - 1].part == .dens);
-    assert(kinds.all.len == kind);
+    assert(migration33_kinds.len == kind);
     assert(constants.alerts_judge_wait_s < constants.dens_read_gap_s);
     assert(cache_s < constants.dens_read_gap_s and next_s > 0);
     assert(@backingInt(Event.den_operation) == 19);
 }
+
+/// The kinds there were when migration 33 ran: its text never changes, and migration 40
+/// replaces its functions with ones that know every kind (src/alerts/stockpiles_watch.zig).
+const migration33_kinds = kinds.all[0..7];
 
 const disabled = @backingInt(dens.State.disabled);
 const available = @backingInt(dens.OperationState.available);
@@ -98,8 +102,8 @@ pub const schema_sql = std.fmt.comptimePrint(
 , .{
     .events = @backingInt(Event.den_operation),
     .kind = kind,
-    .sync = watch.syncSqlWhole(&kinds.all),
-    .person = watch.personSql(&kinds.all),
+    .sync = watch.syncSqlWhole(migration33_kinds),
+    .person = watch.personSql(migration33_kinds),
 });
 
 /// Each due watch: whether a whole read ended since it was claimed (its due time less the
@@ -233,5 +237,5 @@ test "den alerts: migration 33 knows every kind, and the events go up to 19" {
     // A den watch needs both its scopes, as its reads do; the older kinds need their one.
     try testing.expect(contains(schema_sql, "AND t.scopes & k.scope = k.scope"));
     try testing.expect(contains(schema_sql, "(7, 8, 49152::int8)"));
-    try testing.expectEqual(@as(usize, 7), kinds.all.len);
+    try testing.expectEqual(@as(usize, 7), migration33_kinds.len);
 }

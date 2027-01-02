@@ -220,7 +220,7 @@ fn writeAlert(writer: *html.Writer, alert: *const Alert, seen_id: i64, zone: ?*c
     try writer.text(alert.nameSlice());
     try writer.raw(link_end);
     try writer.raw(cell);
-    comptime assert(kinds.all.len == 7);
+    comptime assert(kinds.all.len == 8);
     assert(kinds.eventFits(alert.kind, @backingInt(alert.event)));
     // The words go in as text, escaped: a planet's carry a system's name.
     var words: [kinds.words_size_max]u8 = undefined;
@@ -371,7 +371,7 @@ test "notifications page: alerts newest first, new ones marked, names escaped, t
     try testing.expect(contains(page, "value=\"1\" checked> Skill queues</label>"));
     try testing.expect(contains(page, "It needs My characters ticked on <a href=\"/characters\">"));
     // The feature ticked and nothing chosen: no note, an empty box; no alerts: none listed.
-    job.ticked = 2 | 16 | 32 | 64 | 128 | 256;
+    job.ticked = 2 | 16 | 32 | 64 | 128 | 256 | (@as(features.Set, 1) << kinds.all[kinds.stockpiles_short - 1].feature);
     job.chosen = 0;
     job.count = 0;
     const empty = render(&static.buffer, job, false, false);
@@ -478,13 +478,14 @@ test "notifications page: forms parse only what the page sends" {
     try testing.expectEqual(@as(?Choice, .{ .set = 2, .emailed = 2 }), kindsOfForm("email=1"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind=1&kind=1"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("email=1&email=1"));
-    try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind=8"));
-    try testing.expectEqual(@as(?Choice, null), kindsOfForm("email=8"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind=9"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("email=9"));
+    try testing.expectEqual(@as(?Choice, .{ .set = 256 }), kindsOfForm("kind=8"));
     try testing.expectEqual(@as(?Choice, .{ .set = 6, .emailed = 4 }), kindsOfForm("kind=1&email=2"));
     try testing.expectEqual(@as(?Choice, .{ .set = 2, .emailed = 2, .discord = 2 }), kindsOfForm("kind=1&email=1&discord=1"));
     try testing.expectEqual(@as(?Choice, .{ .set = 2, .discord = 2 }), kindsOfForm("discord=1"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("discord=1&discord=1"));
-    try testing.expectEqual(@as(?Choice, null), kindsOfForm("discord=8"));
+    try testing.expectEqual(@as(?Choice, null), kindsOfForm("discord=9"));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("kind="));
     try testing.expectEqual(@as(?Choice, null), kindsOfForm("other=1"));
     try testing.expectEqual(@as(?i64, 42), upToOfForm("up_to=42"));

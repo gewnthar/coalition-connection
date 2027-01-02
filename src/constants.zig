@@ -1074,6 +1074,12 @@ pub const stockpiles_max: u32 = 30;
 /// charges and the fuel to move them come to some 80.
 pub const stockpile_things_max: u32 = 200;
 
+/// How often a stockpile alert's watch looks whether every character its stockpiles count
+/// has a whole read newer than their last judgment (src/alerts/stockpiles_watch.zig).
+/// Reason: inventories are read every hour, so a shortage is told at most 10 minutes
+/// after the read that shows it, at six short statements an hour a watched character.
+pub const stockpile_judge_gap_s: u32 = 600;
+
 /// Mercenary dens kept for one character. Reason: EVE lets a character run a handful of
 /// dens, as many as its skills allow; sixteen leave room, and more is refused by name.
 pub const dens_max: u8 = 16;
