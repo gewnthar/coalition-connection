@@ -125,7 +125,7 @@ fn nameOf(list: *const Store.List) []const u8 {
     return list.name[0..list.name_len];
 }
 
-fn ownList(store: *Store, user: i64, id: i64) ?*Store.List {
+pub fn ownList(store: *Store, user: i64, id: i64) ?*Store.List {
     assert(user > 0);
     assert(id > 0);
     for (&store.lists) |*list| {
@@ -142,7 +142,7 @@ fn listsOf(store: *const Store, user: i64) u32 {
     return count;
 }
 
-fn thingsOf(store: *const Store, list: i64) i64 {
+pub fn thingsOf(store: *const Store, list: i64) i64 {
     assert(list > 0);
     var count: i64 = 0;
     for (&store.things) |*thing| count += @intFromBool(thing.list == list);
@@ -221,7 +221,7 @@ fn copy(self: anytype, store: *Store, out: *Output, user: i64) Error!?*const [5]
     return null;
 }
 
-fn putThing(store: *Store, list: i64, type_id: i32, quantity: i64) bool {
+pub fn putThing(store: *Store, list: i64, type_id: i32, quantity: i64) bool {
     assert(list > 0 and type_id > 0);
     assert(quantity >= 1 and quantity <= shopping.quantity_max);
     for (&store.things) |*thing| {
@@ -283,7 +283,7 @@ fn remove(store: *Store, user: i64, id: i64, type_id: i32) i64 {
 }
 
 /// One line of an add: its known type, or none, and its amount.
-const Line = struct { type_id: ?i32, amount: i64 };
+pub const Line = struct { type_id: ?i32, amount: i64 };
 
 fn knownByName(name: []const u8) ?i32 {
     assert(name.len <= stand_in.bound_size_max);
@@ -304,7 +304,7 @@ fn knownById(text: []const u8) Error!?i32 {
 }
 
 /// The add's lines from its bound texts: names one a line, or type IDs, with the amounts.
-fn linesOf(self: anytype, named: bool, lines: *[shopping.adds_max]Line) Error!u32 {
+pub fn linesOf(self: anytype, named: bool, lines: *[shopping.adds_max]Line) Error!u32 {
     var keys = std.mem.splitScalar(u8, try self.boundText(2), if (named) '\n' else ',');
     var amounts = std.mem.splitScalar(u8, try self.boundText(3), ',');
     var count: u32 = 0;
@@ -322,7 +322,7 @@ fn linesOf(self: anytype, named: bool, lines: *[shopping.adds_max]Line) Error!u3
 
 /// What `shopping_room` answers: the things the list would hold, or -1 when an amount
 /// or the count of things would pass its limit.
-fn room(store: *const Store, list: i64, lines: []const Line) i64 {
+pub fn room(store: *const Store, list: i64, lines: []const Line) i64 {
     assert(list > 0);
     assert(lines.len <= shopping.adds_max);
     var after = thingsOf(store, list);
@@ -383,7 +383,7 @@ fn add(self: anytype, store: *Store, out: *Output, user: i64, named: bool) Error
     return null;
 }
 
-fn distinctKnown(lines: []const Line) i64 {
+pub fn distinctKnown(lines: []const Line) i64 {
     assert(lines.len <= shopping.adds_max);
     var count: i64 = 0;
     for (lines, 0..) |line, at| {

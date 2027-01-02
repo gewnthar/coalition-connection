@@ -56,6 +56,7 @@ const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const base64 = std.base64.standard;
 const stand_in_login = @import("stand_in_login.zig");
 const stand_in_shopping = @import("stand_in_shopping.zig");
+const stand_in_stockpiles = @import("stand_in_stockpiles.zig");
 const stand_in_account = @import("stand_in_account.zig");
 const stand_in_contact = @import("stand_in_contact.zig");
 const stand_in_groups = @import("stand_in_groups.zig");
@@ -236,6 +237,24 @@ const Extended = enum(u8) {
     shopping_add_named,
     shopping_head,
     shopping_things,
+    /// The stockpiles statements (src/users/stockpiles.zig, stand_in_stockpiles.zig).
+    stockpiles_read,
+    stockpiles_make,
+    stockpiles_rename,
+    stockpiles_delete,
+    stockpiles_place,
+    stockpiles_alerts,
+    stockpiles_characters,
+    stockpiles_thing,
+    stockpiles_remove,
+    stockpiles_add_types,
+    stockpiles_add_named,
+    stockpiles_add_list,
+    stockpiles_to_list,
+    stockpiles_head,
+    stockpiles_counted,
+    stockpiles_things,
+    stockpiles_find,
     contracts_who,
     projects_who,
     contract_rows,
@@ -312,6 +331,28 @@ const pages_known = [_]Known{
     .{ .start = stand_in_shopping.starts[10][0], .kind = stand_in_shopping.starts[10][1] },
 };
 
+/// The stockpiles' statements, matched first: an add's start runs past the `want` that a
+/// shopping list's add shares.
+const stockpiles_known = [_]Known{
+    .{ .start = stand_in_stockpiles.starts[0][0], .kind = stand_in_stockpiles.starts[0][1] },
+    .{ .start = stand_in_stockpiles.starts[1][0], .kind = stand_in_stockpiles.starts[1][1] },
+    .{ .start = stand_in_stockpiles.starts[2][0], .kind = stand_in_stockpiles.starts[2][1] },
+    .{ .start = stand_in_stockpiles.starts[3][0], .kind = stand_in_stockpiles.starts[3][1] },
+    .{ .start = stand_in_stockpiles.starts[4][0], .kind = stand_in_stockpiles.starts[4][1] },
+    .{ .start = stand_in_stockpiles.starts[5][0], .kind = stand_in_stockpiles.starts[5][1] },
+    .{ .start = stand_in_stockpiles.starts[6][0], .kind = stand_in_stockpiles.starts[6][1] },
+    .{ .start = stand_in_stockpiles.starts[7][0], .kind = stand_in_stockpiles.starts[7][1] },
+    .{ .start = stand_in_stockpiles.starts[8][0], .kind = stand_in_stockpiles.starts[8][1] },
+    .{ .start = stand_in_stockpiles.starts[9][0], .kind = stand_in_stockpiles.starts[9][1] },
+    .{ .start = stand_in_stockpiles.starts[10][0], .kind = stand_in_stockpiles.starts[10][1] },
+    .{ .start = stand_in_stockpiles.starts[11][0], .kind = stand_in_stockpiles.starts[11][1] },
+    .{ .start = stand_in_stockpiles.starts[12][0], .kind = stand_in_stockpiles.starts[12][1] },
+    .{ .start = stand_in_stockpiles.starts[13][0], .kind = stand_in_stockpiles.starts[13][1] },
+    .{ .start = stand_in_stockpiles.starts[14][0], .kind = stand_in_stockpiles.starts[14][1] },
+    .{ .start = stand_in_stockpiles.starts[15][0], .kind = stand_in_stockpiles.starts[15][1] },
+    .{ .start = stand_in_stockpiles.starts[16][0], .kind = stand_in_stockpiles.starts[16][1] },
+};
+
 /// What the Parse with SQL `text` asks, by the statement's opening words.
 fn extendedOf(text: []const u8) Extended {
     const known = [_]Known{
@@ -377,7 +418,7 @@ fn extendedOf(text: []const u8) Extended {
         .{ .start = "WITH before AS (SELECT user_id, leadership, alerts FROM contact_addresses WHERE user_id = $1 AND leadership FOR", .kind = .turn_off_leadership },
         .{ .start = "WITH before AS (SELECT user_id, leadership, alerts FROM contact_addresses WHERE user_id = $1 AND alerts FOR", .kind = .turn_off_alerts },
     };
-    for (known ++ pages_known) |each| {
+    for (stockpiles_known ++ known ++ pages_known) |each| {
         if (std.mem.startsWith(u8, text, each.start)) return each.kind;
     }
     return .unknown;
@@ -654,6 +695,8 @@ pub const Users = struct {
     audit_detail_len: u8 = 0,
     /// The shopping lists and their things (migration 39).
     shopping: stand_in_shopping.Store = .{},
+    /// The stockpiles, their things and ticked characters (migration 40).
+    stockpiles: stand_in_stockpiles.Store = .{},
     users: [users_max]User = @splat(.{}),
     characters: [characters_max]Character = @splat(.{}),
     /// The contact email rows (migration 10), one per user who asked; `user` 0 is free.
@@ -1076,7 +1119,7 @@ pub const StandIn = struct {
             'B' => {
                 if (self.extended == .insert_check) self.bound_key_id = try bindFirstInt2(whole[5..]);
                 switch (self.extended) {
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .my_plan, .plan_add, .plan_remove, .inventory_who, .inventory_rows, .inventory_sums, .planets_who, .planets_lines, .industry_who, .industry_jobs, .today_needs, .dens_who, .dens_lines, .fleets_page, .fleets_ask, .fleets_commander, .shopping_lists, .shopping_make, .shopping_copy, .shopping_rename, .shopping_delete, .shopping_amount, .shopping_remove, .shopping_add_types, .shopping_add_named, .shopping_head, .shopping_things, .contracts_who, .projects_who, .contract_rows, .project_rows, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .my_plan, .plan_add, .plan_remove, .inventory_who, .inventory_rows, .inventory_sums, .planets_who, .planets_lines, .industry_who, .industry_jobs, .today_needs, .dens_who, .dens_lines, .fleets_page, .fleets_ask, .fleets_commander, .shopping_lists, .shopping_make, .shopping_copy, .shopping_rename, .shopping_delete, .shopping_amount, .shopping_remove, .shopping_add_types, .shopping_add_named, .shopping_head, .shopping_things, .stockpiles_read, .stockpiles_make, .stockpiles_rename, .stockpiles_delete, .stockpiles_place, .stockpiles_alerts, .stockpiles_characters, .stockpiles_thing, .stockpiles_remove, .stockpiles_add_types, .stockpiles_add_named, .stockpiles_add_list, .stockpiles_to_list, .stockpiles_head, .stockpiles_counted, .stockpiles_things, .stockpiles_find, .contracts_who, .projects_who, .contract_rows, .project_rows, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability, .group_change, .group_read => try self.bind(whole[5..]),
                     .store_token => try stand_in_login.bindToken(self, whole[5..]),
                     .read_contact, .set_contact, .read_pending, .confirm_contact, .remove_contact => try stand_in_contact.bindContact(self, whole[5..]),
                     .checkin_candidates, .checkin_queue => try stand_in_checkin.bindCheckin(self, whole[5..]),
@@ -1091,7 +1134,7 @@ pub const StandIn = struct {
                     .migration_read => self.read(out),
                     .role_check => self.roleCheck(out),
                     .keys_in_use, .checks, .insert_check, .sweep_batch, .due_affiliations, .due_names, .due_hooks => self.tokens(out),
-                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .my_plan, .plan_add, .plan_remove, .inventory_who, .inventory_rows, .inventory_sums, .planets_who, .planets_lines, .industry_who, .industry_jobs, .today_needs, .dens_who, .dens_lines, .fleets_page, .fleets_ask, .fleets_commander, .shopping_lists, .shopping_make, .shopping_copy, .shopping_rename, .shopping_delete, .shopping_amount, .shopping_remove, .shopping_add_types, .shopping_add_named, .shopping_head, .shopping_things, .contracts_who, .projects_who, .contract_rows, .project_rows, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability => stand_in_login.login(self, out),
+                    .find_character, .create_user, .link_alt, .unlink, .name_main, .list_characters, .my_characters, .my_detail, .my_plan, .plan_add, .plan_remove, .inventory_who, .inventory_rows, .inventory_sums, .planets_who, .planets_lines, .industry_who, .industry_jobs, .today_needs, .dens_who, .dens_lines, .fleets_page, .fleets_ask, .fleets_commander, .shopping_lists, .shopping_make, .shopping_copy, .shopping_rename, .shopping_delete, .shopping_amount, .shopping_remove, .shopping_add_types, .shopping_add_named, .shopping_head, .shopping_things, .stockpiles_read, .stockpiles_make, .stockpiles_rename, .stockpiles_delete, .stockpiles_place, .stockpiles_alerts, .stockpiles_characters, .stockpiles_thing, .stockpiles_remove, .stockpiles_add_types, .stockpiles_add_named, .stockpiles_add_list, .stockpiles_to_list, .stockpiles_head, .stockpiles_counted, .stockpiles_things, .stockpiles_find, .contracts_who, .projects_who, .contract_rows, .project_rows, .notes_read, .alerts_choose, .alerts_seen, .choose_main, .remove_character, .set_label, .set_features, .remove_access, .read_account, .read_setup, .save_account, .read_leave, .save_leave, .append_audit, .list_leaves, .list_inactive, .list_availability => stand_in_login.login(self, out),
                     .store_token => stand_in_login.storeToken(self, out),
                     .group_change => stand_in_groups.groupChange(self, out),
                     .group_read => stand_in_groups.groupRead(self, out),

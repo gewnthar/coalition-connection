@@ -1113,6 +1113,7 @@ test {
     _ = @import("login_fleets_test.zig");
     _ = @import("login_shopping.zig");
     _ = @import("login_shopping_test.zig");
+    _ = @import("login_stockpiles_test.zig");
     _ = @import("lists_page.zig");
     _ = @import("stockpiles_page.zig");
     _ = @import("login_industry.zig");
