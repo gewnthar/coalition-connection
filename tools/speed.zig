@@ -84,6 +84,7 @@ pub const pages = [_]Page{
     .{ .name = "industry", .method = "GET", .target = "/industry", .status = 200, .connections = busy(constants.login_industry_max) },
     .{ .name = "contracts", .method = "GET", .target = "/contracts", .status = 200, .connections = busy(constants.login_contracts_max) },
     .{ .name = "lists", .method = "GET", .target = "/lists", .status = 200, .connections = busy(constants.login_shopping_max) },
+    .{ .name = "stockpiles", .method = "GET", .target = "/stockpiles", .status = 200, .connections = busy(constants.login_stockpiles_max) },
     // The seed's largest chain, 512 items, every part made: the tree at its largest.
     .{ .name = "build-tree", .method = "GET", .target = "/build/14001?make=all", .status = 200, .connections = busy(constants.login_builds_max) },
 };
