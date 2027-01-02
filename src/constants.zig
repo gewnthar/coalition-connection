@@ -1066,6 +1066,14 @@ comptime {
 /// of `shopping_things_max` things once; more is refused by name.
 pub const shopping_paste_lines_max: u32 = 500;
 
+/// Stockpiles one person keeps (src/users/stockpiles.zig). Reason: the board's 30, a
+/// stockpile for each doctrine, staging system and build in hand.
+pub const stockpiles_max: u32 = 30;
+
+/// Things one stockpile wants. Reason: the board's 200; a doctrine's hulls, modules,
+/// charges and the fuel to move them come to some 80.
+pub const stockpile_things_max: u32 = 200;
+
 /// Mercenary dens kept for one character. Reason: EVE lets a character run a handful of
 /// dens, as many as its skills allow; sixteen leave room, and more is refused by name.
 pub const dens_max: u8 = 16;

@@ -154,7 +154,7 @@ pub const Remove = query.Statement(
 /// nothing known (a NULL `id`). The list is locked, the room counted once the lock is
 /// held, and every known line put, or none. Answers the things the list then holds, or a
 /// `Refusal`; how many rows were put; and the numbers of the lines that matched nothing.
-fn addSql(comptime want: []const u8) []const u8 {
+pub fn addSql(comptime want: []const u8) []const u8 {
     comptime assert(std.mem.startsWith(u8, want, "want AS (SELECT x.o, "));
     comptime assert(std.mem.endsWith(u8, want, ")"));
     return std.fmt.comptimePrint(

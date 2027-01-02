@@ -157,6 +157,11 @@ jobs:
           docker exec groups-race createdb -h 127.0.0.1 -U postgres shopping
           PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d shopping" \
             sh tools/shopping_check.sh "$RUNNER_TEMP/groups.sql"
+          # Stockpiles' statements at their limits, in a database of their own.
+          shellcheck tools/stockpile_check.sh
+          docker exec groups-race createdb -h 127.0.0.1 -U postgres stockpiles
+          PSQL="docker exec -i groups-race psql -h 127.0.0.1 -U postgres -d stockpiles" \
+            sh tools/stockpile_check.sh "$RUNNER_TEMP/groups.sql"
 
       - name: The app's image starts as its unit runs it, on epoll under the default seccomp
         run: |

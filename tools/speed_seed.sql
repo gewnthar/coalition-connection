@@ -523,3 +523,17 @@ INSERT INTO shopping_things (list_id, type_id, quantity)
 SELECT l.id, 34 + k, 1 + k * 100 FROM shopping_lists l, generate_series(1, 20) AS k;
 INSERT INTO shopping_things (list_id, type_id, quantity)
 SELECT l.id, 54 + k, 1 + k * 100 FROM shopping_lists l, generate_series(1, 20) AS k WHERE l.name = 'List 3';
+
+-- Stockpiles: every person keeps one of 20 things anywhere, so each of the load's sessions
+-- reads one of its own on /stockpiles; every tenth person a second in one place, counting
+-- only their lowest character, with alerts on and a lower level on each thing.
+INSERT INTO stockpiles (user_id, name) SELECT u, 'Doctrine' FROM generate_series(1, 25000) AS u;
+INSERT INTO stockpiles (user_id, name, place_id, every, alerts)
+SELECT u, 'Staging', 60003760, false, true FROM generate_series(10, 25000, 10) AS u;
+INSERT INTO stockpile_characters (stockpile_id, character_id)
+SELECT s.id, (SELECT min(c.character_id) FROM characters c WHERE c.user_id = s.user_id) FROM stockpiles s
+WHERE NOT s.every AND EXISTS (SELECT 1 FROM characters c WHERE c.user_id = s.user_id);
+INSERT INTO stockpile_things (stockpile_id, type_id, wanted)
+SELECT s.id, 34 + k, 1000 + k * 100 FROM stockpiles s, generate_series(1, 20) AS k WHERE s.every;
+INSERT INTO stockpile_things (stockpile_id, type_id, wanted, low)
+SELECT s.id, 54 + k, 1000 + k * 100, 500 FROM stockpiles s, generate_series(1, 20) AS k WHERE NOT s.every;
