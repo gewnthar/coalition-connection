@@ -6,6 +6,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const stand_in = @import("stand_in.zig");
 const stand_in_account = @import("stand_in_account.zig");
+const stand_in_shopping = @import("stand_in_shopping.zig");
 
 const Error = stand_in.Error;
 const Output = stand_in.Output;
@@ -129,6 +130,10 @@ pub fn login(self: anytype, out: *Output) Error!void {
         .inventory_who, .planets_who, .dens_who, .contracts_who, .projects_who => try listInventoryWho(self, store, out, whoFeature(kind)),
         .industry_who => try listIndustryWho(self, store, out),
         .today_needs => try listToday(self, store, out),
+        .fleets_page => try fleetsPage(self, store, out),
+        .fleets_ask => try fleetsAsk(self, store, out),
+        .fleets_commander => try fleetsCommander(self, store, out),
+        .shopping_lists, .shopping_make, .shopping_copy, .shopping_rename, .shopping_delete, .shopping_amount, .shopping_remove, .shopping_add_types, .shopping_add_named, .shopping_head, .shopping_things => try stand_in_shopping.answer(self, &store.shopping, out, kind),
         // Nothing read and no plans: an add or a remove names the person's character.
         .my_detail, .my_plan, .inventory_rows, .inventory_sums, .planets_lines, .dens_lines, .industry_jobs, .contract_rows, .project_rows => null,
         .plan_add, .plan_remove => try nameOwned(self, store, out),
@@ -169,6 +174,10 @@ fn rowDescription(kind: anytype) []const u8 {
             "coalesce" ++ column ++ "\x00\x00\x00\x10\x00\x01\xff\xff\xff\xff\x00\x01" ++
             "label" ++ column ++ text ++ "coalesce" ++ column ++ int8 ++ "features" ++ column ++ int8,
         .read_setup => comptime describe(setup_types),
+        .fleets_page => comptime describe("88888t"),
+        .fleets_ask => comptime describe("bbbb"),
+        .fleets_commander => comptime describe("8"),
+        .shopping_lists, .shopping_make, .shopping_copy, .shopping_rename, .shopping_delete, .shopping_amount, .shopping_remove, .shopping_add_types, .shopping_add_named, .shopping_head, .shopping_things => stand_in_shopping.rowDescription(kind),
         .read_account => comptime describe(account_types),
         .save_account, .save_leave, .append_audit => "\x00\x01id" ++ column ++ int8,
         .read_leave => "\x00\x03leave_start" ++ column ++ int8 ++ "leave_end" ++ column ++ int8 ++ "leave_note" ++ column ++ text,
@@ -581,16 +590,16 @@ pub const today_types = "8t8tttttttttb";
 pub const setup_types = "tbb8t88";
 /// The column types of who hasn't been seen (src/admin/inactivity.zig, whose stand-in test
 /// checks these against it).
-pub const inactive_types = "tt8b888888b888";
+pub const inactive_types = "tt8b888888b8888888";
 /// `ReadAccount`'s columns (src/users/account.zig): text, int8 or bool.
-pub const account_types = "tt88b8888";
+pub const account_types = "tt88b88888t";
 /// The feature whose tick lets every part be read (src/esi/character_store.zig).
 pub const my_feature_id: u6 = 1;
 /// The feature whose tick lets industry jobs be read (src/esi/industry_jobs_store.zig).
 pub const industry_feature_id: u6 = 7;
 
 /// A RowDescription for `types`, each column named "c", in binary format.
-fn describe(comptime types: []const u8) []const u8 {
+pub fn describe(comptime types: []const u8) []const u8 {
     var bytes: []const u8 = &.{ 0, @intCast(types.len) };
     for (types) |letter| {
         const oid: i32, const size: i16 = switch (letter) {
@@ -610,6 +619,97 @@ fn describe(comptime types: []const u8) []const u8 {
         bytes = bytes ++ field[0..20] ++ "";
     }
     return bytes;
+}
+
+/// Whether person `user` has a character among the first admins, the IDs bound at `at`
+/// joined by commas. The stand-in keeps no fleet commanders' rows: only a first admin is
+/// one.
+fn firstAdmin(self: anytype, store: *Users, user: i64, at: u32) Error!bool {
+    assert(self.state == .ready);
+    assert(user > 0);
+    const text = try self.boundText(at);
+    var ids = std.mem.splitScalar(u8, text, ',');
+    var count: u32 = 0;
+    while (ids.next()) |digits| : (count += 1) {
+        if (count > text.len) return error.Malformed;
+        const id = std.fmt.parseInt(i64, digits, 10) catch continue;
+        for (&store.characters) |*row| {
+            if (row.id == id and row.user == user) return true;
+        }
+    }
+    return false;
+}
+
+/// The fleets page's read (src/users/fats_page.zig): the permission, then each of the
+/// person's characters with its token's scopes, no ask and no record.
+fn fleetsPage(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const user = try self.boundId(0);
+    assert(user > 0);
+    const admin = try firstAdmin(self, store, user, 1);
+    try fleetsRow(out, 0, @intFromBool(admin), @intFromBool(admin), 0, "");
+    for (&store.characters) |*row| {
+        if (row.id == 0 or row.user != user) continue;
+        const held: i64 = if (store.tokenRowConst(row.id)) |token| token.scopes else -1;
+        try fleetsRow(out, 1, row.id, held, 0, row.nameSlice());
+    }
+    return null;
+}
+
+fn fleetsRow(out: *Output, kind: i64, a: i64, b: i64, c: i64, text: []const u8) Error!void {
+    assert(kind >= 0 and kind <= 2);
+    assert(text.len <= std.math.maxInt(i32));
+    try out.begin('D');
+    try out.int(i16, 6);
+    for ([_]i64{ kind, a, b, c, 0 }) |value| {
+        try out.int(i32, 8);
+        try out.int(i64, value);
+    }
+    try out.int(i32, @intCast(text.len));
+    try out.bytes(text);
+    out.finish();
+}
+
+/// A Record (src/users/fats.zig `Ask`): a first admin, the character theirs, its token with
+/// the fleet scope; the stand-in keeps no ask.
+fn fleetsAsk(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const user = try self.boundId(0);
+    const character = try self.boundId(2);
+    const commander = try firstAdmin(self, store, user, 1);
+    var own = false;
+    for (&store.characters) |*row| {
+        if (row.id == character and row.user == user) own = true;
+    }
+    const granted = own and if (store.tokenRowConst(character)) |token| (token.scopes & (1 << 16)) != 0 else false;
+    try out.begin('D');
+    try out.int(i16, 4);
+    for ([_]bool{ commander, own, granted, commander and own and granted }) |flag| {
+        try out.int(i32, 1);
+        try out.bytes(&.{@intFromBool(flag)});
+    }
+    out.finish();
+    assert(character >= 0);
+    return null;
+}
+
+/// The admin person page's commander form (src/users/fats.zig `SetCommander`): -1 unless
+/// the person is a first admin. The stand-in keeps no commanders' rows, so a give changes
+/// one and a take none.
+fn fleetsCommander(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
+    assert(self.state == .ready);
+    const user = try self.boundId(0);
+    const subject = try self.boundId(2);
+    const give = try self.boundBool(3);
+    assert(user > 0 and subject > 0);
+    const admin = try firstAdmin(self, store, user, 1);
+    const answer: i64 = if (!admin) -1 else @intFromBool(give);
+    try out.begin('D');
+    try out.int(i16, 1);
+    try out.int(i32, 8);
+    try out.int(i64, answer);
+    out.finish();
+    return null;
 }
 
 /// The feature whose tick a page's list of characters shows: the inventory's, the planets'

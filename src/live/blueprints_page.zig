@@ -21,6 +21,7 @@ const inv = @import("../users/inventory.zig");
 const inventory_page = @import("inventory_page.zig");
 const build_address = @import("build_address.zig");
 const mine_page = @import("my_characters_page.zig");
+const lists_page = @import("lists_page.zig");
 
 const Job = inv.Job;
 const Ask = inv.Ask;
@@ -74,8 +75,8 @@ const refused_note = html.markup("<p>A search is at most 100 bytes of text and 5
 const none_yet = html.markup("<p>No characters yet.</p>\n");
 const counts_start = html.markup("<p class=\"note\">");
 const counts_end = html.markup("</p>\n");
-const table_start = html.markup("<table>\n<thead><tr><th>Blueprint</th><th>Kind</th><th>ME</th><th>TE</th><th>Runs left</th><th>How many</th><th>Character</th><th>Place</th><th>In a job</th></tr></thead>\n<tbody>\n");
-const group_start = html.markup("<tr><th colspan=\"9\">Makes ");
+const table_start = html.markup("<table>\n<thead><tr><th>Blueprint</th><th>Kind</th><th>ME</th><th>TE</th><th>Runs left</th><th>How many</th><th>Character</th><th>Place</th><th>In a job</th><th>To a shopping list</th></tr></thead>\n<tbody>\n");
+const group_start = html.markup("<tr><th colspan=\"10\">Makes ");
 const link_end = html.markup("</a>");
 const group_end = html.markup("</th></tr>\n");
 const row_start = html.markup("<tr><td>");
@@ -238,7 +239,34 @@ fn writeRow(writer: *html.Writer, job: *const Job, row: *const Row, heading: boo
     try inventory_page.writePlace(writer, row);
     try writer.raw(cell);
     try writer.text(if (row.in_job) "May be: it isn't among the items" else "No");
+    try writer.raw(cell);
+    if (row.product_id != 0) try writeRunsForm(writer, row, runs);
     try writer.raw(row_end);
+}
+
+const runs_start = html.markup("<form method=\"post\" action=\"/lists/do\"><input type=\"hidden\" name=\"do\" value=\"runs\"><input type=\"hidden\" name=\"product\"");
+const runs_me = html.markup("><input type=\"hidden\" name=\"me\"");
+const runs_left = html.markup("><input type=\"hidden\" name=\"left\"");
+const runs_field = html.markup(std.fmt.comptimePrint("><label>Runs <input type=\"number\" name=\"runs\" min=\"1\" max=\"{d}\" required", .{lists_page.runs_max}));
+const runs_end = html.markup("></label> <button type=\"submit\">Add materials</button></form>");
+
+/// A form of its own that sends the materials for the pilot's number of runs at this
+/// blueprint's efficiency to a list: a copy's runs left at first, or one run of an
+/// original. More than a copy has left is taken, with a note.
+fn writeRunsForm(writer: *html.Writer, row: *const Row, runs: i64) html.render.Error!void {
+    assert(row.product_id != 0 and row.material_efficiency <= 10);
+    assert(runs >= -1);
+    var digits: [24]u8 = undefined;
+    const left: u64 = if (runs > 0) @intCast(runs) else 0;
+    try writer.raw(runs_start);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{row.product_id}));
+    try writer.raw(runs_me);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{row.material_efficiency}));
+    try writer.raw(runs_left);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{left}));
+    try writer.raw(runs_field);
+    try writer.attribute("value", fits.print(&digits, "{d}", .{@min(@max(left, 1), lists_page.runs_max)}));
+    try writer.raw(runs_end);
 }
 
 /// The product's heading, linked to its Build page; one the static data doesn't name says so.
@@ -298,11 +326,18 @@ test "blueprints page: products head their groups and link to Build; counts and 
     const view: View = .{ .now = 1_800_000_000, .held = &held, .refused = false };
     const page = render(&buffer, &job, &ask, &view);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, page, "<a href=\"/build/587\">Rifter &lt;x&gt;</a>"));
-    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, page, "<tr><th colspan=\"9\">Makes "));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, page, "<tr><th colspan=\"10\">Makes "));
     try testing.expect(std.mem.find(u8, page, "Makes nothing the static data names") != null);
     try testing.expect(std.mem.find(u8, page, "<td>Original</td><td>10</td><td>18</td><td>Unlimited</td>") != null);
     try testing.expect(std.mem.find(u8, page, "<td>Copy</td><td>10</td><td>18</td><td>7</td><td>2</td>") != null);
     try testing.expect(std.mem.find(u8, page, "May be: it isn&#39;t among the items") != null);
+    // Each row with a known product sends its runs' materials to a list, from a form of
+    // its own: a copy's runs left at first, one run of an original.
+    try testing.expect(std.mem.find(u8, page, "<td>7</td><td>2</td>") != null);
+    try testing.expect(std.mem.find(u8, page, "name=\"left\" value=\"7\"><label>Runs <input type=\"number\" name=\"runs\" min=\"1\" max=\"1000000\" required value=\"7\"></label> <button type=\"submit\">Add materials</button></form>") != null);
+    try testing.expect(std.mem.find(u8, page, "name=\"left\" value=\"0\"><label>Runs <input type=\"number\" name=\"runs\" min=\"1\" max=\"1000000\" required value=\"1\">") != null);
+    try testing.expect(std.mem.find(u8, page, "value=\"runs\"><input type=\"hidden\" name=\"product\" value=\"587\"><input type=\"hidden\" name=\"me\" value=\"10\">") != null);
+    try testing.expect(!html.layout.formsNest(page));
     try testing.expect(std.mem.find(u8, page, "Originals: 2. Copies: 1. Originals not fully researched (below ME 10 or TE 20): 2.") != null);
     try testing.expect(std.mem.find(u8, page, "<option value=\"researching\">Originals with research left</option>") != null);
     try testing.expect(std.mem.find(u8, page, "<option value=\"all\"") == null);

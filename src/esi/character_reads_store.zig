@@ -39,6 +39,7 @@ const industry_jobs_store = @import("industry_jobs_store.zig");
 const attributes_store = @import("attributes_store.zig");
 const dens_store = @import("dens_store.zig");
 const dens_walk = @import("dens_walk.zig");
+const fats = @import("../users/fats.zig");
 
 const slots_max = reads.running_max;
 
@@ -81,6 +82,7 @@ const Exchange = struct {
     project_texts: projects_store.Texts = .{},
     job_texts: industry_jobs_store.Texts = .{},
     den_texts: dens_store.Texts = .{},
+    fleet_text: [fats.members_text_size_max]u8 = undefined,
 };
 
 /// Generic over `Storage`: the driver, or a test's stand-in with its `stopping` and
@@ -195,6 +197,7 @@ fn startQuery(exchange: *Exchange, writer: *wire.Writer) Error!query.Query {
         .contracts => |step| return startContracts(exchange, step, writer),
         .projects => |step| return startProjects(exchange, step, writer),
         .dens => |step| return startDens(exchange, step, writer),
+        .fleet => |f| return query.startExtended(writer, fats.Store, &(fats.storeParameters(f.character_id, f.fleet_id, f.outcome, f.members, f.wall, &exchange.fleet_text) catch return error.RowInvalid)),
     }
 }
 
@@ -445,8 +448,8 @@ const Run = struct {
 
 /// A RowDescription of binary columns of `types`.
 fn describe(backend: *Backend, types: []const query.Type) void {
-    var body: [2 + 64 * 20]u8 = undefined;
-    assert(types.len <= 64);
+    var body: [2 + @as(u32, query.columns_max) * 20]u8 = undefined;
+    assert(types.len <= query.columns_max);
     std.mem.writeInt(i16, body[0..2], @intCast(types.len), .big);
     var at: u32 = 2;
     for (types) |kind| {

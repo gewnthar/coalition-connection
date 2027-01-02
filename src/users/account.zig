@@ -145,7 +145,16 @@ pub const Seen = struct {
     since: ?i64 = null,
     hour_end: ?i64 = null,
     two_hours_end: ?i64 = null,
+    /// The last counted fleet the person was in (src/users/fats.zig); null for none.
+    fat_last: ?i64 = null,
+    /// Fleets counted in each of the last 12 months in EVE time, the oldest first, ending
+    /// with the current one.
+    fat_months: [fat_months_max]FatMonth = @splat(.{}),
 };
+
+pub const fat_months_max: u32 = 12;
+
+pub const FatMonth = struct { year: u16 = 0, month: u8 = 0, count: u32 = 0 };
 
 /// The timezone named `name`, which must be built in; empty is none.
 pub fn parseTimezone(name: []const u8) error{TimezoneUnknown}!Timezone {
@@ -331,11 +340,16 @@ pub const ReadAccount = query.Statement(std.fmt.comptimePrint(
         "s.shared, CASE WHEN s.shared THEN (SELECT extract(epoch FROM max(o.seen_at))::int8 FROM characters c " ++
         "JOIN character_online o ON o.character_id = c.character_id WHERE c.user_id = u.id) END, " ++
         "CASE WHEN s.shared THEN extract(epoch FROM ti.since_at)::int8 END, CASE WHEN s.shared THEN extract(epoch FROM ti.hour_end)::int8 END, " ++
-        "CASE WHEN s.shared THEN extract(epoch FROM ti.two_hours_end)::int8 END FROM users u " ++
+        "CASE WHEN s.shared THEN extract(epoch FROM ti.two_hours_end)::int8 END, " ++
+        "(SELECT extract(epoch FROM max(m.recorded_at))::int8 FROM fleet_members m WHERE m.user_id = u.id), " ++
+        "(SELECT string_agg(to_char(g.start, 'YYYY-MM') || ':' || (SELECT count(*) FROM fleet_members m WHERE m.user_id = u.id " ++
+        "AND m.recorded_at >= g.start AT TIME ZONE 'UTC' AND m.recorded_at < (g.start + interval '1 month') AT TIME ZONE 'UTC'), ',' ORDER BY g.start) " ++
+        "FROM generate_series(date_trunc('month', now() AT TIME ZONE 'UTC') - interval '11 months', date_trunc('month', now() AT TIME ZONE 'UTC'), " ++
+        "interval '1 month') g(start)) FROM users u " ++
         "CROSS JOIN LATERAL (SELECT EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = u.id AND f.feature = {d}) AS shared) s " ++
         "LEFT JOIN user_time_in_game ti ON ti.user_id = u.id WHERE u.id = $1",
     .{@import("../esi/online.zig").feature_id},
-), &.{.int8}, &.{ .text, .text, .int8, .int8, .bool, .int8, .int8, .int8, .int8 });
+), &.{.int8}, &.{ .text, .text, .int8, .int8, .bool, .int8, .int8, .int8, .int8, .int8, .text });
 
 /// Saves user `$1`'s timezone (`$2`) and availability (`$3`), NULL for none; returns the
 /// user's ID, or no row when Postgres holds no such user.
@@ -401,10 +415,31 @@ fn decodeSeen(row: *query.Row) JobError!Seen {
     const stretches = seen.hour_end != null or seen.two_hours_end != null;
     if (!seen.shared and (seen.in_game != null or seen.since != null)) return error.SeenInvalid;
     if (stretches and seen.since == null) return error.SeenInvalid;
+    seen.fat_last = try decodeSeenTime(try row.field());
+    if (try row.field()) |months| try decodeFatMonths(months, &seen.fat_months);
     // Every column of the statement was read.
     assert(row.taken == row.columns);
     assert(row.columns == ReadAccount.column_types.len);
     return seen;
+}
+
+/// `ReadAccount`'s months of fleets: "YYYY-MM:count" 12 times, joined by commas, oldest
+/// first. A read without it (the stand-in) leaves every month at none.
+fn decodeFatMonths(text: []const u8, out: *[fat_months_max]FatMonth) JobError!void {
+    assert(out.len == fat_months_max);
+    var entries = std.mem.splitScalar(u8, text, ',');
+    var count: u32 = 0;
+    while (entries.next()) |entry| : (count += 1) {
+        if (count == fat_months_max) return error.SeenInvalid;
+        if (entry.len < 9 or entry.len > 18 or entry[4] != '-' or entry[7] != ':') return error.SeenInvalid;
+        const year = std.fmt.parseUnsigned(u16, entry[0..4], 10) catch return error.SeenInvalid;
+        const month = std.fmt.parseUnsigned(u8, entry[5..7], 10) catch return error.SeenInvalid;
+        const fleets = std.fmt.parseUnsigned(u32, entry[8..], 10) catch return error.SeenInvalid;
+        if (month < 1 or month > 12 or year < 2000) return error.SeenInvalid;
+        out[count] = .{ .year = year, .month = month, .count = fleets };
+    }
+    if (count != fat_months_max) return error.SeenInvalid;
+    assert(out[fat_months_max - 1].month >= 1);
 }
 
 /// One Postgres job that runs `ReadAccount` or `SaveAccount` for one user. Like the
@@ -684,7 +719,7 @@ fn runJob(store: *stand_in.Users, job: *Job) error{ExchangeFailed}!void {
     var server = stand_in.StandIn.init(options, &schema);
     server.state = .ready;
     server.users = store;
-    var sent: [1024]u8 = undefined;
+    var sent: [2048]u8 = undefined;
     var writer: wire.Writer = .init(&sent);
     const exchange = job.exchange();
     try exchange.start(exchange.context, &writer);
@@ -787,7 +822,7 @@ fn saveRefused(store: *stand_in.Users, user: i64, timezone: ?[]const u8, availab
     var server = stand_in.StandIn.init(options, &schema);
     server.state = .ready;
     server.users = store;
-    var sent: [1024]u8 = undefined;
+    var sent: [2048]u8 = undefined;
     var writer: wire.Writer = .init(&sent);
     const parameters: SaveAccount.Parameters = .{
         .{ .int8 = user },
@@ -826,10 +861,15 @@ test "account job: the stand-in makes migration 6's checks, so a value the app r
 
 /// A row of `ReadAccount`'s seven columns after the availability: the sign-in and the
 /// check-in, a flag byte, then the time in game, since, and the two stretches' ends.
-fn seenRow(bytes: *[256]u8, times: [6]?i64, flag: u8) query.Row {
+fn seenRow(bytes: *[512]u8, times: [6]?i64, flag: u8) query.Row {
+    return seenFatRow(bytes, times, flag, null, null);
+}
+
+/// A row of what leadership sees, with the last fleet and the months' text.
+fn seenFatRow(bytes: *[512]u8, times: [6]?i64, flag: u8, fat_last: ?i64, months: ?[]const u8) query.Row {
     var writer: std.Io.Writer = .fixed(bytes);
-    writer.writeInt(i16, 9, .big) catch unreachable;
-    for (times, 0..) |time, at| {
+    writer.writeInt(i16, 11, .big) catch unreachable;
+    for (times ++ [_]?i64{fat_last}, 0..) |time, at| {
         if (at == 2) {
             writer.writeInt(i32, 1, .big) catch unreachable;
             writer.writeByte(flag) catch unreachable;
@@ -839,16 +879,37 @@ fn seenRow(bytes: *[256]u8, times: [6]?i64, flag: u8) query.Row {
             writer.writeInt(i64, value, .big) catch unreachable;
         } else writer.writeInt(i32, -1, .big) catch unreachable;
     }
+    if (months) |text| {
+        writer.writeInt(i32, @intCast(text.len), .big) catch unreachable;
+        writer.writeAll(text) catch unreachable;
+    } else writer.writeInt(i32, -1, .big) catch unreachable;
     // The timezone and availability count as taken already.
-    var row: query.Row = .{ .reader = .init(writer.buffered()), .columns = 9, .taken = 2 };
+    var row: query.Row = .{ .reader = .init(writer.buffered()), .columns = 11, .taken = 2 };
     _ = row.reader.int16() catch unreachable;
     return row;
+}
+
+test "account: the last fleet and 12 months of fleets are read back, and a bad month is refused" {
+    var bytes: [512]u8 = undefined;
+    const year = "2026-02:0,2026-03:1,2026-04:0,2026-05:0,2026-06:0,2026-07:0,2026-08:0,2026-09:0,2026-10:0,2026-11:0,2026-12:4,2027-01:2";
+    var row = seenFatRow(&bytes, .{ null, null, null, null, null, null }, 0, 1_767_225_600, year);
+    const seen = try decodeSeen(&row);
+    try testing.expectEqual(@as(?i64, 1_767_225_600), seen.fat_last);
+    try testing.expectEqual(FatMonth{ .year = 2026, .month = 3, .count = 1 }, seen.fat_months[1]);
+    try testing.expectEqual(FatMonth{ .year = 2027, .month = 1, .count = 2 }, seen.fat_months[11]);
+    row = seenFatRow(&bytes, .{ null, null, null, null, null, null }, 0, null, "2026-02:0");
+    try testing.expectError(error.SeenInvalid, decodeSeen(&row));
+    row = seenFatRow(&bytes, .{ null, null, null, null, null, null }, 0, null, year ++ ",2027-02:0");
+    try testing.expectError(error.SeenInvalid, decodeSeen(&row));
+    row = seenFatRow(&bytes, .{ null, null, null, null, null, null }, 0, null, "2026-13:0" ++ year[9..]);
+    try testing.expectError(error.SeenInvalid, decodeSeen(&row));
+    try testing.expect(std.mem.find(u8, ReadAccount.text, "FROM fleet_members m WHERE m.user_id = u.id AND m.recorded_at >= g.start AT TIME ZONE 'UTC'") != null);
 }
 
 test "account: what leadership sees is read back with named errors" {
     try testing.expect(std.mem.find(u8, ReadAccount.text, "LEFT JOIN user_time_in_game ti ON ti.user_id = u.id WHERE u.id = $1") != null);
     try testing.expect(std.mem.find(u8, ReadAccount.text, "f.feature = 2) AS shared) s") != null);
-    var bytes: [256]u8 = undefined;
+    var bytes: [512]u8 = undefined;
     // Login, check-in, then (after the flag) in game, since, the hour's end.
     var row = seenRow(&bytes, .{ 10, null, 30, 20, 25, null }, 1);
     const seen = try decodeSeen(&row);

@@ -228,6 +228,27 @@ pub const login_dens_max: u32 = 2;
 /// src/live/login_dens.zig checks it at compile time.
 pub const login_dens_size_max: u32 = 352 * 1024;
 
+/// Fleets page jobs the login routes hold at once (src/live/login_fleets.zig): one per
+/// page being read or form being run. Reason: as the planets page's; commanders are few.
+pub const login_fleets_max: u32 = 2;
+
+/// The login routes' copy of one fleets page job: 256 characters and 20 records with every
+/// name at its longest. Reason: they come to under 32 KiB; src/live/login_fleets.zig
+/// checks it at compile time.
+pub const login_fleets_size_max: u32 = 32 * 1024;
+
+/// Shopping lists jobs the login routes hold at once (src/live/login_shopping.zig): one
+/// per page being read or form being run. Reason: a list's page or form takes one
+/// statement of milliseconds; four let several pilots shop at once, and more wait a
+/// moment for a 503 they retry.
+pub const login_shopping_max: u32 = 4;
+
+/// The login routes' copy of one shopping lists job: a list's 500 things with every name at
+/// its longest, a paste and its decoded copy, and the 500 things a form sends from another
+/// page. Reason: they come to some 203 KiB; src/live/login_shopping.zig checks it at
+/// compile time.
+pub const login_shopping_size_max: u32 = 208 * 1024;
+
 /// Contracts and projects page jobs the login routes hold at once
 /// (src/live/login_contracts.zig): one per page being read from Postgres or written out.
 /// Reason: as the planets page's.
@@ -296,9 +317,10 @@ pub const login_note_size_max: u32 = 72 * 1024;
 pub const login_accounts_max: u32 = 16;
 
 /// The login routes' copy of one account settings or leave job: the user, the timezone and
-/// availability or the leave and its note, their stored text and the query's state. Reason:
-/// they come to under 384 bytes; src/live/login.zig checks it at compile time.
-pub const login_account_size_max: u32 = 384;
+/// availability or the leave and its note, what leadership sees with 12 months of fleets,
+/// their stored text and the query's state. Reason: they come to under 512 bytes;
+/// src/live/login.zig checks it at compile time.
+pub const login_account_size_max: u32 = 512;
 
 /// Setup checklist reads the login routes hold at once (src/live/login.zig): one per home
 /// page or account page being read from Postgres, or account page being written. Reason:
@@ -968,6 +990,82 @@ pub const industry_alert_gap_s: u32 = 1_800;
 /// in 15 minutes.
 pub const industry_read_gap_max_s: u32 = 1_800;
 
+/// Members one fleet read keeps (src/esi/fleet.zig). Reason: EVE caps a fleet at 256
+/// members; 1,024 leave room should that cap rise, and more is refused by name. Each
+/// member's entry is some 300 bytes of JSON, so the longest answer is some 300 KiB, far
+/// under `esi_response_size_max`.
+pub const fleet_members_max: u32 = 1_024;
+
+/// Length of a fleet record's name, in bytes. Reason: a line such as "Sunday home defense,
+/// Stain" fits, with room.
+pub const fleet_name_size_max: u32 = 64;
+
+/// Seconds within which a second record of the same fleet asks to be confirmed. Reason: the
+/// board's 30 minutes, so a fleet recorded twice by two commanders isn't counted twice.
+pub const fleet_repeat_s: u32 = 30 * 60;
+
+/// Seconds a fleet record's join link works. Reason: the board's 20 minutes, long enough
+/// for a fleet to open it, short enough that it isn't passed around later.
+pub const fleet_link_s: u32 = 20 * 60;
+
+/// Seconds a commander's Record waits for ESI before the page says EVE didn't answer.
+/// Reason: a read is two ESI requests and a token refresh, each some seconds at worst.
+pub const fleet_ask_wait_s: u32 = 120;
+
+/// Months a fleet record is kept before the sweep deletes it. Reason: the board's 24
+/// months, said on the privacy page.
+pub const fleet_kept_months: u32 = 24;
+
+/// Nanoseconds between two runs of the fleet records' sweep (src/users/fats_sweep.zig).
+/// Reason: records are kept for months; an hour keeps the privacy page's words true to
+/// the hour, and a run is one statement through the records' time index.
+pub const fleet_sweep_gap_ns: u64 = 3600 * std.time.ns_per_s;
+
+/// Nanoseconds after the start before the fleet records' sweep first runs. Reason: after
+/// the migrations and the first page loads, as the book's first fill waits.
+pub const fleet_sweep_first_wait_ns: u64 = 90 * std.time.ns_per_s;
+
+/// Fleet records the fleets page lists, the newest first. Reason: a commander looks back
+/// at the week's fleets to take someone off or remove one; twenty cover several a day.
+pub const fleet_records_shown_max: u32 = 20;
+
+/// Bytes of the first admins' character IDs joined by commas, as the fleet statements
+/// take them. Reason: `admin_first_admins_max` IDs of at most 19 digits and a comma each.
+pub const fleet_admins_size_max: u32 = admin_first_admins_max * 20;
+
+/// Shopping lists one person keeps (src/users/shopping.zig). Reason: the board's 50, a
+/// list for each build in hand with room to spare.
+pub const shopping_lists_max: u32 = 50;
+
+/// Things one shopping list holds. Reason: the board's 500; the longest chain's shopping
+/// list names some 150 things.
+pub const shopping_things_max: u32 = 500;
+
+/// Length of a shopping list's name, in bytes. Reason: as a fleet record's, "Rorqual for
+/// the home system, second hull" fits with room.
+pub const shopping_name_size_max: u32 = 64;
+
+/// How many of one thing a list may want. Reason: a trillion is past any real build (a
+/// titan's chain wants some 4 billion Tritanium), and its worth at the highest price
+/// still fits an int8 of cents many times over in a numeric.
+pub const shopping_quantity_max: u64 = 1_000_000_000_000;
+
+/// Bytes of a pasted list. Reason: it comes in one form, inside `http_request_size_max`
+/// with the form's encoding. A copied line (a name, a tab, an amount) of some 25 bytes is
+/// sent as about 34, the tab as %09 and the line's end as %0D%0A, so 8 KiB of such lines,
+/// some 330, fit beside a browser's headers. A longer list, or one whose names take
+/// several bytes a letter, is pasted in parts.
+pub const shopping_paste_size_max: u32 = 8 * 1024;
+
+comptime {
+    // Sent at four thirds of its size, with 4 KiB for the head and the form's other fields.
+    assert(shopping_paste_size_max / 3 * 4 + 4 * 1024 <= http_request_size_max);
+}
+
+/// Lines of a pasted list. Reason: the same thing twice adds up, so a paste may name each
+/// of `shopping_things_max` things once; more is refused by name.
+pub const shopping_paste_lines_max: u32 = 500;
+
 /// Mercenary dens kept for one character. Reason: EVE lets a character run a handful of
 /// dens, as many as its skills allow; sixteen leave room, and more is refused by name.
 pub const dens_max: u8 = 16;
@@ -1326,9 +1424,11 @@ pub const postgres_scram_message_size_max: u32 = 512;
 /// values each; bounds the Bind message and the placeholder check done at compile time.
 pub const postgres_parameters_max: u16 = 32;
 
-/// Most columns one result row may carry. Reason: the app's queries name a few columns
-/// each; a row description wider than this is refused before a row is read.
-pub const postgres_columns_max: u16 = 64;
+/// Most columns one result row may carry. Reason: the widest is a character read's plan
+/// (src/esi/character_store.zig), eight columns and four for each of its 15 parts, 68; 72
+/// leaves room for one more part. A row description wider than this is refused before a
+/// row is read.
+pub const postgres_columns_max: u16 = 72;
 
 /// How long a query may wait for its ReadyForQuery before its connection is closed.
 /// Reason: the app's queries are short lookups and writes that finish in milliseconds, so
@@ -1988,6 +2088,16 @@ pub const memory_table = [_]MemoryRow{
         .size = login_dens_size_max,
     },
     .{
+        .name = "Login routes' copy of a fleets page job, one per job held",
+        .count = login_fleets_max,
+        .size = login_fleets_size_max,
+    },
+    .{
+        .name = "Login routes' copy of a shopping lists job, one per job held",
+        .count = login_shopping_max,
+        .size = login_shopping_size_max,
+    },
+    .{
         .name = "Login routes' copy of a contracts or projects page job, one per job held",
         .count = login_contracts_max,
         .size = login_contracts_size_max,
@@ -2248,7 +2358,7 @@ comptime {
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
     assert(login_lists_max > 0 and login_choices_max > 0 and login_accounts_max > 0 and login_groups_max > 0);
     assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max + admin_views_max + login_groups_max +
-        login_contacts_max + login_mines_max + login_inventories_max + login_colonies_max + login_dens_max + login_contracts_max + login_industry_max + login_builds_max + login_notes_max + login_setups_max + login_today_max + 1 <= postgres_jobs_max);
+        login_contacts_max + login_mines_max + login_inventories_max + login_colonies_max + login_dens_max + login_fleets_max + login_shopping_max + login_contracts_max + login_industry_max + login_builds_max + login_notes_max + login_setups_max + login_today_max + 1 <= postgres_jobs_max);
     assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
@@ -2506,6 +2616,8 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, login_inventories_max) * login_inventory_size_max +
         @as(u64, login_colonies_max) * login_colonies_size_max +
         @as(u64, login_dens_max) * login_dens_size_max +
+        @as(u64, login_fleets_max) * login_fleets_size_max +
+        @as(u64, login_shopping_max) * login_shopping_size_max +
         @as(u64, login_contracts_max) * login_contracts_size_max +
         @as(u64, login_industry_max) * login_industry_size_max +
         @as(u64, login_builds_max) * login_build_size_max +
@@ -2526,6 +2638,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 46), rows);
+    try std.testing.expectEqual(@as(u32, 48), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

@@ -500,7 +500,12 @@ const text_never = ", not seen there or in the game since this was recorded.";
 /// recording began while there is none.
 const text_hour = ", with no hour in the game recorded there in the last {d} days.";
 const text_two_hours = ", with no two hours in the game recorded there in the last {d} days.";
+/// By a FAT: the days since the last fleet a commander counted them in, no longer than
+/// `text_two_hours`, which the bound above counts.
+const text_fat = ", with no fleet recorded there in the last {d} days.";
 const text_login = "\n\nIf you are still around, log in to show it:\n";
+/// By a FAT, a login shows nothing: a fleet a commander records does.
+const text_fleet = "\n\nIf you are still around, join a fleet that a commander records, or log in:\n";
 const text_leave = "\n\nIf you are taking a break, set a leave of absence on your account page, so nobody removes you by mistake:\n";
 const text_tail = "\n";
 const login_path = "/login";
@@ -509,7 +514,7 @@ const account_path = "/account";
 /// The longest text before its unsubscribe link: the fixed parts, the origin three times,
 /// the main and the days at their longest.
 const text_size_max: u32 = text_head.len + 3 * constants.sso_callback_url_size_max + text_about.len + users.name_size_max +
-    @max(text_two_hours.len + 20, text_never.len) + text_login.len + login_path.len + text_leave.len + account_path.len + text_tail.len;
+    @max(text_two_hours.len + 20, text_never.len) + @max(text_login.len, text_fleet.len) + login_path.len + text_leave.len + account_path.len + text_tail.len;
 /// The text with its link.
 pub const mail_text_size_max: u32 = text_size_max + unsubscribe.footer_size_max;
 
@@ -525,8 +530,9 @@ pub fn writeText(out: *[text_size_max]u8, origin: []const u8, candidate: *const 
     assert(origin.len <= constants.sso_callback_url_size_max);
     // Each part at its longest: the origin three times, the main, and the days as an i64.
     comptime assert(text_head.len + 3 * constants.sso_callback_url_size_max + text_about.len + users.name_size_max +
-        @max(fits.longest(text_two_hours, struct { i64 }), text_never.len) + text_login.len + login_path.len + text_leave.len +
+        @max(fits.longest(text_two_hours, struct { i64 }), text_never.len) + @max(text_login.len, text_fleet.len) + login_path.len + text_leave.len +
         account_path.len + text_tail.len <= text_size_max);
+    comptime assert(text_fat.len <= text_two_hours.len);
     var writer: std.Io.Writer = .fixed(out);
     writer.print(text_head ++ "{s}" ++ text_about ++ "{s}", .{ origin, candidate.nameSlice() }) catch unreachable;
     if (candidate.seen) |time| {
@@ -535,9 +541,11 @@ pub fn writeText(out: *[text_size_max]u8, origin: []const u8, candidate: *const 
             .login => writer.print(text_days, .{days}) catch unreachable,
             .hour => writer.print(text_hour, .{days}) catch unreachable,
             .two_hours => writer.print(text_two_hours, .{days}) catch unreachable,
+            .fat => writer.print(text_fat, .{days}) catch unreachable,
         }
     } else writer.writeAll(text_never) catch unreachable;
-    writer.print(text_login ++ "{s}" ++ login_path ++ text_leave ++ "{s}" ++ account_path ++ text_tail, .{ origin, origin }) catch unreachable;
+    if (seen == .fat) writer.writeAll(text_fleet) catch unreachable else writer.writeAll(text_login) catch unreachable;
+    writer.print("{s}" ++ login_path ++ text_leave ++ "{s}" ++ account_path ++ text_tail, .{ origin, origin }) catch unreachable;
     const written = writer.buffered();
     assert(std.mem.endsWith(u8, written, account_path ++ text_tail));
     return written;
@@ -856,9 +864,12 @@ test "checkin: a seal that fails stops the rest, and the longest text fits" {
     // The words follow what counts as seen: seen at 0, so the days since the epoch.
     const days = @divFloor(leave.time_max, 86_400);
     var line: [96]u8 = undefined;
-    inline for ([_]struct { inactivity.Seen, []const u8 }{ .{ .login, text_days }, .{ .hour, text_hour }, .{ .two_hours, text_two_hours } }) |pair| {
+    inline for ([_]struct { inactivity.Seen, []const u8 }{ .{ .login, text_days }, .{ .hour, text_hour }, .{ .two_hours, text_two_hours }, .{ .fat, text_fat } }) |pair| {
         const written = writeText(&text, &origin, &job.candidates[0], pair[0], leave.time_max);
         try testing.expect(std.mem.find(u8, written, try std.fmt.bufPrint(&line, pair[1], .{days})) != null);
+        // By a FAT a login shows nothing: the text says what does.
+        try testing.expectEqual(pair[0] == .fat, std.mem.find(u8, written, text_fleet) != null);
+        try testing.expectEqual(pair[0] != .fat, std.mem.find(u8, written, text_login) != null);
     }
     job.done = true;
     job.startQueueing();

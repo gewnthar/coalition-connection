@@ -246,7 +246,7 @@ fn enqueueOne(wl: *Workload) Error!void {
     const params: route.Params = .{
         .route = r,
         .subject = @intCast(caller),
-        .structure = if (info.subject == .structure or info.subject == .den) 1_035_466_617_946 else 0,
+        .structure = if (info.subject == .structure or info.subject == .den or info.subject == .fleet) 1_035_466_617_946 else 0,
         .planet = if (info.subject == .colony) 40_000_002 else 0,
         .page = if (info.paged) 1 else 0,
         .ids = if (info.body and !info.items) &.{ 90000001, 90000002 } else &.{},

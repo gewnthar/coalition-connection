@@ -248,6 +248,14 @@ const seen_item_start = html.markup("<li>");
 const seen_item_middle = html.markup(": <strong>");
 const seen_item_end = html.markup("</strong></li>\n");
 const seen_end = html.markup("</ul>\n");
+const fats_start = html.markup("<h3>Fleets</h3>\n<p>Your last counted fleet: ");
+const fats_months = html.markup(".</p>\n<p>Fleets counted each month, in EVE time:</p>\n<ul>\n");
+const fats_end = html.markup("</ul>\n");
+const fats_item_start = html.markup("<li>");
+const fats_item_end = html.markup("</li>\n");
+/// The fleets part at its longest: its words, a moment, and 12 months of a date and a count.
+const fats_size_max: u32 = fats_start.trusted_bytes.len + fats_months.trusted_bytes.len + fats_end.trusted_bytes.len +
+    @as(u32, @max(inactivity.no_fats.len, leave_list.moment_size)) + account.fat_months_max * (fats_item_start.trusted_bytes.len + fats_item_end.trusted_bytes.len + 24);
 const seen_labels = [_][]const u8{ "Last time in game", "Last sign-in here", "Last check-in email", "Last hour in game", "Last two hours in game" };
 const seen_size_max: u32 = seen_start.trusted_bytes.len + seen_end.trusted_bytes.len + seen_labels.len *
     (seen_item_start.trusted_bytes.len + seen_item_middle.trusted_bytes.len + seen_item_end.trusted_bytes.len + 22 +
@@ -417,7 +425,7 @@ pub const page_size_max: u32 = page_start.trusted_bytes.len + setup_section.sect
     play_every_start.trusted_bytes.len + play_every_end.trusted_bytes.len + play_weekday.trusted_bytes.len +
     play_table.trusted_bytes.len + checked.trusted_bytes.len + 2 * time_value_size + day_rows_size_max +
     form_end.trusted_bytes.len + leave_form.section_size_max + contact_page.section_size_max +
-    seen_size_max + theme_section.trusted_bytes.len + page_end.trusted_bytes.len;
+    seen_size_max + fats_size_max + theme_section.trusted_bytes.len + page_end.trusted_bytes.len;
 
 comptime {
     assert(page_size_max + constants.http_response_head_room <= constants.http_response_size_max);
@@ -493,6 +501,27 @@ fn renderSeen(writer: *html.Writer, seen: *const account.Seen) html.render.Error
         try writer.raw(seen_item_end);
     }
     try writer.raw(seen_end);
+    try renderFats(writer, seen);
+}
+
+/// The person's fleets: the last one, and a count for each of the last 12 months.
+fn renderFats(writer: *html.Writer, seen: *const account.Seen) html.render.Error!void {
+    assert(writer.context == .text);
+    assert(seen.fat_months.len == account.fat_months_max);
+    var text: [leave_list.moment_size]u8 = undefined;
+    try writer.raw(fats_start);
+    try writer.text(if (seen.fat_last) |time| leave_list.formatMoment(&text, time) else inactivity.no_fats);
+    try writer.raw(fats_months);
+    for (&seen.fat_months) |*month| {
+        if (month.month == 0) continue;
+        var line: [24]u8 = undefined;
+        // "YYYY-MM: " and a u32's ten digits fit the line.
+        comptime assert("9999-12: ".len + 10 <= line.len);
+        try writer.raw(fats_item_start);
+        try writer.text(std.fmt.bufPrint(&line, "{d:0>4}-{d:0>2}: {d}", .{ month.year, month.month, month.count }) catch unreachable);
+        try writer.raw(fats_item_end);
+    }
+    try writer.raw(fats_end);
 }
 
 /// The saved section after "Timezone: <strong>": the timezone, then the availability.

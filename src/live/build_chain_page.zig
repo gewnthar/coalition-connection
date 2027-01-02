@@ -23,6 +23,8 @@ const address = @import("build_address.zig");
 const page = @import("build_page.zig");
 const who_page = @import("build_who_page.zig");
 const planets_address = @import("planets_address.zig");
+const lists_page = @import("lists_page.zig");
+const shopping = @import("../users/shopping.zig");
 
 const Book = book_type.Book;
 const Writer = html.Writer;
@@ -58,18 +60,28 @@ const link_end = html.markup("</a>");
 const chain_end = html.markup("<p><button type=\"submit\">Work it out</button></p>\n");
 
 /// Writes the chain's section: its choices, then the chain or why it can't be worked out.
-pub fn write(writer: *Writer, book: *const Book, ask: *const Ask, job: *const mine.Job, planner: *Planner, cut: bool) Error!void {
+/// Answers whether the chain was worked out, so its shopping list may be sent to a list.
+pub fn write(writer: *Writer, book: *const Book, ask: *const Ask, job: *const mine.Job, planner: *Planner, cut: bool) Error!bool {
     assert(ask.product > 0);
     assert(job.done and job.failure == null);
     try writeChoices(writer, ask);
     const chain_ask = askOf(ask, job);
-    planner.plan(book, &chain_ask) catch |err| return writeRefused(writer, book, ask, err, planner.refused_at);
+    planner.plan(book, &chain_ask) catch |err| {
+        try writeRefused(writer, book, ask, err, planner.refused_at);
+        return false;
+    };
     // Every sum is worked out before any of the chain is written, so none is cut short.
     var at: u32 = 0;
-    const sums = planner_type.sumsOf(planner, book, &at) catch |err| return writeRefused(writer, book, ask, err, at);
+    const sums = planner_type.sumsOf(planner, book, &at) catch |err| {
+        try writeRefused(writer, book, ask, err, at);
+        return false;
+    };
     var hauls: [planner_type.steps_max]planner_type.Haul = undefined;
     for (hauls[0..planner.steps], 1..) |*haul, step| {
-        haul.* = planner_type.haulOf(planner, book, @intCast(step), &at) catch |err| return writeRefused(writer, book, ask, err, at);
+        haul.* = planner_type.haulOf(planner, book, @intCast(step), &at) catch |err| {
+            try writeRefused(writer, book, ask, err, at);
+            return false;
+        };
     }
     try writeSummary(writer, ask, job, planner, cut);
     try writeShopping(writer, book, ask, job, planner, &sums);
@@ -78,6 +90,40 @@ pub fn write(writer: *Writer, book: *const Book, ask: *const Ask, job: *const mi
     for (hauls[0..planner.steps], 1..) |*haul, step| try writeStep(writer, book, ask, planner, @intCast(step), haul);
     try writeHiddenSwitches(writer, ask, planner);
     try writer.raw(chain_end);
+    assert(planner.order_count == planner.count);
+    return true;
+}
+
+const lists_head = html.markup("<h4>To a shopping list</h4>\n");
+
+/// Two forms, each of its own, that send the worked-out chain's shopping list to one of
+/// the person's lists: everything, and what is missing. Written after the page's form,
+/// under the heading unless `headed` says it stands above already.
+pub fn writeListForms(writer: *Writer, planner: *const Planner, headed: bool) Error!void {
+    assert(planner.order_count == planner.count);
+    assert(writer.context == .text);
+    var wants: [planner_type.parts_max]shopping.Want = undefined;
+    comptime assert(planner_type.parts_max <= std.math.maxInt(u32));
+    var written = headed;
+    inline for ([2]bool{ false, true }) |missing_only| {
+        var count: u32 = 0;
+        for (planner.partsInOrder()) |index| {
+            const part = &planner.parts[index];
+            if (!shopped(part)) continue;
+            const line = planner_type.lineOf(part);
+            const amount = if (missing_only) line.missing else line.needed;
+            if (amount == 0) continue;
+            // An amount no list takes is left to the Multibuy box.
+            if (amount > shopping.quantity_max or part.type_id > shopping.type_id_max) return;
+            wants[count] = .{ .type_id = part.type_id, .quantity = amount };
+            count += 1;
+        }
+        if (count > 0) {
+            if (!written) try writer.raw(lists_head);
+            written = true;
+            try lists_page.writeSendForm(writer, if (missing_only) "Add what is missing to a list" else "Add everything to a list", wants[0..count]);
+        }
+    }
 }
 
 /// Why the chain can't be worked out, naming the item; the switches are kept.
@@ -454,10 +500,14 @@ const Fixture = struct {
     }
 
     fn render(fixture: *Fixture) ![]const u8 {
+        assert(fixture.job.done);
+        assert(fixture.ask.product > 0);
         var writer: Writer = .init(&fixture.buffer);
         try writer.raw(p_start);
         try writer.raw(p_end);
-        try write(&writer, &fixture.book, &fixture.ask, &fixture.job, &fixture.planner, false);
+        if (try write(&writer, &fixture.book, &fixture.ask, &fixture.job, &fixture.planner, false)) {
+            try writeListForms(&writer, &fixture.planner, false);
+        }
         return writer.written();
     }
 };
@@ -494,6 +544,10 @@ test "build chain page: what I own buys the rest, and the shopping list sums it"
     const missing = std.mem.find(u8, text, "What is missing, for").?;
     try testing.expect(std.mem.startsWith(u8, text[std.mem.findPos(u8, text, missing, "\">").? + 2 ..], "Pyerite\t5400\n"));
     try testing.expect(!has(text[missing..], "Tritanium\t"));
+    // The same two lists go to a shopping list, each from a form of its own.
+    try testing.expect(has(text, "<h4>To a shopping list</h4>\n<form method=\"post\" action=\"/lists/do\"><input type=\"hidden\" name=\"do\" value=\"pick\"><input type=\"hidden\" name=\"things\" value=\"34-28800.35-5400.36-2250.37-450.\"><button type=\"submit\">Add everything to a list</button></form>"));
+    try testing.expect(has(text, "value=\"35-5400.36-2250.37-450.\"><button type=\"submit\">Add what is missing to a list</button>"));
+    try testing.expect(!html.layout.formsNest(text));
     try testing.expect(has(text, "<h4>Who can make each part</h4>\n<p>You have no characters yet.</p>"));
 }
 
