@@ -654,6 +654,18 @@ fn unmatchedOf(text: []const u8, sent: u16) Error!std.StaticBitSet(adds_max) {
 
 // ---- Tests -------------------------------------------------------------------------------
 
+test "stockpiles page: the unmatched lines read back rise, within what was sent" {
+    const set = try unmatchedOf("1,3,10", 10);
+    try testing.expectEqual(@as(usize, 3), set.count());
+    try testing.expect(set.isSet(0) and set.isSet(2) and set.isSet(9) and !set.isSet(1));
+    try testing.expectEqual(@as(usize, 0), (try unmatchedOf("", 0)).count());
+    // A number twice, falling, past what was sent, zero, led by 0, empty or not a number.
+    for ([_][]const u8{ "2,2", "3,1", "11", "0", "01", "1,,2", "1,x", "1," }) |text| {
+        try testing.expectError(error.ValueInvalid, unmatchedOf(text, 10));
+    }
+    try testing.expectError(error.ValueInvalid, unmatchedOf("1", 0));
+}
+
 const testing = std.testing;
 
 /// A field of a test row: an int8, a bool, text, or NULL.

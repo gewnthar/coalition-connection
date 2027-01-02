@@ -1311,10 +1311,15 @@ fn pileTold(check: *Check) !bool {
     return true;
 }
 
+/// The post's words are escaped for Discord's Markdown, so its colon has a backslash
+/// before it, doubled in the JSON: the name and the thing are looked for on one line.
 fn pilePosted(check: *Check) !bool {
     assert(check.port > 0);
     const posts = (try check.standIn("GET", "/_control/discord", "")).body;
-    return std.mem.find(u8, posts, "Stockpile Live pile: Tritanium") != null;
+    const at = std.mem.find(u8, posts, "Stockpile Live pile") orelse return false;
+    const end = std.mem.findScalarPos(u8, posts, at, '\n') orelse posts.len;
+    assert(end > at);
+    return std.mem.find(u8, posts[at..end], "Tritanium") != null;
 }
 
 /// A judgment after the one that told: the whole reads it needs are newer than that.
