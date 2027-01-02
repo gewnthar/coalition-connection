@@ -527,7 +527,7 @@ fn writeAlerts(writer: *Writer, pile: u64, on: bool) Error!void {
     assert(writer.len > 0);
     try writer.raw(m(std.fmt.comptimePrint(
         \\<h2>Alerts</h2>
-        \\<p>One alert when a thing falls below what is wanted, or below its own lower level; the next for it only once it was full again. Several things short at once are one message. It is judged only when every character that counts has a whole inventory read newer than the last judgment, so a failed or partial read never tells of a shortage. Checked every {d} minutes. Whether alerts come by email or Discord is chosen on the <a href="/notifications">notifications page</a>.</p>
+        \\<p>One alert when a thing falls below what is wanted, or below its own lower level; the next for it only once it was full again. Several things short at once are one message. It is judged only when every character that counts has a whole inventory read newer than the last judgment, so a failed or partial read never tells of a shortage. Checked every {d} minutes. Alerts come only while Stockpiles is ticked on the <a href="/notifications">notifications page</a>, which also chooses email or Discord, and only for characters whose Inventory is read, as My characters shows.</p>
         \\
     , .{constants.stockpile_judge_gap_s / 60})));
     if (on) {

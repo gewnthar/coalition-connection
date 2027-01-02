@@ -208,7 +208,7 @@ fn counts(pile: *const Pile, user: u32, index: u32) bool {
     assert(user < users_max);
     assert(index < characters_max);
     if (userOf(index) != user) return false;
-    return pile.every or (pile.mask >> @intCast(index / users_max)) & 1 == 1;
+    return pile.every or ((pile.mask >> @intCast(index / users_max)) & 1) == 1;
 }
 
 /// Plays a claim's store: the same calls as src/esi/online_sweep.zig's `Store`.

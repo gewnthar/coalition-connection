@@ -219,11 +219,13 @@ pub const AddList = query.Statement(addSql(
 ), &.{ .int8, .int8, .int8 }, &.{ .int8, .int8, .text });
 
 /// After `piles`: `wanted`, their things, looked up stockpile by stockpile through the
-/// key, which the LIMIT makes Postgres do, never a scan of every stockpile's things.
+/// key, which the LIMIT makes Postgres do, never a scan of every stockpile's things. One
+/// past the limit is kept, in the key's order, so the readers' guards can see a stockpile
+/// over it rather than one cut short.
 pub const wanted_sql = std.fmt.comptimePrint(
     "wanted AS (SELECT t.stockpile_id, t.type_id, t.wanted, t.low, t.told FROM piles p CROSS JOIN LATERAL " ++
-        "(SELECT x.* FROM stockpile_things x WHERE x.stockpile_id = p.id LIMIT {d}) t), ",
-    .{things_max},
+        "(SELECT x.* FROM stockpile_things x WHERE x.stockpile_id = p.id ORDER BY x.type_id LIMIT {d}) t), ",
+    .{things_max + 1},
 );
 
 /// Whether character `c` counts for stockpile `p`: it is the person $1's, and the

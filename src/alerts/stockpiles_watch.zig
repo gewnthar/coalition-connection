@@ -96,7 +96,10 @@ const piles_sql = std.fmt.comptimePrint(
         "WHERE x.user_id = d.user_id AND x.alerts AND (x.every OR k.stockpile_id IS NOT NULL) ORDER BY x.id LIMIT {[piles]d}) s " ++
         "GROUP BY s.id), " ++
         "locked AS (SELECT s.id, s.user_id, s.place_id, s.every, s.judged_at FROM stockpiles s " ++
-        "WHERE s.id = ANY (ARRAY(SELECT id FROM asked)) AND s.alerts FOR UPDATE), " ++
+        // A judgment that committed while this waited for the lock changed judged_at: the
+        // row is then skipped, as what this statement saw of its things is older than that.
+        "WHERE s.id = ANY (ARRAY(SELECT id FROM asked)) AND s.alerts AND s.judged_at IS NOT DISTINCT FROM " ++
+        "(SELECT x.judged_at FROM stockpiles x WHERE x.id = s.id) FOR UPDATE), " ++
         "piles AS (SELECT p.id, p.user_id, p.place_id, p.every, a.character_id FROM locked p JOIN asked a ON a.id = p.id " ++
         "WHERE NOT EXISTS (SELECT 1 FROM characters c LEFT JOIN character_inventory i ON i.character_id = c.character_id " ++
         "WHERE " ++ stockpiles.countsOf("p.user_id") ++ " AND (i.shown_at IS NULL OR i.failure IS NOT NULL " ++
@@ -158,7 +161,7 @@ test "stockpile alerts: only a whole, fresh, unrefused read of every counted cha
     try testing.expect(contains(text, "WHERE c.user_id = p.user_id AND (p.every OR EXISTS"));
     try testing.expect(contains(text, "(i.shown_at IS NULL OR i.failure IS NOT NULL OR i.shown_at <= coalesce(p.judged_at, '-infinity')"));
     try testing.expect(contains(text, "r.route = 9 AND r.subject = c.character_id AND r.page = 0 AND r.refused_at IS NOT NULL"));
-    try testing.expect(contains(text, "AND s.alerts FOR UPDATE)"));
+    try testing.expect(contains(text, "AND s.alerts AND s.judged_at IS NOT DISTINCT FROM (SELECT x.judged_at FROM stockpiles x WHERE x.id = s.id) FOR UPDATE)"));
     // Nothing is claimed to read, and every due watch waits the gap.
     try testing.expect(!contains(text, "SET step = 1"));
     try testing.expect(contains(text, "SET due_at = now() + interval '600 seconds' FROM due d"));
