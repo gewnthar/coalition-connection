@@ -63,7 +63,7 @@ pub const Target = enum(u8) { piles, pile, do };
 pub fn targetOf(target: []const u8) ?Target {
     const end = std.mem.findScalar(u8, target, '?') orelse target.len;
     const address = target[0..end];
-    assert(end <= target.len);
+    assert(end == target.len or target[end] == '?');
     if (std.mem.eql(u8, address, path)) return .piles;
     if (std.mem.eql(u8, address, do_path)) return .do;
     if (!std.mem.startsWith(u8, address, pile_prefix)) return null;
@@ -99,7 +99,7 @@ pub fn viewOf(target: []const u8, out: *View) error{QueryInvalid}!void {
     if (find.len == 0) return;
     if (find.len < stockpiles.find_size_min or find.len > sp.find_size_max) return error.QueryInvalid;
     if (!std.unicode.utf8ValidateSlice(find)) return error.QueryInvalid;
-    for (find) |byte| if (byte < 0x20 or byte == 0x7f) return error.QueryInvalid;
+    if (stockpiles.hasControl(find)) return error.QueryInvalid;
     @memcpy(out.find[0..find.len], find);
     out.find_len = @intCast(find.len);
     assert(out.pile >= 1);
@@ -222,7 +222,9 @@ fn amountField(body: []const u8, comptime name: []const u8) FormError!u64 {
     const text = (form.value(body, name) catch return error.FieldInvalid) orelse return error.FieldInvalid;
     const amount = forms.idOf(text) catch return error.AmountInvalid;
     if (amount > sp.quantity_max) return error.AmountInvalid;
-    assert(amount >= 1 and amount <= sp.quantity_max);
+    // A plain decimal ID is never zero.
+    assert(amount >= 1);
+    assert(text.len >= 1);
     return amount;
 }
 
@@ -281,14 +283,14 @@ fn charactersField(body: []const u8, out: *Form) FormError!void {
 
 fn nameField(body: []const u8, out: *Form) FormError!void {
     assert(out.name_len == 0);
+    assert(out.do == .make or out.do == .rename);
     var buffer: [sp.name_size_max * 2]u8 = undefined;
     const raw = std.mem.trim(u8, try forms.textField(body, "name", &buffer), " ");
     if (raw.len == 0 or raw.len > sp.name_size_max) return error.NameInvalid;
     if (!std.unicode.utf8ValidateSlice(raw)) return error.NameInvalid;
-    for (raw) |byte| if (byte < 0x20 or byte == 0x7f) return error.NameInvalid;
+    if (stockpiles.hasControl(raw)) return error.NameInvalid;
     @memcpy(out.name[0..raw.len], raw);
     out.name_len = @intCast(raw.len);
-    assert(out.name_len >= 1);
 }
 
 // ---- Words -------------------------------------------------------------------------------
@@ -786,7 +788,7 @@ test "stockpiles page: only its own paths are its targets, and a view is read st
     try testing.expectEqualStrings("Trit\xc3\xa1", view.findSlice());
     try viewOf("/stockpiles/12?find=", &view);
     try testing.expectEqualStrings("", view.findSlice());
-    for ([_][]const u8{ "/stockpiles/12?find=a", "/stockpiles/12?find=%09ab", "/stockpiles/12?find=%ff%fe", "/stockpiles/12?find=a&find=b", "/stockpiles/12?find=%zz" }) |target| {
+    for ([_][]const u8{ "/stockpiles/12?find=a", "/stockpiles/12?find=%09ab", "/stockpiles/12?find=ab%C2%85", "/stockpiles/12?find=%ff%fe", "/stockpiles/12?find=a&find=b", "/stockpiles/12?find=%zz" }) |target| {
         try testing.expectError(error.QueryInvalid, viewOf(target, &view));
     }
     const long: [65]u8 = @splat('a');
@@ -826,6 +828,9 @@ test "stockpiles page: each form is read by name, and its fields checked" {
     try testing.expectError(error.ChoiceInvalid, refuses("do=alerts&pile=3&alerts=yes", &paste));
     try testing.expectError(error.IdInvalid, refuses("do=place&pile=3&place=-4", &paste));
     try testing.expectError(error.NameInvalid, refuses("do=rename&pile=3&name=a%09b", &paste));
+    // A C1 control, which the name's CHECK refuses, is refused here first.
+    try testing.expectError(error.NameInvalid, refuses("do=rename&pile=3&name=a%C2%9Fb", &paste));
+    try testing.expectError(error.NameInvalid, refuses("do=make&name=%C2%80", &paste));
     try testing.expectError(error.FieldInvalid, refuses("do=delete", &paste));
     try testing.expectError(error.ChoiceInvalid, refuses("do=drop&pile=3", &paste));
 }

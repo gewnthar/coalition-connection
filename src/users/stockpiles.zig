@@ -43,6 +43,20 @@ const kinds = @import("../alerts/kinds.zig");
 pub const stockpiles_max = constants.stockpiles_max;
 pub const things_max = constants.stockpile_things_max;
 pub const name_size_max = shopping.name_size_max;
+
+/// Whether `text`, valid UTF-8, holds a control character: C0, DEL, or C1 (U+0080 to
+/// U+009F, 0xC2 then 0x80 to 0x9F), each of which a name's CHECK refuses as [[:cntrl:]].
+pub fn hasControl(text: []const u8) bool {
+    assert(std.unicode.utf8ValidateSlice(text));
+    for (text, 0..) |byte, index| {
+        if (byte < 0x20 or byte == 0x7f) return true;
+        if (byte != 0xc2) continue;
+        // Valid UTF-8: a lead byte has its continuation.
+        assert(index + 1 < text.len);
+        if (text[index + 1] <= 0x9f) return true;
+    }
+    return false;
+}
 pub const quantity_max = shopping.quantity_max;
 
 comptime {
@@ -367,6 +381,16 @@ pub const ToList = query.Statement(shopping.addSql(
 // ---- Tests -------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "stockpiles: control characters are C0, DEL and C1, and nothing else" {
+    try testing.expect(!hasControl("Home fuel \u{a0}\u{e9}\u{20ac}"));
+    try testing.expect(hasControl("a\x01b"));
+    try testing.expect(hasControl("a\x7f"));
+    try testing.expect(hasControl("a\u{80}"));
+    try testing.expect(hasControl("\u{9f}z"));
+    try testing.expect(!hasControl("\u{a0}"));
+    try testing.expect(!hasControl(""));
+}
 
 test "stockpiles: every statement is limited to the person's own stockpiles" {
     for ([_][]const u8{ Rename.text, Delete.text, Head.text, SetPlace.text, SetAlerts.text }) |text| {

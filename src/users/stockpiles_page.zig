@@ -590,7 +590,7 @@ fn intOf(field: ?[]const u8, min: i64, max: i64) Error!i64 {
     const bytes = field orelse return error.ValueInvalid;
     const value = query.decodeInt(i64, bytes) catch return error.ValueInvalid;
     if (value < min or value > max) return error.ValueInvalid;
-    assert(value >= min and value <= max);
+    assert(bytes.len == @sizeOf(i64));
     return value;
 }
 
@@ -599,14 +599,15 @@ fn optionalOf(field: ?[]const u8, min: i64, max: i64) Error!?u64 {
     assert(min >= 0);
     const bytes = field orelse return null;
     const value = try intOf(bytes, min, max);
-    assert(value >= 0);
+    assert(bytes.len == @sizeOf(i64));
     return @intCast(value);
 }
 
 fn boolOf(field: ?[]const u8) Error!bool {
     const bytes = field orelse return error.ValueInvalid;
-    assert(bytes.len <= std.math.maxInt(u32));
-    return query.decodeBool(bytes) catch return error.ValueInvalid;
+    const value = query.decodeBool(bytes) catch return error.ValueInvalid;
+    assert(bytes.len == 1);
+    return value;
 }
 
 /// A stockpile's or list's name read back: within its limit, with no control bytes, as
@@ -614,9 +615,9 @@ fn boolOf(field: ?[]const u8) Error!bool {
 fn nameOf(field: ?[]const u8) Error![]const u8 {
     const name = try textOf(field, name_size_max);
     if (name.len == 0) return error.ValueInvalid;
-    for (name) |byte| if (byte < 0x20 or byte == 0x7f) return error.ValueInvalid;
-    assert(name.len >= 1 and name.len <= name_size_max);
+    if (stockpiles.hasControl(name)) return error.ValueInvalid;
     assert(name.ptr == field.?.ptr);
+    assert(name.len == field.?.len);
     return name;
 }
 
@@ -625,7 +626,7 @@ fn textOf(field: ?[]const u8, size: u32) Error![]const u8 {
     assert(size > 0);
     const text = field orelse return error.ValueInvalid;
     if (text.len > size or !std.unicode.utf8ValidateSlice(text)) return error.ValueInvalid;
-    assert(text.len <= size);
+    assert(text.ptr == field.?.ptr);
     return text;
 }
 

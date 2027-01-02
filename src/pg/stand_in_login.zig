@@ -769,7 +769,7 @@ pub fn listInventoryWho(self: anytype, store: *Users, out: *Output, feature: u6)
 /// The industry overview's characters: person $1's, each with its name, label, token's
 /// scopes and the person's two ticks, and nothing read: no levels and no jobs.
 /// The front page's list: each of the person's characters, in the store's order, with
-/// its token, the person's two ticks, and nothing read: no queue, jobs, plan, contracts,
+/// its token, the person's two ticks, how many stockpiles are short, and nothing read: no queue, jobs, plan, contracts,
 /// dens or colonies.
 pub fn listToday(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8 {
     assert(self.state == .ready);
@@ -780,10 +780,14 @@ pub fn listToday(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8
     }
     const owner_of = try self.boundId(0);
     const user = store.userRowConst(owner_of) orelse return null;
-    // No stockpile here is ever short.
-    var head: [6]u8 = "0,0,0,".*;
-    if ((user.features & (@as(i64, 1) << my_feature_id)) != 0) head[0] = '1';
-    if ((user.features & (@as(i64, 1) << industry_feature_id)) != 0) head[2] = '1';
+    // The two ticks, how many stockpiles are short, and no timezone: at most 15 bytes.
+    var head_buffer: [16]u8 = undefined;
+    const short = stand_in_stockpiles.shortOf(&store.stockpiles, owner_of);
+    const my = (user.features & (@as(i64, 1) << my_feature_id)) != 0;
+    const industry = (user.features & (@as(i64, 1) << industry_feature_id)) != 0;
+    const head = std.fmt.bufPrint(&head_buffer, "{d},{d},{d},", .{ @intFromBool(my), @intFromBool(industry), short }) catch
+        return error.OutputFull;
+    assert(head.len >= 6 and head[head.len - 1] == ',');
     const empty = [_][]const u8{ "0,0,0,", ",,,,,,", "0,0,0,0,0,0,0,0,", "0,0", ",0,0", "0,,0,", "0,", "0," };
     for (&store.characters) |*row| {
         if (row.id == 0 or row.user != owner_of) continue;
@@ -798,8 +802,8 @@ pub fn listToday(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8
             try out.int(i64, held.scopes);
         } else try out.int(i32, -1);
         // No timezone: the head ends at its third comma.
-        try out.int(i32, head.len);
-        try out.bytes(&head);
+        try out.int(i32, @intCast(head.len));
+        try out.bytes(head);
         for (empty) |text| {
             try out.int(i32, @intCast(text.len));
             try out.bytes(text);

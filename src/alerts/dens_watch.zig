@@ -237,5 +237,6 @@ test "den alerts: migration 33 knows every kind, and the events go up to 19" {
     // A den watch needs both its scopes, as its reads do; the older kinds need their one.
     try testing.expect(contains(schema_sql, "AND t.scopes & k.scope = k.scope"));
     try testing.expect(contains(schema_sql, "(7, 8, 49152::int8)"));
-    try testing.expectEqual(@as(usize, 7), migration33_kinds.len);
+    // The last kind migration 33 knew is its own.
+    try testing.expect(migration33_kinds[migration33_kinds.len - 1].part == .dens);
 }

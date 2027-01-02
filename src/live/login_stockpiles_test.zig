@@ -47,6 +47,9 @@ test "login: a pilot makes a stockpile, pastes into it, sets its amounts and see
     try testing.expect(has(&f, "No Such Ore"));
     const store = &f.world.users.stockpiles;
     try testing.expectEqual(@as(i64, 15), store.things[0].wanted);
+    // Nothing is held, so the front page counts it short.
+    try testing.expectEqual(Status.ok, try f.ask(3, get("/")));
+    try testing.expect(has(&f, "Stockpiles short</a>: 1 stockpile</p>"));
     try testing.expectEqual(Status.ok, try f.ask(3, post("/stockpiles/do", "do=thing&pile=1&type=34&wanted=400&low=100")));
     try testing.expect(has(&f, "Changed the amounts."));
     try testing.expectEqual(@as(?i64, 100), store.things[0].low);

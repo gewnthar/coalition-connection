@@ -187,6 +187,19 @@ fn pilesOf(store: *const Store, user: i64) u32 {
     return count;
 }
 
+/// How many of the person's stockpiles are short, as the front page counts them
+/// (src/users/stockpiles.zig's short_sql): nothing is held here, so each with a thing.
+pub fn shortOf(store: *const Store, user: i64) u32 {
+    assert(user > 0);
+    var count: u32 = 0;
+    for (&store.piles) |*pile| {
+        if (pile.id == 0 or pile.user != user) continue;
+        count += @intFromBool(thingsOf(store, pile.id) > 0);
+    }
+    assert(count <= pilesOf(store, user));
+    return count;
+}
+
 pub fn thingsOf(store: *const Store, pile: i64) i64 {
     assert(pile > 0);
     var count: i64 = 0;
