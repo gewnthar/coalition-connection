@@ -154,12 +154,12 @@ const pinned = struct {
     /// inventory routes, again with GET /universe/structures/{id}, with the price routes,
     /// with the planets routes, with the projects routes, with the industry jobs route, and
     /// with the mercenary den routes.
-    const esi_queue: Pin = .{ .trace = 0xc880226e2c88a1f1, .counts = 0xeb809ddf268e22f6 };
+    const esi_queue: Pin = .{ .trace = 0x765df696b46898d1, .counts = 0x20fcfd19a5f8ce59 };
     /// The ESI rate-limit workload (sim/esi_limits.zig); moved with the queue's, and when
     /// structures' route joined with a group of its own, again with the price routes, and
     /// with the planets routes, with the projects routes, which share a group, and with the
     /// industry jobs route, in a group of its own, and with the mercenary den routes, in two.
-    const esi_limits: Pin = .{ .trace = 0xccb86a509498883f, .counts = 0x0de6062a5ac94bff };
+    const esi_limits: Pin = .{ .trace = 0x68b799968c190260, .counts = 0xc0c7d1433706d6c0 };
     /// The ESI paged-read workload (sim/esi_pages.zig).
     const esi_pages: Pin = .{ .trace = 0xd13ed18145077a1c, .counts = 0x50f264d6737800ca };
     /// The affiliation sweep workload (sim/affiliation.zig).
@@ -170,7 +170,7 @@ const pinned = struct {
     /// The scope-grant workload (sim/grants.zig); moved when Inventory added two scopes,
     /// when Planets added one, when Corporation projects did, when Industry jobs did, and
     /// when Mercenary dens added two.
-    const grants: Pin = .{ .trace = 0xbcfcaff7c2d286a6, .counts = 0x51a2e82139e95e40 };
+    const grants: Pin = .{ .trace = 0x65d02f5b4d41287f, .counts = 0x55faba7a1a8700a9 };
     /// The alerts sweep workload (sim/alerts.zig); moved when a job for a character whose
     /// read runs waited for it, as the real read jobs keep it.
     const alerts: Pin = .{ .trace = 0xe047996d33d3446a, .counts = 0x5fc2ee1917bbff8d };
@@ -206,7 +206,7 @@ const pinned = struct {
     /// claimed character that has a job came to be read after it, and when projects became
     /// a part, when industry jobs did, when mercenary dens did, and when last time in game came
     /// to be read every half hour to every hour.
-    const character_reads: Pin = .{ .trace = 0x2279b0d4fceab708, .counts = 0xd60dc2d450f2c704 };
+    const character_reads: Pin = .{ .trace = 0xecb868e84130dd84, .counts = 0x56a42a08de20efd5 };
 };
 
 const fnv_offset: u64 = 0xcbf29ce484222325;

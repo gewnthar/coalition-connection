@@ -137,12 +137,13 @@ pub const people_index_sql =
 
 /// One person ($1), in three parts. Each row is (part, its number in its part from 1, ID,
 /// name, label, flag, leave start, leave end, leave note): part 0 is the person's own row,
-/// with only the leave; part 1 a character with its label and main mark; part 2 a group with
+/// with the leave and, as its flag, whether they hold the fleet commander permission; part 1 a character with its label and main mark; part 2 a group with
 /// the person's leader mark. Each part reads one row past its limit, so too many is an error
 /// rather than a silent cut.
 pub const ReadUser = query.Statement(std.fmt.comptimePrint(
     "WITH admin_user AS (SELECT id, main_character_id, leave_start, leave_end, leave_note FROM users WHERE id = $1) " ++
-        "(SELECT 0::int8 AS part, 1::int8 AS at, NULL::int8 AS id, NULL::text AS name, NULL::text AS label, false AS flag, " ++
+        "(SELECT 0::int8 AS part, 1::int8 AS at, NULL::int8 AS id, NULL::text AS name, NULL::text AS label, " ++
+        "EXISTS (SELECT 1 FROM fleet_commanders fc WHERE fc.user_id = a.id) AS flag, " ++
         "extract(epoch FROM a.leave_start)::int8 AS leave_start, extract(epoch FROM a.leave_end)::int8 AS leave_end, " ++
         "a.leave_note AS note FROM admin_user a) " ++
         "UNION ALL (SELECT 1, row_number() OVER (ORDER BY c.character_id IS NOT DISTINCT FROM a.main_character_id DESC, " ++
@@ -410,6 +411,8 @@ pub const UserJob = struct {
     /// The person's row came: they are there.
     found: bool = false,
     leave: ?leave.Leave = null,
+    /// They hold the fleet commander permission by a row of their own (src/users/fats.zig).
+    commander: bool = false,
     characters: [characters_max]users.Listed = undefined,
     groups: [groups_max]GroupRow = undefined,
     /// Rows kept of each part.
@@ -497,7 +500,7 @@ pub const UserJob = struct {
         switch (part) {
             .person => {
                 if (id != null or name != null or label != null) return error.ColumnsInvalid;
-                if (try decodeFlag(flag)) return error.ColumnsInvalid;
+                self.commander = try decodeFlag(flag);
                 const start_field = try fields.field();
                 const end_field = try fields.field();
                 self.leave = leave.decodeStored(start_field, end_field, try fields.field()) catch return error.LeaveInvalid;
@@ -668,13 +671,17 @@ const TestRow = struct {
 };
 
 fn personRow(start: ?i64, end: ?i64) TestRow {
+    return personRowOf(start, end, false);
+}
+
+fn personRowOf(start: ?i64, end: ?i64, commander: bool) TestRow {
     var row: TestRow = .{};
     row.int8(0);
     row.int8(1);
     row.nul();
     row.nul();
     row.nul();
-    row.boolean(false);
+    row.boolean(commander);
     if (start) |value| row.int8(value) else row.nul();
     if (end) |value| row.int8(value) else row.nul();
     row.nul();
@@ -732,4 +739,14 @@ test "user reads: too many characters or groups fail the job" {
     try testing.expectError(error.RowsTooMany, (partRow(1, characters_max + 1, 90000001, "Ann Bee", null, false)).feed(&job));
     job.counts[2] = groups_max;
     try testing.expectError(error.RowsTooMany, (partRow(2, groups_max + 1, 7, "Capitals", null, false)).feed(&job));
+}
+
+test "user reads: the person's own row says whether they are a fleet commander" {
+    var job: UserJob = .init(5);
+    try (personRowOf(null, null, true)).feed(&job);
+    try testing.expect(job.commander);
+    var plain: UserJob = .init(5);
+    try (personRowOf(null, null, false)).feed(&plain);
+    try testing.expect(!plain.commander);
+    try testing.expect(std.mem.find(u8, ReadUser.text, "FROM fleet_commanders fc WHERE fc.user_id = a.id) AS flag") != null);
 }

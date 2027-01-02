@@ -505,6 +505,41 @@ pub fn journal(world: *World, request: *const Request, answer: *Answer) void {
     answer.group = "char-wallet";
 }
 
+/// The one fleet of the check: pilot one is its boss, with pilot two and a character the
+/// app doesn't know. Anyone else is in no fleet, as ESI says with a 404.
+pub const fleet_id: u64 = 1234500000001;
+pub const fleet_stranger: u32 = 2119999999;
+
+pub fn fleet(world: *World, request: *const Request, answer: *Answer) void {
+    const c = own(world, request, answer) orelse return;
+    assert(answer.status == 200);
+    answer.cache_s = 5;
+    answer.group = "fleet";
+    if (c.id != pilot_one) {
+        answer.status = 404;
+        answer.body.writeAll("{\"error\":\"Character is not in a fleet\"}") catch unreachable;
+        return;
+    }
+    answer.body.print("{{\"fleet_boss_id\":{d},\"fleet_id\":{d},\"role\":\"fleet_commander\",\"squad_id\":-1,\"wing_id\":-1}}", .{ pilot_one, fleet_id }) catch unreachable;
+}
+
+/// The fleet's members, only for its boss's token: anyone else is refused as ESI refuses.
+pub fn fleetMembers(world: *World, request: *const Request, answer: *Answer) void {
+    assert(request.path.len > 0);
+    answer.cache_s = 5;
+    answer.group = "fleet";
+    if (pathId(request.path, 1) != fleet_id or bearer(request) != pilot_one) {
+        world.unexpected(request, "a fleet's members asked by someone not its boss");
+        answer.status = 404;
+        answer.body.writeAll("{\"error\":\"The fleet does not exist or you don't have access to it!\"}") catch unreachable;
+        return;
+    }
+    const one = "{{\"character_id\":{d},\"join_time\":\"2026-12-31T20:00:00Z\",\"role\":\"squad_member\",\"role_name\":\"Squad Member\"," ++
+        "\"ship_type_id\":587,\"solar_system_id\":30000142,\"squad_id\":1,\"takes_fleet_warp\":true,\"wing_id\":2}}";
+    answer.body.print("[" ++ one ++ "," ++ one ++ "," ++ one ++ "]", .{ pilot_one, pilot_two, fleet_stranger }) catch unreachable;
+    assert(answer.status == 200);
+}
+
 pub fn online(world: *World, request: *const Request, answer: *Answer) void {
     _ = own(world, request, answer) orelse return;
     assert(answer.status == 200);

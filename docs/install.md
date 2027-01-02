@@ -42,6 +42,7 @@ Commands marked **root** run as root (or through `sudo`); the rest run as the se
 | `esi-industry.read_character_jobs.v1` | Industry jobs |
 | `esi-structures.read_character.v1` | Mercenary dens |
 | `esi-activities.read_character.v1` | Mercenary dens |
+| `esi-fleets.read_fleet.v1` | Fleet participation |
 <!-- scopes: end -->
 
 `zig build test` fails when this list and `src/sso/scopes.zig` differ. Keep the

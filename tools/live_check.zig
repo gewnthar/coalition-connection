@@ -27,6 +27,9 @@
 //!   8. a character leaves its corporation;
 //!   9. Last time in game, ticked in step one: the session the read saw, of an hour, is
 //!      the person's last hour in game, on their account page, and none of two hours yet;
+//!      then person one, made a fleet commander, records the stand-in's fleet: both people
+//!      are counted once and the stranger only as a number, and each sees it on their
+//!      account page;
 //!  10. the ticks go one by one, and the tables that held what was read are empty.
 //! At the end the stand-in must have refused nothing it didn't mean to; tools/live_check.sh
 //! then checks the server is alive and stops with exit 0, its log holds only the warnings
@@ -67,6 +70,8 @@ const steps = [_]Step{
     .{ .name = "seven b: the front page lists what needs the pilot", .run = stepToday },
     .{ .name = "eight: a character leaves its corporation", .run = stepLeaves },
     .{ .name = "nine: an hour in game, on the account page", .run = stepTimeInGame },
+    .{ .name = "nine b: a commander records a fleet", .run = stepFleet },
+    .{ .name = "nine c: a pasted shopping list, held counted, private", .run = stepShopping },
     .{ .name = "ten: the ticks go one by one", .run = stepUnticks },
 };
 
@@ -317,7 +322,7 @@ const Check = struct {
 
     fn runAll(check: *Check) u8 {
         assert(check.started > 0);
-        assert(steps.len == 12);
+        assert(steps.len == 14);
         check.waitReady() catch |err| {
             std.debug.print("live-check: the server never served: {t}\n", .{err});
             return 1;
@@ -645,11 +650,14 @@ fn percent(text: []const u8, out: []u8) ![]const u8 {
     return writer.buffered();
 }
 
-/// Routes the server never asks in this run: no page reads the wallet's journal yet, and
-/// items are named only once the static data says which are ships and containers.
+/// Routes the server never asks while this waits: no page reads the wallet's journal yet,
+/// items are named only once the static data says which are ships and containers, and a
+/// fleet is read only when a commander records it (step nine b).
 const routes_unasked = [_][]const u8{
     "esi.evetech.net/characters/{}/wallet/journal",
     "esi.evetech.net/characters/{}/assets/names",
+    "esi.evetech.net/characters/{}/fleet",
+    "esi.evetech.net/fleets/{}/members",
 };
 
 /// Every list read: each route of the stand-in's (but its own and those above) answered a
@@ -1171,6 +1179,87 @@ fn stepTimeInGame(check: *Check) !void {
     if (std.mem.startsWith(u8, body[hour_at + "<li>Last hour in game: <strong>".len ..], "none")) return error.HourMissing;
     if (std.mem.find(u8, body, "<li>Last two hours in game: <strong>none since ") == null) return error.TwoHoursMissing;
     if (std.mem.find(u8, body, "not activity") == null) return error.WordsMissing;
+}
+
+/// Person one is made a fleet commander here, as an admin would on their page, and their
+/// token holds the fleet scope (the stand-in's tokens carry it). Their Record asks ESI at
+/// once, in the live lane, so the step waits on no sweep.
+fn stepFleet(check: *Check) !void {
+    assert(check.one.session_len > 0 and check.two.session_len > 0);
+    var text: [256]u8 = undefined;
+    _ = try check.sql(try std.fmt.bufPrint(&text, "INSERT INTO fleet_commanders (user_id) SELECT user_id FROM characters WHERE character_id = {d}", .{live.pilot_one}));
+    _ = try check.sql(try std.fmt.bufPrint(&text, "UPDATE esi_tokens SET scopes = scopes | 65536 WHERE character_id = {d}", .{live.pilot_one}));
+    var body: [128]u8 = undefined;
+    const asked = try check.page(&check.one, "POST", "/fleets/do", try std.fmt.bufPrint(&body, "do=record&character={d}&name=Live+fleet", .{live.pilot_one}));
+    if (std.mem.find(u8, asked.body, "Asked EVE who is in the fleet") == null) {
+        std.debug.print("live-check: the Record answered: {s}\n", .{asked.body[0..@min(asked.body.len, 600)]});
+        return error.RecordRefused;
+    }
+    try check.waitFor("the fleet recorded", fleetRecorded);
+    inline for (.{ &check.one, &check.two }) |person| {
+        const account = (try check.page(person, "GET", "/account", "")).body;
+        const at = std.mem.find(u8, account, "<p>Your last counted fleet: ") orelse return error.FleetMissing;
+        if (std.mem.startsWith(u8, account[at + "<p>Your last counted fleet: ".len ..], "none")) return error.FleetMissing;
+    }
+    const page = (try check.page(&check.one, "GET", "/fleets", "")).body;
+    if (std.mem.find(u8, page, "Live fleet") == null) return error.FleetMissing;
+}
+
+/// Pilot one pastes a list: the known line is added, the unknown one shown back, the held
+/// Tritanium counted from the inventory step one read, and pilot two can't open the list.
+/// The static data is down in this check, so the two types it names are put in first.
+fn stepShopping(check: *Check) !void {
+    assert(check.one.session_len > 0 and check.two.session_len > 0);
+    _ = try check.sql("INSERT INTO sde_types (id, group_id, name, published, volume, capacity, release) VALUES " ++
+        "(34, 18, 'Tritanium', true, 0.01, 0, 'live'), (587, 25, 'Rifter', true, 27289, 140, 'live') ON CONFLICT (id) DO NOTHING");
+    const made = try check.page(&check.one, "POST", "/lists/do", "do=make&name=Live+list");
+    if (made.status != 200 and made.status != 303) return error.ListRefused;
+    var text: [256]u8 = undefined;
+    const id = try check.sql(try std.fmt.bufPrint(&text, "SELECT coalesce(max(l.id), 0) FROM shopping_lists l JOIN characters c " ++
+        "ON c.user_id = l.user_id WHERE c.character_id = {d} AND l.name = 'Live list'", .{live.pilot_one}));
+    const list = std.fmt.parseInt(u64, id, 10) catch return error.ListMissing;
+    if (list == 0) return error.ListMissing;
+    var body: [128]u8 = undefined;
+    const pasted = try check.page(&check.one, "POST", "/lists/do", try std.fmt.bufPrint(&body, "do=paste&list={d}&paste=Tritanium%09100%0ANo+such+thing%093", .{list}));
+    if (std.mem.find(u8, pasted.body, "<li>Line 2: No such thing</li>") == null) {
+        std.debug.print("live-check: the paste answered: {s}\n", .{pasted.body[0..@min(pasted.body.len, 600)]});
+        return error.PasteUnshown;
+    }
+    var target: [64]u8 = undefined;
+    const path = try std.fmt.bufPrint(&target, "/lists/{d}", .{list});
+    const shown = try check.page(&check.one, "GET", path, "");
+    // Each of the person's characters holds 5,000 Tritanium, so nothing is missing; how many
+    // characters the person has by now is step three's business.
+    const row = "<td>Tritanium</td><td>100</td><td>";
+    const at = std.mem.find(u8, shown.body, row);
+    const held = if (at) |start| shown.body[start + row.len ..] else "";
+    const none_missing = std.mem.startsWith(u8, held, "5,000</td><td>0</td>") or std.mem.startsWith(u8, held, "10,000</td><td>0</td>");
+    if (at == null or !none_missing or
+        std.mem.find(u8, shown.body, "https://red-frog.org") == null)
+    {
+        std.debug.print("live-check: the list reads: {s}\n", .{shown.body[0..@min(shown.body.len, 1200)]});
+        return error.ListMisread;
+    }
+    // The stranger's 404 is the answer wanted, so this asks past page(), which refuses any 4xx.
+    var cookies: [128]u8 = undefined;
+    const jar = try std.fmt.bufPrint(&cookies, "__Host-session={s}", .{check.two.cookie()});
+    const other = try check.app("GET", path, jar, "");
+    if (other.status != 404 or std.mem.find(u8, other.body, "Tritanium") != null) return error.ListNotPrivate;
+}
+
+/// One record of the fleet: two people, each once, and the stranger counted, not kept.
+fn fleetRecorded(check: *Check) !bool {
+    assert(check.started > 0);
+    var text: [512]u8 = undefined;
+    const out = try check.sql(try std.fmt.bufPrint(&text, "SELECT count(*) || ' ' || coalesce(max(r.unknown), -1) || ' ' || " ++
+        "coalesce((SELECT count(*) FROM fleet_members m JOIN fleet_records x ON x.id = m.record_id WHERE x.fleet_id = {d}), 0) " ++
+        "FROM fleet_records r WHERE r.fleet_id = {d} AND r.name = 'Live fleet'", .{ live.fleet_id, live.fleet_id }));
+    if (std.mem.eql(u8, out, "0 -1 0")) return false;
+    if (!std.mem.eql(u8, out, "1 1 2")) {
+        std.debug.print("live-check: the fleet's record reads {s}, not 1 1 2\n", .{out});
+        return error.FleetMiscounted;
+    }
+    return true;
 }
 
 fn hourKept(check: *Check) !bool {

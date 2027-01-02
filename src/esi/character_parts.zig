@@ -56,6 +56,12 @@ pub const Part = enum(u8) {
     /// and the skills' scope, for the pilot's own pages; never by a sweep. It comes
     /// right after them, before the parts only a sweep or a walk reads.
     attributes,
+    /// Fleet participation (roadmap core 93): the fleet the character is in and, when it
+    /// is the boss, its members, read once (src/esi/fleet_walk.zig). Read only by the
+    /// pilot's own job that a commander's Record starts: the plan ticks it only while an
+    /// ask of that character waits (src/esi/character_store.zig), and it keeps no esi_reads
+    /// row, so it is always due then.
+    fleet,
     /// Last time in game: read once a day by the sweep, never for the pilot's own page.
     online,
     /// Industry jobs: the list as one answer, read for the pilot's own page and by the
@@ -102,6 +108,7 @@ pub const Part = enum(u8) {
             .industry_jobs => .industry_jobs,
             .dens => .den_operations,
             .attributes => .attributes,
+            .fleet => .fleet,
         };
     }
 
@@ -116,6 +123,7 @@ pub const Part = enum(u8) {
             .corp_projects => 6,
             .industry_jobs => 7,
             .dens => 8,
+            .fleet => 9,
         };
         assert(result >= 1);
         assert((result == 1) == (@backingInt(part) < 5 or part == .attributes));
@@ -139,13 +147,15 @@ pub const Part = enum(u8) {
                 scopes.bitOf("esi-universe.read_structures.v1").?,
             .industry_jobs => comptime scopes.bitOf("esi-industry.read_character_jobs.v1").?,
             .dens => comptime scopes.bitOf("esi-structures.read_character.v1").? | scopes.bitOf("esi-activities.read_character.v1").?,
+            .fleet => comptime scopes.bitOf("esi-fleets.read_fleet.v1").?,
         };
     }
 
     /// The fewest seconds between two reads.
     pub fn gap(part: Part) i64 {
         const result: i64 = switch (part) {
-            .location, .ship => constants.character_read_fast_gap_s,
+            // Never stored, so never held back by it: the ask alone decides.
+            .location, .ship, .fleet => constants.character_read_fast_gap_s,
             // ESI keeps the jobs for 5 minutes, as it does skills.
             .skills, .skillqueue, .wallet, .industry_jobs, .attributes => constants.character_read_slow_gap_s,
             .online => constants.character_online_gap_s,

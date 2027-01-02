@@ -182,7 +182,7 @@ fn askFound(held: *BuildHeld, book: *const book_type.Book, found: []const u32) v
     assert(held.mine_ask.material_count == 0 and held.mine_ask.blueprint == 0);
 }
 
-fn bookOf(self: anytype) ?*const book_type.Book {
+pub fn bookOf(self: anytype) ?*const book_type.Book {
     const hook = self.books orelse return null;
     assert(@intFromPtr(hook.book) != 0);
     return hook.book(hook.context);

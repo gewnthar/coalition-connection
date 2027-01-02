@@ -25,6 +25,7 @@ const wire = @import("../pg/wire.zig");
 const query = @import("../pg/query.zig");
 const driver = @import("../pg/driver.zig");
 const book_type = @import("book.zig");
+const by_hand = @import("by_hand.zig");
 
 const Book = book_type.Book;
 
@@ -77,11 +78,22 @@ fn cents(comptime column: []const u8) []const u8 {
     return "CASE WHEN " ++ column ++ " < 1e15 THEN round(" ++ column ++ " * 100)::int8 END";
 }
 
+/// The decryptors' type IDs, comma separated.
+const decryptor_ids = ids: {
+    var text: []const u8 = "";
+    for (by_hand.decryptors, 0..) |decryptor, at| {
+        text = text ++ (if (at == 0) "" else ",") ++ std.fmt.comptimePrint("{d}", .{decryptor.id});
+    }
+    break :ids text;
+};
+
 pub const Items = query.Statement(
     "WITH " ++ recipes_cte ++ ", ids AS (SELECT product AS id FROM r UNION SELECT source FROM r WHERE activity <> 2 UNION " ++
         "SELECT (m->>'type_id')::int8 FROM r, jsonb_array_elements(r.materials) AS m UNION " ++
         // Datacores: only inventing takes them, and the Build page names and prices them.
-        "SELECT (m->>'type_id')::int8 FROM sde_blueprints b, jsonb_array_elements(b.activities->'invention'->'materials') AS m) " ++
+        "SELECT (m->>'type_id')::int8 FROM sde_blueprints b, jsonb_array_elements(b.activities->'invention'->'materials') AS m UNION " ++
+        // Decryptors, which an invention may take, by the IDs src/industry/by_hand.zig keeps.
+        "SELECT unnest(ARRAY[" ++ decryptor_ids ++ "]::int8[])) " ++
         "SELECT t.id::int8, t.name, t.group_id::int8, g.name, " ++
         "CASE WHEN t.packaged_volume < 1e12 THEN round(t.packaged_volume * 1000000)::int8 END, " ++
         cents("pr.average_price") ++ ", " ++ cents("pr.adjusted_price") ++ " " ++
@@ -283,6 +295,8 @@ test "industry fill: a recipe's blueprint is an item too, so the page can name i
     try std.testing.expect(std.mem.find(u8, Items.text, "SELECT product AS id FROM r UNION SELECT source FROM r WHERE activity <> 2 UNION") != null);
     // Datacores are named and priced too: only inventing takes them.
     try std.testing.expect(std.mem.find(u8, Items.text, "b.activities->'invention'->'materials'") != null);
+    // And so are the decryptors.
+    try std.testing.expect(std.mem.find(u8, Items.text, "SELECT unnest(ARRAY[34201,34202,34203,34207,34208,34204,34205,34206]::int8[]))") != null);
     // A schematic's number is no type's: planet recipes (activity 2) are left out.
     try std.testing.expect(std.mem.find(u8, recipes_cte, "2::int2") != null);
 }

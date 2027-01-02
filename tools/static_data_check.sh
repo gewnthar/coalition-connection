@@ -214,6 +214,13 @@ SELECT format('skill %s (%s), which src/industry/by_hand.zig names, isn''t that 
     (2495, 'Interplanetary Consolidation')
 ) AS s (id, n) WHERE NOT EXISTS (SELECT 1 FROM sde_types WHERE id = s.id AND name = s.n)
 UNION ALL
+-- The decryptors src/industry/by_hand.zig names by ID.
+SELECT format('decryptor %s (%s), which src/industry/by_hand.zig names, isn''t that type in the export', d.n, d.id) FROM (VALUES
+    (34201, 'Accelerant Decryptor'), (34202, 'Attainment Decryptor'), (34203, 'Augmentation Decryptor'),
+    (34207, 'Optimized Attainment Decryptor'), (34208, 'Optimized Augmentation Decryptor'),
+    (34204, 'Parity Decryptor'), (34205, 'Process Decryptor'), (34206, 'Symmetry Decryptor')
+) AS d (id, n) WHERE NOT EXISTS (SELECT 1 FROM sde_types WHERE id = d.id AND name = d.n)
+UNION ALL
 -- The raw materials src/industry/by_hand.zig gives the kinds of planet, by their English
 -- names: each is a type, each is taken by a schematic, and every raw material a schematic
 -- takes (an input no schematic makes) is one of them.

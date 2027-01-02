@@ -83,6 +83,9 @@ pub const pages = [_]Page{
     .{ .name = "blueprints", .method = "GET", .target = "/blueprints", .status = 200, .connections = busy(constants.login_inventories_max) },
     .{ .name = "industry", .method = "GET", .target = "/industry", .status = 200, .connections = busy(constants.login_industry_max) },
     .{ .name = "contracts", .method = "GET", .target = "/contracts", .status = 200, .connections = busy(constants.login_contracts_max) },
+    .{ .name = "lists", .method = "GET", .target = "/lists", .status = 200, .connections = busy(constants.login_shopping_max) },
+    // The seed's largest chain, 512 items, every part made: the tree at its largest.
+    .{ .name = "build-tree", .method = "GET", .target = "/build/14001?make=all", .status = 200, .connections = busy(constants.login_builds_max) },
 };
 
 fn busy(route_jobs: u32) u32 {

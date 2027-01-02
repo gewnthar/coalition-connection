@@ -10,8 +10,14 @@
 //! and whole runs leave less than one run over. A refused chain names an item, by one of
 //! the planner's errors.
 //!
+//! Items get average and adjusted prices, some missing. Each chain that works out gets
+//! the build tree's values (`cc.industry.tree`): a part is called cheaper only with both
+//! prices, one counted made has a making cost, every place of the tree walk holds at
+//! most its part's need and the walk ends closed, and the cheaper button's chain makes
+//! only parts the values name.
+//!
 //! The run fails with `error.LimitMissed` unless it worked out chains, met a loop, and
-//! was refused for each limit. Every loop is bounded; a failing seed replays.
+//! was refused for each limit, and the tree called some part cheaper each way. Every loop is bounded; a failing seed replays.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -23,6 +29,7 @@ const cost = cc.industry.cost;
 const by_hand = cc.industry.by_hand;
 const Planner = planner_type.Planner;
 const Part = planner_type.Part;
+const tree = cc.industry.tree;
 
 pub const Error = error{ Mismatch, LimitMissed };
 
@@ -37,11 +44,14 @@ const Counts = struct {
     items: u32 = 0,
     steps: u32 = 0,
     amounts: u32 = 0,
+    cheaper_made: u32 = 0,
+    cheaper_bought: u32 = 0,
 };
 
 const World = struct {
     book: book_type.Book = .{},
     planner: Planner = .{},
+    values: tree.Values = .{},
     switched: [types_max]u32 = undefined,
     owned: [types_max]planner_type.Owned = undefined,
     held: [types_max]planner_type.Held = undefined,
@@ -198,6 +208,7 @@ fn step(random: std.Random, counts: *Counts) Error!void {
     const roll = random.uintLessThan(u8, 20);
     const shape: Shape = if (roll == 0) .deep else if (roll == 1) .wide else .random;
     const products = makeBook(random, shape);
+    try addItems(random);
     var ask = choicesOf(random, products);
     if (shape != .random) {
         ask.mode = .make_all;
@@ -223,6 +234,89 @@ fn step(random: std.Random, counts: *Counts) Error!void {
     if (product.why != .product or product.how != .made or product.held_used != 0) return error.Mismatch;
     for (planner.parts[0..planner.count]) |*part| try checkPart(part, planner);
     try checkNeeds(&ask);
+    try checkTree(&ask, counts);
+}
+
+/// Every type gets an item, in order; a price is missing one time in eight.
+fn addItems(random: std.Random) Error!void {
+    assert(world.book.item_count == 0);
+    assert(types_max >= 1);
+    var type_id: u32 = 1;
+    while (type_id <= types_max) : (type_id += 1) {
+        const average: ?u64 = if (random.uintLessThan(u8, 8) == 0) null else random.uintLessThan(u64, 1_000_000_000);
+        const adjusted: ?u64 = if (random.uintLessThan(u8, 8) == 0) null else random.uintLessThan(u64, 1_000_000_000);
+        world.book.addItem(&book_type.testItem(type_id, 18, "Thing", 10_000, average, adjusted)) catch return error.Mismatch;
+    }
+}
+
+/// The tree's values of the chain just worked out, its walk, and the cheaper button's chain.
+fn checkTree(ask: *const planner_type.Ask, counts: *Counts) Error!void {
+    const planner = &world.planner;
+    assert(planner.count >= 1);
+    // The values come from the chain with every part made, as the page works it out.
+    var all = ask.*;
+    all.mode = .make_all;
+    all.switched = &.{};
+    all.held = &.{};
+    all.use_held = false;
+    planner.plan(&world.book, &all) catch return;
+    assert(planner.count >= 1);
+    tree.valuesOf(&world.values, planner, &world.book) catch return;
+    const values = &world.values;
+    if (!std.sort.isSorted(u32, values.madeSlice(), {}, std.sort.asc(u32))) return error.Mismatch;
+    for (values.values[0..values.count], 0..) |*value, index| {
+        if (value.cheaper != .unknown and (value.make_cents == null or value.buy_each == null)) return error.Mismatch;
+        if (value.way == .made and value.make_cents == null) return error.Mismatch;
+        try checkCheaper(value, &planner.parts[index]);
+        counts.cheaper_made += @intFromBool(value.cheaper == .make);
+        counts.cheaper_bought += @intFromBool(value.cheaper == .buy);
+    }
+    var walk: tree.Walk = .init(planner, 0, planner.parts[0].need, .all);
+    var opened: u32 = 0;
+    var ended = false;
+    // A random chain's tree may be far larger than this; only an ended walk is checked closed.
+    for (0..4096) |_| {
+        const event = walk.next(planner, &world.book, values) catch return error.Mismatch;
+        const found = event orelse {
+            ended = true;
+            break;
+        };
+        if (found.amount == 0 or found.depth > planner.steps) return error.Mismatch;
+        if (found.part != 0 and found.amount > planner.parts[found.part].need) return error.Mismatch;
+        switch (found.kind) {
+            .open => opened += 1,
+            .close => opened -= 1,
+            .leaf => {},
+        }
+        if (found.kind == .close and found.depth == 0 and opened != 0) return error.Mismatch;
+    }
+    if (ended and (opened != 0 or walk.depth != 0)) return error.Mismatch;
+    var cheaper = ask.*;
+    cheaper.mode = .cheaper;
+    cheaper.switched = &.{};
+    cheaper.cheaper_made = values.madeSlice();
+    planner.plan(&world.book, &cheaper) catch |err| switch (err) {
+        error.AmountTooLarge => return,
+        else => return error.Mismatch,
+    };
+    for (planner.parts[0..planner.count]) |*part| {
+        if (part.how != .made or part.why == .product) continue;
+        if (std.sort.binarySearch(u32, cheaper.cheaper_made, part.type_id, orderU32) == null) return error.Mismatch;
+    }
+}
+
+/// Making, called cheaper, costs less than buying only the need; leftovers don't make it cheap.
+fn checkCheaper(value: *const tree.Value, part: *const Part) Error!void {
+    assert(part.type_id > 0);
+    assert(part.made >= part.runs);
+    if (value.cheaper == .unknown) return;
+    const buy = @as(u128, value.buy_each.?) * part.need;
+    if ((value.cheaper == .make) != (value.make_cents.? < buy)) return error.Mismatch;
+}
+
+fn orderU32(key: u32, item: u32) std.math.Order {
+    assert(key > 0 and item > 0);
+    return std.math.order(key, item);
 }
 
 pub fn run(seed: u64) Error!void {
@@ -236,7 +330,8 @@ pub fn run(seed: u64) Error!void {
         };
     }
     assert(counts.iterations == iterations);
-    std.debug.print("fuzz planner: seed={d} worked={d} looping={d} refused items={d} steps={d} amounts={d}\n", .{ seed, counts.worked, counts.looping, counts.items, counts.steps, counts.amounts });
+    std.debug.print("fuzz planner: seed={d} worked={d} looping={d} refused items={d} steps={d} amounts={d} cheaper made={d} bought={d}\n", .{ seed, counts.worked, counts.looping, counts.items, counts.steps, counts.amounts, counts.cheaper_made, counts.cheaper_bought });
     if (counts.worked == 0 or counts.looping == 0) return error.LimitMissed;
     if (counts.items == 0 or counts.steps == 0 or counts.amounts == 0) return error.LimitMissed;
+    if (counts.cheaper_made == 0 or counts.cheaper_bought == 0) return error.LimitMissed;
 }

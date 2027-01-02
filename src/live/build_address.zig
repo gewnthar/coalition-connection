@@ -7,7 +7,7 @@
 //!   athanor or tatara), rig (the rigs' material saving in percent, two decimals at
 //!   most), tax (a structure's tax in percent, at most 10), sys (the solar system's name)
 //!   and cargo (a hold in m³). For the whole chain (roadmap core 85): make (which way
-//!   every part goes: own, all or buy), set (one of the three buttons: it sets make and
+//!   every part goes: own, all, buy or cheap), set (one of the four buttons: it sets make and
 //!   drops every switch), sw (a part that goes the other way from make; named once a part,
 //!   at most `switched_max`), ume (the efficiency for parts whose blueprint the person
 //!   owns none of, 0 to 10) and held (skip, to leave out what the person holds). A field
@@ -33,8 +33,8 @@ pub const cargo_max: u32 = 100_000_000;
 /// pilot who switches more picks another button.
 pub const switched_max: u32 = 64;
 pub const Mode = planner.Mode;
-/// The three buttons' and `make`'s values, in `Mode`'s order.
-pub const mode_names = [_][]const u8{ "own", "all", "buy" };
+/// The four buttons' and `make`'s values, in `Mode`'s order.
+pub const mode_names = [_][]const u8{ "own", "all", "buy", "cheap" };
 
 comptime {
     assert(mode_names.len == std.enums.values(Mode).len);
@@ -176,7 +176,7 @@ fn parseChainField(ask: *Ask, name: []const u8, value: []const u8) void {
 
 fn modeOf(value: []const u8) ?Mode {
     assert(value.len <= constants.http_request_size_max);
-    assert(mode_names.len == 3);
+    assert(mode_names.len == 4);
     for (mode_names, 0..) |mode_name, at| {
         if (std.mem.eql(u8, value, mode_name)) return @fromBackingInt(@intCast(at));
     }
@@ -325,6 +325,9 @@ test "build address: the chain's fields read, and a button drops the switches" {
     try testing.expectEqual(Mode.owned, ask.mode);
     try testing.expect(ask.mode_set);
     try testing.expectEqual(@as(usize, 0), ask.switchedSlice().len);
+    parse("/build/587?sw=34&set=cheap", &ask);
+    try testing.expectEqual(Mode.cheaper, ask.mode);
+    try testing.expect(ask.mode_set and ask.switchedSlice().len == 0);
     parse("/build/587?make=x&ume=11&held=use&set=y", &ask);
     try testing.expectEqual(Mode.owned, ask.mode);
     try testing.expect(!ask.mode_set and ask.use_held);

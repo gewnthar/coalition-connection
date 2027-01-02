@@ -155,6 +155,9 @@
 //!                  read back exactly, unknown words as unknown; named faults give their
 //!                  errors, and a cut or a changed byte gives an error or a result inside every
 //!                  bound (see fuzz/dens.zig).
+//!   fleet          a commander's fleet and its members' list drawn from a model, read back
+//!                  exactly; named faults give their errors, and a cut or a changed byte
+//!                  gives an error or a result inside every bound (see fuzz/fleet.zig).
 //!   names          POST /universe/names answers drawn from a model, kept or left out by
 //!                  category and name, read back exactly; named faults give their errors,
 //!                  and a cut or a changed byte gives an error or a result inside every
@@ -178,6 +181,11 @@
 //!                  queries with one fault each, cut at every byte, and random bytes,
 //!                  checked against a model, with every refusal and every outcome of the
 //!                  link's check required to come up (see fuzz/unsubscribe.zig).
+//!   shopping_paste a pasted shopping list: each copied and typed form, amounts grouped by
+//!                  each separator, blank and padded lines, one fault a line, and pastes at
+//!                  and past the line and size limits, checked line by line against a
+//!                  model, with every form, fault and refusal required to come up (see
+//!                  fuzz/shopping_paste.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -222,7 +230,9 @@ const projects_fuzz = @import("projects.zig");
 const industry_jobs_fuzz = @import("industry_jobs.zig");
 const dens_fuzz = @import("dens.zig");
 const webhook_fuzz = @import("webhook.zig");
+const shopping_paste_fuzz = @import("shopping_paste.zig");
 const names_fuzz = @import("names.zig");
+const fleet_fuzz = @import("fleet.zig");
 const sde_fuzz = @import("sde.zig");
 const industry_fuzz = @import("industry.zig");
 const planner_fuzz = @import("planner.zig");
@@ -1328,11 +1338,13 @@ fn runSeed(seed: u64) FuzzError!void {
     try dens_fuzz.run(seed);
     try webhook_fuzz.run(seed);
     try names_fuzz.run(seed);
+    try fleet_fuzz.run(seed);
     try sde_fuzz.run(seed);
     try industry_fuzz.run(seed);
     try planner_fuzz.run(seed);
     try my_rows_fuzz.run(seed);
     try unsubscribe_fuzz.run(seed);
+    try shopping_paste_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };

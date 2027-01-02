@@ -120,7 +120,7 @@ fn edited(buffer: []u8, old: []const u8, new: []const u8) []const u8 {
 
 test "install guide: a list that differs from the code is refused, naming how" {
     var buffer: [guide_size_max]u8 = undefined;
-    const last = "| `esi-activities.read_character.v1` | Mercenary dens |\n";
+    const last = "| `esi-fleets.read_fleet.v1` | Fleet participation |\n";
     try testing.expectError(error.RowMissing, check(edited(&buffer, last, "")));
     try testing.expectError(error.RowExtra, check(edited(&buffer, last, last ++ "| `esi-x.v1` | Planets |\n")));
     try testing.expectError(error.ScopeWrong, check(edited(&buffer, "`esi-skills.read_skills.v1`", "`esi-skills.read_skills.v2`")));

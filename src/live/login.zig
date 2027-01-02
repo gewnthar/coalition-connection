@@ -117,6 +117,10 @@ const login_my_characters = @import("login_my_characters.zig");
 const login_inventory = @import("login_inventory.zig");
 const login_colonies = @import("login_colonies.zig");
 const login_dens = @import("login_dens.zig");
+const login_fleets = @import("login_fleets.zig");
+const fleets_page = @import("fleets_page.zig");
+const login_shopping = @import("login_shopping.zig");
+const lists_page = @import("lists_page.zig");
 const login_contracts = @import("login_contracts.zig");
 const contracts_type = @import("../users/contracts.zig");
 const login_industry = @import("login_industry.zig");
@@ -147,6 +151,8 @@ const MineHeld = login_my_characters.MineHeld;
 const InventoryHeld = login_inventory.InventoryHeld;
 const ColoniesHeld = login_colonies.ColoniesHeld;
 const DensHeld = login_dens.DensHeld;
+const FleetsHeld = login_fleets.FleetsHeld;
+const ShoppingHeld = login_shopping.ShoppingHeld;
 const ContractsHeld = login_contracts.ContractsHeld;
 const IndustryHeld = login_industry.IndustryHeld;
 const TodayHeld = login_today.TodayHeld;
@@ -172,6 +178,8 @@ pub const mines_max = constants.login_mines_max;
 pub const inventories_max = constants.login_inventories_max;
 pub const colonies_max = constants.login_colonies_max;
 pub const dens_max = constants.login_dens_max;
+pub const fleets_max = constants.login_fleets_max;
+pub const shopping_max = constants.login_shopping_max;
 pub const contracts_max = constants.login_contracts_max;
 pub const industry_max = constants.login_industry_max;
 pub const today_max = constants.login_today_max;
@@ -312,6 +320,18 @@ pub const Route = enum(u8) {
     colonies,
     /// `/dens`: the mercenary dens.
     dens,
+    /// `/fleets`: a commander's fleet records.
+    fleets,
+    /// POST: one of the fleets page's forms.
+    fleet_do,
+    /// `/fleets/join?key=<hex>`: the button that counts a pilot in a fleet.
+    fleet_join,
+    /// `/lists`: a pilot's shopping lists.
+    shopping_lists,
+    /// `/lists/<id>`: one shopping list.
+    shopping_list,
+    /// POST: one of the lists pages' forms.
+    shopping_do,
     /// `/contracts` and `/projects`.
     contracts,
     /// `/industry`: the industry overview.
@@ -377,6 +397,8 @@ pub const Step = enum(u8) {
     /// `/planets`: its read in Postgres.
     reading_colonies,
     reading_dens,
+    reading_fleets,
+    reading_shopping,
     reading_contracts,
     reading_industry,
     /// `/`: the list of what needs the pilot, in Postgres.
@@ -456,6 +478,11 @@ pub const Answer = enum(u8) {
     /// 200: the planets page, from the read the wait holds.
     colonies_page,
     dens_page,
+    fleets_page,
+    fleets_notice,
+    fleet_join_page,
+    shopping_page,
+    shopping_notice,
     contracts_page,
     industry_page,
     /// 200: the Build page, from the slot the wait holds.
@@ -555,6 +582,17 @@ pub const Wait = struct {
     /// The planets page: the slot it holds once its read ended, until released.
     colonies: ?u8 = null,
     dens: ?u8 = null,
+    /// The fleets page: the slot it holds once its read ended, until released.
+    fleets: ?u8 = null,
+    /// A fleets form, or a join link's key; what a form did, and a join's fleet name.
+    fleet_form: fleets_page.Form = .{ .do = .remove_record },
+    fleet_notice: fleets_page.Notice = .asked,
+    fleet_name_len: u8 = 0,
+    fleet_name: [fleets_page.name_size_max]u8 = undefined,
+    /// A lists page or form: the slot it holds from a POST's start, or once its read
+    /// ended, until released; and a list page's address.
+    shopping: ?u8 = null,
+    shopping_view: lists_page.View = .{ .list = 0, .hide_held = false },
     /// The contracts or projects page: the slot it holds once its read ended, until
     /// released, and its question.
     contracts: ?u8 = null,
@@ -708,6 +746,8 @@ pub const Counts = struct {
     inventories: u64 = 0,
     colonies: u64 = 0,
     dens: u64 = 0,
+    fleets: u64 = 0,
+    shopping: u64 = 0,
     contracts: u64 = 0,
     industry: u64 = 0,
     builds: u64 = 0,
@@ -760,6 +800,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
         inventories: []InventoryHeld,
         colonies: []ColoniesHeld,
         dens: []DensHeld,
+        fleets: []FleetsHeld,
+        shopping: []ShoppingHeld,
         contracts: []ContractsHeld,
         industry: []IndustryHeld,
         today: []TodayHeld,
@@ -832,8 +874,6 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             errdefer gpa.free(mines);
             const page_jobs = try PageJobs.alloc(gpa);
             errdefer page_jobs.free(gpa);
-            const builds = try allocDefault(gpa, BuildHeld, builds_max);
-            errdefer gpa.free(builds);
             const notes = try allocDefault(gpa, NoteHeld, notes_max);
             errdefer gpa.free(notes);
             const contacts = try allocDefault(gpa, ContactHeld, contacts_max);
@@ -862,10 +902,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .inventories = page_jobs.inventories,
                 .colonies = page_jobs.colonies,
                 .dens = page_jobs.dens,
+                .fleets = page_jobs.fleets,
+                .shopping = page_jobs.shopping,
                 .contracts = page_jobs.contracts,
                 .industry = page_jobs.industry,
                 .today = page_jobs.today,
-                .builds = builds,
+                .builds = page_jobs.builds,
                 .notes = notes,
                 .contacts = contacts,
                 .setups = setups,
@@ -878,14 +920,18 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             return result;
         }
 
-        /// The planets, mercenary dens and industry pages' jobs, taken together at startup.
+        /// The pages' jobs (planets, dens, fleets, shopping lists, contracts, industry, home
+        /// and build), taken together at startup.
         const PageJobs = struct {
             inventories: []InventoryHeld,
             colonies: []ColoniesHeld,
             dens: []DensHeld,
+            fleets: []FleetsHeld,
+            shopping: []ShoppingHeld,
             contracts: []ContractsHeld,
             industry: []IndustryHeld,
             today: []TodayHeld,
+            builds: []BuildHeld,
 
             fn alloc(gpa: std.mem.Allocator) error{OutOfMemory}!PageJobs {
                 const inventories = try allocDefault(gpa, InventoryHeld, inventories_max);
@@ -894,17 +940,26 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 errdefer gpa.free(colonies);
                 const den_jobs = try allocDefault(gpa, DensHeld, dens_max);
                 errdefer gpa.free(den_jobs);
+                const fleet_jobs = try allocDefault(gpa, FleetsHeld, fleets_max);
+                errdefer gpa.free(fleet_jobs);
+                const shopping_jobs = try allocDefault(gpa, ShoppingHeld, shopping_max);
+                errdefer gpa.free(shopping_jobs);
                 const contract_jobs = try allocDefault(gpa, ContractsHeld, contracts_max);
                 errdefer gpa.free(contract_jobs);
                 const industry_jobs = try allocDefault(gpa, IndustryHeld, industry_max);
                 errdefer gpa.free(industry_jobs);
+                const today_jobs = try allocDefault(gpa, TodayHeld, today_max);
+                errdefer gpa.free(today_jobs);
                 const result: PageJobs = .{
                     .inventories = inventories,
                     .colonies = colonies,
                     .dens = den_jobs,
+                    .fleets = fleet_jobs,
+                    .shopping = shopping_jobs,
                     .contracts = contract_jobs,
                     .industry = industry_jobs,
-                    .today = try allocDefault(gpa, TodayHeld, today_max),
+                    .today = today_jobs,
+                    .builds = try allocDefault(gpa, BuildHeld, builds_max),
                 };
                 assert(result.colonies.len == colonies_max and result.dens.len == dens_max);
                 assert(result.contracts.len == contracts_max);
@@ -918,9 +973,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 gpa.free(jobs.inventories);
                 gpa.free(jobs.colonies);
                 gpa.free(jobs.dens);
+                gpa.free(jobs.fleets);
+                gpa.free(jobs.shopping);
                 gpa.free(jobs.contracts);
                 gpa.free(jobs.industry);
                 gpa.free(jobs.today);
+                gpa.free(jobs.builds);
             }
         };
 
@@ -959,6 +1017,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.inventories) |*held| assert(held.free());
             for (self.colonies) |*held| assert(held.free());
             for (self.dens) |*held| assert(held.free());
+            for (self.fleets) |*held| assert(held.free());
+            for (self.shopping) |*held| assert(held.free());
             for (self.contracts) |*held| assert(held.free());
             for (self.industry) |*held| assert(held.free());
             for (self.today) |*held| assert(held.free());
@@ -976,6 +1036,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             gpa.free(self.inventories);
             gpa.free(self.colonies);
             gpa.free(self.dens);
+            gpa.free(self.fleets);
+            gpa.free(self.shopping);
             gpa.free(self.contracts);
             gpa.free(self.industry);
             gpa.free(self.today);
@@ -1062,6 +1124,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.dens) |*held| {
                 if (held.tag == tag) return held.ended == null;
             }
+            for (self.fleets) |*held| {
+                if (held.tag == tag) return held.ended == null;
+            }
+            for (self.shopping) |*held| {
+                if (held.tag == tag) return held.ended == null;
+            }
             for (self.contracts) |*held| {
                 if (held.tag == tag) return held.ended == null;
             }
@@ -1119,7 +1187,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 held.ended = done.result;
                 return;
             }
-            inline for (.{ self.mines, self.inventories, self.colonies, self.dens, self.contracts, self.industry, self.today }) |list| {
+            inline for (.{ self.mines, self.inventories, self.colonies, self.dens, self.fleets, self.shopping, self.contracts, self.industry, self.today }) |list| {
                 for (list) |*held| {
                     if (held.tag != done.tag) continue;
                     assert(held.ended == null);
@@ -1186,6 +1254,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (login_inventory.matches(path)) return .inventory;
             if (login_colonies.matches(path)) return .colonies;
             if (login_dens.matches(path)) return .dens;
+            if (login_fleets.routeOf(path)) |route| return route;
+            if (login_shopping.routeOf(path)) |route| return route;
             if (login_contracts.matches(path)) return .contracts;
             if (login_industry.matches(path)) return .industry;
             if (login_build.matches(path)) return .build;
@@ -1229,6 +1299,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .inventory => self.counts.inventories += 1,
                 .colonies => self.counts.colonies += 1,
                 .dens => self.counts.dens += 1,
+                .fleets, .fleet_do, .fleet_join => self.counts.fleets += 1,
+                .shopping_lists, .shopping_list, .shopping_do => self.counts.shopping += 1,
                 .contracts => self.counts.contracts += 1,
                 .industry => self.counts.industry += 1,
                 .build => self.counts.builds += 1,
@@ -1274,6 +1346,10 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .inventory => login_inventory.startInventory(self, index, request, now),
                 .colonies => login_colonies.startColonies(self, index, request, now),
                 .dens => login_dens.startDens(self, index, request, now),
+                .fleets, .fleet_join => login_fleets.startFleets(self, index, request, now),
+                .fleet_do => login_fleets.startFleetDo(self, index, request, body, now),
+                .shopping_lists, .shopping_list => login_shopping.startShopping(self, index, request, now),
+                .shopping_do => login_shopping.startShoppingDo(self, index, request, body, now),
                 .contracts => login_contracts.startContracts(self, index, request, now),
                 .industry => login_industry.startIndustry(self, index, request, now),
                 .build => login_build.startBuild(self, index, request, now),
@@ -1320,7 +1396,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(step != .free and step != .exchanging and step != .linking and step != .listing);
             assert(step != .choosing and step != .accounting and step != .answered and step != .grouping);
             assert(step != .contacting and step != .mining and step != .checking and step != .reading_inventory and step != .noting);
-            assert(step != .reading_build and step != .reading_colonies and step != .reading_dens and step != .reading_contracts and step != .reading_industry and step != .reading_today);
+            assert(step != .reading_build and step != .reading_colonies and step != .reading_dens and step != .reading_fleets and step != .reading_shopping and step != .reading_contracts and step != .reading_industry and step != .reading_today);
             assert(wait.step != .answered and wait.tag == 0);
             // Stopped: anything that needs Valkey is answered at once.
             if (self.driver_stopped) return self.settle(wait, .unavailable);
@@ -1375,7 +1451,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .redirect_eve, .page, .redirect_out, .characters_page, .see_home, .see_characters, .see_plan => {},
                 .account_page, .see_account, .admin_page, .see_login, .see_admin, .admin_notice => {},
                 .groups_page, .see_groups, .groups_notice => {},
-                .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page, .mine_page, .inventory_page, .colonies_page, .dens_page, .contracts_page, .industry_page, .build_page, .planets_page => {},
+                .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page, .mine_page, .inventory_page, .colonies_page, .dens_page, .fleets_page, .fleets_notice, .fleet_join_page, .shopping_page, .shopping_notice, .contracts_page, .industry_page, .build_page, .planets_page => {},
                 .notes_page, .see_notifications, .see_notifications_refused => {},
                 .redirect_home => self.counts.sessions += 1,
             }
@@ -1454,6 +1530,12 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             }
             for (self.dens, 0..) |*held, slot| {
                 if (held.ended != null) login_dens.onRead(self, slot, now);
+            }
+            for (self.fleets, 0..) |*held, slot| {
+                if (held.ended != null) login_fleets.onRead(self, slot);
+            }
+            for (self.shopping, 0..) |*held, slot| {
+                if (held.ended != null) login_shopping.onRead(self, slot);
             }
             for (self.contracts, 0..) |*held, slot| {
                 if (held.ended != null) login_contracts.onRead(self, slot, now);
@@ -1534,7 +1616,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.step != .choosing and wait.step != .accounting and wait.exchange == null);
             assert(wait.step != .auditing and wait.step != .viewing and wait.step != .grouping);
             assert(wait.step != .contacting and wait.step != .mining and wait.step != .checking);
-            assert(wait.step != .reading_inventory and wait.step != .noting and wait.step != .reading_build and wait.step != .reading_colonies and wait.step != .reading_dens and wait.step != .reading_contracts and wait.step != .reading_industry and wait.step != .reading_today);
+            assert(wait.step != .reading_inventory and wait.step != .noting and wait.step != .reading_build and wait.step != .reading_colonies and wait.step != .reading_dens and wait.step != .reading_fleets and wait.step != .reading_shopping and wait.step != .reading_contracts and wait.step != .reading_industry and wait.step != .reading_today);
             wait.tag = 0;
             // Valkey down, slow or refusing: any step may work on a retry.
             const result = done.result catch return self.finish(index, .unavailable);
@@ -1583,7 +1665,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                     _ = session.loggedOut(result) catch return self.finish(index, .unavailable);
                     self.finish(index, .redirect_out);
                 },
-                .free, .exchanging, .linking, .listing, .choosing, .accounting, .auditing, .viewing, .grouping, .contacting, .mining, .reading_inventory, .reading_colonies, .reading_dens, .reading_contracts, .reading_industry, .reading_today, .reading_build, .noting, .checking, .answered => unreachable, // `waitOf` and the asserts above.
+                .free, .exchanging, .linking, .listing, .choosing, .accounting, .auditing, .viewing, .grouping, .contacting, .mining, .reading_inventory, .reading_colonies, .reading_dens, .reading_fleets, .reading_shopping, .reading_contracts, .reading_industry, .reading_today, .reading_build, .noting, .checking, .answered => unreachable, // `waitOf` and the asserts above.
             }
         }
 
@@ -1599,7 +1681,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 wait.route == .account or wait.route == .save_account or wait.route == .save_leave or
                 wait.route == .admin or wait.route == .admin_form or wait.route == .groups or wait.route == .group_change or
                 wait.route == .set_contact or wait.route == .remove_contact or wait.route == .confirm_contact or
-                wait.route == .set_choices or wait.route == .my_characters or wait.route == .inventory or wait.route == .colonies or wait.route == .dens or wait.route == .contracts or wait.route == .industry or wait.route == .build or
+                wait.route == .set_choices or wait.route == .my_characters or wait.route == .inventory or wait.route == .colonies or wait.route == .dens or
+                wait.route == .fleets or wait.route == .fleet_do or wait.route == .fleet_join or wait.route == .shopping_lists or wait.route == .shopping_list or wait.route == .shopping_do or wait.route == .contracts or wait.route == .industry or wait.route == .build or
                 wait.route == .planets or wait.route == .notifications or wait.route == .notifications_seen or wait.route == .notifications_kinds or
                 wait.route == .notifications_hook);
             assert(wait.step == .looking_up);
@@ -1623,6 +1706,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             if (wait.route == .inventory) return login_inventory.startReading(self, index, now);
             if (wait.route == .colonies) return login_colonies.startReading(self, index, now);
             if (wait.route == .dens) return login_dens.startReading(self, index, now);
+            if (wait.route == .fleets or wait.route == .fleet_do or wait.route == .fleet_join) return login_fleets.onFound(self, index, now);
+            if (wait.route == .shopping_lists or wait.route == .shopping_list or wait.route == .shopping_do) return login_shopping.onFound(self, index, now);
             if (wait.route == .contracts) return login_contracts.startReading(self, index, now);
             if (wait.route == .industry) return login_industry.startReading(self, index, now);
             if (wait.route == .build) return login_build.startReading(self, index, now);
@@ -1764,7 +1849,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .unavailable => .service_unavailable,
                 .forbidden => .forbidden,
                 .missing => .not_found,
-                .page, .characters_page, .account_page, .admin_page, .admin_notice, .groups_page, .groups_notice, .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page, .mine_page, .inventory_page, .colonies_page, .dens_page, .contracts_page, .industry_page, .build_page, .planets_page, .notes_page => page: {
+                .page, .characters_page, .account_page, .admin_page, .admin_notice, .groups_page, .groups_notice, .contact_notice, .confirm_page, .privacy_page, .unsubscribe_page, .mine_page, .inventory_page, .colonies_page, .dens_page, .fleets_page, .fleets_notice, .fleet_join_page, .shopping_page, .shopping_notice, .contracts_page, .industry_page, .build_page, .planets_page, .notes_page => page: {
                     body = self.pageBody(wait, &count);
                     break :page .ok;
                 },
@@ -1838,6 +1923,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
                 .inventory_page => login_inventory.inventoryPage(self, wait, count),
                 .colonies_page => login_colonies.coloniesPage(self, wait, count),
                 .dens_page => login_dens.densPage(self, wait, count),
+                .fleets_page, .fleets_notice, .fleet_join_page => login_fleets.fleetsPage(self, wait, count),
+                .shopping_page, .shopping_notice => login_shopping.shoppingPage(self, wait, count),
                 .contracts_page => login_contracts.contractsPage(self, wait, count),
                 .industry_page => login_industry.industryPage(self, wait, count),
                 .build_page => login_build.buildPage(self, wait, count),
@@ -1901,6 +1988,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert(wait.today == null or wait.route == .home);
             if (wait.colonies) |slot| login_colonies.release(self, slot);
             if (wait.dens) |slot| login_dens.release(self, slot);
+            if (wait.fleets) |slot| login_fleets.release(self, slot);
+            if (wait.shopping) |slot| login_shopping.release(self, slot);
             if (wait.contracts) |slot| login_contracts.release(self, slot);
             if (wait.industry) |slot| login_industry.release(self, slot);
             if (wait.today) |slot| login_today.release(self, slot);
@@ -1913,6 +2002,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert((wait.view == null or wait.answer == .admin_page) and (wait.grouping == null or wait.answer == .groups_page));
             assert((wait.mine == null or wait.answer == .mine_page) and (wait.inventory == null or wait.answer == .inventory_page));
             assert((wait.colonies == null or wait.answer == .colonies_page) and (wait.dens == null or wait.answer == .dens_page) and
+                (wait.fleets == null or wait.answer == .fleets_page) and
+                (wait.shopping == null or wait.route == .shopping_lists or wait.route == .shopping_list or wait.route == .shopping_do) and
                 (wait.contracts == null or wait.answer == .contracts_page));
             assert((wait.industry == null or wait.answer == .industry_page) and (wait.build == null or wait.answer == .build_page));
             assert((wait.note == null or wait.answer == .notes_page) and (wait.contact_slot == null or wait.answer == .account_page));
@@ -2008,6 +2099,8 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             for (self.inventories) |*held| if (held.tag != null) return false;
             for (self.colonies) |*held| if (held.tag != null) return false;
             for (self.dens) |*held| if (held.tag != null) return false;
+            for (self.fleets) |*held| if (held.tag != null) return false;
+            for (self.shopping) |*held| if (held.tag != null) return false;
             for (self.contracts) |*held| if (held.tag != null) return false;
             for (self.industry) |*held| if (held.tag != null) return false;
             for (self.today) |*held| if (held.tag != null) return false;
@@ -2053,9 +2146,9 @@ fn listFailure(route: Route, user: session.UserId) Answer {
 fn methodAllowed(route: Route, method: http_request.Method) bool {
     const allowed = switch (route) {
         .login, .callback => method == .get,
-        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters, .inventory, .colonies, .dens, .contracts, .industry, .build, .planets, .notifications => method == .get or method == .head,
+        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters, .inventory, .colonies, .dens, .fleets, .fleet_join, .shopping_lists, .shopping_list, .contracts, .industry, .build, .planets, .notifications => method == .get or method == .head,
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => method == .post,
-        .choose_features, .remove_access, .plan_add, .plan_remove => method == .post,
+        .choose_features, .remove_access, .plan_add, .plan_remove, .fleet_do, .shopping_do => method == .post,
         .set_contact, .remove_contact, .confirm_contact, .set_choices, .notifications_seen, .notifications_kinds, .notifications_hook => method == .post,
         .unsubscribe => method == .get or method == .head or method == .post,
     };
@@ -2064,7 +2157,7 @@ fn methodAllowed(route: Route, method: http_request.Method) bool {
     // Only the pages answer a HEAD: the others' answers have no body to leave out.
     assert(!allowed or method != .head or route == .home or route == .characters or
         route == .account or route == .admin or route == .groups or route == .confirm_page or route == .privacy or
-        route == .unsubscribe or route == .my_characters or route == .inventory or route == .colonies or route == .dens or route == .contracts or route == .industry or route == .build or route == .planets or route == .notifications);
+        route == .unsubscribe or route == .my_characters or route == .inventory or route == .colonies or route == .dens or route == .fleets or route == .fleet_join or route == .contracts or route == .industry or route == .build or route == .planets or route == .notifications);
     return allowed;
 }
 
@@ -2088,9 +2181,9 @@ fn listsMethod(list: []const u8, method: http_request.Method) bool {
 fn allowedMethods(route: Route) []const u8 {
     const methods: []const u8 = switch (route) {
         .login, .callback => "GET",
-        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters, .inventory, .colonies, .dens, .contracts, .industry, .build, .planets, .notifications => "GET, HEAD",
+        .home, .characters, .account, .admin, .groups, .confirm_page, .privacy, .my_characters, .inventory, .colonies, .dens, .fleets, .fleet_join, .shopping_lists, .shopping_list, .contracts, .industry, .build, .planets, .notifications => "GET, HEAD",
         .logout, .choose_main, .remove_character, .label_character, .save_account, .save_leave, .admin_form, .group_change => "POST",
-        .choose_features, .remove_access, .plan_add, .plan_remove => "POST",
+        .choose_features, .remove_access, .plan_add, .plan_remove, .fleet_do, .shopping_do => "POST",
         .set_contact, .remove_contact, .confirm_contact, .set_choices, .notifications_seen, .notifications_kinds, .notifications_hook => "POST",
         // The page opens on GET; mail apps post to the same link (RFC 8058).
         .unsubscribe => "GET, HEAD, POST",
@@ -2099,7 +2192,7 @@ fn allowedMethods(route: Route) []const u8 {
     const posted = route == .logout or route == .choose_main or route == .remove_character or
         route == .label_character or route == .save_account or route == .save_leave or route == .admin_form or
         route == .choose_features or route == .remove_access or route == .plan_add or route == .plan_remove or
-        route == .group_change or route == .set_contact or route == .remove_contact or route == .confirm_contact or
+        route == .fleet_do or route == .shopping_do or route == .group_change or route == .set_contact or route == .remove_contact or route == .confirm_contact or
         route == .set_choices or route == .notifications_seen or route == .notifications_kinds or route == .notifications_hook;
     assert(route == .unsubscribe or listsMethod(methods, .get) != posted);
     assert(listsMethod(methods, .post) == (posted or route == .unsubscribe));
@@ -2109,7 +2202,7 @@ fn allowedMethods(route: Route) []const u8 {
 /// The longest characters page: its fixed parts, the longer sort link, and every row at
 /// its longest.
 /// The buffer the characters page and the other pages but home share: the longest of them.
-pub const pages_buffer_size: u32 = @max(characters_page_size_max, groups_page.page_size_max, user_pages.user_page_size_max, @import("notifications_page.zig").page_size_max);
+pub const pages_buffer_size: u32 = @max(characters_page_size_max, groups_page.page_size_max, lists_page.page_size_max, user_pages.user_page_size_max, @import("notifications_page.zig").page_size_max);
 
 /// The value of `name` in a query ("a=1&b=2"), or null when it isn't there. A value named
 /// twice, or one with an escape, is an error: the callback takes no such query.

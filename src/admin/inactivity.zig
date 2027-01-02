@@ -60,27 +60,38 @@ comptime {
 }
 
 /// What counts as seen: any login (here, or in game), or the end of a stretch in game of an
-/// hour or more, or of two hours or more (src/esi/time_in_game.zig). The value is the
-/// statements' parameter.
+/// hour or more, or of two hours or more (src/esi/time_in_game.zig), or the last fleet a
+/// commander counted them in (src/users/fats.zig). The value is the statements' parameter.
 pub const Seen = enum(u8) {
     login = 0,
     hour = 1,
     two_hours = 2,
+    fat = 3,
 
     pub fn word(seen: Seen) []const u8 {
-        return switch (seen) {
+        const result: []const u8 = switch (seen) {
             .login => "login",
             .hour => "hour",
             .two_hours => "two",
+            .fat => "fat",
         };
+        assert(result.len > 0 and result.len <= seen_value_max);
+        // A query's value, so a plain word.
+        assert(std.mem.findScalar(u8, result, ' ') == null);
+        return result;
     }
 
     pub fn label(seen: Seen) []const u8 {
-        return switch (seen) {
+        const result: []const u8 = switch (seen) {
             .login => "any login",
             .hour => "an hour in game",
             .two_hours => "two hours in game",
+            .fat => "a FAT",
         };
+        assert(result.len > 0 and result.len <= seen_label_max);
+        // It follows "Seen means:" mid-sentence.
+        assert(std.ascii.isLower(result[0]));
+        return result;
     }
 };
 
@@ -122,10 +133,13 @@ pub fn parseView(text: []const u8) ViewError!View {
 /// has each person's ID, main, corporation, last login, last check-in, a leave not ended
 /// at `$1`, whether they share their time in game and its latest, the ends of their latest
 /// stretches of an hour and two and when recording them began, whether they can be emailed
-/// by leadership (a confirmed address and messages from leadership ticked), and `last`, by
-/// `$mode` (`Seen`): the later of the last login and the last time in game; or the end of
-/// the latest stretch of an hour (or two), or when recording began while there is none.
-/// Someone who doesn't share has no `last` by a stretch.
+/// by leadership (a confirmed address and messages from leadership ticked), their last
+/// fleet, when recording fleets began, their fleets this month and last month (EVE time),
+/// and `last`, by `$mode` (`Seen`): the later of the last login and the last time in game;
+/// or the end of the latest stretch of an hour (or two), or when recording began while
+/// there is none; or their last fleet, or when recording fleets began while there is none.
+/// Someone who doesn't share has no `last` by a stretch. Each fleet read goes through the
+/// index on (user_id, recorded_at).
 pub fn seenSql(comptime mode: u8) []const u8 {
     comptime assert(mode >= 2);
     comptime assert(mode <= 5);
@@ -139,7 +153,12 @@ pub fn seenSql(comptime mode: u8) []const u8 {
             "(SELECT max(o.seen_at) FROM character_online o JOIN characters a ON a.character_id = o.character_id " ++
             "WHERE a.user_id = u.id) AS game, (SELECT ti.since_at FROM user_time_in_game ti WHERE ti.user_id = u.id) AS since_at, " ++
             "(SELECT ti.hour_end FROM user_time_in_game ti WHERE ti.user_id = u.id) AS hour_end, " ++
-            "(SELECT ti.two_hours_end FROM user_time_in_game ti WHERE ti.user_id = u.id) AS two_hours_end FROM users u " ++
+            "(SELECT ti.two_hours_end FROM user_time_in_game ti WHERE ti.user_id = u.id) AS two_hours_end, " ++
+            "(SELECT max(fm.recorded_at) FROM fleet_members fm WHERE fm.user_id = u.id) AS fat, " ++
+            "(SELECT min(fr.recorded_at) FROM fleet_records fr) AS fats_since, " ++
+            "(SELECT count(*) FROM fleet_members fm WHERE fm.user_id = u.id AND fm.recorded_at >= {[month]s}) AS fats_month, " ++
+            "(SELECT count(*) FROM fleet_members fm WHERE fm.user_id = u.id AND fm.recorded_at >= {[last_month]s} " ++
+            "AND fm.recorded_at < {[month]s}) AS fats_last_month FROM users u " ++
             "JOIN characters m ON m.user_id = u.id AND m.character_id = u.main_character_id " ++
             "LEFT JOIN eve_names n ON n.id = m.corporation_id), " ++
             "seen AS (SELECT *, CASE WHEN shared THEN game END AS shown, " ++
@@ -147,10 +166,16 @@ pub fn seenSql(comptime mode: u8) []const u8 {
             "CASE WHEN shared THEN two_hours_end END AS two, " ++
             "CASE ${[mode]d}::int2 WHEN 1 THEN CASE WHEN shared THEN coalesce(hour_end, since_at) END " ++
             "WHEN 2 THEN CASE WHEN shared THEN coalesce(two_hours_end, since_at) END " ++
+            "WHEN 3 THEN coalesce(fat, fats_since) " ++
             "ELSE greatest(last_login_at, CASE WHEN shared THEN game END) END AS last FROM people)",
-        .{ .feature = online.feature_id, .mode = mode },
+        .{ .feature = online.feature_id, .mode = mode, .month = month_sql, .last_month = last_month_sql },
     );
 }
+
+/// The start of `$1`'s month, and of the month before, in EVE time (UTC) whatever the
+/// session's time zone.
+const month_sql = "(date_trunc('month', to_timestamp($1) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')";
+const last_month_sql = "((date_trunc('month', to_timestamp($1) AT TIME ZONE 'UTC') - interval '1 month') AT TIME ZONE 'UTC')";
 /// Who of `seen` is unseen since before `$1 - $2`, or has no time to go by.
 pub const unseen_sql = "WHERE last IS NULL OR last <= to_timestamp($1 - $2)";
 
@@ -167,16 +192,18 @@ pub fn orderSql(comptime mode: u8) []const u8 {
 /// what `$4` counts as seen: main, corporation, last login, whether they share their time
 /// in game, its latest, a leave not ended at `$1`, last check-in, how many match in all,
 /// the person, whether leadership can email them, when recording their stretches began,
-/// and the ends of the latest of an hour and of two. The window function counts before
+/// and the ends of the latest of an hour and of two; their last fleet, when recording
+/// fleets began, and their fleets this month and last. The window function counts before
 /// the LIMIT cuts the rows.
 pub const ListInactive = query.Statement(std.fmt.comptimePrint(
     "WITH {[seen]s} " ++
         "SELECT main, corporation, extract(epoch FROM last_login_at)::int8, shared, extract(epoch FROM shown)::int8, " ++
         "extract(epoch FROM leave_start)::int8, extract(epoch FROM leave_end)::int8, extract(epoch FROM last_checkin_at)::int8, " ++
         "count(*) OVER (), id, emailable, extract(epoch FROM since)::int8, extract(epoch FROM hour)::int8, " ++
-        "extract(epoch FROM two)::int8 FROM seen {[unseen]s} {[order]s} LIMIT {[rows]d} OFFSET $3",
+        "extract(epoch FROM two)::int8, extract(epoch FROM fat)::int8, extract(epoch FROM fats_since)::int8, fats_month, fats_last_month " ++
+        "FROM seen {[unseen]s} {[order]s} LIMIT {[rows]d} OFFSET $3",
     .{ .seen = seenSql(4), .unseen = unseen_sql, .order = orderSql(4), .rows = rows_max },
-), &.{ .int8, .int8, .int8, .int2 }, &.{ .text, .text, .int8, .bool, .int8, .int8, .int8, .int8, .int8, .int8, .bool, .int8, .int8, .int8 });
+), &.{ .int8, .int8, .int8, .int2 }, &.{ .text, .text, .int8, .bool, .int8, .int8, .int8, .int8, .int8, .int8, .bool, .int8, .int8, .int8, .int8, .int8, .int8, .int8 });
 
 pub const Error = users.Error || query.Error || error{
     /// A corporation's name read back that is empty or too long.
@@ -195,6 +222,9 @@ pub const Error = users.Error || query.Error || error{
     UserInvalid,
     /// Whether they can be emailed, read back as anything but a bool.
     EmailableInvalid,
+    /// A count of fleets read back that is null, below zero or above what a month can hold,
+    /// or counted with no last fleet.
+    FatsInvalid,
     /// More rows than the statement's LIMIT.
     RowsTooMany,
     /// Postgres refused the statement (its SQLSTATE in `sqlstate`).
@@ -221,6 +251,12 @@ pub const Row = struct {
     since: ?i64 = null,
     hour_end: ?i64 = null,
     two_hours_end: ?i64 = null,
+    /// Their last fleet, and when recording fleets began (null before the first record);
+    /// their fleets this month and last month, in EVE time.
+    fat: ?i64 = null,
+    fats_since: ?i64 = null,
+    fats_month: u32 = 0,
+    fats_last_month: u32 = 0,
 
     pub fn nameSlice(row: *const Row) []const u8 {
         assert(row.name_len > 0 and row.name_len <= users.name_size_max);
@@ -244,6 +280,7 @@ pub const Row = struct {
             .login => {},
             .hour => return row.hour_end orelse row.since,
             .two_hours => return row.two_hours_end orelse row.since,
+            .fat => return row.fat orelse row.fats_since,
         }
         const login = row.last_login orelse -1;
         const game = row.in_game orelse -1;
@@ -256,7 +293,12 @@ pub const Row = struct {
     /// last `checkin_days` days. By time in game, nobody who doesn't share it gets one.
     pub fn canCheckIn(row: *const Row, now: i64, mode: Seen) bool {
         assert(now > 0);
-        if (mode != .login and !row.shared) return false;
+        switch (mode) {
+            .login => {},
+            .hour, .two_hours => if (!row.shared) return false,
+            // With nothing recorded yet there is no time to write to them about.
+            .fat => if (row.seen(.fat) == null) return false,
+        }
         assert((row.leave_start == null) == (row.leave_end == null));
         if (!row.emailable or row.leave_end != null) return false;
         const last = row.checkin orelse return true;
@@ -337,6 +379,19 @@ pub const Job = struct {
         }
     }
 
+    /// A row's fleets: a last fleet needs a start of recording no later than it, and the
+    /// counts fit the members a person can be in.
+    fn takeFats(row: *Row, fields: *query.Row) Error!void {
+        assert(row.user > 0);
+        row.fat = try decodeTime(try fields.field());
+        row.fats_since = try decodeTime(try fields.field());
+        if (row.fat) |fat| if (row.fats_since == null or row.fats_since.? > fat) return error.TimeInvalid;
+        row.fats_month = try decodeCount(try fields.field());
+        row.fats_last_month = try decodeCount(try fields.field());
+        if (row.fat == null and (row.fats_month > 0 or row.fats_last_month > 0)) return error.FatsInvalid;
+        assert(row.fats_since != null or row.fat == null);
+    }
+
     fn takeRow(self: *Job, fields: *query.Row) Error!void {
         assert(!self.done);
         assert(self.count <= rows_max);
@@ -361,6 +416,7 @@ pub const Job = struct {
         row.two_hours_end = try decodeTime(try fields.field());
         if (row.since == null and (row.hour_end != null or row.two_hours_end != null)) return error.TimeInvalid;
         if (row.since != null and !row.shared) return error.TimeInvalid;
+        try takeFats(row, fields);
         // The statement's own condition, checked again: a row seen since isn't ours.
         if (row.seen(self.view.seen)) |time| if (time > self.now - @as(i64, self.view.days) * seconds_per_day) return error.SeenInvalid;
         const before = self.view.page * rows_max + self.count;
@@ -400,6 +456,16 @@ fn decodeTime(field: ?[]const u8) Error!?i64 {
     return time;
 }
 
+/// The most fleets a count may read back: one a minute for a whole month is 44,640.
+const fats_count_max: u32 = 100_000;
+
+fn decodeCount(field: ?[]const u8) Error!u32 {
+    const bytes = field orelse return error.FatsInvalid;
+    const count = query.decodeInt(i64, bytes) catch return error.FatsInvalid;
+    if (count < 0 or count > fats_count_max) return error.FatsInvalid;
+    return @intCast(count);
+}
+
 fn decodeTotal(field: ?[]const u8) Error!u32 {
     const bytes = field orelse return error.TotalInvalid;
     const total = query.decodeInt(i64, bytes) catch return error.TotalInvalid;
@@ -433,7 +499,7 @@ const page_start = html.markup(
     \\
 ++ html.layout.admin_nav ++
     \\<h1>Who hasn't been seen</h1>
-    \\<p>With any login, unseen counts from the later of the last login here and the last time in game. With an hour or two in game, it counts from the end of the latest stretch that long, across all of someone's characters, or from when recording began while there is none. People who don't share Last time in game come last in those two, marked not shared, and get no check-in from them. That is time logged in, read every half hour to every hour, not activity: EVE doesn't tell whether someone is at the keyboard. Times are EVE time (UTC).</p>
+    \\<p>With any login, unseen counts from the later of the last login here and the last time in game. With an hour or two in game, it counts from the end of the latest stretch that long, across all of someone's characters, or from when recording began while there is none. People who don't share Last time in game come last in those two, marked not shared, and get no check-in from them. With a FAT, it counts from the last fleet a commander counted someone in, or from when recording fleets began while there is none; FATs are counted by month in EVE time. That is time logged in, read every half hour to every hour, not activity: EVE doesn't tell whether someone is at the keyboard. Times are EVE time (UTC).</p>
     \\<p>Unseen for at least:
 );
 const seen_start = html.markup("<p>Seen means:");
@@ -451,7 +517,7 @@ const filter_close = html.markup("</p>\n");
 const page_empty = html.markup("<p>Nobody on this page.</p>\n");
 const table_start = html.markup(
     \\<table>
-    \\<tr><th>Main</th><th>Corporation</th><th>Last login here</th><th>Last time in game</th><th>Last hour in game</th><th>Last two hours in game</th><th>Leave</th><th>Last check-in</th>
+    \\<tr><th>Main</th><th>Corporation</th><th>Last login here</th><th>Last time in game</th><th>Last hour in game</th><th>Last two hours in game</th><th>Last FAT</th><th>FATs this month</th><th>FATs last month</th><th>Leave</th><th>Last check-in</th>
 );
 const header_checkin = html.markup("<th>Check-in</th>");
 const header_end = html.markup("</tr>\n");
@@ -482,6 +548,8 @@ pub const never_game = "not shared";
 pub const never_checkin = "none";
 /// Before the date recording began, for someone who shares with no such stretch yet.
 pub const none_since = "none since ";
+/// A person with no counted fleet, since fleets are recorded at all.
+pub const no_fats = "none since recording began";
 const leave_until = " to ";
 
 const moment_size = leave_list.moment_size;
@@ -493,8 +561,8 @@ const digits_max: u32 = 10;
 const checkin_size_max: u32 = checkin_start.trusted_bytes.len + go_page.trusted_bytes.len + checkin_user.trusted_bytes.len +
     seen_field.trusted_bytes.len + seen_value_max + 4 * (" value=\"\"".len + 19) + go_button.trusted_bytes.len + checkin_all.len + go_end.trusted_bytes.len;
 
-const row_size_max: u32 = row_start.trusted_bytes.len + 8 * cell_next.trusted_bytes.len + row_end.trusted_bytes.len +
-    2 * @as(u32, @max(none_since.len + moment_size, never_game.len)) +
+const row_size_max: u32 = row_start.trusted_bytes.len + 11 * cell_next.trusted_bytes.len + row_end.trusted_bytes.len +
+    3 * @as(u32, @max(none_since.len + moment_size, @max(never_game.len, no_fats.len))) + 2 * digits_max +
     @max(checkin_size_max, never_email.len) +
     (users.name_size_max + names.name_size_max) * html.render.escape_expansion_max +
     @max(moment_size, never_login.len) + @max(moment_size, never_game.len) + 2 * moment_size + leave_until.len +
@@ -594,6 +662,13 @@ fn renderRow(writer: *html.Writer, row: *const Row, job: ?*const Job) html.rende
     try renderStretch(writer, row.shared, row.hour_end, row.since);
     try writer.raw(cell_next);
     try renderStretch(writer, row.shared, row.two_hours_end, row.since);
+    try writer.raw(cell_next);
+    // A fleet is shown whatever someone shares: a commander counted them in it.
+    if (row.fats_since == null) try writer.text(no_fats) else try renderStretch(writer, true, row.fat, row.fats_since);
+    try writer.raw(cell_next);
+    try writer.text(fits.print(&text, "{d}", .{row.fats_month}));
+    try writer.raw(cell_next);
+    try writer.text(fits.print(&text, "{d}", .{row.fats_last_month}));
     try writer.raw(cell_next);
     if (row.leave_start) |start_time| {
         try writer.text(leave_list.formatMoment(&text, start_time));
@@ -760,8 +835,8 @@ test "inactivity: the page shows each row, escaped, with words for what isn't th
     job.done = true;
     var buffer: [page_size_max]u8 = undefined;
     const page = try render(&buffer, &job, false);
-    try testing.expect(std.mem.find(u8, page, "<tr><td>Ann &lt;Bee&gt;</td><td>Corp &amp; Co</td><td>not since this was recorded</td><td>not shared</td><td>not shared</td><td>not shared</td><td></td><td>none</td></tr>\n") != null);
-    try testing.expect(std.mem.find(u8, page, "<tr><td>Cee</td><td></td><td>Thu 2026-11-12 12:00</td><td>Tue 2026-11-17 12:00</td><td>not since this was recorded</td><td>not since this was recorded</td><td>Mon 2026-12-21 12:00 to Wed 2026-12-23 12:00</td><td>Sun 2026-12-20 12:00</td></tr>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "<tr><td>Ann &lt;Bee&gt;</td><td>Corp &amp; Co</td><td>not since this was recorded</td><td>not shared</td><td>not shared</td><td>not shared</td><td>none since recording began</td><td>0</td><td>0</td><td></td><td>none</td></tr>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "<tr><td>Cee</td><td></td><td>Thu 2026-11-12 12:00</td><td>Tue 2026-11-17 12:00</td><td>not since this was recorded</td><td>not since this was recorded</td><td>none since recording began</td><td>0</td><td>0</td><td>Mon 2026-12-21 12:00 to Wed 2026-12-23 12:00</td><td>Sun 2026-12-20 12:00</td></tr>\n") != null);
     // Shared, but no time read yet.
     try testing.expect(std.mem.find(u8, page, "<td>Dee</td><td>D</td><td>Sat 2026-11-21 12:00</td><td>not since this was recorded</td>") != null);
     try testing.expect(std.mem.find(u8, page, " <strong>30 days</strong> <form method=\"get\" action=\"/admin/inactive\"><input type=\"hidden\" name=\"days\" value=\"60\"><input type=\"hidden\" name=\"seen\" value=\"login\"><button type=\"submit\">60 days</button></form>") != null);
@@ -800,7 +875,7 @@ test "inactivity: a check-in button for whoever can get one, and none with email
     const form_start = "<form method=\"post\" action=\"/admin/inactive/checkin\"><input type=\"hidden\" name=\"days\" value=\"60\"><input type=\"hidden\" name=\"seen\" value=\"login\"><input type=\"hidden\" name=\"page\" value=\"1\">";
     try testing.expect(std.mem.find(u8, page, "<th>Last check-in</th><th>Check-in</th></tr>\n") != null);
     try testing.expect(std.mem.find(u8, page, "<td>none</td><td> " ++ form_start ++ "<input type=\"hidden\" name=\"user\" value=\"41\"><button type=\"submit\">Send a check-in</button></form></td></tr>\n") != null);
-    try testing.expect(std.mem.find(u8, page, "<td>Bee</td><td>B</td><td>not since this was recorded</td><td>not shared</td><td>not shared</td><td>not shared</td><td></td><td>none</td><td>can&#39;t be emailed</td></tr>\n") != null);
+    try testing.expect(std.mem.find(u8, page, "<td>Bee</td><td>B</td><td>not since this was recorded</td><td>not shared</td><td>not shared</td><td>not shared</td><td>none since recording began</td><td>0</td><td>0</td><td></td><td>none</td><td>can&#39;t be emailed</td></tr>\n") != null);
     try testing.expect(std.mem.find(u8, page, "Wed 2026-12-23 12:00</td><td>none</td><td></td></tr>\n") != null);
     try testing.expect(std.mem.find(u8, page, "<td>Wed 2026-12-09 12:00</td><td></td></tr>\n") != null);
     try testing.expect(std.mem.find(u8, page, "name=\"user\" value=\"45\"") != null);
@@ -873,9 +948,19 @@ fn feedEmailable(job: *Job, name: []const u8, corporation: ?[]const u8, times: [
 }
 
 fn feedAll(job: *Job, name: []const u8, corporation: ?[]const u8, times: [6]?i64, shared: bool, user: ?i64, emailable: u8, stretches: [3]?i64) Error!void {
+    return feedRow(job, name, corporation, times, shared, user, emailable, stretches, .{ null, null, 0, 0 });
+}
+
+/// `feed` with the fleets' columns: the last fleet, when recording began, and the counts
+/// of this month and last (null for a NULL).
+fn feedFats(job: *Job, times: [6]?i64, fats: [4]?i64) Error!void {
+    return feedRow(job, "Ann", null, times, true, 5, 1, .{ null, null, null }, fats);
+}
+
+fn feedRow(job: *Job, name: []const u8, corporation: ?[]const u8, times: [6]?i64, shared: bool, user: ?i64, emailable: u8, stretches: [3]?i64, fats: [4]?i64) Error!void {
     var bytes: [1024]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&bytes);
-    writer.writeInt(i16, 14, .big) catch unreachable;
+    writer.writeInt(i16, 18, .big) catch unreachable;
     for ([_]?[]const u8{ name, corporation }) |field| {
         if (field) |text| {
             writer.writeInt(i32, @intCast(text.len), .big) catch unreachable;
@@ -894,13 +979,13 @@ fn feedAll(job: *Job, name: []const u8, corporation: ?[]const u8, times: [6]?i64
     }
     writer.writeInt(i32, 1, .big) catch unreachable;
     writer.writeByte(emailable) catch unreachable;
-    for (stretches) |field| {
+    for (stretches ++ fats) |field| {
         if (field) |value| {
             writer.writeInt(i32, 8, .big) catch unreachable;
             writer.writeInt(i64, value, .big) catch unreachable;
         } else writer.writeInt(i32, -1, .big) catch unreachable;
     }
-    var row: query.Row = .{ .reader = .init(writer.buffered()), .columns = 14 };
+    var row: query.Row = .{ .reader = .init(writer.buffered()), .columns = 18 };
     _ = try row.reader.int16();
     return job.takeRow(&row);
 }
@@ -978,9 +1063,48 @@ test "inactivity: what counts as seen: any login, an hour or two in game" {
     try testing.expect(std.mem.find(u8, page, "not activity: EVE doesn&#39;t tell") != null or std.mem.find(u8, page, "not activity: EVE doesn't tell") != null);
     const forms = std.mem.count(u8, page, "<form ");
     try testing.expectEqual(forms, std.mem.count(u8, page, "name=\"seen\" value=\""));
-    // Only the buttons for any login and two hours change it.
-    try testing.expectEqual(forms - 2, std.mem.count(u8, page, "name=\"seen\" value=\"hour\""));
+    // Only the buttons for any login, two hours and a FAT change it.
+    try testing.expectEqual(forms - 3, std.mem.count(u8, page, "name=\"seen\" value=\"hour\""));
     try testing.expect(forms > 6);
+    try testing.expect(!html.layout.formsNest(page));
+}
+
+test "inactivity: by a FAT, the last fleet or when recording began; counts by EVE month" {
+    try testing.expectEqual(View{ .seen = .fat }, try parseView("seen=fat"));
+    try testing.expect(std.mem.find(u8, ListInactive.text, "WHEN 3 THEN coalesce(fat, fats_since)") != null);
+    try testing.expect(std.mem.find(u8, ListInactive.text, "(SELECT max(fm.recorded_at) FROM fleet_members fm WHERE fm.user_id = u.id) AS fat") != null);
+    try testing.expect(std.mem.find(u8, ListInactive.text, "AND fm.recorded_at < " ++ month_sql ++ ") AS fats_last_month") != null);
+    const old = test_now - 40 * day;
+    var job: Job = .init(test_now, .{ .seen = .fat });
+    // A login yesterday doesn't count by a FAT; the last fleet does.
+    try feedFats(&job, .{ test_now - day, null, null, null, null, 3 }, .{ old, old - 300 * day, 0, 4 });
+    try testing.expectEqual(@as(?i64, old), job.rows[0].seen(.fat));
+    try testing.expectEqual(@as(?i64, test_now - day), job.rows[0].seen(.login));
+    try testing.expectEqual(@as(u32, 4), job.rows[0].fats_last_month);
+    // None: counted from when recording began, and still listed.
+    try feedFats(&job, .{ null, null, null, null, null, 3 }, .{ null, old - day, 0, 0 });
+    try testing.expectEqual(@as(?i64, old - day), job.rows[1].seen(.fat));
+    // Nothing recorded at all: no time, and no check-in by a FAT, but on the list.
+    try feedFats(&job, .{ null, null, null, null, null, 3 }, .{ null, null, 0, 0 });
+    try testing.expectEqual(@as(?i64, null), job.rows[2].seen(.fat));
+    try testing.expect(!job.rows[2].canCheckIn(test_now, .fat));
+    try testing.expect(job.rows[1].canCheckIn(test_now, .fat));
+    var bad: Job = .init(test_now, .{ .seen = .fat });
+    try testing.expectError(error.SeenInvalid, feedFats(&bad, .{ null, null, null, null, null, 3 }, .{ test_now - day, old, 1, 0 }));
+    try testing.expectError(error.TimeInvalid, feedFats(&bad, .{ null, null, null, null, null, 3 }, .{ old, null, 0, 0 }));
+    try testing.expectError(error.TimeInvalid, feedFats(&bad, .{ null, null, null, null, null, 3 }, .{ old, old + 1, 0, 0 }));
+    try testing.expectError(error.FatsInvalid, feedFats(&bad, .{ null, null, null, null, null, 3 }, .{ old, old, null, 0 }));
+    try testing.expectError(error.FatsInvalid, feedFats(&bad, .{ null, null, null, null, null, 3 }, .{ old, old, 0, -1 }));
+    try testing.expectError(error.FatsInvalid, feedFats(&bad, .{ null, null, null, null, null, 3 }, .{ null, old, 2, 0 }));
+    try testing.expectEqual(@as(u32, 0), bad.count);
+    var buffer: [page_size_max]u8 = undefined;
+    job.done = true;
+    const page = try render(&buffer, &job, true);
+    try testing.expect(std.mem.find(u8, page, "<th>Last FAT</th><th>FATs this month</th><th>FATs last month</th>") != null);
+    try testing.expect(std.mem.find(u8, page, "<td>Sat 2026-11-21 12:00</td><td>0</td><td>4</td>") != null or
+        std.mem.find(u8, page, "</td><td>0</td><td>4</td>") != null);
+    try testing.expect(std.mem.find(u8, page, "<td>none since ") != null);
+    try testing.expect(std.mem.find(u8, page, "<strong>a FAT</strong>") != null);
     try testing.expect(!html.layout.formsNest(page));
 }
 

@@ -37,8 +37,10 @@ pub const Method = enum(u8) { get, post };
 /// A `.project` route names the corporation (`Params.subject`), then `after`, then the
 /// project's UUID (`Params.project`). A `.den` route names the character, then `after`,
 /// then the den's item ID (`Params.structure`); an `.operation` route the character, then
-/// `after`, then the operation's UUID (`Params.project`).
-pub const Subject = enum(u8) { none, character, structure, colony, corporation, project, den, operation };
+/// `after`, then the operation's UUID (`Params.project`). A `.fleet` route names the fleet
+/// (`Params.structure`, as ESI's fleet IDs are 64-bit), then `after`, read with the token of
+/// character `Params.subject`.
+pub const Subject = enum(u8) { none, character, structure, colony, corporation, project, den, operation, fleet };
 
 pub const Info = struct {
     method: Method,
@@ -116,6 +118,12 @@ pub const Route = enum(u8) {
     /// GET /characters/{character_id}/attributes: charisma, intelligence, memory,
     /// perception and willpower (esi-skills.read_skills.v1). Not paged.
     attributes,
+    /// GET /characters/{character_id}/fleet: the fleet the character is in and its boss
+    /// (esi-fleets.read_fleet.v1). A 404 when it is in none.
+    fleet,
+    /// GET /fleets/{fleet_id}/members: every member of the fleet, asked with the boss's
+    /// token (esi-fleets.read_fleet.v1). Not paged.
+    fleet_members,
 
     pub fn info(route: Route) Info {
         return switch (route) {
@@ -146,6 +154,8 @@ pub const Route = enum(u8) {
             .den_operations => character("/mercenary-tactical-operations", false),
             .den_operation => .{ .method = .get, .before = "/characters/", .after = "/mercenary-tactical-operations/", .subject = .operation, .token = true, .paged = false, .body = false },
             .attributes => character("/attributes", false),
+            .fleet => character("/fleet", false),
+            .fleet_members => .{ .method = .get, .before = "/fleets/", .after = "/members", .subject = .fleet, .token = true, .paged = false, .body = false },
         };
     }
 };
@@ -219,7 +229,7 @@ pub fn check(params: Params) ParamError!void {
     } else if (row.token) return error.TokenMissing;
     const wants_subject = row.subject != .none;
     if (wants_subject != (params.subject != 0) or params.subject > id_max) return error.SubjectInvalid;
-    if ((row.subject == .structure or row.subject == .den) != (params.structure != 0) or params.structure > item_id_max) return error.SubjectInvalid;
+    if ((row.subject == .structure or row.subject == .den or row.subject == .fleet) != (params.structure != 0) or params.structure > item_id_max) return error.SubjectInvalid;
     if ((row.subject == .colony) != (params.planet != 0) or params.planet > id_max) return error.SubjectInvalid;
     if (row.paged != (params.page != 0) or params.page > pages_max) return error.PageInvalid;
     if ((row.subject == .project or row.subject == .operation) != (params.project != null)) return error.SubjectInvalid;
@@ -346,7 +356,7 @@ pub fn write(buffer: *[request_size_max]u8, params: Params) u32 {
     switch (row.subject) {
         .none => {},
         .character, .colony, .corporation, .project, .den, .operation => w.number(params.subject),
-        .structure => w.number(params.structure),
+        .structure, .fleet => w.number(params.structure),
     }
     w.text(row.after);
     if (row.subject == .colony) w.number(params.planet);
@@ -565,12 +575,24 @@ test "route: a den's path names the character, then the den; an operation's its 
     try testing.expectError(error.SubjectInvalid, check(.{ .route = .den_operation, .subject = 7, .project = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1fZ", .token = "t" }));
 }
 
+test "route: a fleet's members are asked by the fleet's 64-bit ID, with the boss's token" {
+    try expectWrite(.{ .route = .fleet, .subject = 7, .token = "t" }, "GET /characters/7/fleet HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    try expectWrite(.{ .route = .fleet_members, .subject = 7, .structure = 1234567890123, .token = "t" }, "GET /fleets/1234567890123/members HTTP/1.1\r\n" ++
+        fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .fleet_members, .subject = 7, .structure = item_id_max + 1, .token = "t" }));
+    try testing.expectError(error.TokenMissing, check(.{ .route = .fleet_members, .subject = 7, .structure = 5 }));
+}
+
 test "route: a structure's path names it, with the character's token" {
     try expectWrite(.{ .route = .structure, .subject = 7, .structure = 1035466617946, .token = "t" }, "GET /universe/structures/1035466617946 HTTP/1.1\r\n" ++
         fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
     try expectWrite(.{ .route = .structure, .subject = id_max, .structure = item_id_max, .token = "t" }, "GET /universe/structures/9223372036854775807 HTTP/1.1\r\n" ++
         fixed_headers ++ "Authorization: Bearer t\r\n" ++ closing);
     try testing.expectError(error.SubjectInvalid, check(.{ .route = .structure, .subject = 7, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .fleet_members, .subject = 7, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .fleet_members, .structure = 5, .token = "t" }));
+    try testing.expectError(error.SubjectInvalid, check(.{ .route = .fleet, .subject = 7, .structure = 5, .token = "t" }));
     try testing.expectError(error.SubjectInvalid, check(.{ .route = .structure, .subject = 7, .structure = item_id_max + 1, .token = "t" }));
     try testing.expectError(error.SubjectInvalid, check(.{ .route = .structure, .structure = 5, .token = "t" }));
     try testing.expectError(error.SubjectInvalid, check(.{ .route = .skills, .subject = 7, .structure = 5, .token = "t" }));
