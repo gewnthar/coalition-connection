@@ -73,6 +73,7 @@ const checked = .{
     .{ "pile_characters", app.users.stockpiles.Characters },
     .{ "pile_things", app.users.stockpiles.Things },
     .{ "pile_to_list", app.users.stockpiles.ToList },
+    .{ "pile_find", app.users.stockpiles.Find },
     .{ "alerts_claim", watch.Claim },
     .{ "planet_alerts_claim", app.alerts.planets_watch.Claim },
     .{ "contract_alerts_claim", app.alerts.contracts_watch.ClaimOwn },

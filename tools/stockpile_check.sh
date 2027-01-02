@@ -277,4 +277,12 @@ test "$(run pile_delete "2, $one")" -eq 0
 test "$(run pile_delete "1, $one")" -eq 1
 test "$(q "SELECT count(*) FROM stockpile_things WHERE stockpile_id = $one")" -eq 0
 test "$(q "SELECT count(*) FROM stockpile_things WHERE stockpile_id = $big")" -eq 200
+# A search: names starting with it first, in any case; one row past the 50 shown.
+test "$(run pile_find "'rifter'" | tr '\n' ';')" = "587 Rifter;691 Rifter Blueprint;"
+test "$(run pile_find "'ULLER'" | tr '\n' ';')" = "16679 Fullerides;46209 Fullerides Reaction Formula;"
+test "$(run pile_find "'%'" | wc -l)" -eq 0
+test "$(run pile_find "'type 1'" | wc -l)" -eq 51
+started=$(now_ms)
+run pile_find "'zzz'" > /dev/null
+echo "a search of 50,000 types: $(($(now_ms) - started)) ms"
 echo "stockpiles: every check passed"

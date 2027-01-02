@@ -94,6 +94,7 @@ pub const shopping = @import("shopping.zig");
 pub const shopping_paste = @import("shopping_paste.zig");
 pub const shopping_page = @import("shopping_page.zig");
 pub const stockpiles = @import("stockpiles.zig");
+pub const stockpiles_page = @import("stockpiles_page.zig");
 /// Training plans: migration 36's table, the statements that add, remove and read a plan,
 /// and the order and times worked out from it.
 pub const training = @import("training.zig");
@@ -627,6 +628,7 @@ test {
     _ = shopping_paste;
     _ = shopping_page;
     _ = stockpiles;
+    _ = stockpiles_page;
     _ = training;
     _ = notifications;
     _ = choose;

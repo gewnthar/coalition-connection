@@ -237,6 +237,7 @@ const plain = blk: {
         entry("src/users/stockpiles.zig Characters", "users.stockpiles.Characters", u.stockpiles.Characters),
         entry("src/users/stockpiles.zig Things", "users.stockpiles.Things", u.stockpiles.Things),
         entry("src/users/stockpiles.zig ToList", "users.stockpiles.ToList", u.stockpiles.ToList),
+        entry("src/users/stockpiles.zig Find", "users.stockpiles.Find", u.stockpiles.Find),
         entry("src/users/training.zig AddPlan", "users.training.AddPlan", u.training.AddPlan),
         entry("src/users/training.zig RemovePlan", "users.training.RemovePlan", u.training.RemovePlan),
         entry("src/users/training.zig Plan", "users.training.Plan", u.training.Plan),

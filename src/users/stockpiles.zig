@@ -327,6 +327,22 @@ pub const Things = query.Statement(std.fmt.comptimePrint(
     .{ .rows = things_max + 1 },
 ), &.{ .int8, .int8 }, &.{ .int8, .text, .int8, .int8, .int8, .int8, .int8, .bool });
 
+/// Things found by name for a stockpile's search: published types whose name holds $1 in
+/// any case, those starting with it first, then by name. One row past `found_max` is
+/// asked for, so the page can say more matched. The static data doesn't grow with people,
+/// so reading all of its types is bounded.
+pub const Find = query.Statement(std.fmt.comptimePrint(
+    "SELECT t.id::int8, t.name FROM sde_types t WHERE t.published AND strpos(lower(t.name), lower($1)) > 0 " ++
+        "ORDER BY strpos(lower(t.name), lower($1)) > 1, t.name COLLATE \"C\", t.id LIMIT {d}",
+    .{found_max + 1},
+), &.{.text}, &.{ .int8, .text });
+
+/// Most things a search shows.
+pub const found_max: u32 = constants.industry_found_max;
+/// Bytes a search takes: at least two, at most a name's search in the industry pages.
+pub const find_size_min: u32 = 2;
+pub const find_size_max: u32 = 64;
+
 /// Person $1 puts on their shopping list $2 what their stockpile $3 is short of: wanted
 /// less held, for each thing held below what is wanted. Answers as a shopping list's add
 /// (src/users/shopping.zig's `addSql`); a stockpile that isn't theirs adds nothing.
@@ -391,4 +407,10 @@ test "stockpiles: held is the shown reads' rows, by their outermost place" {
     try testing.expect(std.mem.find(u8, Things.text, status) != null);
     try testing.expect(std.mem.find(u8, Things.text, "least(h.n, 1000000000001)::int8") != null);
     try testing.expect(std.mem.find(u8, Things.text, "ON r.per_run > 0") != null);
+}
+
+test "stockpiles: a search finds published names, those starting with it first, one past the limit" {
+    try testing.expect(std.mem.find(u8, Find.text, "WHERE t.published AND strpos(lower(t.name), lower($1)) > 0") != null);
+    try testing.expect(std.mem.find(u8, Find.text, "ORDER BY strpos(lower(t.name), lower($1)) > 1, t.name COLLATE \"C\"") != null);
+    try testing.expect(std.mem.endsWith(u8, Find.text, "LIMIT 51"));
 }
