@@ -73,6 +73,7 @@ const contract_alerts_workload = @import("contract_alerts.zig");
 const project_alerts_workload = @import("project_alerts.zig");
 const industry_alerts_workload = @import("industry_alerts.zig");
 const den_alerts_workload = @import("den_alerts.zig");
+const stockpile_alerts_workload = @import("stockpile_alerts.zig");
 const sde_workload = @import("sde.zig");
 const industry_workload = @import("industry.zig");
 const book_workload = @import("book.zig");
@@ -181,6 +182,8 @@ const pinned = struct {
     const project_alerts: Pin = .{ .trace = 0x32f24a1ae56dc972, .counts = 0x858012fd3c0d97b7 };
     /// Added with the mercenary den alerts workload.
     const den_alerts: Pin = .{ .trace = 0xcf497440e0b13e40, .counts = 0xf5b42c7065ef181c };
+    /// Added with the stockpile alerts workload.
+    const stockpile_alerts: Pin = .{ .trace = 0x36b681052853b44b, .counts = 0x1b575c0c292c5a2c };
     /// Added with the industry job alerts workload; moved when granting access again came to
     /// wake a refused watch at once.
     const industry_alerts: Pin = .{ .trace = 0xd2095e238fd22a89, .counts = 0xc41d6cbe3225be5d };
@@ -469,6 +472,7 @@ fn runSeed(seed: u64) SimError!void {
     try runProjectAlerts(seed);
     try runIndustryAlerts(seed);
     try runDenAlerts(seed);
+    try runStockpileAlerts(seed);
     try runAlertMail(seed);
     try runAlertHooks(seed);
 }
@@ -858,6 +862,24 @@ fn runDenAlerts(seed: u64) SimError!void {
     try checkPinned(seed, "den alerts", "trace", a.trace, pinned.den_alerts.trace);
     try checkPinned(seed, "den alerts", "counts", digest(a), pinned.den_alerts.counts);
     std.debug.print("sim: den alerts trace={x:0>16} ok\n", .{a.trace});
+}
+
+/// Runs the stockpile alerts' workload (sim/stockpile_alerts.zig) and prints what it did.
+fn runStockpileAlerts(seed: u64) SimError!void {
+    const a = stockpile_alerts_workload.run(seed) catch |err| {
+        std.debug.print("sim: seed={d} failed in the stockpile alerts workload\n", .{seed});
+        return err;
+    };
+    std.debug.print("sim: stockpile alerts judged={d} piles={d} waiting={d} alerts={d} several={d} told={d} full_again={d}\n", .{ a.judged, a.piles_judged, a.piles_waiting, a.alerts, a.alerts_of_several, a.things_told, a.things_full_again });
+    std.debug.print("sim: stockpile alerts whole={d} partial={d} failed={d} refused={d} dropped={d} edits={d} restarts={d} committed={d} calms={d}\n", .{ a.reads_whole, a.reads_partial, a.reads_failed, a.reads_refused, a.reads_dropped, a.edits, a.restarts, a.restarts_committed, a.calms_checked });
+    if (seed == pinned_seed) {
+        // The pinned run reaches every outcome.
+        const reached = [_]u64{ a.claim_failures, a.piles_waiting, a.alerts_of_several, a.things_full_again, a.reads_partial, a.reads_failed, a.reads_refused, a.reads_dropped, a.edits, a.restarts, a.restarts_committed, a.calms_checked };
+        for (reached) |count| if (count == 0) return error.InvariantBroken;
+    }
+    try checkPinned(seed, "stockpile alerts", "trace", a.trace, pinned.stockpile_alerts.trace);
+    try checkPinned(seed, "stockpile alerts", "counts", digest(a), pinned.stockpile_alerts.counts);
+    std.debug.print("sim: stockpile alerts trace={x:0>16} ok\n", .{a.trace});
 }
 
 /// Runs the industry job alerts' workload (sim/industry_alerts.zig) and prints what it did.
