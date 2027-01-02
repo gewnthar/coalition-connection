@@ -30,6 +30,9 @@
 //!      then person one, made a fleet commander, records the stand-in's fleet: both people
 //!      are counted once and the stranger only as a number, and each sees it on their
 //!      account page;
+//!      nine c: a pasted shopping list counts what is held and stays private;
+//!      nine d: a stockpile wanting more Tritanium than is held is told short once, on the
+//!      notifications page and in the Discord post, and not again at its next judgment;
 //!  10. the ticks go one by one, and the tables that held what was read are empty.
 //! At the end the stand-in must have refused nothing it didn't mean to; tools/live_check.sh
 //! then checks the server is alive and stops with exit 0, its log holds only the warnings
@@ -72,6 +75,7 @@ const steps = [_]Step{
     .{ .name = "nine: an hour in game, on the account page", .run = stepTimeInGame },
     .{ .name = "nine b: a commander records a fleet", .run = stepFleet },
     .{ .name = "nine c: a pasted shopping list, held counted, private", .run = stepShopping },
+    .{ .name = "nine d: a stockpile short, told once", .run = stepStockpile },
     .{ .name = "ten: the ticks go one by one", .run = stepUnticks },
 };
 
@@ -296,6 +300,8 @@ const Check = struct {
     started: u64,
     /// When the last reads were last moved back (`hurry`).
     reads_hurried: u64 = 0,
+    /// When step nine d's stockpile was judged the time it told (epoch seconds).
+    pile_judged: i64 = 0,
     pages_opened: u64 = 0,
 
     fn init(check: *Check, work: []const u8, port: u16, server: i32, psql: []const ?[*:0]const u8, environ: []const ?[*:0]const u8) !void {
@@ -322,7 +328,7 @@ const Check = struct {
 
     fn runAll(check: *Check) u8 {
         assert(check.started > 0);
-        assert(steps.len == 14);
+        assert(steps.len == 15);
         check.waitReady() catch |err| {
             std.debug.print("live-check: the server never served: {t}\n", .{err});
             return 1;
@@ -1247,6 +1253,78 @@ fn stepShopping(check: *Check) !void {
     if (other.status != 404 or std.mem.find(u8, other.body, "Tritanium") != null) return error.ListNotPrivate;
 }
 
+/// Pilot one ticks stockpile alerts and makes a stockpile wanting a million Tritanium, of
+/// which each character holds 5,000: the next whole read of every character makes one
+/// alert, and the judgment after it, on a newer read, tells nothing more. The judge reads
+/// only the inventory's own shown times, which `hurry` leaves alone, so it needs no rule
+/// there.
+fn stepStockpile(check: *Check) !void {
+    assert(check.one.session_len > 0);
+    _ = try check.page(&check.one, "POST", "/notifications/kinds", "kind=1&kind=2&kind=3&kind=4&kind=5&kind=6&kind=7&kind=8&" ++
+        "discord=1&discord=2&discord=3&discord=4&discord=5&discord=6&discord=7&discord=8");
+    _ = try check.page(&check.one, "POST", "/stockpiles/do", "do=make&name=Live+pile");
+    const pile = try livePile(check);
+    var body: [128]u8 = undefined;
+    // A thing joins by paste or search; do=thing only changes one already there.
+    const pasted = try check.page(&check.one, "POST", "/stockpiles/do", try std.fmt.bufPrint(&body, "do=paste&pile={d}&paste=Tritanium%091000000", .{pile}));
+    if (std.mem.find(u8, pasted.body, "Added to the stockpile.") == null) {
+        std.debug.print("live-check: the stockpile's paste answered: {s}\n", .{pasted.body[0..@min(pasted.body.len, 600)]});
+        return error.PileRefused;
+    }
+    _ = try check.page(&check.one, "POST", "/stockpiles/do", try std.fmt.bufPrint(&body, "do=alerts&pile={d}&alerts=on", .{pile}));
+    try check.waitFor("the stockpile told short", pileTold);
+    const words = "Stockpile Live pile: Tritanium";
+    const notices = (try check.page(&check.one, "GET", "/notifications", "")).body;
+    if (std.mem.find(u8, notices, words) == null) return error.PileUnshown;
+    try check.waitFor("the stockpile's Discord post", pilePosted);
+    var text: [160]u8 = undefined;
+    const judged = try check.sql(try std.fmt.bufPrint(&text, "SELECT extract(epoch FROM judged_at)::int8 FROM stockpiles WHERE id = {d}", .{pile}));
+    check.pile_judged = std.fmt.parseInt(i64, judged, 10) catch return error.PileUnjudged;
+    try check.waitFor("the stockpile judged again", pileJudgedAgain);
+    if (!try pileTold(check)) return error.PileRetold;
+    var target: [64]u8 = undefined;
+    const shown = (try check.page(&check.one, "GET", try std.fmt.bufPrint(&target, "/stockpiles/{d}", .{pile}), "")).body;
+    if (std.mem.find(u8, shown, "Tritanium") == null or std.mem.find(u8, shown, "1,000,000") == null) return error.PileMisread;
+}
+
+fn livePile(check: *Check) !u64 {
+    assert(check.one.session_len > 0);
+    var text: [256]u8 = undefined;
+    const id = try check.sql(try std.fmt.bufPrint(&text, "SELECT coalesce(max(s.id), 0) FROM stockpiles s JOIN characters c " ++
+        "ON c.user_id = s.user_id WHERE c.character_id = {d} AND s.name = 'Live pile'", .{live.pilot_one}));
+    const pile = std.fmt.parseInt(u64, id, 10) catch return error.PileMissing;
+    if (pile == 0) return error.PileMissing;
+    return pile;
+}
+
+/// Exactly one stockpile alert, for pilot one's person; more is a fault, none not yet.
+fn pileTold(check: *Check) !bool {
+    assert(check.started > 0);
+    var text: [256]u8 = undefined;
+    const out = try check.sql(try std.fmt.bufPrint(&text, "SELECT count(*) || ' ' || count(*) FILTER (WHERE a.user_id = " ++
+        "(SELECT user_id FROM characters WHERE character_id = {d})) FROM alerts a WHERE a.kind = 8 AND a.event = 20", .{live.pilot_one}));
+    if (std.mem.eql(u8, out, "0 0")) return false;
+    if (!std.mem.eql(u8, out, "1 1")) {
+        std.debug.print("live-check: stockpile alerts read {s}, not 1 1\n", .{out});
+        return error.PileMiscounted;
+    }
+    return true;
+}
+
+fn pilePosted(check: *Check) !bool {
+    assert(check.port > 0);
+    const posts = (try check.standIn("GET", "/_control/discord", "")).body;
+    return std.mem.find(u8, posts, "Stockpile Live pile: Tritanium") != null;
+}
+
+/// A judgment after the one that told: the whole reads it needs are newer than that.
+fn pileJudgedAgain(check: *Check) !bool {
+    assert(check.pile_judged > 0);
+    const out = try check.sql("SELECT coalesce(max(extract(epoch FROM judged_at)::int8), 0) FROM stockpiles WHERE name = 'Live pile'");
+    const judged = std.fmt.parseInt(i64, out, 10) catch return error.PileUnjudged;
+    return judged > check.pile_judged;
+}
+
 /// One record of the fleet: two people, each once, and the stranger counted, not kept.
 fn fleetRecorded(check: *Check) !bool {
     assert(check.started > 0);
@@ -1286,7 +1364,7 @@ const read_tables = [_][]const u8{
     "project_alert_states", "character_industry_jobs", "industry_alert_jobs",      "industry_alert_marks",
     "industry_alert_words", "character_dens",          "character_den_operations", "character_den_reads",
     "den_alert_dens",       "den_alert_operations",    "den_alert_marks",          "character_attributes",
-    "user_time_in_game",
+    "user_time_in_game",    "stockpile_alert_words",
 };
 
 fn stepUnticks(check: *Check) !void {
