@@ -45,6 +45,7 @@ const jobs_store = @import("../esi/industry_jobs_store.zig");
 const account = @import("account.zig");
 const pl = @import("planets.zig");
 const contracts_type = @import("contracts.zig");
+const stockpiles = @import("stockpiles.zig");
 
 pub const who_max = ind.who_max;
 pub const Who = ind.Who;
@@ -150,13 +151,16 @@ const operations_sql = "(SELECT concat(count(*), ',', " ++ part("extract(epoch F
     "AND (o.expires_at IS NULL OR o.expires_at > to_timestamp($2)))";
 
 /// The person's ticks of My characters (which reads skills and the queue) and Industry
-/// jobs, and their timezone: read once, for every row.
+/// jobs, how many of their stockpiles are short, and their timezone: read once, for every
+/// row.
 const head_sql = blk: {
     @setEvalBranchQuota(20_000);
     break :blk std.fmt.comptimePrint("(SELECT concat(EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = $1 AND f.feature = {[reads]d})::int, ',', " ++
-        "EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = $1 AND f.feature = {[jobs]d})::int, ',', u.timezone) FROM users u WHERE u.id = $1)", .{
+        "EXISTS (SELECT 1 FROM user_features f WHERE f.user_id = $1 AND f.feature = {[jobs]d})::int, ',', " ++
+        "{[short]s}, ',', u.timezone) FROM users u WHERE u.id = $1)", .{
         .reads = character_store.feature_id,
         .jobs = jobs_store.feature_id,
+        .short = stockpiles.short_sql,
     });
 };
 
@@ -206,18 +210,20 @@ pub const Row = struct {
 };
 
 /// What every row repeats: the person's ticks of My characters (which reads skills and
-/// the queue) and Industry jobs, and their timezone.
+/// the queue) and Industry jobs, how many of their stockpiles are short, and their
+/// timezone.
 pub const Head = struct {
     skills_ticked: bool = false,
     jobs_ticked: bool = false,
+    piles_short: u16 = 0,
     timezone: account.Timezone = .{},
 
-    /// Whether this row's are the ones read before.
-    pub fn same(head: *const Head, skills_ticked: bool, jobs_ticked: bool, timezone: *const account.Timezone) bool {
+    /// Whether `other` is the one read before.
+    pub fn same(head: *const Head, other: *const Head) bool {
         assert(head.timezone.len <= head.timezone.bytes.len);
-        assert(timezone.len <= timezone.bytes.len);
-        return head.skills_ticked == skills_ticked and head.jobs_ticked == jobs_ticked and
-            std.mem.eql(u8, head.timezone.slice(), timezone.slice());
+        assert(other.timezone.len <= other.timezone.bytes.len);
+        return head.skills_ticked == other.skills_ticked and head.jobs_ticked == other.jobs_ticked and
+            head.piles_short == other.piles_short and std.mem.eql(u8, head.timezone.slice(), other.timezone.slice());
     }
 };
 
@@ -344,7 +350,7 @@ pub const Job = struct {
         var head: Head = .{};
         try decodeHead(out, &head, row);
         // The statement reads the ticks and the timezone once for every row.
-        if (job.count > 0 and !head.same(job.head.skills_ticked, job.head.jobs_ticked, &job.head.timezone)) return error.ValueInvalid;
+        if (job.count > 0 and !head.same(&job.head)) return error.ValueInvalid;
         job.head = head;
         try decodeNeeds(out, job.now, row);
         job.count += 1;
@@ -374,11 +380,15 @@ fn decodeHead(out: *Row, head: *Head, row: *query.Row) Error!void {
     const held = try row.field();
     who.scopes = if (held) |bytes| try users.decodeScopes(bytes) else null;
     const text = (try row.field()) orelse return error.ValueInvalid;
-    // "<reads tick>,<jobs tick>,<timezone>": each tick 0 or 1.
-    if (text.len < 4 or text[1] != ',' or text[3] != ',') return error.ValueInvalid;
+    // "<reads tick>,<jobs tick>,<stockpiles short>,<timezone>": each tick 0 or 1.
+    if (text.len < 6 or text[1] != ',' or text[3] != ',') return error.ValueInvalid;
     head.skills_ticked = try flagOf(text[0]);
     head.jobs_ticked = try flagOf(text[2]);
-    const zone = text[4..];
+    const comma = std.mem.findScalarPos(u8, text, 4, ',') orelse return error.ValueInvalid;
+    const short = std.fmt.parseUnsigned(u16, text[4..comma], 10) catch return error.ValueInvalid;
+    if (comma == 4 or text[4] == '+' or short > stockpiles.stockpiles_max) return error.ValueInvalid;
+    head.piles_short = short;
+    const zone = text[comma + 1 ..];
     head.timezone = try account.decodeTimezone(if (zone.len == 0) null else zone);
     assert(row.taken == 4);
 }
@@ -566,7 +576,7 @@ fn testRow(out: *TestRow, columns: []const []const u8, colonies: bool) void {
 }
 
 const good = [_][]const u8{
-    "1,0,UTC",        "1,0,1,1800000000",          "5,4,3,2,1,0,", "3,1,0,0,2,0,0,0,1799999000", "4,1",
+    "1,0,2,UTC",      "1,0,1,1800000000",          "5,4,3,2,1,0,", "3,1,0,0,2,0,0,0,1799999000", "4,1",
     "1800050000,6,0", "2,1800001000,1,1800090000", "1,1800003600", "2,",
 };
 
@@ -600,11 +610,16 @@ test "today: a row decodes into the character's needs, the same for the pages' j
     try testing.expectEqual(@as(u16, 2), out.operations);
     try testing.expectEqual(@as(?i64, null), out.operations_first);
     try testing.expectEqual(@as(u32, 1), job.count);
+    try testing.expectEqual(@as(u16, 2), job.head.piles_short);
 }
 
 test "today: values the tables can't hold are refused by name" {
     const cases = [_]struct { at: usize, text: []const u8 }{
-        .{ .at = 0, .text = "2,0,UTC" }, // A tick past 1.
+        .{ .at = 0, .text = "2,0,0,UTC" }, // A tick past 1.
+        .{ .at = 0, .text = "1,0,UTC" }, // No count of stockpiles short.
+        .{ .at = 0, .text = "1,0,,UTC" }, // An empty count.
+        .{ .at = 0, .text = "1,0,31,UTC" }, // More short than a person keeps.
+        .{ .at = 0, .text = "1,0,+1,UTC" }, // A sign.
         .{ .at = 1, .text = "1,0,1" }, // A number missing.
         .{ .at = 1, .text = "1,0,1,1,9" }, // One too many.
         .{ .at = 1, .text = "2,0,1,1" }, // A read counted twice.
@@ -635,17 +650,17 @@ test "today: values the tables can't hold are refused by name" {
     job.init(7, 1_800_000_000);
     var row: TestRow = .{};
     var zoned = good;
-    zoned[0] = "1,0,UT C";
+    zoned[0] = "1,0,0,UT C";
     testRow(&row, &zoned, false);
     var fields = row.row();
     try testing.expectError(error.TimezoneInvalid, job.take(&fields));
-    // The ticks and the timezone are the person's: a row that differs is refused.
+    // The ticks, the count and the timezone are the person's: a row that differs is refused.
     job.init(7, 1_800_000_000);
     testRow(&row, &good, false);
     fields = row.row();
     try job.take(&fields);
     var columns = good;
-    columns[0] = "1,1,UTC";
+    columns[0] = "1,0,3,UTC";
     testRow(&row, &columns, false);
     fields = row.row();
     try testing.expectError(error.ValueInvalid, job.take(&fields));

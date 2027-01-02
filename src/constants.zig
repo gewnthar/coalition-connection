@@ -2670,6 +2670,6 @@ test "constants: the real memory table counts every planned buffer" {
         config_load_bytes_max +
         import_record_size_max;
     const rows: u32 = memory_table.len;
-    try std.testing.expectEqual(@as(u32, 48), rows);
+    try std.testing.expectEqual(@as(u32, 49), rows);
     try std.testing.expectEqual(expected, try memoryTableBytes(&memory_table));
 }

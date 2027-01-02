@@ -777,7 +777,8 @@ pub fn listToday(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8
     }
     const owner_of = try self.boundId(0);
     const user = store.userRowConst(owner_of) orelse return null;
-    var head: [4]u8 = "0,0,".*;
+    // No stockpile here is ever short.
+    var head: [6]u8 = "0,0,0,".*;
     if ((user.features & (@as(i64, 1) << my_feature_id)) != 0) head[0] = '1';
     if ((user.features & (@as(i64, 1) << industry_feature_id)) != 0) head[2] = '1';
     const empty = [_][]const u8{ "0,0,0,", ",,,,,,", "0,0,0,0,0,0,0,0,", "0,0", ",0,0", "0,,0,", "0,", "0," };
@@ -793,7 +794,7 @@ pub fn listToday(self: anytype, store: *Users, out: *Output) Error!?*const [5]u8
             try out.int(i32, 8);
             try out.int(i64, held.scopes);
         } else try out.int(i32, -1);
-        // No timezone: the head ends at its second comma.
+        // No timezone: the head ends at its third comma.
         try out.int(i32, head.len);
         try out.bytes(&head);
         for (empty) |text| {

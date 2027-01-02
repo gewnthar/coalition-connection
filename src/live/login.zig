@@ -2043,8 +2043,7 @@ pub fn Login(comptime IO: type, comptime Pool: type) type {
             assert((wait.mine == null or wait.answer == .mine_page) and (wait.inventory == null or wait.answer == .inventory_page));
             assert((wait.colonies == null or wait.answer == .colonies_page) and (wait.dens == null or wait.answer == .dens_page) and
                 (wait.fleets == null or wait.answer == .fleets_page) and
-                (wait.shopping == null or wait.route == .shopping_lists or wait.route == .shopping_list or wait.route == .shopping_do) and
-                (wait.stockpiles == null or wait.route == .stockpiles or wait.route == .stockpile or wait.route == .stockpile_do) and
+                (wait.shopping == null or wait.route == .shopping_lists or wait.route == .shopping_list or wait.route == .shopping_do) and (wait.stockpiles == null or wait.route == .stockpiles or wait.route == .stockpile or wait.route == .stockpile_do) and
                 (wait.contracts == null or wait.answer == .contracts_page));
             assert((wait.industry == null or wait.answer == .industry_page) and (wait.build == null or wait.answer == .build_page));
             assert((wait.note == null or wait.answer == .notes_page) and (wait.contact_slot == null or wait.answer == .account_page));

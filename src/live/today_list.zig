@@ -156,6 +156,7 @@ const dens_link = html.markup("<a href=\"/dens\">");
 const mine_link = html.markup("<a href=\"/my-characters\">");
 const industry_link = html.markup("<a href=\"/industry\">");
 const contracts_link = html.markup("<a href=\"/contracts\">");
+const stockpiles_link = html.markup("<a href=\"/stockpiles\">");
 
 /// By kind, in `Kind`'s order. An empty `one` writes no count.
 const words = [_]Words{
@@ -233,6 +234,7 @@ pub fn write(writer: *html.Writer, view: *const View) html.render.Error!void {
         for (kinds) |kind| {
             if (try writeKind(writer, job, kind, view.zone)) any = true;
         }
+        if (try writeShort(writer, job)) any = true;
     } else try writer.raw(unread);
     if (view.setup) |counts| {
         var digits: [32]u8 = undefined;
@@ -296,6 +298,23 @@ fn writeKind(writer: *html.Writer, job: *const Job, kind: Kind, zone: ?*const tz
     }
     try writer.raw(details_end);
     assert(shown <= lines_shown_max);
+    return true;
+}
+
+/// The person's stockpiles that are short, as their page counts them: one line, last.
+fn writeShort(writer: *html.Writer, job: *const Job) html.render.Error!bool {
+    assert(writer.context == .text);
+    assert(job.done and job.failure == null);
+    const short = job.head.piles_short;
+    if (short == 0) return false;
+    var digits: [40]u8 = undefined;
+    try writer.raw(paragraph_start);
+    try writer.raw(stockpiles_link);
+    try writer.text("Stockpiles short");
+    try writer.raw(anchor_end);
+    try writer.text(fits.print(&digits, ": {d}", .{short}));
+    try writer.text(if (short == 1) " stockpile" else " stockpiles");
+    try writer.raw(paragraph_end);
     return true;
 }
 
@@ -582,6 +601,18 @@ test "today list: with nothing to do it says so, and when the oldest read was ma
     try testing.expect(!has(testWrite(&test_buffer, &test_job, .{ .done = 1, .total = 3 }), "Nothing needs you"));
     const failed = testWrite(&test_buffer, null, null);
     try testing.expect(has(failed, "couldn't be read") and !has(failed, "Nothing needs you"));
+}
+
+test "today list: stockpiles short are one line, last, one reading as one" {
+    testJob(&test_job, 3);
+    test_job.head.piles_short = 1;
+    const one = testWrite(&test_buffer, &test_job, null);
+    try testing.expect(has(one, "<p><a href=\"/stockpiles\">Stockpiles short</a>: 1 stockpile</p>"));
+    try testing.expect(!has(one, "Nothing needs you"));
+    test_job.head.piles_short = 3;
+    try testing.expect(has(testWrite(&test_buffer, &test_job, null), "Stockpiles short</a>: 3 stockpiles</p>"));
+    test_job.head.piles_short = 0;
+    try testing.expect(!has(testWrite(&test_buffer, &test_job, null), "Stockpiles short"));
 }
 
 test "today list: names from EVE are escaped" {

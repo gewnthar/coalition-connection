@@ -29,6 +29,12 @@ INSERT INTO esi_tokens (character_id, version, key_id, nonce, tag, ciphertext, s
 SELECT 90000000 + n, 1, 1, decode(repeat('00', 24), 'hex'), decode(repeat('00', 16), 'hex'), decode('00', 'hex'), 8192
 FROM generate_series(1, 260) n;
 INSERT INTO user_features (user_id, feature) VALUES (:ann, 1), (:ann, 4), (:ann, 7), (:bob, 1);
+-- Stockpiles at their limits: 29 of the person's 30 want 200 things each that nobody
+-- holds, one wants nothing; the other person's one short stockpile never counts.
+INSERT INTO stockpiles (user_id, name) SELECT :ann, 'Pile ' || n FROM generate_series(1, 30) n;
+INSERT INTO stockpiles (user_id, name) VALUES (:bob, 'Theirs');
+INSERT INTO stockpile_things (stockpile_id, type_id, wanted)
+SELECT s.id, 1000 + t, 5 FROM stockpiles s CROSS JOIN generate_series(1, 200) t WHERE s.name <> 'Pile 30';
 -- The queue by n % 4: none, paused (no ends), the last end within two hours with the
 -- plan's first level in it, or three days ahead.
 INSERT INTO character_queue (character_id, position, skill_id, level, starts_at, finishes_at)
@@ -81,7 +87,7 @@ run 2 'EXECUTE today_needs(:person, :now);' > "$work/bob.txt"
 run 1 '\timing on
 EXECUTE today_needs(:person, :now);' > "$work/timing.txt"
 
-# Fields: 1 the character, 2 name, 3 scopes, 4 ticks and timezone, 5 reads (skills, jobs,
+# Fields: 1 the character, 2 name, 3 scopes, 4 ticks, stockpiles short and timezone, 5 reads (skills, jobs,
 # queue, oldest), 6 slot skill levels, 7 jobs held and done per class and the first done,
 # 8 plan (left, queued), 9 queue (end, unfinished, paused), 10 contracts (ending, first,
 # waiting, first), 11 dens (reinforced, until), 12 operations (open, first), 13 colonies.
@@ -89,7 +95,8 @@ field() { awk -F '|' -v id="$1" -v f="$2" '$1 == id { print $f }' "$work/ann.txt
 test "$(wc -l < "$work/ann.txt")" -eq 256
 test "$(wc -l < "$work/bob.txt")" -eq 4
 if grep -q '^9000025[7-9]|\|^90000260|' "$work/ann.txt"; then echo "FAILED: another person's characters"; exit 1; fi
-test "$(field 90000004 4)" = "1,1,"
+test "$(field 90000004 4)" = "1,1,29,"
+test "$(cut -d "|" -f 4 "$work/bob.txt" | sort -u)" = "1,0,1,"
 test "$(field 90000004 9)" = ",0,0"
 field 90000005 9 | grep -qx ',2,2'
 field 90000006 9 | grep -qx '[0-9]*,3,0'

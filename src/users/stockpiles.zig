@@ -292,6 +292,15 @@ pub const Stockpiles = query.Statement(std.fmt.comptimePrint(
     .{ .rows = stockpiles_max + 1 },
 ), &.{.int8}, &.{ .int8, .text, .int8, .bool, .int8, .int8 });
 
+/// How many of person $1's stockpiles are short (a thing held below what is wanted), as
+/// `Stockpiles` counts them: a scalar subquery for the front page (src/users/today.zig),
+/// which Postgres runs once however many rows the statement has.
+pub const short_sql = std.fmt.comptimePrint(
+    "(WITH piles AS (SELECT id, place_id, every FROM stockpiles WHERE user_id = $1 ORDER BY id LIMIT {d}), ",
+    .{stockpiles_max},
+) ++ wanted_sql ++ held_sql ++ " SELECT count(DISTINCT w.stockpile_id) FROM wanted w JOIN held h " ++
+    "ON h.stockpile_id = w.stockpile_id AND h.type_id = w.type_id WHERE h.n < w.wanted)";
+
 /// Person $1's stockpile $2: name, place (NULL: anywhere), whether every character
 /// counts, alerts on; no row when it isn't theirs.
 pub const Head = query.Statement(
