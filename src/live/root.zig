@@ -69,6 +69,8 @@ pub const planets_page = @import("planets_page.zig");
 pub const today_list = @import("today_list.zig");
 /// The notifications page: its words and forms.
 pub const notifications_page = @import("notifications_page.zig");
+/// The stockpiles' pages: their addresses, form and words.
+pub const stockpiles_page = @import("stockpiles_page.zig");
 /// The scripted Valkey and SSO the login's tests and simulation run against.
 pub const login_world = @import("login_world.zig");
 pub const outgoing = @import("outgoing.zig");

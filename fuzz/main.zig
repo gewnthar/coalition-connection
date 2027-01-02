@@ -186,6 +186,10 @@
 //!                  and past the line and size limits, checked line by line against a
 //!                  model, with every form, fault and refusal required to come up (see
 //!                  fuzz/shopping_paste.zig).
+//!   stockpile_form the stockpiles' form: every action with its fields drawn from a model,
+//!                  one fault each, refused by name, read forms checked field by field,
+//!                  and bodies cut or changed at random kept inside every bound (see
+//!                  fuzz/stockpile_form.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -231,6 +235,7 @@ const industry_jobs_fuzz = @import("industry_jobs.zig");
 const dens_fuzz = @import("dens.zig");
 const webhook_fuzz = @import("webhook.zig");
 const shopping_paste_fuzz = @import("shopping_paste.zig");
+const stockpile_form_fuzz = @import("stockpile_form.zig");
 const names_fuzz = @import("names.zig");
 const fleet_fuzz = @import("fleet.zig");
 const sde_fuzz = @import("sde.zig");
@@ -1345,6 +1350,7 @@ fn runSeed(seed: u64) FuzzError!void {
     try my_rows_fuzz.run(seed);
     try unsubscribe_fuzz.run(seed);
     try shopping_paste_fuzz.run(seed);
+    try stockpile_form_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };
