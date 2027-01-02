@@ -103,7 +103,7 @@ pub fn startAccounting(self: anytype, index: u32, now: u64) void {
         .choose_features, .remove_access, .plan_add, .plan_remove => unreachable,
         .set_contact, .remove_contact, .confirm_page, .confirm_contact, .privacy, .set_choices, .unsubscribe => unreachable,
         .my_characters, .inventory, .colonies, .dens, .fleets, .fleet_do, .fleet_join, .contracts, .industry, .build, .planets, .notifications, .notifications_seen, .notifications_kinds, .notifications_hook => unreachable,
-        .shopping_lists, .shopping_list, .shopping_do => unreachable,
+        .shopping_lists, .shopping_list, .shopping_do, .stockpiles, .stockpile, .stockpile_do => unreachable,
     };
     submitAccount(self, index, &job, now);
     assert(wait.step == .accounting or wait.step == .answered);

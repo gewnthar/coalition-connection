@@ -249,6 +249,18 @@ pub const login_shopping_max: u32 = 4;
 /// compile time.
 pub const login_shopping_size_max: u32 = 208 * 1024;
 
+/// Stockpiles jobs the login routes hold at once (src/live/login_stockpiles.zig): one per
+/// page being read or form being run. Reason: as the shopping lists', a page or form takes
+/// a few statements of milliseconds; four let several pilots look at once, and more wait a
+/// moment for a 503 they retry.
+pub const login_stockpiles_max: u32 = 4;
+
+/// The login routes' copy of one stockpiles job: a stockpile's things and characters with
+/// every name at its longest, a paste and its decoded copy, and the things a form sends
+/// from another page. Reason: they come to some 195 KiB; src/live/login_stockpiles.zig
+/// checks it at compile time.
+pub const login_stockpiles_size_max: u32 = 200 * 1024;
+
 /// Contracts and projects page jobs the login routes hold at once
 /// (src/live/login_contracts.zig): one per page being read from Postgres or written out.
 /// Reason: as the planets page's.
@@ -2112,6 +2124,11 @@ pub const memory_table = [_]MemoryRow{
         .size = login_shopping_size_max,
     },
     .{
+        .name = "Login routes' copy of a stockpiles job, one per job held",
+        .count = login_stockpiles_max,
+        .size = login_stockpiles_size_max,
+    },
+    .{
         .name = "Login routes' copy of a contracts or projects page job, one per job held",
         .count = login_contracts_max,
         .size = login_contracts_size_max,
@@ -2372,7 +2389,7 @@ comptime {
     assert(login_links_max > 0 and login_links_max <= postgres_jobs_max);
     assert(login_lists_max > 0 and login_choices_max > 0 and login_accounts_max > 0 and login_groups_max > 0);
     assert(login_links_max + login_lists_max + login_choices_max + login_accounts_max + admin_views_max + login_groups_max +
-        login_contacts_max + login_mines_max + login_inventories_max + login_colonies_max + login_dens_max + login_fleets_max + login_shopping_max + login_contracts_max + login_industry_max + login_builds_max + login_notes_max + login_setups_max + login_today_max + 1 <= postgres_jobs_max);
+        login_contacts_max + login_mines_max + login_inventories_max + login_colonies_max + login_dens_max + login_fleets_max + login_shopping_max + login_stockpiles_max + login_contracts_max + login_industry_max + login_builds_max + login_notes_max + login_setups_max + login_today_max + 1 <= postgres_jobs_max);
     assert(login_characters_page_size_max + http_response_head_room <= http_response_size_max);
     assert(sso_exchanges_max > 0 and sso_exchanges_max < outgoing_workers_max);
     assert(outgoing_workers_max <= outgoing_requests_max);
@@ -2632,6 +2649,7 @@ test "constants: the real memory table counts every planned buffer" {
         @as(u64, login_dens_max) * login_dens_size_max +
         @as(u64, login_fleets_max) * login_fleets_size_max +
         @as(u64, login_shopping_max) * login_shopping_size_max +
+        @as(u64, login_stockpiles_max) * login_stockpiles_size_max +
         @as(u64, login_contracts_max) * login_contracts_size_max +
         @as(u64, login_industry_max) * login_industry_size_max +
         @as(u64, login_builds_max) * login_build_size_max +
