@@ -380,7 +380,7 @@ fn hexOf(buffer: *[key_hex_size]u8, key: *const [fats.key_hash_size]u8) []const 
 }
 
 /// "YYYY-MM-DD HH:MM EVE time" for Unix second `time`.
-fn writeTime(writer: *html.Writer, time: i64) html.render.Error!void {
+pub fn writeTime(writer: *html.Writer, time: i64) html.render.Error!void {
     assert(time >= 0);
     const days = @divFloor(time, 86_400);
     const minute: u32 = @intCast(@divFloor(@mod(time, 86_400), 60));

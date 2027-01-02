@@ -628,7 +628,7 @@ fn writeMultibuy(writer: *Writer, job: *const Job) Error!void {
 }
 
 /// A whole number with a comma every three digits.
-fn writeCount(writer: *Writer, value: u128) Error!void {
+pub fn writeCount(writer: *Writer, value: u128) Error!void {
     assert(writer.len > 0);
     var digits: [fits.decimalMax(u128)]u8 = undefined;
     const plain = fits.print(&digits, "{d}", .{value});

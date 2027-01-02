@@ -1114,6 +1114,7 @@ test {
     _ = @import("login_shopping.zig");
     _ = @import("login_shopping_test.zig");
     _ = @import("lists_page.zig");
+    _ = @import("stockpiles_page.zig");
     _ = @import("login_industry.zig");
     _ = @import("industry_page.zig");
     _ = @import("login_industry_test.zig");

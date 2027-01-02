@@ -77,7 +77,7 @@ fn Name(comptime size: u32) type {
             return name.bytes[0..name.len];
         }
 
-        fn set(name: *@This(), text: []const u8) void {
+        pub fn set(name: *@This(), text: []const u8) void {
             assert(text.len <= size);
             assert(size <= std.math.maxInt(u8));
             @memcpy(name.bytes[0..text.len], text);
@@ -169,7 +169,7 @@ pub const Added = struct { after: i64, put: u16, refusal: ?shopping.Refusal };
 const Phase = enum(u8) { first, characters, things, lists, found };
 
 /// Bytes of a comma list of every character's ID.
-pub const ids_size_max: u32 = characters_max * 20;
+pub const ids_size_max: u32 = characters_max * 21;
 
 pub const Job = struct {
     user: users.UserId,
