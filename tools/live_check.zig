@@ -1240,7 +1240,10 @@ fn stepShopping(check: *Check) !void {
         std.debug.print("live-check: the list reads: {s}\n", .{shown.body[0..@min(shown.body.len, 1200)]});
         return error.ListMisread;
     }
-    const other = try check.page(&check.two, "GET", path, "");
+    // The stranger's 404 is the answer wanted, so this asks past page(), which refuses any 4xx.
+    var cookies: [128]u8 = undefined;
+    const jar = try std.fmt.bufPrint(&cookies, "__Host-session={s}", .{check.two.cookie()});
+    const other = try check.app("GET", path, jar, "");
     if (other.status != 404 or std.mem.find(u8, other.body, "Tritanium") != null) return error.ListNotPrivate;
 }
 
