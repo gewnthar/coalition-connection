@@ -178,6 +178,9 @@
 //!                  queries with one fault each, cut at every byte, and random bytes,
 //!                  checked against a model, with every refusal and every outcome of the
 //!                  link's check required to come up (see fuzz/unsubscribe.zig).
+//!   tz_rules       TZif files and their POSIX footer rules drawn from a model, at and
+//!                  past every limit, each fault giving its named error, and changed bytes
+//!                  refused or read inside every bound (see fuzz/tz_rules.zig).
 //! Each component adds its own target as it lands (parsers first). A failing seed replays
 //! exactly.
 
@@ -228,6 +231,7 @@ const industry_fuzz = @import("industry.zig");
 const planner_fuzz = @import("planner.zig");
 const my_rows_fuzz = @import("my_rows.zig");
 const unsubscribe_fuzz = @import("unsubscribe.zig");
+const tz_rules_fuzz = @import("tz_rules.zig");
 
 const capacity: u32 = 16;
 const Queue = cc.BoundedQueue(u32, capacity);
@@ -1333,6 +1337,7 @@ fn runSeed(seed: u64) FuzzError!void {
     try planner_fuzz.run(seed);
     try my_rows_fuzz.run(seed);
     try unsubscribe_fuzz.run(seed);
+    try tz_rules_fuzz.run(seed);
     var config_failure: ?FuzzError = null;
     var config_finished = false;
     const spawn_config: std.Thread.SpawnConfig = .{ .stack_size = config_stack_size };
